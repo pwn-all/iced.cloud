@@ -1,0 +1,13 @@
+[package]
+name = "iced-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+iced-common = { workspace = true }
+serde = { workspace = true }
+chrono = { workspace = true }
+ipnet = { workspace = true }
+hex = { workspace = true }
+thiserror = { workspace = true }

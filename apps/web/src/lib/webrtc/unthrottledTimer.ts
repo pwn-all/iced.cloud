@@ -1,0 +1,121 @@
+// Unthrottled timer facade backed by a dedicated Web Worker (`timer.worker.ts`).
+// Prevents Chromium/Brave/Safari background-tab 1000ms timer clamping during active WebRTC transfers,
+// while transparently falling back to standard timers in SSR/Vitest/restricted runtimes.
+
+export type UnthrottledTimerHandle = {
+	readonly id: number;
+	readonly kind: 'timeout' | 'interval';
+	fallbackHandle?: ReturnType<typeof setTimeout> | ReturnType<typeof setInterval>;
+};
+
+let worker: Worker | null = null;
+let workerDisabled = false;
+let nextId = 1;
+const timeoutCallbacks = new Map<number, () => void>();
+const intervalEntries = new Map<
+	number,
+	{ fn: () => void; ms: number; handle: UnthrottledTimerHandle }
+>();
+
+function ensureWorker(): Worker | null {
+	if (workerDisabled || typeof Worker === 'undefined' || typeof window === 'undefined') {
+		return null;
+	}
+	if (worker) return worker;
+	try {
+		const w = new Worker(new URL('$lib/workers/timer.worker.ts', import.meta.url), {
+			type: 'module'
+		});
+		w.onmessage = (ev: MessageEvent<{ op?: string; id?: number; kind?: 'timeout' | 'interval' }>) => {
+			const msg = ev.data;
+			if (!msg || msg.op !== 'fire' || typeof msg.id !== 'number') return;
+			if (msg.kind === 'timeout') {
+				const fn = timeoutCallbacks.get(msg.id);
+				if (fn) {
+					timeoutCallbacks.delete(msg.id);
+					fn();
+				}
+			} else if (msg.kind === 'interval') {
+				const entry = intervalEntries.get(msg.id);
+				if (entry) entry.fn();
+			}
+		};
+		const failOver = () => {
+			workerDisabled = true;
+			try {
+				w.terminate();
+			} catch {
+				// ignore
+			}
+			if (worker === w) worker = null;
+			// Flush any pending timeouts onto main-thread fallback so callers never hang
+			for (const [id, fn] of timeoutCallbacks.entries()) {
+				timeoutCallbacks.delete(id);
+				setTimeout(fn, 0);
+			}
+			// Migrate all active intervals onto main-thread setInterval so telemetry & scaler never silently stop
+			for (const [id, entry] of intervalEntries.entries()) {
+				intervalEntries.delete(id);
+				entry.handle.fallbackHandle = setInterval(entry.fn, entry.ms);
+			}
+		};
+		w.onerror = failOver;
+		w.onmessageerror = failOver;
+		worker = w;
+		return w;
+	} catch {
+		workerDisabled = true;
+		return null;
+	}
+}
+
+export function unthrottledSetTimeout(fn: () => void, ms: number): UnthrottledTimerHandle {
+	const id = nextId++;
+	const w = ensureWorker();
+	if (w) {
+		timeoutCallbacks.set(id, fn);
+		w.postMessage({ op: 'set_timeout', id, ms });
+		return { id, kind: 'timeout' };
+	}
+	const fallbackHandle = setTimeout(fn, ms);
+	return { id, kind: 'timeout', fallbackHandle };
+}
+
+export function unthrottledClearTimeout(handle: UnthrottledTimerHandle | null | undefined): void {
+	if (!handle) return;
+	if (handle.fallbackHandle !== undefined) {
+		clearTimeout(handle.fallbackHandle as ReturnType<typeof setTimeout>);
+		handle.fallbackHandle = undefined;
+		return;
+	}
+	timeoutCallbacks.delete(handle.id);
+	worker?.postMessage({ op: 'clear_timeout', id: handle.id });
+}
+
+export function unthrottledSetInterval(fn: () => void, ms: number): UnthrottledTimerHandle {
+	const id = nextId++;
+	const w = ensureWorker();
+	if (w) {
+		const handle: UnthrottledTimerHandle = { id, kind: 'interval' };
+		intervalEntries.set(id, { fn, ms, handle });
+		w.postMessage({ op: 'set_interval', id, ms });
+		return handle;
+	}
+	const fallbackHandle = setInterval(fn, ms);
+	return { id, kind: 'interval', fallbackHandle };
+}
+
+export function isTimerWorkerActive(): boolean {
+	return !workerDisabled && worker !== null;
+}
+
+export function unthrottledClearInterval(handle: UnthrottledTimerHandle | null | undefined): void {
+	if (!handle) return;
+	if (handle.fallbackHandle !== undefined) {
+		clearInterval(handle.fallbackHandle as ReturnType<typeof setInterval>);
+		handle.fallbackHandle = undefined;
+		return;
+	}
+	intervalEntries.delete(handle.id);
+	worker?.postMessage({ op: 'clear_interval', id: handle.id });
+}

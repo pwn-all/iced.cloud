@@ -1,0 +1,18 @@
+[package]
+name = "iced-signaling"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+iced-common = { workspace = true }
+iced-rooms = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+chrono = { workspace = true }
+iced-core = { workspace = true }
+iced-storage = { workspace = true }

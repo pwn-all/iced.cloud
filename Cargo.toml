@@ -1,0 +1,97 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/common",
+    "crates/core",
+    "crates/crypto",
+    "crates/crypto-wasm",
+    "crates/security",
+    "crates/geoip",
+    "crates/reputation",
+    "crates/storage",
+    "crates/links",
+    "crates/rooms",
+    "crates/signaling",
+    "crates/api",
+]
+
+[workspace.package]
+version = "1.0.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/pwn-all/iced.cloud"
+rust-version = "1.90"
+
+[workspace.dependencies]
+# Async & HTTP
+axum = { version = "0.8", features = ["ws", "macros"] }
+axum-extra = { version = "0.10", features = ["cookie"] }
+tokio = { version = "1.43", features = ["full"] }
+tower = "0.5"
+tower-http = { version = "0.6", features = ["cors", "limit", "trace", "set-header", "request-id"] }
+futures-util = "0.3"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+async-trait = "0.1"
+
+# Serialization & Types
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+chrono = { version = "0.4", features = ["serde"] }
+uuid = { version = "1.12", features = ["v4", "serde"] }
+thiserror = "2.0"
+anyhow = "1.0"
+url = "2.5"
+idna = "1.0"
+ipnet = "2.10"
+base64 = "0.22"
+hex = "0.4"
+arc-swap = "1.9"
+percent-encoding = "2.3"
+
+# Logging & Observability
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["json", "env-filter"] }
+
+# Persistence & Ephemeral State
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "tls-rustls", "postgres", "chrono", "uuid", "json", "migrate", "macros"] }
+redis = { version = "0.27", features = ["tokio-comp", "connection-manager"] }
+maxminddb = "0.24"
+
+# Cryptography (reviewed standard crates)
+rand = "0.8"
+rand_core = { version = "0.6", features = ["getrandom"] }
+getrandom = "0.2"
+subtle = "2.6"
+zeroize = { version = "1.8", features = ["derive"] }
+sha1 = "0.10"
+sha2 = "0.10"
+hmac = "0.12"
+hkdf = "0.12"
+chacha20poly1305 = "0.10"
+x25519-dalek = { version = "2.0", features = ["static_secrets", "zeroize"] }
+ml-kem = { version = "0.2", features = ["zeroize"] }
+spake2 = "0.4"
+
+# WebAuthn / Passkeys
+webauthn-rs = { version = "0.5", features = ["danger-allow-state-serialisation"] }
+
+# Testing
+proptest = "1.6"
+
+# Internal crates
+iced-common = { path = "crates/common" }
+iced-core = { path = "crates/core" }
+iced-crypto = { path = "crates/crypto" }
+iced-security = { path = "crates/security" }
+iced-geoip = { path = "crates/geoip" }
+iced-reputation = { path = "crates/reputation" }
+iced-storage = { path = "crates/storage" }
+iced-links = { path = "crates/links" }
+iced-rooms = { path = "crates/rooms" }
+iced-signaling = { path = "crates/signaling" }
+
+[profile.release]
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

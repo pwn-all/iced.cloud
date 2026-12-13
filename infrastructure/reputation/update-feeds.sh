@@ -1,0 +1,82 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Out-of-band atomic threat-intelligence feed updater for iced.cloud.
+# Runs under its own systemd timer so iced-api stays ProtectSystem=strict with ReadOnlyPaths.
+
+FEED_DIR="${ICED_REPUTATION_FEED_DIR:-/var/lib/iced/reputation}"
+MAX_BYTES="${ICED_FEED_MAX_BYTES:-41943040}" # 40 MiB cap per feed
+CURL_OPTS=(
+  --fail
+  --silent
+  --show-error
+  --location
+  --max-redirs 3
+  --connect-timeout 10
+  --max-time 60
+  --max-filesize "${MAX_BYTES}"
+  -A "iced-cloud-threat-feeds/1.0"
+)
+
+mkdir -p "${FEED_DIR}"
+
+fetch_atomic() {
+  local name="$1"
+  local url="$2"
+  local target="${FEED_DIR}/${name}"
+  local tmp="${FEED_DIR}/.${name}.tmp.$$"
+
+  if curl "${CURL_OPTS[@]}" -o "${tmp}" "${url}"; then
+    if [[ -s "${tmp}" ]]; then
+      chmod 0644 "${tmp}"
+      mv -f "${tmp}" "${target}"
+      echo "[ok] updated ${name} ($(wc -l < "${target}") lines)"
+      return 0
+    else
+      rm -f "${tmp}"
+      echo "[warn] empty response for ${name}, keeping previous snapshot" >&2
+      return 1
+    fi
+  else
+    rm -f "${tmp}"
+    echo "[warn] failed to fetch ${name} from ${url}, keeping previous snapshot" >&2
+    return 1
+  fi
+}
+
+# 1. URLhaus active online malware domains (updated hourly via malware-filter from abuse.ch URLhaus API)
+fetch_atomic "urlhaus-domains.txt" "https://malware-filter.gitlab.io/malware-filter/urlhaus-filter-domains-online.txt" || true
+
+# 2. Phishing.Database active phishing domains (MIT license)
+fetch_atomic "phishing-domains.txt" "https://raw.githubusercontent.com/Phishing-Database/Phishing.Database/master/phishing-domains-ACTIVE.txt" || true
+
+# 3. Phishing Army aggregated phishing blocklist
+fetch_atomic "phishing-army.txt" "https://phishing.army/download/phishing_army_blocklist.txt" || true
+
+# 4. Curben malware-filter phishing domains
+fetch_atomic "malware-filter-phishing.txt" "https://malware-filter.gitlab.io/malware-filter/phishing-filter-domains.txt" || true
+
+# 5. Optional: OpenPhish feed (enable only if compliant with OpenPhish terms for your deployment)
+if [[ "${ICED_ENABLE_OPENPHISH_FEED:-0}" == "1" ]]; then
+  fetch_atomic "openphish.txt" "https://openphish.com/feed.txt" || true
+fi
+
+# 6. Optional: PhishTank verified online CSV (uses ICED_PHISHTANK_KEY if set)
+if [[ -n "${ICED_PHISHTANK_KEY:-}" ]]; then
+  tmp_gz="${FEED_DIR}/.phishtank.csv.gz.tmp.$$"
+  tmp_csv="${FEED_DIR}/.phishtank.csv.tmp.$$"
+  if curl "${CURL_OPTS[@]}" -o "${tmp_gz}" "https://data.phishtank.com/data/${ICED_PHISHTANK_KEY}/online-valid.csv.gz"; then
+    if gzip -dc "${tmp_gz}" > "${tmp_csv}" && [[ -s "${tmp_csv}" ]]; then
+      chmod 0640 "${tmp_csv}"
+      if id iced >/dev/null 2>&1; then
+        chown root:iced "${tmp_csv}" || true
+      fi
+      mv -f "${tmp_csv}" "${FEED_DIR}/phishtank.csv"
+      echo "[ok] updated phishtank.csv ($(wc -l < "${FEED_DIR}/phishtank.csv") lines)"
+    else
+      rm -f "${tmp_csv}"
+      echo "[warn] failed to decompress phishtank.csv.gz" >&2
+    fi
+  fi
+  rm -f "${tmp_gz}"
+fi

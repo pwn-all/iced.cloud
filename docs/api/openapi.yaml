@@ -1,0 +1,164 @@
+openapi: 3.1.0
+info:
+  title: iced.cloud API
+  version: 1.0.0
+  description: >
+    Privacy-first ephemeral URL Shortener & Zero-Storage P2P File Sharing Signaling API.
+    Note: File contents, filenames, directory trees, PINs, passwords, and encryption keys
+    NEVER transit HTTP REST endpoints.
+servers:
+  - url: https://iced.cloud/api/v1
+paths:
+  /links/preview:
+    post:
+      summary: Validate URL and preview tracking parameter sanitization
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [url]
+              properties:
+                url: { type: string, maxLength: 2048 }
+                allow_tracking_params: { type: boolean, default: false }
+      responses:
+        "200": { description: Cleaned URL preview and warnings }
+        "400": { description: Invalid URL or tracking signature conflict }
+  /links:
+    post:
+      summary: Create an expiring shortened link with access policies
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [url]
+              properties:
+                url: { type: string, maxLength: 2048 }
+                geo_allow_countries: { type: array, items: { type: string, pattern: "^[A-Z]{2}$" } }
+                geo_block_countries: { type: array, items: { type: string, pattern: "^[A-Z]{2}$" } }
+                block_tor: { type: boolean }
+                block_vpn: { type: boolean }
+                allowed_os:
+                  type: array
+                  items: { type: string, enum: [windows, macos, linux, android, ios, other] }
+                max_opens: { type: integer, minimum: 1 }
+                expires_at: { type: string, format: date-time }
+      responses:
+        "201": { description: Created public URL and capability admin URL }
+        "400": { description: Validation or policy conflict }
+        "403": { description: Unsafe destination URL }
+        "503": { description: Required reputation provider unavailable }
+  /links/challenge:
+    post:
+      summary: Issue single-use Mini PoW challenge for link resolution
+      responses:
+        "200": { description: Signed PoW challenge }
+  /links/resolve:
+    post:
+      summary: Verify PoW + access policies and atomically consume 1 open
+      responses:
+        "200": { description: Destination URL }
+        "403": { description: Geo, Tor, VPN, OS, or malicious destination block }
+        "404": { description: Link expired, melted, or unavailable }
+  /manage/session:
+    post:
+      summary: Exchange link ID and !ADMIN_SECRET for HttpOnly management session
+      responses:
+        "200": { description: Management session cookie set + CSRF token }
+        "401": { description: Uniform invalid credentials error }
+        "429": { description: 3-strike IP rate limit (does not affect public link opens) }
+  /manage/links/{id}:
+    get:
+      summary: Retrieve link policy, status, remaining opens and lifetime
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, minLength: 7, maxLength: 7 }
+      responses:
+        "200": { description: Link metadata }
+    patch:
+      summary: Update policies or pause/resume link (cannot extend past max_expires_at)
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200": { description: Updated link metadata }
+    delete:
+      summary: Permanently delete link, policies, and analytics
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200": { description: Permanently deleted }
+  /manage/links/{id}/analytics:
+    get:
+      summary: Retrieve aggregated privacy-preserving link analytics
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+        - name: granularity
+          in: query
+          required: false
+          description: Time-series bucket granularity (minute, hour, or day)
+          schema:
+            type: string
+            enum: [minute, hour, day]
+            default: hour
+      responses:
+        "200": { description: Aggregated analytics summary }
+  /manage/links/{id}/rotate-key:
+    post:
+      summary: Rotate !ADMIN_SECRET and invalidate prior management sessions
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200": { description: New admin secret and URL }
+  /rooms:
+    post:
+      summary: Create an ephemeral file-sharing room (zero file storage)
+      responses:
+        "201": { description: Room ID, host capability token, and ICE config }
+  /rooms/admission:
+    post:
+      summary: Request single-use admission token for receiver authentication handshake
+      responses:
+        "200": { description: Single-use admission token and anonymous peer identity }
+        "423": { description: Room temporarily frozen after 3 failed auth attempts }
+  /rooms/unlock:
+    post:
+      summary: Host-only action to unfreeze room (preserves offending IP ban)
+      responses:
+        "200": { description: Room unlocked }
+  /rooms/rotate:
+    post:
+      summary: Host-only action to rotate 7-char room invitation ID
+      responses:
+        "200": { description: New invitation ID }
+  /rooms/close:
+    post:
+      summary: Host-only action to destroy room immediately
+      responses:
+        "200": { description: Room closed }
+  /abuse/report:
+    post:
+      summary: Report phishing, malware, or abusive link/room
+      responses:
+        "201": { description: Abuse report recorded }
+  /signaling:
+    get:
+      summary: WebSocket signaling upgrade (strictly gated on auth + host approval)
+      responses:
+        "101": { description: WebSocket Switching Protocols }

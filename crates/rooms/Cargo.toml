@@ -1,0 +1,20 @@
+[package]
+name = "iced-rooms"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+iced-common = { workspace = true }
+iced-core = { workspace = true }
+iced-security = { workspace = true }
+iced-storage = { workspace = true }
+base64 = { workspace = true }
+chrono = { workspace = true }
+hmac = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha1 = { workspace = true }
+subtle = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }

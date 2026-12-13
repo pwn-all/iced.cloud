@@ -1,0 +1,22 @@
+[package]
+name = "iced-security"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+iced-common = { workspace = true }
+iced-core = { workspace = true }
+chacha20poly1305 = { workspace = true }
+hmac = { workspace = true }
+sha2 = { workspace = true }
+subtle = { workspace = true }
+zeroize = { workspace = true }
+rand_core = { workspace = true }
+base64 = { workspace = true }
+hex = { workspace = true }
+chrono = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+url = { workspace = true }
+thiserror = { workspace = true }

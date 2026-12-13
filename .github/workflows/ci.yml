@@ -1,0 +1,73 @@
+name: iced.cloud CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  rust-check-and-test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.90.0
+        with:
+          components: rustfmt, clippy
+          targets: wasm32-unknown-unknown
+      - name: Format check
+        run: cargo fmt --all -- --check
+      - name: Clippy lint
+        run: cargo clippy --locked --workspace --all-targets --exclude iced-crypto-wasm -- -D warnings
+      - name: Unit, crypto, security, reputation, and concurrency tests
+        run: cargo test --locked --workspace --exclude iced-crypto-wasm
+      - name: Verify WASM crypto build
+        run: cargo build --locked --release --target wasm32-unknown-unknown -p iced-crypto-wasm
+
+  frontend-check-and-test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: pnpm/action-setup@v5
+        with:
+          version: 9.15.4
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22.14.0
+          cache: pnpm
+          cache-dependency-path: apps/web/pnpm-lock.yaml
+      - name: Install dependencies
+        working-directory: apps/web
+        run: pnpm install --frozen-lockfile
+      - name: Typecheck SvelteKit
+        working-directory: apps/web
+        run: pnpm run check
+      - name: Run Vitest unit tests
+        working-directory: apps/web
+        run: pnpm run test
+      - name: Production build
+        working-directory: apps/web
+        run: pnpm run build
+
+  infra-validate:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - name: Validate shell scripts syntax
+        run: |
+          bash -n scripts/install.sh
+          bash -n scripts/update-geoip.sh
+          bash -n infrastructure/reputation/update-feeds.sh
+      - name: Validate Docker Compose syntax
+        env:
+          ICED_DOMAIN: iced.example.com
+          ICED_PUBLIC_BASE_URL: https://iced.example.com
+          POSTGRES_PASSWORD: ci_dummy_password
+          VALKEY_PASSWORD: ci_dummy_password
+        run: |
+          cp .env.example .env
+          docker compose config -q
+          rm -f .env

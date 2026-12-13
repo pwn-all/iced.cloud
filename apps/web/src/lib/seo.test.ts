@@ -1,0 +1,34 @@
+import { describe, expect, it } from 'vitest';
+import { resolveRouteSeo } from './seo';
+
+describe('SEO route metadata and AI discoverability', () => {
+	const publicRoutes = ['/', '/link', '/file', '/security', '/ai', '/privacy', '/terms', '/abuse'];
+	const noindexRoutes = ['/l', '/f', '/account', '/account/links', '/admin/setup', '/abc123/admin'];
+
+	it('assigns unique titles, descriptions, canonicals, and valid JSON-LD to public routes', () => {
+		const titles = new Set<string>();
+		for (const route of publicRoutes) {
+			const seo = resolveRouteSeo(route);
+			expect(seo.robots).toBe('index, follow');
+			expect(seo.canonicalUrl).toBe(`https://iced.cloud${route}`);
+			expect(seo.title.length).toBeGreaterThan(10);
+			expect(seo.description.length).toBeGreaterThan(40);
+			expect(titles.has(seo.title)).toBe(false);
+			titles.add(seo.title);
+
+			expect(seo.jsonLd).not.toBeNull();
+			const parsed = JSON.parse(seo.jsonLd!);
+			expect(parsed['@context']).toBe('https://schema.org');
+			expect(Array.isArray(parsed['@graph'])).toBe(true);
+		}
+	});
+
+	it('strictly marks ephemeral, account, and hidden admin routes as noindex without canonical or JSON-LD', () => {
+		for (const route of noindexRoutes) {
+			const seo = resolveRouteSeo(route);
+			expect(seo.robots).toBe('noindex, nofollow');
+			expect(seo.canonicalUrl).toBeNull();
+			expect(seo.jsonLd).toBeNull();
+		}
+	});
+});

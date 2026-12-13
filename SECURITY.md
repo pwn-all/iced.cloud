@@ -1,0 +1,27 @@
+# Security Policy — iced.cloud
+
+## Supported Versions & Audit Status
+
+`iced.cloud` v1.0 is currently in **pre-audit engineering release**. While all cryptographic primitives come from reviewed Rust libraries (`x25519-dalek`, `ml-kem`, `spake2`, `hkdf`, `chacha20poly1305`) and follow our documented threat model (`docs/threat-model/THREAT_MODEL.md`), **an independent third-party cryptographic and application security audit is required before declaring production readiness for high-stakes adversarial use**.
+
+## Security Architecture Summary
+
+- **End-to-End Encrypted File Transfers:** Files, filenames, directory trees, and manifests are encrypted in-browser via Rust/WASM using SPAKE2 PAKE + Hybrid X25519 + ML-KEM-768 (FIPS 203) + HKDF-SHA-384 + XChaCha20-Poly1305 before entering `RTCDataChannel`.
+- **Zero Server-Side File Storage:** No file upload endpoints exist in the backend. Signaling routes only room control, authentication handshake messages, and (post-host-approval) WebRTC SDP/ICE.
+- **Envelope-Encrypted Shortened URLs:** Destination URLs are encrypted at rest in PostgreSQL using an external KEK. Note that shortened URLs are **not** end-to-end encrypted because the server must evaluate policies and deliver the URL on resolve.
+- **Capability-Based Link Management:** Private analytics and management use a 44-character Base58 secret in the URL fragment (`#ID!ADMIN_SECRET`), stored server-side only as a domain-separated HMAC-SHA-256 verifier checked in constant time.
+- **Fail-Closed Policies:** GeoIP, Tor/VPN blocking, URL reputation, and PQ key establishment fail closed when required checks cannot be completed safely.
+- **Zero Sensitive Logging:** PINs, passwords, admin secrets, session tokens, destination URLs, file metadata, and SDP/ICE payloads are excluded from logs across application and reverse proxy layers.
+
+## Honest Security Limitations
+
+We explicitly avoid inflated claims. Users should understand:
+1. **Web Delivery Trust:** A compromised `iced.cloud` deployment could serve modified JavaScript/WASM.
+2. **Direct P2P IP Visibility:** Direct LAN or Internet P2P connections expose your IP address to the peer you approve.
+3. **6-Digit PIN Entropy:** Short numeric PINs rely on online rate limiting and 3-strike room freezing; use a ≥12-character passphrase and verify the Short Authentication String (SAS) for sensitive transfers.
+4. **No Server-Side Malware Scanning of Files:** Because file transfers are end-to-end encrypted, `iced.cloud` cannot inspect transferred files for malware.
+5. **Heuristic OS & GeoIP Enforcement:** Browser OS hints and GeoIP databases can have false positives/negatives and are not hardware attestation.
+
+## Reporting a Vulnerability
+
+Please report security vulnerabilities responsibly via GitHub Private Security Advisories at `https://github.com/pwn-all/iced.cloud/security/advisories/new` or via `security@iced.cloud` with reproduction steps and impact assessment. Do not disclose active vulnerabilities publicly before a coordinated fix window.

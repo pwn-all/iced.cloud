@@ -1,0 +1,2 @@
+# Local threat-intelligence feed files (populated by infrastructure/reputation/update-feeds.sh)
+# Feed files are gitignored; keep this directory tracked.

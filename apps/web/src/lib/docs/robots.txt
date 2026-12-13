@@ -1,0 +1,23 @@
+# iced.cloud - Robots & AI Crawler Policy
+# Public informational pages and AI agent guides (/llms.txt, /llms-full.txt, /ai) are open for indexing.
+# Ephemeral links (/l), ephemeral P2P rooms (/f), accounts, APIs, and admin paths are excluded.
+
+User-agent: *
+Allow: /
+Allow: /link
+Allow: /file
+Allow: /security
+Allow: /privacy
+Allow: /terms
+Allow: /abuse
+Allow: /ai
+Allow: /llms.txt
+Allow: /llms-full.txt
+Allow: /sitemap.xml
+Disallow: /api/
+Disallow: /admin/
+Disallow: /account
+Disallow: /l
+Disallow: /f
+
+Sitemap: https://iced.cloud/sitemap.xml
