@@ -1,0 +1,4 @@
+# Place externally provisioned MaxMind MMDB files and Tor exit list here:
+# - GeoLite2-Country.mmdb
+# - GeoIP2-Anonymous-IP.mmdb
+# - tor-exit-nodes.txt

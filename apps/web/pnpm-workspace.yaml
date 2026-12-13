@@ -1,0 +1,4 @@
+minimumReleaseAgeExclude:
+  - jsdom@31.3.0
+  - svelte@5.61.0
+  - whatwg-url@17.3.2

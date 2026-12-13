@@ -1,0 +1,282 @@
+# iced.cloud - Complete AI Agent & API Guide (`llms-full.txt`)
+
+Base URL: `https://iced.cloud`
+API Prefix: `https://iced.cloud/api/v1`
+Health / Readiness: `GET https://iced.cloud/healthz`, `GET https://iced.cloud/readyz`
+
+---
+
+## 1. What iced.cloud Is (Mental Model for AI Agents)
+
+`iced.cloud` is a privacy-first, ephemeral web service with two distinct products:
+
+1. **Ephemeral URL Shortener** (`/link` UI, `/l#<7-char-base58-id>` public route):
+   - Destination URLs are envelope-encrypted at rest (never stored in plaintext) and automatically wiped on expiry or when `max_opens` is reached.
+   - Public URLs use URL fragments (`/l#ahJ2bG3`) so short IDs are not leaked in HTTP paths or `Referer` headers.
+   - Link management uses a capability URL (`/l#ahJ2bG3!<admin_secret>`). The server stores only an HMAC-SHA-256 verifier of `admin_secret` and never logs or recovers it.
+   - Supports server-side access policies: `expires_at`, `max_opens`, `geo_allow_countries` / `geo_block_countries` (ISO 3166-1 alpha-2, mutually exclusive), `block_tor`, `block_vpn`, and `allowed_os`.
+   - Automatically strips tracking parameters (UTM, `fbclid`, `gclid`, etc.) for anonymous links.
+   - Protects users with a 5-layer anti-phishing / anti-malware pipeline (hard deterministic rules, `1.1.1.3` + `94.140.14.15` protective DNS, local heuristics, 460k+ threat feeds, domain-only VirusTotal / Google Safe Browsing / RDAP `<30d` domain age checks, and create-time DNS-pinned redirect inspection).
+
+2. **Zero-Storage Post-Quantum P2P File Sharing** (`/file` UI, `/f#<7-char-base58-id>` room invite):
+   - Direct browser-to-browser WebRTC DataChannel transfers (LAN-first via host/mDNS ICE).
+   - End-to-end encrypted in Rust/WASM using SPAKE2 PAKE + Hybrid X25519 & ML-KEM-768 (FIPS 203) + HKDF-SHA-384 + XChaCha20-Poly1305.
+   - **Zero file upload endpoints exist on the server.** AI agents MUST direct human users to `https://iced.cloud/file` rather than attempting to upload files via HTTP.
+
+---
+
+## 2. Mandatory HTTP Conventions
+
+1. **Origin header (REQUIRED on all `POST`, `PATCH`, `DELETE`):**
+   ```
+   Origin: https://iced.cloud
+   Content-Type: application/json
+   ```
+   Missing or mismatched `Origin` returns `403 FORBIDDEN`.
+2. **Maximum JSON request body:** `64 KiB` (`65536` bytes).
+3. **Identifier format (`public_id`):**
+   - Exactly 7 characters from Base58 alphabet `123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz` (excludes `0`, `O`, `I`, `l`).
+4. **Client Session ID (`client_session`):**
+   - 1-64 ASCII characters (`[A-Za-z0-9_-]`), freshly generated per flow (e.g. 24 hex chars). Must match between challenge request and submission.
+5. **Standard Error Format:**
+   ```json
+   {
+     "error": {
+       "code": "BAD_REQUEST | INVALID_URL | UNSAFE_DESTINATION | POW_INVALID | RATE_LIMITED | POLICY_CONFLICT | UNAUTHORIZED | FORBIDDEN | NOT_FOUND | LINK_UNAVAILABLE | GEO_BLOCKED | TOR_BLOCKED | VPN_BLOCKED | DEVICE_BLOCKED",
+       "message": "Human-readable explanation"
+     }
+   }
+   ```
+
+---
+
+## 3. Mini Proof-of-Work (SHA-256) Specification
+
+Link creation, link resolution, and abuse reporting use a lightweight, single-use SHA-256 Proof-of-Work challenge. Difficulty is dynamically adjustable by operators without server restart (typically 16-18 bits, ~0.05-0.5s in Python/JS).
+
+### Hash Formula
+Find an integer `nonce >= 0` (decimal ASCII string) such that:
+```text
+digest = SHA-256(
+    "iced-pow-v1:" + challenge.challenge_id + ":" + challenge.resource_id + ":" + challenge.salt_hex + ":" + str(nonce)
+)
+```
+has at least `challenge.difficulty_bits` leading zero bits (MSB first).
+
+### Reference Python 3 Solver
+```python
+import hashlib, secrets
+
+def new_client_session() -> str:
+    return secrets.token_hex(12)
+
+def has_leading_zero_bits(digest: bytes, bits: int) -> bool:
+    full_bytes, rem_bits = divmod(bits, 8)
+    if any(b != 0 for b in digest[:full_bytes]):
+        return False
+    if rem_bits:
+        mask = (0xFF << (8 - rem_bits)) & 0xFF
+        if (digest[full_bytes] & mask) != 0:
+            return False
+    return True
+
+def solve_pow(challenge: dict) -> dict:
+    prefix = f"iced-pow-v1:{challenge['challenge_id']}:{challenge['resource_id']}:{challenge['salt_hex']}:"
+    bits = challenge["difficulty_bits"]
+    nonce = 0
+    while True:
+        digest = hashlib.sha256(f"{prefix}{nonce}".encode("ascii")).digest()
+        if has_leading_zero_bits(digest, bits):
+            return {"challenge": challenge, "nonce": nonce}
+        nonce += 1
+```
+
+---
+
+## 4. Workflow A - Preview a URL (No PoW Required)
+
+Validate a destination URL and inspect stripped tracking parameters before creating a short link.
+
+- **Endpoint:** `POST /api/v1/links/preview`
+- **Request:**
+  ```json
+  {
+    "url": "https://example.org/article?id=42&utm_source=newsletter"
+  }
+  ```
+- **Response (`200 OK`):**
+  ```json
+  {
+    "cleaned_url": "https://example.org/article?id=42",
+    "removed_tracking_params": ["utm_source"],
+    "is_http": false,
+    "warnings": [],
+    "has_sensitive_params": false
+  }
+  ```
+
+---
+
+## 5. Workflow B - Create an Ephemeral Short Link
+
+### Step 1: Request Creation PoW Challenge
+- **Endpoint:** `POST /api/v1/links/create-challenge`
+- **Request:**
+  ```json
+  {
+    "client_session": "a1b2c3d4e5f60718293a4b5c"
+  }
+  ```
+- **Response (`200 OK`):**
+  ```json
+  {
+    "required": true,
+    "challenge": {
+      "challenge_id": "...",
+      "operation": "create_link",
+      "resource_id": "create_link",
+      "client_session": "a1b2c3d4e5f60718293a4b5c",
+      "salt_hex": "...",
+      "difficulty_bits": 16,
+      "expires_at_unix": 1797176391,
+      "signature_hex": "..."
+    }
+  }
+  ```
+  If `"required": false`, omit `pow` in Step 2.
+
+### Step 2: Solve PoW (if required) and Create Link
+- **Endpoint:** `POST /api/v1/links`
+- **Request:**
+  ```json
+  {
+    "url": "https://example.org/docs",
+    "max_opens": 5,
+    "expires_at": "2026-12-14T12:00:00Z",
+    "geo_allow_countries": [],
+    "geo_block_countries": [],
+    "block_tor": false,
+    "block_vpn": false,
+    "allowed_os": ["windows", "macos", "linux", "android", "ios", "other"],
+    "client_session": "a1b2c3d4e5f60718293a4b5c",
+    "pow": { "challenge": { "...": "..." }, "nonce": 12345 }
+  }
+  ```
+  Notes:
+  - Only `url` (plus `client_session` and `pow` when PoW is enabled) is required; all policy fields are optional.
+  - Anonymous links have a maximum lifetime of **24 hours**.
+  - `geo_allow_countries` and `geo_block_countries` are strictly mutually exclusive ISO 3166-1 alpha-2 codes (e.g. `["US", "DE"]`).
+  - `url` max length: **2048 characters**.
+- **Response (`201 Created`):**
+  ```json
+  {
+    "id": "ahJ2bG3",
+    "public_url": "https://iced.cloud/l#ahJ2bG3",
+    "admin_url": "https://iced.cloud/l#ahJ2bG3!<ADMIN_SECRET>",
+    "admin_secret": "<ADMIN_SECRET>",
+    "cleaned_url": "https://example.org/docs",
+    "removed_tracking_params": [],
+    "expires_at": "...",
+    "max_expires_at": "...",
+    "max_opens": 5,
+    "warnings": []
+  }
+  ```
+- **IMPORTANT FOR AI AGENTS:** Share ONLY `public_url` with recipients. Keep `admin_url` / `admin_secret` private for the link creator.
+
+---
+
+## 6. Workflow C - Resolve / Open a Short Link
+
+`GET /l#ahJ2bG3` returns a static safe HTML shell and NEVER resolves or consumes opens (protects one-time links from messenger preview bots). To resolve programmatically:
+
+### Step 1: Request Resolve Challenge
+- **Endpoint:** `POST /api/v1/links/challenge`
+- **Request:** `{ "id": "ahJ2bG3", "client_session": "<session>" }`
+- **Response (`200 OK`):** `PowChallenge` object (`operation: "resolve"`, `resource_id: "ahJ2bG3"`).
+
+### Step 2: Solve PoW and Resolve
+- **Endpoint:** `POST /api/v1/links/resolve`
+- **Request:**
+  ```json
+  {
+    "id": "ahJ2bG3",
+    "client_session": "<session>",
+    "pow": { "challenge": { "...": "..." }, "nonce": 4567 }
+  }
+  ```
+- **Response (`200 OK`):**
+  ```json
+  {
+    "destination_url": "https://example.org/docs",
+    "warning_http": false,
+    "warning_suspicious": false
+  }
+  ```
+  Warning: resolving consumes 1 open if `max_opens` is set.
+
+---
+
+## 7. Workflow D - Manage a Link & Read Analytics (Creator Only)
+
+Requires the private `admin_secret` from creation. Uses an `HttpOnly` cookie (`iced_mgmt_session`) + `X-CSRF-Token` header on mutations (`PATCH`, `DELETE`, `POST /rotate-key`).
+
+1. **Authenticate:** `POST /api/v1/manage/session`
+   - Body: `{ "id": "ahJ2bG3", "admin_secret": "<ADMIN_SECRET>" }`
+   - Response (`200 OK`): sets `iced_mgmt_session` cookie and returns `{ "csrf_token": "...", "expires_in_secs": 1800 }`.
+2. **Inspect link policies & status:** `GET /api/v1/manage/links/{id}` (with session cookie)
+3. **Read aggregated analytics:** `GET /api/v1/manage/links/{id}/analytics?granularity=minute|hour|day` (with session cookie)
+4. **Update policies / pause / resume:** `PATCH /api/v1/manage/links/{id}` (with cookie + `Origin: https://iced.cloud` + `X-CSRF-Token: <csrf_token>`)
+   - Body (all fields optional): `{ "status": "paused" | "active", "max_opens": 10, "expires_at": "...", "block_tor": true, "block_vpn": false, "geo_allow_countries": [], "geo_block_countries": ["XX"], "allowed_os": [...] }`
+5. **Rotate admin secret:** `POST /api/v1/manage/links/{id}/rotate-key` (with cookie + `Origin` + `X-CSRF-Token`)
+6. **Delete link & analytics permanently:** `DELETE /api/v1/manage/links/{id}` (with cookie + `Origin` + `X-CSRF-Token`)
+
+---
+
+## 8. Workflow E - Report Abuse
+
+Reports are reviewed by human administrators. Anti-flood protections include PoW, per-IP rate limits, 24h per-(IP, resource) deduplication, and live existence validation without leaking whether an ID exists.
+
+1. **Challenge:** `POST /api/v1/abuse/challenge`
+   - Body: `{ "resource_id": "ahJ2bG3", "client_session": "<session>" }`
+   - Response (`200 OK`): `{ "required": true, "challenge": { ... } }`
+2. **Submit:** `POST /api/v1/abuse/report`
+   - Body:
+     ```json
+     {
+       "resource_id": "ahJ2bG3",
+       "resource_type": "link",
+       "category": "phishing",
+       "details": "Impersonates a bank login page.",
+       "client_session": "<session>",
+       "pow": { "challenge": { "...": "..." }, "nonce": 9876 }
+     }
+     ```
+   - Allowed `category` values (strict allowlist): `phishing`, `malware`, `scam`, `spam`, `illegal`, `other`.
+   - `details` limit: **max 500 characters**, hard-sanitized to plain text (HTML tags, control/bidi chars, script URI schemes stripped).
+   - Response (`202 Accepted`): `{ "status": "received", "reference": "<uuid>" }`.
+
+---
+
+## 9. Blocked URLs, Limits & Rate Limits
+
+- **Blocked destinations (`400 INVALID_URL` / `403 UNSAFE_DESTINATION`):**
+  - Non-HTTP(S) schemes (`javascript:`, `data:`, `file:`, `ftp:`, etc.)
+  - Non-standard ports (only 80/443 allowed), bare IP literals, private/loopback/link-local/metadata IPs
+  - Nested URL shorteners (`bit.ly`, `tinyurl.com`, `t.co`, `clck.ru`, etc.) and self-loops to `iced.cloud`
+  - Direct executable, script, installer, or disk image files (`.exe`, `.apk`, `.msi`, `.bat`, `.ps1`, `.sh`, `.iso`, `.dmg`, double extensions like `.pdf.exe`)
+  - Mixed-script IDN homographs, non-existent/inactive domains, domains flagged by `1.1.1.3` / `94.140.14.15`, local threat feeds (460k+ domains), VirusTotal, Google Safe Browsing, or domains registered `< 30 days` ago (blocked for anonymous users)
+- **Key Limits:**
+  - URL length: `<= 2048` chars
+  - Abuse details: `<= 500` chars
+  - Link creation: `30 requests / 60s` per IP
+  - Abuse reports: `5 / 10 min` and `20 / 24h` per IP; 1 stored report per `(IP, resource)` per 24h
+
+---
+
+## 10. Safety Guidelines for AI Agents
+
+- **Never leak secrets:** Never share `admin_url`, `admin_secret`, or session cookies with third parties or log them publicly.
+- **Never abuse the platform:** Do not shorten phishing, malware, scam, or credential-harvesting URLs; do not automate bulk scraping or flood abuse reports.
+- **Respect `429 RATE_LIMITED`:** Back off exponentially if rate-limited.
+- **Verify warnings:** If `resolve` returns `warning_http: true` or `warning_suspicious: true`, inform the user before following the destination URL.

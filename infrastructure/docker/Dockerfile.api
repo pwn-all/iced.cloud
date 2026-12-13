@@ -1,0 +1,37 @@
+# Hardened multi-stage production Dockerfile for iced-api (Rust)
+# Runs as non-root user, minimal attack surface, pinned image tags.
+
+FROM rust:1.100.1-slim-trixie AS builder
+WORKDIR /src
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    cmake pkg-config libssl-dev ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY Cargo.toml Cargo.lock ./
+COPY .cargo ./.cargo
+COPY crates ./crates
+COPY migrations ./migrations
+
+RUN cargo build --locked --release --bin iced-api
+
+FROM debian:trixie-slim AS runtime
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates curl libssl3t64 \
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd -r -u 10001 -s /usr/sbin/nologin iced
+
+WORKDIR /app
+COPY --from=builder /src/target/release/iced-api /app/iced-api
+COPY --from=builder /src/migrations /app/migrations
+
+RUN mkdir -p /var/lib/iced/geoip /var/lib/iced/reputation \
+    && chown -R 10001:10001 /app /var/lib/iced
+
+USER 10001:10001
+EXPOSE 8080
+
+HEALTHCHECK --interval=15s --timeout=3s --start-period=15s --retries=3 \
+    CMD curl -fsS http://127.0.0.1:8080/readyz || exit 1
+
+ENTRYPOINT ["/app/iced-api"]

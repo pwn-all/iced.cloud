@@ -1,0 +1,24 @@
+[package]
+name = "iced-links"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+iced-common = { workspace = true }
+iced-core = { workspace = true }
+iced-geoip = { workspace = true }
+iced-reputation = { workspace = true }
+iced-security = { workspace = true }
+iced-storage = { workspace = true }
+chrono = { workspace = true }
+idna = { workspace = true }
+percent-encoding = { workspace = true }
+reqwest = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+subtle = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+url = { workspace = true }
+uuid = { workspace = true }
