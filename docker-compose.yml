@@ -23,7 +23,7 @@ services:
       - backend
 
   valkey:
-    image: valkey/valkey:8.0.2-alpine
+    image: valkey/valkey:9.2.2-alpine
     restart: unless-stopped
     environment:
       VALKEY_PASSWORD: ${VALKEY_PASSWORD:?Set VALKEY_PASSWORD in .env}
