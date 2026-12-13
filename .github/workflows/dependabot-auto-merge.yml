@@ -10,6 +10,10 @@ permissions:
   pull-requests: write
   checks: read
 
+concurrency:
+  group: dependabot-auto-merge
+  cancel-in-progress: false
+
 jobs:
   auto-merge-dependabot:
     name: Approve and merge passing Dependabot PR
@@ -31,34 +35,19 @@ jobs:
         run: |
           set -euo pipefail
 
-          # Locate the open PR created by dependabot[bot] matching this exact head branch and commit SHA
-          PR_JSON="$(gh pr list --repo "$REPO" \
-            --state open \
-            --head "$HEAD_BRANCH" \
-            --author "app/dependabot" \
-            --json number,headRefOid,isDraft,title \
-            --jq "[.[] | select(.headRefOid == \"$HEAD_SHA\" and .isDraft == false)][0] // empty")"
+          OWNER="${REPO%%/*}"
 
-          if [ -z "$PR_JSON" ]; then
-            echo "No matching non-draft open Dependabot PR found for ${HEAD_BRANCH}@${HEAD_SHA}; skipping."
+          # Query primary Pulls REST API directly (zero search index lag) and strictly verify Dependabot metadata
+          PR_META="$(gh api "repos/${REPO}/pulls?state=open&head=${OWNER}:${HEAD_BRANCH}&base=main&per_page=10" \
+            --jq "[.[] | select(.user.login == \"dependabot[bot]\" and .head.sha == \"${HEAD_SHA}\" and .draft == false)][0] // empty")"
+
+          if [ -z "$PR_META" ]; then
+            echo "No matching open non-draft Dependabot PR found for ${HEAD_BRANCH}@${HEAD_SHA}; skipping."
             exit 0
           fi
 
-          PR_NUMBER="$(printf '%s' "$PR_JSON" | jq -r '.number')"
-          PR_TITLE="$(printf '%s' "$PR_JSON" | jq -r '.title')"
-
-          # Double-check PR author and base branch directly via REST API
-          PR_META="$(gh api "repos/${REPO}/pulls/${PR_NUMBER}" --jq '{user: .user.login, base: .base.ref, head_sha: .head.sha, draft: .draft}')"
-          PR_USER="$(printf '%s' "$PR_META" | jq -r '.user')"
-          PR_BASE="$(printf '%s' "$PR_META" | jq -r '.base')"
-          PR_HEAD_SHA="$(printf '%s' "$PR_META" | jq -r '.head_sha')"
-          PR_DRAFT="$(printf '%s' "$PR_META" | jq -r '.draft')"
-
-          if [ "$PR_USER" != "dependabot[bot]" ] || [ "$PR_BASE" != "main" ] || [ "$PR_HEAD_SHA" != "$HEAD_SHA" ] || [ "$PR_DRAFT" != "false" ]; then
-            echo "PR #${PR_NUMBER} failed strict Dependabot metadata check (${PR_META}); refusing to merge."
-            exit 0
-          fi
-
+          PR_NUMBER="$(printf '%s' "$PR_META" | jq -r '.number')"
+          PR_TITLE="$(printf '%s' "$PR_META" | jq -r '.title')"
           echo "Found verified passing Dependabot PR #${PR_NUMBER}: ${PR_TITLE}"
 
           # Verify all required CI check runs on this exact commit succeeded
