@@ -1,0 +1,56 @@
+# iced.cloud Production Reverse Proxy (Caddy)
+# Automatic Let's Encrypt TLS 1.3 for public ICED_DOMAIN, zero sensitive query/header logging.
+# Note: Content-Security-Policy is managed directly by SvelteKit (per-request nonce) and iced-api
+# so Caddy intentionally does NOT overwrite CSP headers.
+
+{
+    servers {
+        protocols h1 h2 h3
+    }
+}
+
+{$ICED_DOMAIN:localhost} {
+    encode zstd gzip
+
+    header {
+        Strict-Transport-Security "max-age=63072000; includeSubDomains; preload"
+        X-Content-Type-Options "nosniff"
+        Referrer-Policy "no-referrer"
+        X-Frame-Options "DENY"
+        Permissions-Policy "geolocation=(), microphone=(), camera=(), payment=(), usb=(), interest-cohort=(), local-network=(self), local-network-access=(self)"
+        -Server
+    }
+
+    # Privacy-preserving access logging: redact IP, full URI/query, cookies, auth, CSRF, and referer
+    log {
+        output stdout
+        format filter {
+            wrap json
+            fields {
+                request>remote_ip delete
+                request>client_ip delete
+                request>uri delete
+                request>headers>Cookie delete
+                request>headers>Authorization delete
+                request>headers>X-Csrf-Token delete
+                request>headers>Referer delete
+            }
+        }
+    }
+
+    handle /api/* {
+        reverse_proxy api:8080
+    }
+
+    handle /healthz {
+        reverse_proxy api:8080
+    }
+
+    handle /readyz {
+        reverse_proxy api:8080
+    }
+
+    handle {
+        reverse_proxy web:3000
+    }
+}

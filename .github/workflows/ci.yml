@@ -1,0 +1,281 @@
+name: iced.cloud CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  rust-check-and-test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          components: rustfmt, clippy
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Format check
+        run: cargo fmt --all -- --check
+      - name: Clippy lint
+        run: cargo clippy --locked --workspace --all-targets --exclude iced-crypto-wasm -- -D warnings
+      - name: Unit, crypto, proptest, security, reputation, and concurrency tests
+        run: cargo test --locked --workspace --exclude iced-crypto-wasm
+      - name: Verify WASM crypto build
+        run: cargo build --locked --release --target wasm32-unknown-unknown -p iced-crypto-wasm
+
+  supply-chain-audit:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      checks: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: RustSec advisory audit (cargo audit)
+        uses: rustsec/audit-check@69366f33c96575abad1ee0dba8212993eecbe998 # v2.0.0
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+          ignore: RUSTSEC-2026-0620,RUSTSEC-2026-0543
+      - name: License, advisory, and source policy check (cargo deny)
+        uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
+        with:
+          command: check
+
+  real-stack-integration:
+    runs-on: ubuntu-24.04
+    services:
+      postgres:
+        image: postgres:19.0-alpine@sha256:5ff02674c0b20dbb699e58729e56619dec69c9f3f691f303b629c0326f552c89
+        env:
+          POSTGRES_USER: iced
+          POSTGRES_PASSWORD: ci_pg_password
+          POSTGRES_DB: iced_cloud_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U iced -d iced_cloud_test"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+      valkey:
+        image: valkey/valkey:9.2.2-alpine@sha256:ae04a5023e8dcdcf6aee74542ca38e1e55769bad888e7b2fb99c232b6a63b21a
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd="valkey-cli ping"
+          --health-interval=5s
+          --health-timeout=3s
+          --health-retries=10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Run real PostgreSQL 19 + Valkey 9 multi-replica, failover, partition, soak & SIGKILL chaos tests
+        env:
+          DATABASE_URL: postgres://iced:ci_pg_password@127.0.0.1:5432/iced_cloud_test
+          VALKEY_URL: redis://127.0.0.1:6379
+        run: cargo test --locked -p iced-api --test real_stack_integration --test multi_process_cluster_chaos --test failover_partition_soak -- --nocapture
+
+  frontend-check-and-test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          version: 12.29.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 26.15.0
+          cache: pnpm
+          cache-dependency-path: apps/web/pnpm-lock.yaml
+      - name: Install dependencies
+        working-directory: apps/web
+        run: pnpm install --frozen-lockfile
+      - name: Typecheck SvelteKit
+        working-directory: apps/web
+        run: pnpm run check
+      - name: Run Vitest unit tests
+        working-directory: apps/web
+        run: pnpm run test
+      - name: Production build
+        working-directory: apps/web
+        run: pnpm run build
+
+  e2e-cross-browser-webrtc:
+    runs-on: ubuntu-24.04
+    services:
+      postgres:
+        image: postgres:19.0-alpine@sha256:5ff02674c0b20dbb699e58729e56619dec69c9f3f691f303b629c0326f552c89
+        env:
+          POSTGRES_USER: iced
+          POSTGRES_PASSWORD: ci_pg_password
+          POSTGRES_DB: iced_cloud_e2e
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U iced -d iced_cloud_e2e"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+      valkey:
+        image: valkey/valkey:9.2.2-alpine@sha256:ae04a5023e8dcdcf6aee74542ca38e1e55769bad888e7b2fb99c232b6a63b21a
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd="valkey-cli ping"
+          --health-interval=5s
+          --health-timeout=3s
+          --health-retries=10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          version: 12.29.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 26.15.0
+          cache: pnpm
+          cache-dependency-path: apps/web/pnpm-lock.yaml
+      - name: Build iced-api and Rust/WASM crypto bundle
+        run: |
+          cargo install wasm-bindgen-cli --version 0.2.130 --locked
+          cargo build --locked --bin iced-api
+          cargo build --locked --release --target wasm32-unknown-unknown -p iced-crypto-wasm
+          mkdir -p apps/web/static/wasm
+          wasm-bindgen --target web --out-dir apps/web/static/wasm \
+            target/wasm32-unknown-unknown/release/iced_crypto_wasm.wasm
+      - name: Install frontend dependencies and Playwright browsers (Chromium + Firefox)
+        working-directory: apps/web
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm exec playwright install --with-deps chromium firefox
+          pnpm run build
+      - name: Start full stack (iced-api + iced-web) and run cross-browser Playwright + WebRTC E2E
+        env:
+          ICED_ENV: development
+          ICED_BIND_ADDR: 127.0.0.1:8080
+          ICED_PUBLIC_BASE_URL: http://localhost:4173
+          ICED_ALLOWED_ORIGINS: http://localhost:4173
+          ICED_WEBAUTHN_RP_ID: localhost
+          ICED_WEBAUTHN_RP_ORIGIN: http://localhost:4173
+          ICED_TURN_SHARED_SECRET: "ci_turn_shared_secret_32bytes_ok"
+          ICED_COOKIE_SECURE: "false"
+          ICED_POW_DIFFICULTY: "8"
+          ICED_REDIRECT_UNROLL_ENABLED: "false"
+          ICED_MASTER_KEK_HEX: "1111111111111111111111111111111111111111111111111111111111111111"
+          ICED_ADMIN_VERIFIER_PEPPER_HEX: "2222222222222222222222222222222222222222222222222222222222222222"
+          ICED_RATE_LIMIT_PEPPER_HEX: "3333333333333333333333333333333333333333333333333333333333333333"
+          ICED_TOKEN_SIGNING_KEY_HEX: "4444444444444444444444444444444444444444444444444444444444444444"
+          DATABASE_URL: postgres://iced:ci_pg_password@127.0.0.1:5432/iced_cloud_e2e
+          VALKEY_URL: redis://127.0.0.1:6379
+          E2E_BASE_URL: http://localhost:4173
+          E2E_FULL_STACK: "1"
+          E2E_CROSS_BROWSER: "1"
+        run: |
+          set -euo pipefail
+          RUNNER_IP=$(ip -4 route get 1.1.1.1 | awk '{for(i=1;i<=NF;i++) if($i=="src") {print $(i+1); exit}}')
+          echo "Using runner IP for local Coturn STUN/TURN: ${RUNNER_IP}"
+          export ICED_STUN_SERVERS="stun:${RUNNER_IP}:3478"
+          export ICED_TURN_SERVER_URL="turn:${RUNNER_IP}:3478?transport=udp,turn:${RUNNER_IP}:3478?transport=tcp"
+          docker run --rm -d --name ci-coturn --network host \
+            coturn/coturn:alpine@sha256:974824bdefa8759b7aa4508daf5066fdd9f5411e925055b6132fb2904aecca01 \
+            -n --log-file=stdout --no-tls \
+            --listening-ip="${RUNNER_IP}" --relay-ip="${RUNNER_IP}" --external-ip="${RUNNER_IP}" \
+            --allow-loopback-peers \
+            --use-auth-secret --static-auth-secret=ci_turn_shared_secret_32bytes_ok \
+            --realm=localhost --fingerprint --min-port=49152 --max-port=49252 >/dev/null
+          sleep 1
+          docker ps --filter name=ci-coturn --format "{{.Names}} {{.Status}}" | grep -q "ci-coturn" || { echo "ci-coturn failed to start!"; exit 1; }
+          ./target/debug/iced-api >/tmp/iced-api-e2e.log 2>&1 &
+          API_PID=$!
+          # Bind IPv4 loopback explicitly so http://localhost:4173 connects over 127.0.0.1 rather than ::1
+          # (IPv4-only CI runners lack an IPv6 default route, which otherwise breaks Firefox nICEr default-address lookup).
+          (cd apps/web && pnpm exec vite preview --host 127.0.0.1 --port 4173) >/tmp/iced-web-e2e.log 2>&1 &
+          WEB_PID=$!
+          trap 'docker logs ci-coturn >/tmp/ci-coturn.log 2>&1 || true; kill $API_PID $WEB_PID 2>/dev/null || true; docker rm -f ci-coturn >/dev/null 2>&1 || true' EXIT
+
+          READY=0
+          for i in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:8080/healthz >/dev/null 2>&1 && curl -fsS http://127.0.0.1:4173/ >/dev/null 2>&1; then
+              READY=1
+              break
+            fi
+            sleep 1
+          done
+          if [ "$READY" -ne 1 ]; then
+            echo "E2E stack failed to start:"
+            cat /tmp/iced-api-e2e.log || true
+            cat /tmp/iced-web-e2e.log || true
+            exit 1
+          fi
+
+          cd apps/web
+          pnpm run test:e2e
+
+      - name: Dump E2E failure diagnostics
+        if: failure()
+        run: |
+          echo "=== ICED API LOG TAIL ==="
+          tail -n 40 /tmp/iced-api-e2e.log || true
+          echo "=== COTURN LOG TAIL ==="
+          tail -n 30 /tmp/ci-coturn.log || true
+          for f in apps/web/test-results/*/error-context.md; do
+            if [ -f "$f" ]; then
+              echo "=== $f ==="
+              head -n 80 "$f"
+              SUMMARY=$(python3 -c '
+          import sys, pathlib
+          txt = pathlib.Path(sys.argv[1]).read_text(errors="replace")
+          lines = [l.strip() for l in txt.splitlines() if any(k in l for k in ("Errors:", "Host main:", "Recv main:")) and not l.strip().startswith(("1", "2", "3"))]
+          print(" || ".join(lines[:8])[:1500])
+          ' "$f" 2>/dev/null || true)
+              if [ -n "$SUMMARY" ]; then
+                echo "::error title=$(basename "$(dirname "$f")")::$SUMMARY"
+              fi
+            fi
+          done
+
+  fuzz-smoke:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@433b34784f5b975f1a98afdfcd8723899f9db394 # nightly
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: "fuzz -> target"
+      - name: Install cargo-fuzz and run smoke fuzzing across protocol & sanitizer targets
+        run: |
+          cargo install cargo-fuzz --locked
+          for target in fuzz_frame_header fuzz_manifest_path fuzz_abuse_sanitizer fuzz_url_validator; do
+            echo "=== Fuzzing ${target} (10s smoke) ==="
+            cargo +nightly fuzz run "${target}" -- -max_total_time=10
+          done
+
+  infra-validate:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Validate shell scripts syntax
+        run: |
+          bash -n scripts/install.sh
+          bash -n scripts/update-geoip.sh
+          bash -n infrastructure/reputation/update-feeds.sh
+      - name: Validate Docker Compose syntax
+        env:
+          ICED_DOMAIN: iced.example.com
+          ICED_PUBLIC_BASE_URL: https://iced.example.com
+          POSTGRES_PASSWORD: ci_dummy_password
+          VALKEY_PASSWORD: ci_dummy_password
+        run: |
+          cp .env.example .env
+          docker compose config -q
+          rm -f .env

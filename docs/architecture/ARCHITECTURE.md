@@ -1,0 +1,148 @@
+# iced.cloud — System Architecture
+
+**Status:** Active Blueprint (v1.0)
+**Domain:** `https://iced.cloud`
+**Tagline:** *Freeze. Share. Disappear.*
+
+## 1. Architectural Philosophy
+
+`iced.cloud` is a privacy-first, security-by-design modular monolith uniting two ephemeral information-sharing products under a single minimalist interface:
+
+1. **Secure URL Shortener (`/l#<7-char-base58>`)** — policy-governed, auto-expiring links with server-side GeoIP / Tor / VPN / OS enforcement, URL reputation screening, tracking-parameter sanitization, mini Proof-of-Work anti-bot protection, and capability-authorized private analytics (`!ADMIN_SECRET`).
+2. **Secure File Sharing (`/f#<7-char-base58>`)** — zero-server-storage, direct peer-to-peer (LAN-first, WebRTC DataChannel) file and folder transfer protected by an application-layer PAKE + Hybrid Post-Quantum (X25519 + ML-KEM-768) + XChaCha20-Poly1305 cryptographic protocol compiled from Rust to WebAssembly.
+
+### Priority Hierarchy
+1. Security
+2. Privacy
+3. Correctness
+4. Reliability
+5. Performance
+6. User experience
+7. Maintainability
+
+## 2. High-Level System Topology
+
+```mermaid
+flowchart LR
+    subgraph ClientA["Client Browser (Creator / Host)"]
+        UI_A["SvelteKit UI (Freeze Selector)"]
+        WASM_A["Rust/WASM Crypto Worker"]
+        POW_A["PoW Web Worker"]
+        RTC_A["RTCPeerConnection + DataChannel"]
+    end
+
+    subgraph ClientB["Client Browser (Visitor / Receiver)"]
+        UI_B["SvelteKit UI"]
+        WASM_B["Rust/WASM Crypto Worker"]
+        POW_B["PoW Web Worker"]
+        RTC_B["RTCPeerConnection + DataChannel"]
+    end
+
+    subgraph Edge["Edge / Reverse Proxy"]
+        CADDY["Caddy (TLS 1.3, HSTS, CSP, Trusted Proxy)"]
+    end
+
+    subgraph Backend["Rust Modular Monolith (Axum + Tokio)"]
+        API["crates/api (HTTP /api/v1 & WS /api/v1/signaling)"]
+        LINKS["crates/links (Resolver, Policy, Analytics, Sanitizer)"]
+        ROOMS["crates/rooms (Lifecycle, Admission, Freeze)"]
+        SIG["crates/signaling (Room-Isolated WS Router)"]
+        SEC["crates/security (PoW, Rate Limit, Verifiers, Envelope Crypto)"]
+        GEO["crates/geoip (MaxMind MMDB + Tor/VPN Intel)"]
+        REP["crates/reputation (URL Reputation Engine)"]
+        STORE["crates/storage (SQLx PG + Valkey)"]
+    end
+
+    subgraph Data["Persistence & Ephemeral State"]
+        PG[("PostgreSQL 19\n(Encrypted URLs, Accounts, Issued IDs, Aggregated Stats)")]
+        VK[("Valkey\n(Rooms, PoW, Bans, Sessions, Cache)")]
+    end
+
+    ClientA -->|HTTPS / WSS| CADDY
+    ClientB -->|HTTPS / WSS| CADDY
+    CADDY --> API
+    API --> LINKS & ROOMS & SIG & SEC
+    LINKS --> GEO & REP & STORE
+    ROOMS --> STORE & SEC
+    SIG --> ROOMS & STORE
+    STORE --> PG & VK
+
+    RTC_A <== "E2EE Application-Layer Ciphertext\n(LAN Host / mDNS / Direct P2P)\nNEVER touches Backend" ==> RTC_B
+```
+
+## 3. Repository & Cargo Workspace Structure
+
+```text
+iced-cloud/
+├── apps/
+│   └── web/                  # SvelteKit + TypeScript frontend (no 3rd-party runtime CDNs)
+├── crates/
+│   ├── common/               # Base58 CSPRNG IDs, API error codes, domain types, redaction helpers
+│   ├── core/                 # Configuration, clock/ID abstractions, application traits
+│   ├── crypto/               # Pure Rust PAKE (SPAKE2) + Hybrid X25519/ML-KEM-768 + XChaCha20-Poly1305
+│   ├── crypto-wasm/          # wasm-bindgen bindings compiled to wasm32-unknown-unknown
+│   ├── security/             # Envelope encryption, HMAC verifiers, PoW, rate limiting, OS/UA parser, secret redaction
+│   ├── geoip/                # MaxMind GeoIP2/Anonymous IP reader, Tor exit list, pluggable IP intelligence
+│   ├── reputation/           # URL Reputation Engine (local denylist, URLhaus, Google Web Risk, PhishTank, circuit breaker)
+│   ├── storage/              # PostgreSQL (SQLx) repository & Valkey/in-memory ephemeral store
+│   ├── links/                # URL parsing, ClearURLs sanitizer, creation, atomic resolution, management, analytics
+│   ├── rooms/                # File sharing room state machine, admission tokens, 3-strike freeze, host capabilities
+│   ├── signaling/            # Authenticated WebSocket signaling hub with strict pre-approval SDP/ICE gating
+│   └── api/                  # Axum HTTP/WS server, security headers, WebAuthn accounts, OpenAPI, graceful shutdown
+├── migrations/               # SQLx PostgreSQL migrations
+├── infrastructure/
+│   ├── docker/               # Hardened multi-stage non-root Dockerfiles
+│   ├── caddy/                # Production Caddyfile (TLS 1.3, CSP, header hardening)
+│   └── monitoring/           # Privacy-preserving Prometheus/metrics config
+├── tests/
+│   ├── integration/          # End-to-end backend & DB/Valkey tests
+│   ├── e2e/                  # Playwright browser E2E suite
+│   ├── security/             # Concurrency, brute-force, XSS, SSRF, crypto tamper tests
+│   └── fuzz/                 # Fuzz targets for binary wire protocol & parsers
+└── docs/
+    ├── architecture/         # Architecture, Data Retention, Browser Compatibility, ADRs
+    ├── threat-model/         # Comprehensive Threat Model
+    ├── crypto-protocol/      # Cryptographic Protocol Specification
+    ├── api/                  # API & OpenAPI Specification
+    └── deployment/           # Deployment, Secrets & Backup Runbook
+```
+
+## 4. Trust Boundaries
+
+1. **Client Browser ↔ Edge/Backend (HTTPS/WSS):**
+   - Fragment (`#ID` and `#ID!ADMIN_SECRET`) never leaves the browser on initial document load.
+   - Public link IDs are sent over authenticated API calls (`/api/v1/links/challenge`, `/api/v1/links/resolve`).
+   - Destination URLs are decrypted server-side only after all policy, expiration, open-limit, and PoW checks succeed.
+   - For File Sharing, **PINs, passwords, file contents, filenames, directory trees, and session keys NEVER leave the client unencrypted** (and file contents never transit the backend at all).
+2. **Backend ↔ PostgreSQL:**
+   - Destination URLs are encrypted at rest via envelope encryption (DEK encrypted under external KEK/Master Key not stored in DB).
+   - Admin secrets are stored only as domain-separated HMAC-SHA-256 verifiers; plaintext secrets cannot be recovered.
+   - Issued ID registry stores only the 7-char ID (and creation timestamp) to prevent reassignment after deletion.
+3. **Backend ↔ Valkey:**
+   - Stores strictly ephemeral state with explicit TTLs: active room metadata, admission attempt tokens, single-use PoW challenges, HMAC-hashed IP rate limits/bans, short-lived management/auth sessions, and URL reputation TTL cache.
+   - Persistence disabled (`save ""`, `appendonly no`) for the ephemeral instance.
+4. **Peer ↔ Peer (WebRTC DataChannel):**
+   - Direct LAN (host/mDNS candidates) preferred over Direct Internet P2P (STUN).
+   - TURN relay is disabled by default and never activated silently.
+   - DTLS-SCTP transport is treated as untrusted against future quantum adversaries; application-layer PAKE + X25519 + ML-KEM-768 + XChaCha20-Poly1305 runs end-to-end above DataChannel.
+5. **Backend ↔ External Intelligence Providers:**
+   - GeoIP and Tor exit lists operate locally from periodically refreshed files/databases (zero per-request visitor IP leakage).
+   - URL Reputation checks local denylist and hash-prefix/domain lookups first; full URLs with sensitive tokens/signatures are never sent to third-party scanners without explicit consent.
+
+## 5. Module Decomposition & Multi-Replica Scaling Strategy
+
+Although deployed as a modular Rust monolith (`iced-api`), every domain crate communicates via explicit Rust traits (`LinkRepository`, `EphemeralStore`, `ClusterBus`, `GeoIpProvider`, `IpIntelligenceProvider`, `ReputationProvider`) so multiple `iced-api` replicas scale horizontally behind any L7 load balancer **without requiring sticky sessions**:
+
+- **Stateless HTTP scaling:** Multiple `iced-api` replicas share PostgreSQL and Valkey.
+- **Distributed Multi-Replica Signaling (`crates/signaling`):**
+  - Local replica memory holds **only** live WebSocket `mpsc::Sender` handles; zero authoritative room or peer state is local-only.
+  - Every room has an immutable internal `room_uid` (all Valkey keys share the `{room_uid}` hash tag for single-slot Valkey Cluster Lua atomicity) and a rotatable public 7-character alias (`room:alias:{room_id} -> room_uid`).
+  - **Host Ownership & Presence Lease:** `room:{room_uid}:host_gen` (monotonic fencing generation) and `room:{room_uid}:host_lease` (45s TTL) are claimed atomically in one Lua script (`atomic_claim_host_lease`). Heartbeat ticks (15s) renew the lease via fenced `EXPIRE` (`compare_and_expire`) without rewriting state; disconnect releases the lease via fenced `DEL` (`compare_and_del`). If a replica crashes (`SIGKILL`), the TTL lease expires cleanly.
+  - **Peer Presence & Zero-Burn Atomic Admission:** Peers are tracked in `room:{room_uid}:peers` (expiry-scored ZSET) + `room:{room_uid}:peer_data` (HASH). `register_peer()` runs one atomic Valkey Lua script (`atomic_admit_peer`) that verifies room active/not-frozen, live host lease across any replica, and live peer count `< MAX_PEERS_PER_ROOM` **before** consuming the single-use admission token — hitting an offline host, frozen room, or full room never burns the admission token.
+  - **Cross-Replica Pub/Sub + Reconnect Resync:** Every replica subscribes to its unicast inbox (`iced:node:{node_id}`) and cluster broadcast channel (`iced:cluster:broadcast`) via `ValkeyClusterBus` (with exponential-backoff auto-reconnect). On every Pub/Sub reconnect (`BusEvent::Reconnected`), each replica reconciles all locally connected rooms against durable Valkey state (`RoomRecord`, host lease, peer roster), ensuring `RoomClosed`, `RoomFrozen`, and `RoomRotated` transitions are never lost.
+- **Atomic Room State Transitions (`crates/rooms`):** All `RoomRecord` updates (`record_failed_auth_attempt`, `unlock_room`, `rotate_invitation`, reconnect deadline updates) use optimistic Compare-and-Swap (`compare_and_swap` Lua script + monotonic `version`), eliminating read-modify-write races.
+- **Cross-Replica Runtime Config Sync:** `RuntimePowSettings` updates commit a strictly monotonic microsecond version in PostgreSQL (`runtime_security_settings.updated_at`), publish a versioned invalidation on `iced:cluster:broadcast`, and reconcile every 30 seconds from PostgreSQL using monotonic `update_if_newer(settings, version)` so out-of-order polls can never roll back a newer change.
+- **Leader-Locked Background Maintenance:** Periodic link expiration, stale domain-cache purge, and closed-abuse cleanup acquire a Valkey leader lease (`lock:cleanup:main`, renewed during execution, fenced `compare_and_del` on release) so N replicas do not duplicate maintenance queries.
+- **Privacy-Preserving Observability:** Lock-free Prometheus `/metrics` (`crates/api/src/metrics.rs`) exports HTTP status-class counts, latency histogram buckets, active/cumulative WS hosts & peers, local vs cross-replica/mailbox/undelivered signaling relays, room freezes/rotations/closures, cluster bus reconnect/resync counts, PoW sync version/counts, and cleanup leader outcomes — with **zero** PII, IP addresses, URLs, or room/link IDs in any label. Protected by optional `ICED_METRICS_TOKEN` Bearer auth (or restricted to loopback/private CIDRs in production when unset).
+- **High-Availability Deployment (Zero SPOF):** See [docs/deployment/HIGH_AVAILABILITY.md](../deployment/HIGH_AVAILABILITY.md) for the multi-replica production topology using Patroni + pgBouncer (PostgreSQL HA) and Valkey Sentinel/Cluster HA.
+- **Atomic Link Concurrency:** One-time / N-time link open counters are incremented via a single PostgreSQL atomic conditional `UPDATE ... WHERE status = 'active' AND expires_at > NOW() AND (max_opens IS NULL OR successful_opens < max_opens) RETURNING ...` inside a transaction, eliminating TOCTOU race conditions.

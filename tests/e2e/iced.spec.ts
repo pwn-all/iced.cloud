@@ -1,0 +1,307 @@
+import { test, expect, chromium, firefox } from '@playwright/test';
+import { createHash } from 'node:crypto';
+
+async function readDownloadBytes(download: import('@playwright/test').Download): Promise<Buffer> {
+	const stream = await download.createReadStream();
+	if (!stream) {
+		throw new Error(`Download stream unavailable for ${download.suggestedFilename()}`);
+	}
+	const chunks: Buffer[] = [];
+	for await (const chunk of stream) {
+		chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+	}
+	return Buffer.concat(chunks);
+}
+
+const FULL_STACK = process.env.E2E_FULL_STACK === '1';
+const CROSS_BROWSER_WEBRTC = process.env.E2E_CROSS_BROWSER === '1';
+
+test.describe('iced.cloud UI & Legal E2E flows', () => {
+	test('Home page displays Freeze Selector without premature URL or file inputs', async ({ page }) => {
+		await page.goto('/');
+		await expect(page.getByRole('heading', { name: 'iced.cloud' })).toBeVisible();
+		await expect(page.getByText('Freeze. Share. Disappear.')).toBeVisible();
+		await expect(page.getByRole('slider', { name: /Freeze Selector/i })).toBeVisible();
+		await expect(page.getByPlaceholder('https://example.com')).not.toBeVisible();
+		await expect(page.getByText('The site operator does not endorse')).toBeVisible();
+	});
+
+	test('Keyboard ArrowRight activates Link Shortener and Escape returns to selector', async ({
+		page
+	}) => {
+		await page.goto('/');
+		const slider = page.getByRole('slider', { name: /Freeze Selector/i });
+		await slider.focus();
+		await page.keyboard.press('ArrowRight');
+		await expect(page.getByRole('textbox', { name: 'Destination URL' })).toBeVisible();
+		await page.keyboard.press('Escape');
+		await expect(page.getByRole('slider', { name: /Freeze Selector/i })).toBeVisible();
+	});
+
+	test('File Sharing enforces weak PIN blocklist and accepts strong PIN', async ({ page }) => {
+		await page.goto('/file');
+		await expect(page.getByRole('region', { name: 'Drop files or folders here' })).toBeVisible();
+
+		const fileInput = page.locator('input[type="file"]:not([webkitdirectory])');
+		await fileInput.setInputFiles({
+			name: 'hello.txt',
+			mimeType: 'text/plain',
+			buffer: Buffer.from('hello iced.cloud e2e')
+		});
+
+		await page.getByRole('button', { name: /Set PIN \/ Password/i }).click();
+		const pinInput = page.getByRole('textbox', { name: 'Room PIN' });
+		await pinInput.fill('123456');
+		await expect(page.getByText(/too common|weak|easily guessed/i)).toBeVisible();
+
+		await pinInput.fill('849203');
+		await expect(page.getByText(/too common|weak|easily guessed/i)).toHaveCount(0);
+		await expect(page.getByRole('button', { name: /^Freeze Room$/i })).toBeEnabled();
+	});
+
+	test('Security & Terms pages disclose honest limitations and operator liability disclaimer', async ({
+		page
+	}) => {
+		await page.goto('/security');
+		await expect(page.getByText('ML-KEM-768')).toBeVisible();
+		await expect(page.getByText('Web Delivery Trust')).toBeVisible();
+		const bodyText = await page.locator('body').innerText();
+		expect(bodyText.toLowerCase()).not.toContain('unhackable');
+		expect(bodyText.toLowerCase()).not.toContain('100% anonymous');
+
+		await page.goto('/terms#disclaimer');
+		await expect(
+			page.getByRole('heading', { name: /Disclaimer & Limitation of Liability/i })
+		).toBeVisible();
+		await expect(page.getByText(/No Operator Liability/i)).toBeVisible();
+	});
+});
+
+test.describe('iced.cloud Full-Stack Link & WebRTC P2P E2E', () => {
+	test.skip(!FULL_STACK, 'Set E2E_FULL_STACK=1 with running iced-api + PostgreSQL + Valkey');
+
+	test('Shorten URL with tracker stripping, solve browser PoW, and open private analytics', async ({
+		page
+	}) => {
+		await page.goto('/link');
+		await page
+			.getByRole('textbox', { name: 'Destination URL' })
+			.fill('https://example.org/e2e-test?utm_source=playwright&keep=1');
+		await page.locator('form.url-row button[type="submit"]').click();
+
+		await expect(page.getByText('https://example.org/e2e-test?keep=1')).toBeVisible();
+		await expect(page.getByText('utm_source')).toBeVisible();
+
+		await page.getByRole('button', { name: /Freeze Link/i }).click();
+		await expect(page.getByRole('link', { name: /Open Private Analytics/i })).toBeVisible({
+			timeout: 30_000
+		});
+
+		await page.getByRole('link', { name: /Open Private Analytics/i }).click();
+		await expect(page.getByRole('heading', { name: /Geographic Reach/i })).toBeVisible({
+			timeout: 20_000
+		});
+		await expect(page.getByRole('heading', { name: /Visit Trends/i })).toBeVisible();
+	});
+
+	test('Browser-to-browser WebRTC P2P file transfer with Rust/WASM ML-KEM-768 + SPAKE2 E2EE', async ({
+		browser,
+		baseURL
+	}) => {
+		const targetOrigin = baseURL || 'http://127.0.0.1:4173';
+		const hostContext = await browser.newContext();
+		const recvContext = await browser.newContext({ acceptDownloads: true });
+
+		// Disable File System Access directory picker in headless receiver so Blob fallback executes cleanly
+		await recvContext.addInitScript(() => {
+			try {
+				Object.defineProperty(window, 'showDirectoryPicker', {
+					value: undefined,
+					configurable: true
+				});
+			} catch {
+				// ignore if non-configurable
+			}
+		});
+
+		const hostPage = await hostContext.newPage();
+		const recvPage = await recvContext.newPage();
+		const errors: string[] = [];
+		hostPage.on('pageerror', (e) => errors.push(`host pageerror: ${e.message}`));
+		recvPage.on('pageerror', (e) => errors.push(`recv pageerror: ${e.message}`));
+		hostPage.on('console', (m) => {
+			if (m.type() === 'error') errors.push(`host console.error: ${m.text()}`);
+		});
+		recvPage.on('console', (m) => {
+			if (m.type() === 'error') errors.push(`recv console.error: ${m.text()}`);
+		});
+
+		try {
+			// 1. Host selects a 64 KiB binary file and creates an encrypted room
+			const payload = Buffer.alloc(64 * 1024, 0x5a);
+			await hostPage.goto(`${targetOrigin}/file`);
+			const fileInput = hostPage.locator('input[type="file"]:not([webkitdirectory])');
+			await fileInput.setInputFiles({
+				name: 'pq-webrtc-test.bin',
+				mimeType: 'application/octet-stream',
+				buffer: payload
+			});
+
+			await hostPage.getByRole('button', { name: /Set PIN \/ Password/i }).click();
+			await hostPage.getByRole('textbox', { name: 'Room PIN' }).fill('849203');
+			await hostPage.getByRole('button', { name: /^Freeze Room$/i }).click();
+
+			// Wait for room page `/f#<7-char>` (SPA navigation via SvelteKit goto)
+			await expect(hostPage).toHaveURL(/\/f#[1-9A-HJ-NP-Za-km-z]{7}$/, { timeout: 20_000 });
+			const roomUrl = hostPage.url();
+
+			// 2. Receiver joins room and performs real Rust/WASM SPAKE2 + X25519 + ML-KEM-768 handshake
+			await recvPage.goto(roomUrl);
+			await recvPage.getByPlaceholder('Enter PIN or password').fill('849203');
+			await recvPage.getByRole('button', { name: /Authenticate & Request Access/i }).click();
+
+			// 3. Verify mutual authentication + matching SAS fingerprint
+			const recvSasBadge = recvPage.getByText(/Session SAS:\s*[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}/);
+			await expect(recvSasBadge).toBeVisible({ timeout: 25_000 });
+			const sasText = (await recvSasBadge.innerText()).replace(/^Session SAS:\s*/, '').trim();
+			await expect(hostPage.getByText(sasText)).toBeVisible({ timeout: 25_000 });
+
+			// 4. Host explicitly approves receiver -> encrypted WebRTC DataChannel streams file
+			const downloadPromise = recvPage.waitForEvent('download', { timeout: 35_000 });
+			await hostPage.getByRole('button', { name: /Send files to/i }).click();
+
+			// 5. Verify Receiver completes encrypted transfer and downloaded bytes match SHA-256 exactly
+			const download = await downloadPromise;
+			await expect(recvPage.getByText('100.0%', { exact: true })).toBeVisible({ timeout: 35_000 });
+			await expect(recvPage.getByText('Files 1/1')).toBeVisible({ timeout: 15_000 });
+			const receivedBytes = await readDownloadBytes(download);
+			expect(receivedBytes.byteLength).toBe(payload.byteLength);
+			expect(createHash('sha256').update(receivedBytes).digest('hex')).toBe(
+				createHash('sha256').update(payload).digest('hex')
+			);
+		} catch (err) {
+			const hostText = await hostPage.locator('main').innerText().catch(() => '');
+			const recvText = await recvPage.locator('main').innerText().catch(() => '');
+			// Expand ICE diagnostics <details> if present
+			await hostPage.locator('details summary').first().click().catch(() => {});
+			await recvPage.locator('details summary').first().click().catch(() => {});
+			const hostDiag = await hostPage.locator('details').first().innerText().catch(() => '');
+			const recvDiag = await recvPage.locator('details').first().innerText().catch(() => '');
+			const diag = [
+				`Host main: ${hostText.replace(/\s+/g, ' ').slice(0, 350)} ${hostDiag.replace(/\s+/g, ' ').slice(0, 250)}`,
+				`Recv main: ${recvText.replace(/\s+/g, ' ').slice(0, 350)} ${recvDiag.replace(/\s+/g, ' ').slice(0, 250)}`,
+				errors.length > 0 ? `Errors: ${errors.join(' | ')}` : 'Errors: none'
+			].join('\n');
+			throw new Error(`${err instanceof Error ? err.message : String(err)}\n--- DIAGNOSTICS ---\n${diag}`);
+		} finally {
+			await hostContext.close();
+			await recvContext.close();
+		}
+	});
+
+	test('Cross-browser Chromium Host -> Firefox Receiver WebRTC PQ E2EE file transfer', async ({
+		baseURL,
+		browserName
+	}) => {
+		test.skip(
+			!CROSS_BROWSER_WEBRTC || browserName !== 'chromium',
+			'Runs once under chromium project when E2E_CROSS_BROWSER=1'
+		);
+
+		const targetOrigin = baseURL || 'http://localhost:4173';
+		const chromeBrowser = await chromium.launch({
+			headless: true,
+			args: [
+				'--disable-features=WebRtcHideLocalIpsWithMdns',
+				'--force-webrtc-ip-handling-policy=default_public_and_private_interfaces'
+			]
+		});
+		const ffBrowser = await firefox.launch({
+			headless: true,
+			firefoxUserPrefs: {
+				'network.dns.disableIPv6': true,
+				'media.peerconnection.ice.loopback': true,
+				'media.peerconnection.ice.obfuscate_host_addresses': false,
+				'media.peerconnection.ice.default_address_only': false,
+				'media.peerconnection.ice.no_host': false,
+				'media.peerconnection.ice.proxy_only': false,
+				'media.peerconnection.ice.proxy_only_if_behind_proxy': false
+			}
+		});
+
+		let hostPage: Awaited<ReturnType<Awaited<ReturnType<typeof chromeBrowser.newContext>>['newPage']>> | null = null;
+		let recvPage: Awaited<ReturnType<Awaited<ReturnType<typeof ffBrowser.newContext>>['newPage']>> | null = null;
+		const xErrors: string[] = [];
+
+		try {
+			const hostContext = await chromeBrowser.newContext();
+			const recvContext = await ffBrowser.newContext({ acceptDownloads: true });
+			await recvContext.addInitScript(() => {
+				try {
+					Object.defineProperty(window, 'showDirectoryPicker', {
+						value: undefined,
+						configurable: true
+					});
+				} catch {
+					// ignore if non-configurable
+				}
+			});
+			hostPage = await hostContext.newPage();
+			recvPage = await recvContext.newPage();
+			hostPage.on('pageerror', (e) => xErrors.push(`host pageerror: ${e.message}`));
+			recvPage.on('pageerror', (e) => xErrors.push(`recv pageerror: ${e.message}`));
+			hostPage.on('console', (m) => {
+				if (m.type() === 'error') xErrors.push(`host console.error: ${m.text()}`);
+			});
+			recvPage.on('console', (m) => {
+				if (m.type() === 'error') xErrors.push(`recv console.error: ${m.text()}`);
+			});
+
+			const payload = Buffer.alloc(64 * 1024, 0x3c);
+			await hostPage.goto(`${targetOrigin}/file`);
+			await hostPage
+				.locator('input[type="file"]:not([webkitdirectory])')
+				.setInputFiles({
+					name: 'cross-browser-pq.bin',
+					mimeType: 'application/octet-stream',
+					buffer: payload
+				});
+			await hostPage.getByRole('button', { name: /Set PIN \/ Password/i }).click();
+			await hostPage.getByRole('textbox', { name: 'Room PIN' }).fill('918273');
+			await hostPage.getByRole('button', { name: /^Freeze Room$/i }).click();
+			await expect(hostPage).toHaveURL(/\/f#[1-9A-HJ-NP-Za-km-z]{7}$/, { timeout: 20_000 });
+
+			await recvPage.goto(hostPage.url());
+			await recvPage.getByPlaceholder('Enter PIN or password').fill('918273');
+			await recvPage.getByRole('button', { name: /Authenticate & Request Access/i }).click();
+
+			const recvSas = recvPage.getByText(/Session SAS:\s*[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}/);
+			await expect(recvSas).toBeVisible({ timeout: 25_000 });
+			const sasCode = (await recvSas.innerText()).replace(/^Session SAS:\s*/, '').trim();
+			await expect(hostPage.getByText(sasCode)).toBeVisible({ timeout: 25_000 });
+
+			const downloadPromise = recvPage.waitForEvent('download', { timeout: 35_000 });
+			await hostPage.getByRole('button', { name: /Send files to/i }).click();
+			const download = await downloadPromise;
+			await expect(recvPage.getByText('100.0%', { exact: true })).toBeVisible({ timeout: 35_000 });
+			await expect(recvPage.getByText('Files 1/1')).toBeVisible({ timeout: 15_000 });
+			const receivedBytes = await readDownloadBytes(download);
+			expect(receivedBytes.byteLength).toBe(payload.byteLength);
+			expect(createHash('sha256').update(receivedBytes).digest('hex')).toBe(
+				createHash('sha256').update(payload).digest('hex')
+			);
+		} catch (err) {
+			const hostText = hostPage ? await hostPage.locator('main').innerText().catch(() => '') : '';
+			const recvText = recvPage ? await recvPage.locator('main').innerText().catch(() => '') : '';
+			const diag = [
+				`Host main: ${hostText.replace(/\s+/g, ' ').slice(0, 400)}`,
+				`Recv main: ${recvText.replace(/\s+/g, ' ').slice(0, 400)}`,
+				xErrors.length > 0 ? `Errors: ${xErrors.join(' | ')}` : 'Errors: none'
+			].join('\n');
+			throw new Error(`${err instanceof Error ? err.message : String(err)}\n--- DIAGNOSTICS ---\n${diag}`);
+		} finally {
+			await chromeBrowser.close();
+			await ffBrowser.close();
+		}
+	});
+});

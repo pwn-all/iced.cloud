@@ -1,0 +1,76 @@
+import path from 'node:path';
+import adapterNode from '@sveltejs/adapter-node';
+import adapterStatic from '@sveltejs/adapter-static';
+import { sveltekit } from '@sveltejs/kit/vite';
+import { vitePreprocess } from '@sveltejs/vite-plugin-svelte';
+import { defineConfig } from 'vitest/config';
+
+const isStaticPages = process.env.STATIC_PAGES === '1';
+const rawBase = (process.env.PUBLIC_BASE_PATH || '').replace(/\/+$/, '');
+const basePath: '' | `/${string}` = rawBase.startsWith('/') ? (rawBase as `/${string}`) : '';
+const apiProxyTarget = process.env.VITE_API_PROXY_TARGET || 'http://127.0.0.1:8080';
+
+export default defineConfig({
+	plugins: [
+		sveltekit({
+			preprocess: vitePreprocess(),
+			adapter: isStaticPages
+				? adapterStatic({
+						pages: 'build-static',
+						assets: 'build-static',
+						fallback: '404.html',
+						strict: false
+					})
+				: adapterNode(),
+			paths: basePath ? { base: basePath } : undefined,
+			csp: {
+				mode: isStaticPages ? 'hash' : 'auto',
+				directives: {
+					'default-src': ['self'],
+					'script-src': ['self', 'wasm-unsafe-eval'],
+					'style-src': ['self', 'unsafe-inline'],
+					'img-src': ['self', 'data:'],
+					'font-src': ['self'],
+					'connect-src': isStaticPages
+						? ['self', 'https:', 'wss:', 'http://localhost:*', 'http://127.0.0.1:*', 'ws://localhost:*', 'ws://127.0.0.1:*']
+						: ['self', 'wss:', 'ws://localhost:*', 'ws://127.0.0.1:*'],
+					'worker-src': ['self', 'blob:'],
+					'frame-ancestors': ['none'],
+					'base-uri': ['self'],
+					'form-action': ['self'],
+					'object-src': ['none']
+				}
+			}
+		})
+	],
+	define: {
+		__ICED_BASE_PATH__: JSON.stringify(basePath)
+	},
+	resolve: {
+		alias: {
+			'@lib': path.resolve('src/lib')
+		}
+	},
+	server: {
+		proxy: {
+			'/api': {
+				target: apiProxyTarget,
+				changeOrigin: true,
+				ws: true
+			}
+		}
+	},
+	preview: {
+		proxy: {
+			'/api': {
+				target: apiProxyTarget,
+				changeOrigin: true,
+				ws: true
+			}
+		}
+	},
+	test: {
+		environment: 'jsdom',
+		include: ['src/**/*.test.ts']
+	}
+});

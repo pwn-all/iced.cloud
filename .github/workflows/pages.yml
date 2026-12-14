@@ -1,0 +1,97 @@
+name: Deploy Static Frontend to GitHub Pages
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: true
+
+jobs:
+  build-static:
+    runs-on: ubuntu-24.04
+    outputs:
+      pages_enabled: ${{ steps.pages.outcome == 'success' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          version: 12.29.0
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 26.15.0
+          cache: pnpm
+          cache-dependency-path: apps/web/pnpm-lock.yaml
+
+      - name: Build Rust/WASM Post-Quantum Crypto module
+        run: |
+          cargo install wasm-bindgen-cli --version 0.2.130 --locked
+          cargo build --locked --release --target wasm32-unknown-unknown -p iced-crypto-wasm
+          mkdir -p apps/web/static/wasm
+          wasm-bindgen --target web --out-dir apps/web/static/wasm \
+            target/wasm32-unknown-unknown/release/iced_crypto_wasm.wasm
+
+      - name: Build standalone static SPA for GitHub Pages
+        working-directory: apps/web
+        env:
+          STATIC_PAGES: "1"
+          PUBLIC_BASE_PATH: "/${{ github.event.repository.name }}"
+          VITE_DEFAULT_API_BASE: "https://iced.cloud"
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm run build:static
+          cp build-static/404.html build-static/index.html
+          touch build-static/.nojekyll
+          test -f build-static/index.html
+          test -f build-static/404.html
+          test -f build-static/wasm/iced_crypto_wasm_bg.wasm
+
+      - name: Upload downloadable standalone frontend artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: iced-web-static
+          path: apps/web/build-static
+          retention-days: 30
+
+      - name: Configure GitHub Pages
+        id: pages
+        continue-on-error: true
+        uses: actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b8254a0d # v6.0.0
+
+      - name: Upload GitHub Pages artifact
+        if: steps.pages.outcome == 'success'
+        uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
+        with:
+          path: apps/web/build-static
+
+      - name: Notice when GitHub Pages is not enabled
+        if: steps.pages.outcome != 'success'
+        run: |
+          echo "::notice::GitHub Pages is not enabled for this repository yet (or the repository is private without GitHub Pro). The standalone static bundle was still built and uploaded as the 'iced-web-static' artifact. Enable Settings -> Pages -> Source: GitHub Actions to publish automatically."
+
+  deploy:
+    if: needs.build-static.outputs.pages_enabled == 'true'
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    runs-on: ubuntu-24.04
+    needs: build-static
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1

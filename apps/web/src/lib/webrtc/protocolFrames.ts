@@ -1,0 +1,597 @@
+// Shared WebRTC DataChannel wire protocol constants, Selective ACK bitmap codec,
+// BDP-adaptive SCTP watermark math, file manifest/telemetry types, W3C route inspection,
+// and ephemeral Host room handoff helpers.
+
+import type { AsyncSha256Handle } from '@lib/crypto/cryptoWorkerClient';
+
+export const FRAME_MANIFEST = 0x01;
+export const FRAME_CONTROL = 0x02;
+export const FRAME_FILE_CHUNK = 0x03;
+export const FRAME_FILE_COMPLETE = 0x04;
+export const FRAME_REKEY = 0x05;
+
+export const FLAG_FINAL_CHUNK = 0x0001;
+export const FRAME_CRYPTO_OVERHEAD_BYTES = 64; // 26B header + 16B Poly1305 tag + safety margin
+/** Exact encrypted wire overhead per frame: 26B binary header + 16B Poly1305 authentication tag. */
+export const FRAME_WIRE_OVERHEAD_BYTES = 42;
+// 16,320 B plaintext => 16,362 B encrypted wire frame (strictly <= 16 KiB RFC 8831 interop sweet spot)
+export const CHUNK_PAYLOAD_BYTES = 16 * 1024 - FRAME_CRYPTO_OVERHEAD_BYTES;
+
+// Universal dynamic BDP-adaptive SCTP backpressure bounds (zero hardcoded network assumptions):
+// Starts gently to prevent cold-start microbursts on unknown routers/NATs, then scales automatically
+// with live receiver-confirmed goodput x measured RTT on any link from slow 3G/5G to gigabit LAN.
+export const RELAY_MIN_HIGH_WATER = 64 * 1024; // 64 KiB floor (safe below Chromium P2PSocketTcp/IpcPacketSocket in-flight limit)
+export const RELAY_INIT_HIGH_WATER = 128 * 1024; // 128 KiB gentle cold-start on TURN UDP
+export const RELAY_TCP_MIN_HIGH_WATER = 48 * 1024; // 48 KiB floor on TURN TCP/TLS if local socket discards packets
+export const RELAY_TCP_INIT_HIGH_WATER = 64 * 1024; // 64 KiB cold-start on TURN TCP/TLS (prevents IpcPacketSocket EWOULDBLOCK)
+export const RELAY_TCP_MAX_HIGH_WATER = 112 * 1024; // 112 KiB ceiling on TURN TCP/TLS (strictly below Chromium P2PSocketTcp discard cliff)
+export const RELAY_TCP_INIT_PACING_BPS = 512 * 1024; // 512 KiB/s gentle per-lane pacing start (~32ms/frame), BBR-bounded
+export const RELAY_TCP_MIN_PACING_BPS = 128 * 1024; // 128 KiB/s floor
+export const RELAY_TCP_MAX_PACING_BPS = 6 * 1024 * 1024; // 6 MiB/s per-lane ceiling (scales freely on fast links)
+export const RELAY_UDP_INIT_PACING_BPS = 512 * 1024; // 512 KiB/s gentle cold start on TURN UDP (prevents cold cwnd burst loss)
+export const RELAY_UDP_MIN_PACING_BPS = 128 * 1024; // 128 KiB/s floor on constrained TURN UDP
+export const RELAY_UDP_MAX_PACING_BPS = 16 * 1024 * 1024; // 16 MiB/s per-lane ceiling on fast TURN UDP
+export const DIRECT_COLD_HIGH_WATER = 128 * 1024; // 128 KiB gentle cold-start for freshly opened bulk Direct P2P lanes
+export const DIRECT_COLD_PACING_BPS = 1536 * 1024; // 1.5 MiB/s gentle cold-start pacing until first confirmed delivery (~1 RTT)
+export const DIRECT_MIN_PACING_BPS = 512 * 1024; // 512 KiB/s floor on congested Direct P2P
+export const DIRECT_MAX_PACING_BPS = 64 * 1024 * 1024; // 64 MiB/s per-lane ceiling (never caps fast LAN/WAN, prevents burst drops)
+export const RELAY_MAX_HIGH_WATER = 1024 * 1024; // 1 MiB ceiling per lane on fast TURN UDP links
+export const DIRECT_MIN_HIGH_WATER = 256 * 1024; // 256 KiB floor on direct paths
+export const DIRECT_INIT_HIGH_WATER = 512 * 1024; // 512 KiB cold-start on direct/LAN
+export const DIRECT_MAX_HIGH_WATER = 2 * 1024 * 1024; // 2 MiB ceiling per lane for high-throughput LAN
+
+export const MAX_SACK_BITMAP_CHUNKS = 1024; // Up to 128 raw bytes covering 1024 out-of-order slots
+export const MAX_REORDER_WINDOW_CHUNKS = 256; // ~4 MiB mobile / ~8 MiB desktop bounded reorder cap
+export const HASH_SLICE_BYTES = 1024 * 1024;
+
+// Explicit safe fallback ceilings ONLY when neither File System Access API nor OPFS disk streaming is available
+export const FALLBACK_MAX_BYTES_DESKTOP = 512 * 1024 * 1024; // 512 MiB
+export const FALLBACK_MAX_BYTES_MOBILE = 200 * 1024 * 1024; // 200 MiB
+
+/** Encode received out-of-order chunk indices relative to `expectedChunkIndex` as a compact base64 bitmap. */
+export function encodeReceivedBitmap(
+	expectedChunkIndex: number,
+	reorderMap: ReadonlyMap<number, unknown>,
+	maxSpanChunks = MAX_SACK_BITMAP_CHUNKS
+): { base: number; bitmapB64: string; bitCount: number } | null {
+	if (reorderMap.size === 0 || maxSpanChunks <= 0) return null;
+	const span = Math.min(maxSpanChunks, MAX_SACK_BITMAP_CHUNKS);
+	let maxOff = -1;
+	for (const chunkIdx of reorderMap.keys()) {
+		const off = chunkIdx - expectedChunkIndex;
+		if (off >= 0 && off < span && off > maxOff) {
+			maxOff = off;
+		}
+	}
+	if (maxOff < 0) return null;
+	const byteLen = Math.floor(maxOff / 8) + 1;
+	const buf = new Uint8Array(byteLen);
+	for (const chunkIdx of reorderMap.keys()) {
+		const off = chunkIdx - expectedChunkIndex;
+		if (off >= 0 && off <= maxOff) {
+			buf[off >> 3] |= 1 << (off & 7);
+		}
+	}
+	let bin = '';
+	for (let i = 0; i < buf.byteLength; i++) {
+		bin += String.fromCharCode(buf[i]);
+	}
+	const bitmapB64 =
+		typeof btoa === 'function' ? btoa(bin) : Buffer.from(buf).toString('base64');
+	return { base: expectedChunkIndex, bitmapB64, bitCount: maxOff + 1 };
+}
+
+/** Decode a base64 Selective ACK bitmap into raw bytes (returns empty array on malformed input). */
+export function decodeReceivedBitmap(bitmapB64: string): Uint8Array {
+	if (!bitmapB64 || bitmapB64.length > 256) return new Uint8Array(0);
+	try {
+		if (typeof atob === 'function') {
+			const bin = atob(bitmapB64);
+			const out = new Uint8Array(bin.length);
+			for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+			return out;
+		}
+		return new Uint8Array(Buffer.from(bitmapB64, 'base64'));
+	} catch {
+		return new Uint8Array(0);
+	}
+}
+
+/** Check whether bit `offset` is set in a decoded Selective ACK bitmap. */
+export function isBitmapBitSet(bitmap: Uint8Array, offset: number): boolean {
+	if (offset < 0) return false;
+	const byteIdx = offset >> 3;
+	if (byteIdx >= bitmap.byteLength) return false;
+	return (bitmap[byteIdx] & (1 << (offset & 7))) !== 0;
+}
+
+export type ConnectionTypeLabel =
+	| 'Local network'
+	| 'Direct P2P'
+	| 'Secure Relay'
+	| 'Connecting'
+	| 'Unknown'
+	| 'Disconnected';
+
+export interface ConnectionDetails {
+	connectionType: ConnectionTypeLabel;
+	transportDetail: string | null;
+	localRelayProtocol: string | null;
+	rttMs: number | null;
+}
+
+/**
+ * Dynamically compute per-lane SCTP backpressure watermarks from live Bandwidth-Delay Product
+ * (`goodput / activeLanes * rtt`). Works universally across any server, client, RTT, or link speed:
+ * - Cold start (`goodput <= 0`): uses gentle initial marks so unknown NATs/routers never drop microbursts.
+ * - Slow/lossy links: tightens down to `minHigh` so usrsctp avoids bufferbloat and cwnd=1 collapse.
+ * - Fast WAN / gigabit LAN: smoothly expands up to `maxHigh` per lane to saturate full link capacity.
+ */
+export function getBackpressureWatermarks(
+	connType: ConnectionTypeLabel,
+	confirmedGoodputBps = 0,
+	rttMs: number | null = null,
+	activeLanes = 1,
+	isTcpTurn = false
+): {
+	high: number;
+	low: number;
+} {
+	const isDirect = connType === 'Local network' || connType === 'Direct P2P';
+	const minHigh = isDirect
+		? DIRECT_MIN_HIGH_WATER
+		: isTcpTurn
+			? RELAY_TCP_MIN_HIGH_WATER
+			: RELAY_MIN_HIGH_WATER;
+	const initHigh = isDirect
+		? DIRECT_INIT_HIGH_WATER
+		: isTcpTurn
+			? RELAY_TCP_INIT_HIGH_WATER
+			: RELAY_INIT_HIGH_WATER;
+	const maxHigh = isDirect
+		? DIRECT_MAX_HIGH_WATER
+		: isTcpTurn
+			? RELAY_TCP_MAX_HIGH_WATER
+			: RELAY_MAX_HIGH_WATER;
+
+	if (!Number.isFinite(confirmedGoodputBps) || confirmedGoodputBps <= 0) {
+		return { high: initHigh, low: Math.floor(initHigh / 2) };
+	}
+
+	// Default RTT fallback if browser stats haven't reported currentRoundTripTime yet
+	const effectiveRttSec =
+		typeof rttMs === 'number' && Number.isFinite(rttMs) && rttMs > 0
+			? Math.max(0.015, Math.min(2.0, rttMs / 1000))
+			: isDirect
+				? 0.025
+				: 0.15;
+
+	const lanes = Math.max(1, activeLanes);
+	const perLaneBdp = (confirmedGoodputBps / lanes) * effectiveRttSec;
+	// 1.5x per-lane BDP + 128 KiB cushion, rounded up to 64 KiB steps and clamped cleanly
+	const rawHigh = Math.ceil((perLaneBdp * 1.5 + 128 * 1024) / (64 * 1024)) * (64 * 1024);
+	const high = Math.max(minHigh, Math.min(maxHigh, rawHigh));
+	return { high, low: Math.floor(high / 2) };
+}
+
+export interface SelectedFileItem {
+	fileId: number;
+	file: File;
+	relativePath: string;
+	size: number;
+	mimeType: string;
+}
+
+export interface FileManifestEntry {
+	file_id: number;
+	relative_path: string;
+	size: number;
+	mime_type: string | null;
+	sha256_hex: string | null;
+}
+
+export interface FileManifest {
+	protocol_version: number;
+	total_files: number;
+	total_bytes: number;
+	entries: FileManifestEntry[];
+}
+
+export interface TransferTelemetry {
+	state: 'idle' | 'transferring' | 'paused' | 'completed' | 'cancelled' | 'error';
+	transferredBytes: number;
+	totalBytes: number;
+	progressPercent: number;
+	currentSpeedBps: number;
+	averageSpeedBps: number;
+	etaSeconds: number;
+	currentFileName: string;
+	filesCompleted: number;
+	totalFiles: number;
+	connectionType: ConnectionTypeLabel;
+	transportDetail?: string | null;
+	rttMs?: number | null;
+	activeLanes?: number;
+	senderBufferedBytes?: number;
+	receiverBacklogBytes?: number;
+	flowCreditBytes?: number;
+	diagDetail?: string;
+	postQuantumActive: boolean;
+	errorMessage?: string;
+}
+
+export interface ResumeCheckpoint {
+	completedFileIds: number[];
+	currentFileId: number;
+	byteOffset: number;
+	expectedChunkIndex: number;
+	prefixSha256Hex: string;
+	transferredBytes: number;
+	totalBytes: number;
+}
+
+export interface HostSendOptions {
+	/** Fresh single-use 256-bit resume ticket delivered inside the PQ-encrypted DataChannel. */
+	resumeTicket?: string;
+	/** True when Host already verified a fresh PQ session + crypto_resume_proof for this peer. */
+	expectResumeRequest?: boolean;
+	/** Async streaming SHA-256 factory (Worker-backed WasmSha256) for O(1)-RAM prefix verification. */
+	createSha256?: () => Promise<AsyncSha256Handle>;
+	/** Keep L0 strictly control-only once any bulk lane (L1..LN) is open (enabled for >= 4 MiB transfers). */
+	dedicatedControlLane?: boolean;
+	/**
+	 * Callback asking the room orchestrator to close & respawn a persistently quarantined bulk lane
+	 * with a fresh monotonic incarnation. Return `true` if replacement was actually initiated.
+	 */
+	onRequestLaneReplacement?: (laneId: number, reason: string) => boolean | void;
+}
+
+function readBlobSlice(blob: Blob): Promise<ArrayBuffer> {
+	if (typeof blob.arrayBuffer === 'function') {
+		return blob.arrayBuffer();
+	}
+	return new Promise<ArrayBuffer>((resolve, reject) => {
+		const reader = new FileReader();
+		reader.onload = () => resolve(reader.result as ArrayBuffer);
+		reader.onerror = () => reject(reader.error ?? new Error('Failed to read file slice.'));
+		reader.readAsArrayBuffer(blob);
+	});
+}
+
+/** Compute standard SHA-256 of `file[0..byteOffset)` in O(1) RAM using Rust/WASM `sha2`. */
+export async function computeFilePrefixSha256(
+	file: Blob,
+	byteOffset: number,
+	createSha256: () => Promise<AsyncSha256Handle>
+): Promise<string> {
+	const hasher = await createSha256();
+	try {
+		let offset = 0;
+		const limit = Math.min(file.size, Math.max(0, byteOffset));
+		while (offset < limit) {
+			const end = Math.min(limit, offset + HASH_SLICE_BYTES);
+			const buf = await readBlobSlice(file.slice(offset, end));
+			await hasher.update(new Uint8Array(buf));
+			offset = end;
+		}
+		return await hasher.snapshotHex();
+	} finally {
+		await hasher.free();
+	}
+}
+
+/** Recursively collect files & nested folder structure from Drag-and-Drop items without absolute paths. */
+export async function collectDroppedFiles(dataTransfer: DataTransfer): Promise<SelectedFileItem[]> {
+	const collected: Array<{ file: File; path: string }> = [];
+
+	const traverseEntry = async (entry: FileSystemEntry, prefix: string): Promise<void> => {
+		if (entry.isFile) {
+			const fileEntry = entry as FileSystemFileEntry;
+			const file = await new Promise<File>((resolve, reject) => fileEntry.file(resolve, reject));
+			const rel = prefix ? `${prefix}/${file.name}` : file.name;
+			collected.push({ file, path: sanitizeLocalPath(rel) });
+		} else if (entry.isDirectory) {
+			const dirEntry = entry as FileSystemDirectoryEntry;
+			const reader = dirEntry.createReader();
+			const nextPrefix = prefix ? `${prefix}/${entry.name}` : entry.name;
+			while (true) {
+				const batch = await new Promise<FileSystemEntry[]>((resolve, reject) =>
+					reader.readEntries(resolve, reject)
+				);
+				if (batch.length === 0) break;
+				for (const child of batch) {
+					await traverseEntry(child, nextPrefix);
+				}
+			}
+		}
+	};
+
+	const items = Array.from(dataTransfer.items ?? []);
+	const hasEntries = items.some((i) => typeof i.webkitGetAsEntry === 'function');
+	if (hasEntries) {
+		const entries: FileSystemEntry[] = [];
+		for (const item of items) {
+			const entry = item.webkitGetAsEntry?.();
+			if (entry) entries.push(entry);
+		}
+		for (const entry of entries) {
+			await traverseEntry(entry, '');
+		}
+	} else {
+		for (const file of Array.from(dataTransfer.files ?? [])) {
+			const rel = file.webkitRelativePath || file.name;
+			collected.push({ file, path: sanitizeLocalPath(rel) });
+		}
+	}
+
+	return collected.map((c, idx) => ({
+		fileId: idx + 1,
+		file: c.file,
+		relativePath: c.path,
+		size: c.file.size,
+		mimeType: c.file.type || 'application/octet-stream'
+	}));
+}
+
+export function collectFileList(list: FileList | File[]): SelectedFileItem[] {
+	return Array.from(list).map((file, idx) => ({
+		fileId: idx + 1,
+		file,
+		relativePath: sanitizeLocalPath(file.webkitRelativePath || file.name),
+		size: file.size,
+		mimeType: file.type || 'application/octet-stream'
+	}));
+}
+
+export function sanitizeLocalPath(raw: string): string {
+	return raw
+		.replace(/\\/g, '/')
+		.split('/')
+		.filter((seg) => seg && seg !== '.' && seg !== '..')
+		.join('/');
+}
+
+/**
+ * Authoritative W3C WebRTC Statistics route inspector:
+ * 1) Reads `transport.selectedCandidatePairId` first (never picks an arbitrary non-selected `succeeded` pair).
+ * 2) Falls back only to a single `nominated && succeeded` pair if `transport` stats are absent.
+ * 3) Reads `local.relayProtocol` for TURN transport (never misclassifies TURN TCP/TLS as UDP from peer-facing `protocol`).
+ */
+export async function detectConnectionDetails(
+	pc: RTCPeerConnection
+): Promise<ConnectionDetails> {
+	if (
+		pc.connectionState === 'disconnected' ||
+		pc.connectionState === 'failed' ||
+		pc.connectionState === 'closed'
+	) {
+		return {
+			connectionType: 'Disconnected',
+			transportDetail: null,
+			localRelayProtocol: null,
+			rttMs: null
+		};
+	}
+	if (pc.connectionState === 'new' || pc.connectionState === 'connecting') {
+		return {
+			connectionType: 'Connecting',
+			transportDetail: null,
+			localRelayProtocol: null,
+			rttMs: null
+		};
+	}
+	try {
+		const stats = await pc.getStats();
+		const byId = new Map<string, Record<string, unknown>>();
+		let selectedPairId: string | null = null;
+		const nominatedPairs: Record<string, unknown>[] = [];
+
+		stats.forEach((report) => {
+			const r = report as unknown as Record<string, unknown>;
+			if (r.id) byId.set(String(r.id), r);
+			if (r.type === 'transport' && typeof r.selectedCandidatePairId === 'string') {
+				selectedPairId = r.selectedCandidatePairId;
+			}
+			if (
+				r.type === 'candidate-pair' &&
+				r.state === 'succeeded' &&
+				(r.selected === true || r.nominated === true)
+			) {
+				nominatedPairs.push(r);
+			}
+		});
+
+		let pair: Record<string, unknown> | undefined = selectedPairId
+			? byId.get(selectedPairId)
+			: undefined;
+		if (!pair) {
+			pair =
+				nominatedPairs.find((p) => p.selected === true) ??
+				(nominatedPairs.length === 1 ? nominatedPairs[0] : undefined);
+		}
+		if (!pair) {
+			return {
+				connectionType: 'Unknown',
+				transportDetail: null,
+				localRelayProtocol: null,
+				rttMs: null
+			};
+		}
+
+		const local = byId.get(String(pair.localCandidateId));
+		const remote = byId.get(String(pair.remoteCandidateId));
+		const lt = String(local?.candidateType ?? '');
+		const rt = String(remote?.candidateType ?? '');
+		const rawRtt = pair.currentRoundTripTime;
+		const rttMs =
+			typeof rawRtt === 'number' && Number.isFinite(rawRtt) && rawRtt > 0
+				? Math.max(1, Math.round(rawRtt * 1000))
+				: null;
+
+		const localProto = String(local?.protocol ?? '').toLowerCase();
+		const localRelayProtocol =
+			lt === 'relay' && typeof local?.relayProtocol === 'string' && local.relayProtocol
+				? local.relayProtocol.toLowerCase()
+				: null;
+
+		if (lt === 'relay' || rt === 'relay') {
+			let transportDetail = 'TURN';
+			if (localRelayProtocol === 'tls' || localRelayProtocol === 'tcp') {
+				transportDetail = 'TURN TCP/TLS';
+			} else if (localRelayProtocol === 'udp') {
+				transportDetail = 'TURN UDP';
+			}
+			return { connectionType: 'Secure Relay', transportDetail, localRelayProtocol, rttMs };
+		}
+		if (lt === 'host' && rt === 'host') {
+			return {
+				connectionType: 'Local network',
+				transportDetail: localProto ? localProto.toUpperCase() : 'UDP',
+				localRelayProtocol: null,
+				rttMs
+			};
+		}
+		if (lt || rt) {
+			return {
+				connectionType: 'Direct P2P',
+				transportDetail: localProto ? localProto.toUpperCase() : 'UDP',
+				localRelayProtocol: null,
+				rttMs
+			};
+		}
+		return {
+			connectionType: 'Unknown',
+			transportDetail: null,
+			localRelayProtocol: null,
+			rttMs
+		};
+	} catch {
+		return {
+			connectionType: 'Unknown',
+			transportDetail: null,
+			localRelayProtocol: null,
+			rttMs: null
+		};
+	}
+}
+
+export async function detectConnectionType(
+	pc: RTCPeerConnection
+): Promise<ConnectionTypeLabel> {
+	return (await detectConnectionDetails(pc)).connectionType;
+}
+
+/** Ephemeral in-memory handoff between Home page Freeze setup and `/f#<room>` Host room (never uses localStorage!). */
+export interface PendingHostRoomHandoff {
+	roomId: string;
+	hostToken: string;
+	hostPeerId: string;
+	shareUrl: string;
+	pinOrPassword: string;
+	connectionMode: string;
+	fallbackEnabled: boolean;
+	iceServers: RTCIceServer[];
+	files: SelectedFileItem[];
+}
+
+/** Tab-scoped non-PIN host room capability stored in sessionStorage so hard reloads never drop Host into Guest mode. */
+export interface SessionHostRoomMeta {
+	roomId: string;
+	hostToken: string;
+	hostPeerId: string;
+	shareUrl: string;
+	connectionMode: string;
+	fallbackEnabled: boolean;
+	iceServers: RTCIceServer[];
+}
+
+const HOST_HANDOFF_KEY = '__icedPendingHostRoom';
+
+function sessionMetaKey(roomId: string): string {
+	return `iced_host_meta_${roomId}`;
+}
+
+let pendingHandoff: PendingHostRoomHandoff | null = null;
+
+function stripIceCredentials(servers: RTCIceServer[]): RTCIceServer[] {
+	return servers.map((s) => ({ urls: s.urls }));
+}
+
+export function setPendingHostRoom(data: PendingHostRoomHandoff): void {
+	pendingHandoff = data;
+	if (typeof window !== 'undefined') {
+		(window as unknown as Record<string, unknown>)[HOST_HANDOFF_KEY] = data;
+		try {
+			const meta: SessionHostRoomMeta = {
+				roomId: data.roomId,
+				hostToken: data.hostToken,
+				hostPeerId: data.hostPeerId,
+				shareUrl: data.shareUrl,
+				connectionMode: data.connectionMode,
+				fallbackEnabled: data.fallbackEnabled,
+				iceServers: stripIceCredentials(data.iceServers)
+			};
+			window.sessionStorage.setItem(sessionMetaKey(data.roomId), JSON.stringify(meta));
+		} catch {
+			// sessionStorage may be blocked in strict private contexts
+		}
+	}
+}
+
+export function getPendingHostRoom(roomId: string): PendingHostRoomHandoff | null {
+	if (pendingHandoff && pendingHandoff.roomId === roomId) {
+		if (typeof window !== 'undefined') {
+			delete (window as unknown as Record<string, unknown>)[HOST_HANDOFF_KEY];
+		}
+		return pendingHandoff;
+	}
+	if (typeof window !== 'undefined') {
+		const winObj = window as unknown as Record<string, unknown>;
+		const winVal = winObj[HOST_HANDOFF_KEY] as PendingHostRoomHandoff | undefined;
+		if (winVal && winVal.roomId === roomId) {
+			pendingHandoff = winVal;
+			delete winObj[HOST_HANDOFF_KEY];
+			return winVal;
+		}
+	}
+	return null;
+}
+
+export function getSessionHostRoomMeta(roomId: string): SessionHostRoomMeta | null {
+	if (typeof window === 'undefined') return null;
+	try {
+		const raw = window.sessionStorage.getItem(sessionMetaKey(roomId));
+		if (!raw) return null;
+		const parsed = JSON.parse(raw) as SessionHostRoomMeta;
+		if (parsed && parsed.roomId === roomId && parsed.hostToken) {
+			return parsed;
+		}
+	} catch {
+		// ignore
+	}
+	return null;
+}
+
+export function clearPendingHostRoom(roomId?: string): void {
+	if (!roomId || pendingHandoff?.roomId === roomId) {
+		pendingHandoff = null;
+	}
+	if (typeof window !== 'undefined') {
+		const winObj = window as unknown as Record<string, unknown>;
+		const winVal = winObj[HOST_HANDOFF_KEY] as PendingHostRoomHandoff | undefined;
+		if (!roomId || winVal?.roomId === roomId) {
+			delete winObj[HOST_HANDOFF_KEY];
+		}
+		if (roomId) {
+			try {
+				window.sessionStorage.removeItem(sessionMetaKey(roomId));
+			} catch {
+				// ignore
+			}
+		}
+	}
+}
+
+export function consumePendingHostRoom(roomId: string): PendingHostRoomHandoff | null {
+	return getPendingHostRoom(roomId);
+}

@@ -1,0 +1,80 @@
+# iced.cloud — High-Availability Multi-Replica Deployment Guide
+
+The default `docker-compose.yml` is intentionally optimized for single-node self-hosting (one PostgreSQL container, one Valkey container, one `iced-api` container). For **multi-replica production deployments without single points of failure (SPOFs)**, use the topology below.
+
+## 1. Zero-SPOF Production Topology
+
+```mermaid
+flowchart LR
+    LB["L7 Load Balancer (Caddy / HAProxy / Envoy)\nNo sticky sessions required"]
+    LB --> A["iced-api replica A\nICED_NODE_ID=api-a"]
+    LB --> B["iced-api replica B\nICED_NODE_ID=api-b"]
+    LB --> C["iced-api replica C\nICED_NODE_ID=api-c"]
+
+    subgraph PG_HA["PostgreSQL 19 HA (Patroni + pgBouncer)"]
+        PGP[("Primary")]
+        PGS[("Sync Standby")]
+        PGP --> PGS
+    end
+
+    subgraph VK_HA["Valkey 9 HA (Primary-Aware Endpoint)"]
+        VKP[("Primary")]
+        VKS1[("Replica 1")]
+        VKS2[("Replica 2")]
+        VKP --> VKS1 & VKS2
+    end
+
+    A & B & C --> PG_HA
+    A & B & C --> VK_HA
+    PROM["Prometheus"] -. "/metrics (Bearer token)" .-> A & B & C
+```
+
+## 2. Stateless `iced-api` Replicas (Zero Sticky Sessions)
+
+- Set a unique `ICED_NODE_ID` per replica (or leave unset to auto-generate a unique CSPRNG `node-<id>` per process).
+- Every replica subscribes to:
+  - `iced:node:{node_id}` (unicast cross-replica WebSocket frame delivery)
+  - `iced:cluster:broadcast` (`RoomClosed`, `RoomRotated`, `RoomFrozen`, and versioned `RuntimePowSettings` invalidation)
+- **Confirmed delivery for critical signaling messages:**
+  - Critical cross-replica frames (PAKE/ML-KEM handshake messages, WebRTC SDP offers/answers, approvals, rejections, room lifecycle signals) are enqueued with a unique `msg_id` in the target replica's bounded Valkey outbox (`iced:outbox:{node_id}:data` + `iced:outbox:{node_id}:pending`, max 1,024 entries, 60s TTL) **before** firing the Valkey Pub/Sub doorbell.
+  - Receivers deliver locally to the target WebSocket first and then explicitly ACK (`outbox_ack`: atomic `ZREM` + `HDEL`), while tracking recently processed `msg_id` values in a bounded 60s deduplication cache so Pub/Sub + retry races never deliver duplicate frames.
+  - Non-destructive `outbox_claim_due` runs on startup, Pub/Sub reconnect, and a 500ms retry tick (re-scheduling un-ACKed messages after a 1s backoff rather than popping/losing them on crash or transient socket congestion).
+- **Idempotent invitation rotation recovery:**
+  - `POST /api/v1/rooms/:id/rotate` atomically stores `last_rotation` (capturing `old_room_id`, constant-time `old_host_token_verifier`, `new_room_id`, and `rotation_epoch`) inside the same CAS commit and keeps the retired `room:alias:{old_room_id}` pointer for 5 minutes (capped by room TTL).
+  - If the HTTP response is lost mid-flight after Valkey commits, an authenticated Host retry against the old `room_id` deterministically recovers the committed `new_room_id`, while all public/admission endpoints strictly reject the retired ID.
+- Health checks for your load balancer:
+  - Liveness: `GET /healthz`
+  - Readiness: `GET /readyz` (verifies PostgreSQL + Valkey connectivity)
+
+## 3. Valkey High-Availability & Correctness Requirements
+
+Valkey stores strictly ephemeral correctness state (room state, monotonic fencing generation counters, host/peer leases, peer rosters, PoW challenges, rate limits, sessions) with disk persistence disabled (`save ""`, `appendonly no`).
+
+- **Memory policy (`noeviction`):**
+  - `infrastructure/docker/valkey.conf` sets `maxmemory-policy noeviction`. Never use `volatile-lru` or `allkeys-lru` on the correctness store: evicting a generation counter or room state independently of a live lease breaks fencing invariants.
+  - Size `maxmemory` with operational headroom, alert on `used_memory` saturation and `evicted_keys > 0`, and place any optional disposable cache on a separate instance.
+- **Client topology support (important limitation):**
+  - `iced-api` connects via a single `VALKEY_URL` using `redis::Client` / `ConnectionManager`. It does **not** currently implement native Valkey Sentinel discovery or native Valkey Cluster `MOVED`/`ASK` slot routing.
+  - For redundant primary deployments, place `VALKEY_URL` behind a primary-aware endpoint or managed HA Valkey service that preserves authentication, Lua script execution, and Pub/Sub semantics across failovers.
+  - Failover duration and recovery time depend on your external Valkey failover layer (no fixed `< 5 s` SLA is guaranteed by `iced-api`). `ValkeyClusterBus` reconnects with exponential backoff, claims due entries from `iced:outbox:{node_id}:pending`, and runs `reconcile_local_rooms` (also triggered independently every 15s).
+  - Verified in CI by `crates/api/tests/failover_partition_soak.rs`, which exercises real TCP network partitions against both PostgreSQL and Valkey via a kill-switch proxy, verifies `pg_try_advisory_lock` cleanup fencing, validates zero-loss ACKed outbox recovery + idempotent rotation recovery, and runs a sustained cross-replica soak test.
+  - **Async replication caveat:** If an ungraceful primary failover drops unreplicated writes, in-flight rooms or sessions may require clients to reconnect; all per-room Lua scripts use `{room_uid}` hash tags so future native cluster support avoids `CROSSSLOT` errors on per-room keys (note `room:alias:{public_room_id}` is intentionally keyed by public ID).
+
+## 4. Eliminating the PostgreSQL Single Point of Failure
+
+PostgreSQL holds encrypted links, issued-ID uniqueness registry, abuse reports, optional Passkey accounts, and versioned `runtime_security_settings`.
+
+- **Recommended HA mode:** PostgreSQL 19 Primary + Synchronous Standby managed by **Patroni** (with `etcd`/`Consul` DCS) fronted by **pgBouncer** (transaction pooling, `max_client_conn` sized to `replicas * ICED_PG_MAX_CONNECTIONS`; note session-level `pg_try_advisory_lock` requires session pooling or direct primary access for cleanup jobs).
+- **Consistency guarantees:**
+  - One-time / N-time link open decrements execute inside a single conditional SQL `UPDATE ... RETURNING` on the primary, with an optimistic access-policy guard.
+  - `RuntimePowSettings` commits a strictly monotonic microsecond timestamp version (`GREATEST(NOW(), updated_at + 1us)`) to PostgreSQL first, broadcasts over Valkey Pub/Sub, and reconciles every 30s using `update_if_newer(settings, version)` so lagging read replicas can never revert a newer setting.
+  - Background expiration & retention cleanup acquires **both** a Valkey leader lease (`lock:cleanup:main`, renewed every 20s, fenced `compare_and_del` on release) **and** a resource-level PostgreSQL session advisory lock (`pg_try_advisory_lock`) on a dedicated connection so at most **1 replica** executes cleanup SQL concurrently even if Valkey lock renewal drops mid-cycle.
+
+## 5. Privacy-Preserving Monitoring & Alerts
+
+Configure `ICED_METRICS_TOKEN` on every replica and scrape `/metrics` with [infrastructure/monitoring/prometheus.yml](../infrastructure/monitoring/prometheus.yml). Recommended alert rules:
+
+- `increase(iced_signaling_relays_total{path="undelivered"}[5m]) > 0` — frames aimed at dead/expired replica leases.
+- `increase(iced_cluster_bus_events_total{event="reconnect"}[5m]) > 3` — Valkey Pub/Sub instability.
+- `rate(iced_http_requests_total{status_class="5xx"}[5m]) > 0.01` — backend errors.
+- `increase(iced_cleanup_leader_total{outcome="acquired"}[10m]) == 0` — no replica running expiration cleanup.

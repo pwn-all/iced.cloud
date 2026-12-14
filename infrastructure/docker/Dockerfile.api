@@ -1,0 +1,40 @@
+# Hardened, reproducible multi-stage production Dockerfile for iced-api (Rust)
+# Runs as non-root user, minimal attack surface, digest-pinned base images.
+
+FROM rust:1.100.1-slim-trixie@sha256:391b75c3f92c9be38199a8c5b93a4e05394f1b33e288aac99f327706f918a578 AS builder
+WORKDIR /src
+
+ENV CARGO_INCREMENTAL=0 \
+    RUSTFLAGS="--remap-path-prefix=/src=/iced-src --remap-path-prefix=/usr/local/cargo=/cargo"
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    cmake pkg-config libssl-dev ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY Cargo.toml Cargo.lock ./
+COPY .cargo ./.cargo
+COPY crates ./crates
+COPY migrations ./migrations
+
+RUN cargo build --locked --release --bin iced-api
+
+FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0 AS runtime
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates curl libssl3t64 \
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd -r -u 10001 -s /usr/sbin/nologin iced
+
+WORKDIR /app
+COPY --from=builder /src/target/release/iced-api /app/iced-api
+COPY --from=builder /src/migrations /app/migrations
+
+RUN mkdir -p /var/lib/iced/geoip /var/lib/iced/reputation \
+    && chown -R 10001:10001 /app /var/lib/iced
+
+USER 10001:10001
+EXPOSE 8080
+
+HEALTHCHECK --interval=15s --timeout=3s --start-period=15s --retries=3 \
+    CMD curl -fsS http://127.0.0.1:8080/readyz || exit 1
+
+ENTRYPOINT ["/app/iced-api"]

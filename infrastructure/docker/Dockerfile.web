@@ -1,0 +1,45 @@
+# Hardened, reproducible multi-stage production Dockerfile for iced.cloud SvelteKit frontend + Rust WASM crypto
+# All base images are pinned by immutable SHA-256 digest.
+
+FROM rust:1.100.1-slim-trixie@sha256:391b75c3f92c9be38199a8c5b93a4e05394f1b33e288aac99f327706f918a578 AS wasm-builder
+WORKDIR /src
+
+ENV CARGO_INCREMENTAL=0
+
+RUN rustup target add wasm32-unknown-unknown \
+    && cargo install wasm-bindgen-cli --version 0.2.130 --locked
+
+COPY Cargo.toml Cargo.lock ./
+COPY .cargo ./.cargo
+COPY crates ./crates
+
+RUN cargo build --locked --release --target wasm32-unknown-unknown -p iced-crypto-wasm \
+    && mkdir -p /wasm-out \
+    && wasm-bindgen --target web --out-dir /wasm-out \
+       target/wasm32-unknown-unknown/release/iced_crypto_wasm.wasm
+
+FROM node:26.15.0-trixie-slim@sha256:d1bc497dd8ceb2b022365a924f667bca16d1cfe64079911ede70f426a8346818 AS web-builder
+WORKDIR /app
+RUN npm install -g pnpm@12.29.0
+
+COPY apps/web/package.json apps/web/pnpm-lock.yaml apps/web/pnpm-workspace.yaml ./
+RUN pnpm install --frozen-lockfile
+
+COPY apps/web ./
+COPY --from=wasm-builder /wasm-out ./static/wasm
+
+RUN pnpm run build && pnpm prune --prod
+
+FROM node:26.15.0-trixie-slim@sha256:d1bc497dd8ceb2b022365a924f667bca16d1cfe64079911ede70f426a8346818 AS runtime
+RUN useradd -r -u 10002 -s /usr/sbin/nologin icedweb
+WORKDIR /app
+COPY --from=web-builder --chown=icedweb:icedweb /app/build ./build
+COPY --from=web-builder --chown=icedweb:icedweb /app/package.json ./package.json
+COPY --from=web-builder --chown=icedweb:icedweb /app/node_modules ./node_modules
+
+USER 10002:10002
+ENV NODE_ENV=production
+ENV PORT=3000
+EXPOSE 3000
+
+CMD ["node", "build/index.js"]

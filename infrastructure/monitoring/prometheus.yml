@@ -1,0 +1,16 @@
+# Privacy-preserving Prometheus scrape config for iced.cloud API replicas.
+# Zero PII, URLs, room IDs, or visitor IPs are ever exposed in metric labels.
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+
+scrape_configs:
+  - job_name: iced-api
+    metrics_path: /metrics
+    # If ICED_METRICS_TOKEN is set on iced-api, provide the same bearer token here:
+    # authorization:
+    #   type: Bearer
+    #   credentials_file: /run/secrets/iced_metrics_token
+    static_configs:
+      - targets:
+          - api:8080

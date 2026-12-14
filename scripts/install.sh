@@ -1,0 +1,980 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# ==============================================================================
+# iced.cloud — One-Click Adaptive Production Installer
+# Repository: https://github.com/pwn-all/iced.cloud
+#
+# Supports:
+#   - Docker Compose deployment (--mode docker, default):
+#       * Zero-compile signed GHCR images (default / --prebuilt)
+#       * Local Docker source build (--build)
+#   - Native Linux Binary + systemd deployment (--mode binary):
+#       * Zero-compile SHA-256-verified GitHub Release binaries (default / --prebuilt)
+#       * Local Rust + WASM + SvelteKit compilation from source (--build)
+#   - Automatic adaptive CPU / RAM / PostgreSQL / Valkey / FD / sysctl resource tuning
+#     based on detected host hardware (--profile auto|small|medium|large|xl)
+#
+# Examples:
+#   # 1-Click Docker (prebuilt images + adaptive hardware auto-tuning):
+#   curl -fsSL https://raw.githubusercontent.com/pwn-all/iced.cloud/main/scripts/install.sh | sudo bash
+#
+#   # 1-Click Docker (build from source locally):
+#   curl -fsSL https://raw.githubusercontent.com/pwn-all/iced.cloud/main/scripts/install.sh | sudo bash -s -- --mode docker --build
+#
+#   # 1-Click Native Binary (use official SHA-256-verified release binaries):
+#   curl -fsSL https://raw.githubusercontent.com/pwn-all/iced.cloud/main/scripts/install.sh | sudo bash -s -- --mode binary --version 1.0.4
+#
+#   # 1-Click Native Binary (compile Rust + WASM + Web locally from source):
+#   curl -fsSL https://raw.githubusercontent.com/pwn-all/iced.cloud/main/scripts/install.sh | sudo bash -s -- --mode binary --build
+# ==============================================================================
+
+REPO_SLUG="${ICED_REPO_SLUG:-pwn-all/iced.cloud}"
+REPO_URL="${ICED_REPO_URL:-https://github.com/${REPO_SLUG}.git}"
+INSTALL_DIR="${ICED_INSTALL_DIR:-/opt/iced-cloud}"
+ICED_VERSION="${ICED_VERSION:-1.0.4}"
+DEPLOY_MODE="${ICED_DEPLOY_MODE:-docker}" # docker | binary
+FORCE_BUILD=0
+RESOURCE_PROFILE="${ICED_RESOURCE_PROFILE:-auto}" # auto | small | medium | large | xl
+PRINT_PROFILE_ONLY=0
+DOMAIN="${ICED_DOMAIN:-}"
+ACME_EMAIL="${ACME_EMAIL:-}"
+MAXMIND_ACCOUNT_ID="${MAXMIND_ACCOUNT_ID:-}"
+MAXMIND_LICENSE_KEY="${MAXMIND_LICENSE_KEY:-}"
+GSB_KEY="${ICED_GOOGLE_SAFE_BROWSING_KEY:-}"
+VT_KEY="${ICED_VIRUSTOTAL_API_KEY:-}"
+ENABLE_REGISTRATION="${ICED_REGISTRATION_ENABLED:-false}"
+NON_INTERACTIVE=0
+SKIP_CRON=0
+SKIP_SYSCTL=0
+
+# Colors
+BLUE='\033[1;34m'
+CYAN='\033[1;36m'
+GREEN='\033[1;32m'
+YELLOW='\033[1;33m'
+RED='\033[1;31m'
+NC='\033[0m'
+
+log()  { echo -e "${CYAN}[iced.cloud]${NC} $*"; }
+ok()   { echo -e "${GREEN}[ok]${NC} $*"; }
+warn() { echo -e "${YELLOW}[warn]${NC} $*" >&2; }
+err()  { echo -e "${RED}[error]${NC} $*" >&2; exit 1; }
+
+usage() {
+  cat <<'EOF'
+iced.cloud One-Click Adaptive Production Installer
+
+Usage:
+  ./scripts/install.sh [OPTIONS]
+
+Deployment & Build Modes:
+  --mode <docker|binary>           Deployment mode (default: docker)
+                                     docker = Docker Compose (PG 19 + Valkey 9 + API + Web + Caddy HTTPS)
+                                     binary = Native systemd services + Caddy HTTPS (PG + Valkey + Node 26)
+  --prebuilt                       Use official signed prebuilt GHCR images or GitHub Release binaries (default)
+  --build                          Compile locally from source instead of pulling prebuilt images/binaries
+  --version <VER>                  Release version tag (default: 1.0.4; accepts 1.0.4, v1.0.4, or latest)
+
+Adaptive Resource Auto-Tuning:
+  --profile <auto|small|medium|large|xl>
+                                   Hardware resource profile (default: auto — detects host CPUs & RAM)
+  --print-profile                  Print detected adaptive resource settings and exit (dry-run)
+  --skip-sysctl                    Skip writing /etc/sysctl.d/99-iced-wss.conf kernel tuning
+
+Domain & Optional Threat/GeoIP Keys:
+  --domain <DOMAIN>                Public domain for Automatic Let's Encrypt TLS (e.g. iced.example.com)
+  --email <EMAIL>                  Email for Let's Encrypt ACME registration (optional)
+  --maxmind-account-id <ID>        MaxMind Account ID for GeoLite2-Country.mmdb (optional)
+  --maxmind-license-key <KEY>      MaxMind License Key for GeoLite2-Country.mmdb (optional)
+  --gsb-key <KEY>                  Google Safe Browsing v4 API key (optional, domain-only)
+  --vt-key <KEY>                   VirusTotal v3 API key (optional, domain-only)
+  --dir <PATH>                     Install directory (default: /opt/iced-cloud or current checkout)
+  --enable-registration            Enable optional Passkey account registration
+  --non-interactive                Do not prompt; use flags/env/defaults
+  --skip-cron                      Skip installing cron jobs for feed/GeoIP auto-updates
+  -h, --help                       Show this help message
+EOF
+}
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --mode) DEPLOY_MODE="$2"; shift 2 ;;
+    --prebuilt) FORCE_BUILD=0; shift ;;
+    --build) FORCE_BUILD=1; shift ;;
+    --profile) RESOURCE_PROFILE="$2"; shift 2 ;;
+    --print-profile) PRINT_PROFILE_ONLY=1; shift ;;
+    --skip-sysctl) SKIP_SYSCTL=1; shift ;;
+    --domain) DOMAIN="$2"; shift 2 ;;
+    --email) ACME_EMAIL="$2"; shift 2 ;;
+    --maxmind-account-id) MAXMIND_ACCOUNT_ID="$2"; shift 2 ;;
+    --maxmind-license-key) MAXMIND_LICENSE_KEY="$2"; shift 2 ;;
+    --gsb-key) GSB_KEY="$2"; shift 2 ;;
+    --vt-key) VT_KEY="$2"; shift 2 ;;
+    --dir) INSTALL_DIR="$2"; shift 2 ;;
+    --version) ICED_VERSION="$2"; shift 2 ;;
+    --enable-registration) ENABLE_REGISTRATION="true"; shift ;;
+    --non-interactive) NON_INTERACTIVE=1; shift ;;
+    --skip-cron) SKIP_CRON=1; shift ;;
+    -h|--help) usage; exit 0 ;;
+    *) err "Unknown option: $1 (use --help)" ;;
+  esac
+done
+
+case "${DEPLOY_MODE}" in
+  docker|binary) ;;
+  *) err "Invalid --mode '${DEPLOY_MODE}' (expected: docker or binary)" ;;
+esac
+
+case "${RESOURCE_PROFILE}" in
+  auto|small|medium|large|xl) ;;
+  *) err "Invalid --profile '${RESOURCE_PROFILE}' (expected: auto, small, medium, large, xl)" ;;
+esac
+
+# Normalize release version / tag (e.g. v1.0.4 -> ver=1.0.4, tag=v1.0.4; latest -> ver=latest, tag=latest)
+ICED_VERSION_CLEAN="${ICED_VERSION#v}"
+if [[ "${ICED_VERSION_CLEAN}" == "latest" ]]; then
+  RELEASE_TAG="latest"
+  DOCKER_TAG="latest"
+else
+  RELEASE_TAG="v${ICED_VERSION_CLEAN}"
+  DOCKER_TAG="${ICED_VERSION_CLEAN}"
+fi
+
+# ==============================================================================
+# Adaptive Hardware Detection & Resource Auto-Tuning
+# ==============================================================================
+detect_adaptive_resources() {
+  HOST_CPUS="${ICED_OVERRIDE_CPUS:-$(nproc 2>/dev/null || echo 2)}"
+  if [[ -n "${ICED_OVERRIDE_RAM_MB:-}" ]]; then
+    HOST_RAM_MB="${ICED_OVERRIDE_RAM_MB}"
+  elif [[ -r /proc/meminfo ]]; then
+    HOST_RAM_MB="$(awk '/^MemTotal:/ { printf "%d", $2 / 1024 }' /proc/meminfo)"
+  else
+    HOST_RAM_MB=4096
+  fi
+
+  local tier="${RESOURCE_PROFILE}"
+  if [[ "${tier}" == "auto" ]]; then
+    if (( HOST_RAM_MB <= 2400 || HOST_CPUS <= 1 )); then
+      tier="small"
+    elif (( HOST_RAM_MB <= 6400 || HOST_CPUS <= 3 )); then
+      tier="medium"
+    elif (( HOST_RAM_MB <= 16800 || HOST_CPUS <= 7 )); then
+      tier="large"
+    else
+      tier="xl"
+    fi
+  fi
+  DETECTED_PROFILE="${tier}"
+
+  # Scale CPU caps safely against actual host vCPU count (never exceed host CPUs)
+  cap_cpu() {
+    local want="$1"
+    awk -v w="${want}" -v h="${HOST_CPUS}" 'BEGIN {
+      max_v = (h > 1 ? h - 0.25 : 0.9);
+      v = (w < max_v ? w : max_v);
+      if (v < 0.25) v = 0.25;
+      printf "%.2f", v;
+    }'
+  }
+
+  case "${tier}" in
+    small)
+      # 1-2 vCPU, <= 2 GiB RAM (compact single-node VPS, ~2,000+ TLS WSS)
+      ICED_API_MEM_LIMIT="768M"
+      ICED_API_CPU_LIMIT="$(cap_cpu 1.0)"
+      ICED_WEB_MEM_LIMIT="256M"
+      ICED_WEB_CPU_LIMIT="$(cap_cpu 0.5)"
+      ICED_WEB_NODE_HEAP_MB="192"
+      ICED_PG_MEM_LIMIT="384M"
+      ICED_PG_CPU_LIMIT="$(cap_cpu 0.5)"
+      ICED_PG_SHARED_BUFFERS="128MB"
+      ICED_PG_EFFECTIVE_CACHE="256MB"
+      ICED_PG_WORK_MEM="2MB"
+      ICED_PG_MAX_CONNECTIONS="20"
+      ICED_PG_SERVER_MAX_CONN="60"
+      ICED_VALKEY_MEM_LIMIT="256M"
+      ICED_VALKEY_CPU_LIMIT="$(cap_cpu 0.5)"
+      VALKEY_MAXMEMORY="192mb"
+      ICED_CADDY_MEM_LIMIT="256M"
+      ICED_CADDY_CPU_LIMIT="$(cap_cpu 0.5)"
+      ICED_ROOM_ADMIT_GLOBAL_PER_MIN="12000"
+      ICED_NOFILE_LIMIT="65536"
+      ;;
+    medium)
+      # 2-4 vCPU, 2-6 GiB RAM (~5,000-10,000 TLS WSS)
+      ICED_API_MEM_LIMIT="1536M"
+      ICED_API_CPU_LIMIT="$(cap_cpu 2.0)"
+      ICED_WEB_MEM_LIMIT="384M"
+      ICED_WEB_CPU_LIMIT="$(cap_cpu 1.0)"
+      ICED_WEB_NODE_HEAP_MB="256"
+      ICED_PG_MEM_LIMIT="768M"
+      ICED_PG_CPU_LIMIT="$(cap_cpu 1.0)"
+      ICED_PG_SHARED_BUFFERS="256MB"
+      ICED_PG_EFFECTIVE_CACHE="512MB"
+      ICED_PG_WORK_MEM="4MB"
+      ICED_PG_MAX_CONNECTIONS="40"
+      ICED_PG_SERVER_MAX_CONN="100"
+      ICED_VALKEY_MEM_LIMIT="512M"
+      ICED_VALKEY_CPU_LIMIT="$(cap_cpu 1.0)"
+      VALKEY_MAXMEMORY="384mb"
+      ICED_CADDY_MEM_LIMIT="512M"
+      ICED_CADDY_CPU_LIMIT="$(cap_cpu 1.0)"
+      ICED_ROOM_ADMIT_GLOBAL_PER_MIN="30000"
+      ICED_NOFILE_LIMIT="131072"
+      ;;
+    large)
+      # 4-8 vCPU, 6-16 GiB RAM (~15,000-25,000 TLS WSS)
+      ICED_API_MEM_LIMIT="3072M"
+      ICED_API_CPU_LIMIT="$(cap_cpu 4.0)"
+      ICED_WEB_MEM_LIMIT="512M"
+      ICED_WEB_CPU_LIMIT="$(cap_cpu 1.5)"
+      ICED_WEB_NODE_HEAP_MB="384"
+      ICED_PG_MEM_LIMIT="1536M"
+      ICED_PG_CPU_LIMIT="$(cap_cpu 2.0)"
+      ICED_PG_SHARED_BUFFERS="512MB"
+      ICED_PG_EFFECTIVE_CACHE="1536MB"
+      ICED_PG_WORK_MEM="8MB"
+      ICED_PG_MAX_CONNECTIONS="60"
+      ICED_PG_SERVER_MAX_CONN="150"
+      ICED_VALKEY_MEM_LIMIT="1024M"
+      ICED_VALKEY_CPU_LIMIT="$(cap_cpu 1.5)"
+      VALKEY_MAXMEMORY="768mb"
+      ICED_CADDY_MEM_LIMIT="1536M"
+      ICED_CADDY_CPU_LIMIT="$(cap_cpu 2.5)"
+      ICED_ROOM_ADMIT_GLOBAL_PER_MIN="120000"
+      ICED_NOFILE_LIMIT="262144"
+      ;;
+    xl)
+      # 8+ vCPU, > 16 GiB RAM (30,000-40,000+ TLS 1.3 WSS high-capacity host)
+      local api_mb=$(( HOST_RAM_MB * 20 / 100 ))
+      (( api_mb < 4096 )) && api_mb=4096
+      (( api_mb > 8192 )) && api_mb=8192
+      local caddy_mb=$(( HOST_RAM_MB * 15 / 100 ))
+      (( caddy_mb < 2560 )) && caddy_mb=2560
+      (( caddy_mb > 6144 )) && caddy_mb=6144
+      local pg_mb=$(( HOST_RAM_MB * 15 / 100 ))
+      (( pg_mb < 2048 )) && pg_mb=2048
+      (( pg_mb > 4096 )) && pg_mb=4096
+      local pg_sb=$(( pg_mb / 2 ))
+      (( pg_sb > 2048 )) && pg_sb=2048
+
+      ICED_API_MEM_LIMIT="${api_mb}M"
+      ICED_API_CPU_LIMIT="$(cap_cpu "$(( HOST_CPUS > 4 ? HOST_CPUS - 2 : HOST_CPUS ))")"
+      ICED_WEB_MEM_LIMIT="768M"
+      ICED_WEB_CPU_LIMIT="$(cap_cpu 2.0)"
+      ICED_WEB_NODE_HEAP_MB="512"
+      ICED_PG_MEM_LIMIT="${pg_mb}M"
+      ICED_PG_CPU_LIMIT="$(cap_cpu 3.0)"
+      ICED_PG_SHARED_BUFFERS="${pg_sb}MB"
+      ICED_PG_EFFECTIVE_CACHE="$(( pg_mb * 2 ))MB"
+      ICED_PG_WORK_MEM="16MB"
+      ICED_PG_MAX_CONNECTIONS="100"
+      ICED_PG_SERVER_MAX_CONN="250"
+      ICED_VALKEY_MEM_LIMIT="2560M"
+      ICED_VALKEY_CPU_LIMIT="$(cap_cpu 2.0)"
+      VALKEY_MAXMEMORY="2048mb"
+      ICED_CADDY_MEM_LIMIT="${caddy_mb}M"
+      ICED_CADDY_CPU_LIMIT="$(cap_cpu "$(( HOST_CPUS > 2 ? HOST_CPUS / 2 : 2 ))")"
+      ICED_ROOM_ADMIT_GLOBAL_PER_MIN="300000"
+      ICED_NOFILE_LIMIT="262144"
+      ;;
+  esac
+}
+
+detect_adaptive_resources
+
+if [[ "${PRINT_PROFILE_ONLY}" -eq 1 ]]; then
+  cat <<EOF
+HOST_CPUS=${HOST_CPUS}
+HOST_RAM_MB=${HOST_RAM_MB}
+DETECTED_PROFILE=${DETECTED_PROFILE}
+DEPLOY_MODE=${DEPLOY_MODE}
+FORCE_BUILD=${FORCE_BUILD}
+ICED_VERSION=${DOCKER_TAG}
+RELEASE_TAG=${RELEASE_TAG}
+ICED_API_MEM_LIMIT=${ICED_API_MEM_LIMIT}
+ICED_API_CPU_LIMIT=${ICED_API_CPU_LIMIT}
+ICED_WEB_MEM_LIMIT=${ICED_WEB_MEM_LIMIT}
+ICED_WEB_CPU_LIMIT=${ICED_WEB_CPU_LIMIT}
+ICED_WEB_NODE_HEAP_MB=${ICED_WEB_NODE_HEAP_MB}
+ICED_PG_MEM_LIMIT=${ICED_PG_MEM_LIMIT}
+ICED_PG_CPU_LIMIT=${ICED_PG_CPU_LIMIT}
+ICED_PG_SHARED_BUFFERS=${ICED_PG_SHARED_BUFFERS}
+ICED_PG_EFFECTIVE_CACHE=${ICED_PG_EFFECTIVE_CACHE}
+ICED_PG_WORK_MEM=${ICED_PG_WORK_MEM}
+ICED_PG_MAX_CONNECTIONS=${ICED_PG_MAX_CONNECTIONS}
+ICED_PG_SERVER_MAX_CONN=${ICED_PG_SERVER_MAX_CONN}
+ICED_VALKEY_MEM_LIMIT=${ICED_VALKEY_MEM_LIMIT}
+ICED_VALKEY_CPU_LIMIT=${ICED_VALKEY_CPU_LIMIT}
+VALKEY_MAXMEMORY=${VALKEY_MAXMEMORY}
+ICED_CADDY_MEM_LIMIT=${ICED_CADDY_MEM_LIMIT}
+ICED_CADDY_CPU_LIMIT=${ICED_CADDY_CPU_LIMIT}
+ICED_ROOM_ADMIT_GLOBAL_PER_MIN=${ICED_ROOM_ADMIT_GLOBAL_PER_MIN}
+ICED_NOFILE_LIMIT=${ICED_NOFILE_LIMIT}
+EOF
+  exit 0
+fi
+
+echo -e "${BLUE}"
+cat <<'BANNER'
+   _               _      _                 _
+  (_) ___ ___   __| | ___| | ___  _   _  __| |
+  | |/ __/ _ \ / _` |/ __| |/ _ \| | | |/ _` |
+  | | (_|  __/| (_| | (__| | (_) | |_| | (_| |
+  |_|\___\___| \__,_|\___|_|\___/ \__,_|\__,_|
+           Freeze. Share. Disappear.
+BANNER
+echo -e "${NC}"
+
+if [[ "${EUID}" -ne 0 ]]; then
+  err "Please run as root (e.g. sudo ./scripts/install.sh)."
+fi
+
+ok "Detected hardware: ${HOST_CPUS} vCPU / ${HOST_RAM_MB} MiB RAM -> adaptive profile: ${DETECTED_PROFILE} (API ${ICED_API_MEM_LIMIT}/${ICED_API_CPU_LIMIT} CPU, Valkey ${VALKEY_MAXMEMORY}, PG ${ICED_PG_SHARED_BUFFERS} shared_buffers, nofile ${ICED_NOFILE_LIMIT})"
+
+# Detect if we are already running inside an iced.cloud git checkout
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" 2>/dev/null && pwd || true)"
+if [[ -f "./docker-compose.yml" && -f "./Cargo.toml" && -d "./crates" ]]; then
+  INSTALL_DIR="$(pwd)"
+elif [[ -n "${SCRIPT_DIR}" && -f "${SCRIPT_DIR}/../docker-compose.yml" && -f "${SCRIPT_DIR}/../Cargo.toml" ]]; then
+  INSTALL_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
+fi
+
+is_tty() {
+  [[ "${NON_INTERACTIVE}" -eq 0 && -t 0 ]]
+}
+
+# Interactive selection of deployment & build strategy if running interactively without explicit flags
+if is_tty && [[ -z "${ICED_DEPLOY_MODE:-}" ]]; then
+  echo ""
+  log "Deployment mode:"
+  echo "  1) Docker Compose (recommended — isolated containers, automatic Caddy HTTPS)"
+  echo "  2) Native Linux Binary + systemd (bare-metal binary + local PG/Valkey/Node/Caddy)"
+  read -r -p "Choose deployment mode [1]: " mode_choice
+  if [[ "${mode_choice}" == "2" ]]; then
+    DEPLOY_MODE="binary"
+  else
+    DEPLOY_MODE="docker"
+  fi
+fi
+
+if is_tty && [[ "${FORCE_BUILD}" -eq 0 ]]; then
+  echo ""
+  if [[ "${DEPLOY_MODE}" == "docker" ]]; then
+    log "Image source:"
+    echo "  1) Pull official signed prebuilt GHCR images (fast, zero compile) [default]"
+    echo "  2) Build Docker images locally from source"
+  else
+    log "Binary source:"
+    echo "  1) Download official SHA-256-verified GitHub Release binaries (fast, zero compile) [default]"
+    echo "  2) Compile Rust + WASM + SvelteKit binaries locally from source"
+  fi
+  read -r -p "Choose source [1]: " src_choice
+  if [[ "${src_choice}" == "2" ]]; then
+    FORCE_BUILD=1
+  fi
+fi
+
+# 1. Ensure base prerequisites
+ensure_base_packages() {
+  local missing=()
+  for bin in curl openssl git tar sha256sum; do
+    command -v "${bin}" >/dev/null 2>&1 || missing+=("${bin}")
+  done
+  if [[ ${#missing[@]} -gt 0 ]]; then
+    log "Installing base utilities: ${missing[*]}"
+    apt-get update -qq
+    DEBIAN_FRONTEND=noninteractive apt-get install -y -qq ca-certificates curl openssl git tar coreutils
+  fi
+}
+
+ensure_docker() {
+  if ! command -v docker >/dev/null 2>&1; then
+    log "Docker not found — installing official Docker Engine..."
+    curl -fsSL https://get.docker.com | sh
+    systemctl enable --now docker
+  fi
+  if ! docker compose version >/dev/null 2>&1; then
+    log "Installing docker-compose-plugin..."
+    apt-get update -qq
+    DEBIAN_FRONTEND=noninteractive apt-get install -y -qq docker-compose-plugin
+  fi
+  ok "Docker & Docker Compose ready ($(docker compose version --short 2>/dev/null || docker compose version))"
+}
+
+ensure_base_packages
+if [[ "${DEPLOY_MODE}" == "docker" ]]; then
+  ensure_docker
+fi
+
+# 2. Clone repository if not already in a checkout
+if [[ ! -f "${INSTALL_DIR}/docker-compose.yml" ]]; then
+  log "Cloning iced.cloud into ${INSTALL_DIR}..."
+  if [[ "${RELEASE_TAG}" != "latest" ]]; then
+    git clone --depth 1 --branch "${RELEASE_TAG}" "${REPO_URL}" "${INSTALL_DIR}" 2>/dev/null \
+      || git clone --depth 1 "${REPO_URL}" "${INSTALL_DIR}"
+  else
+    git clone --depth 1 "${REPO_URL}" "${INSTALL_DIR}"
+  fi
+fi
+cd "${INSTALL_DIR}"
+ok "Working directory: ${INSTALL_DIR}"
+
+# 3. Apply kernel TCP/WSS sysctl tuning (best-effort; skipped inside unprivileged containers)
+if [[ "${SKIP_SYSCTL}" -eq 0 && -f "${INSTALL_DIR}/infrastructure/sysctl/99-iced-wss.conf" && -d /etc/sysctl.d ]]; then
+  cp "${INSTALL_DIR}/infrastructure/sysctl/99-iced-wss.conf" /etc/sysctl.d/99-iced-wss.conf
+  if sysctl --system >/dev/null 2>&1; then
+    ok "Applied high-concurrency kernel TCP/WSS tuning (/etc/sysctl.d/99-iced-wss.conf)"
+  else
+    warn "Could not apply sysctl tuning (likely inside a container); continuing."
+  fi
+fi
+
+# 4. Interactive domain & optional API key prompts
+if [[ -z "${DOMAIN}" ]]; then
+  PUBLIC_IP="$(curl -fsS --max-time 5 https://api.ipify.org 2>/dev/null || curl -fsS --max-time 5 https://ifconfig.me 2>/dev/null || true)"
+  DEFAULT_DOMAIN="localhost"
+  if [[ -n "${PUBLIC_IP}" && "${PUBLIC_IP}" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+    DEFAULT_DOMAIN="${PUBLIC_IP//./-}.sslip.io"
+  fi
+  if is_tty; then
+    read -r -p "Public domain for Let's Encrypt HTTPS [${DEFAULT_DOMAIN}]: " input_domain
+    DOMAIN="${input_domain:-${DEFAULT_DOMAIN}}"
+  else
+    DOMAIN="${DEFAULT_DOMAIN}"
+  fi
+fi
+
+if [[ -z "${ACME_EMAIL}" && "${DOMAIN}" != "localhost" ]]; then
+  if is_tty; then
+    read -r -p "Let's Encrypt contact email (optional, press Enter to skip): " input_email
+    ACME_EMAIL="${input_email:-}"
+  fi
+fi
+
+if [[ -z "${MAXMIND_ACCOUNT_ID}" && -z "${MAXMIND_LICENSE_KEY}" ]] && is_tty; then
+  echo ""
+  log "MaxMind GeoLite2 (optional — enables country-level GeoIP link policies)"
+  read -r -p "MaxMind Account ID (press Enter to skip): " input_mm_id
+  if [[ -n "${input_mm_id}" ]]; then
+    MAXMIND_ACCOUNT_ID="${input_mm_id}"
+    read -r -s -p "MaxMind License Key: " input_mm_key
+    echo ""
+    MAXMIND_LICENSE_KEY="${input_mm_key}"
+  fi
+fi
+
+if [[ -z "${GSB_KEY}" ]] && is_tty; then
+  read -r -s -p "Google Safe Browsing v4 API key (optional, Enter to skip): " input_gsb
+  echo ""
+  GSB_KEY="${input_gsb}"
+fi
+
+if [[ -z "${VT_KEY}" ]] && is_tty; then
+  read -r -s -p "VirusTotal v3 API key (optional, Enter to skip): " input_vt
+  echo ""
+  VT_KEY="${input_vt}"
+fi
+
+# 5. Generate strong cryptographic keys & write hardened `.env` (preserving existing keys on re-run)
+if [[ -f "${INSTALL_DIR}/.env" ]]; then
+  warn "Existing ${INSTALL_DIR}/.env found — preserving existing cryptographic keys and updating adaptive settings."
+  # shellcheck disable=SC1091
+  source "${INSTALL_DIR}/.env" || true
+fi
+
+rand_hex32() { openssl rand -hex 32; }
+rand_pass()  { openssl rand -base64 32 | tr -dc 'A-Za-z0-9' | head -c 32; }
+
+write_secret_file() {
+  local target="$1"
+  local dir base tmp
+  dir="$(dirname "${target}")"
+  base="$(basename "${target}")"
+  (
+    umask 077
+    tmp="$(mktemp "${dir}/.${base}.tmp.XXXXXX")"
+    trap 'rm -f "${tmp}"' EXIT
+    cat > "${tmp}"
+    chmod 600 "${tmp}"
+    mv -fT "${tmp}" "${target}"
+    trap - EXIT
+  )
+}
+
+POSTGRES_PASSWORD="${POSTGRES_PASSWORD:-$(rand_pass)}"
+VALKEY_PASSWORD="${VALKEY_PASSWORD:-$(rand_pass)}"
+ICED_MASTER_KEK_HEX="${ICED_MASTER_KEK_HEX:-$(rand_hex32)}"
+ICED_ADMIN_VERIFIER_PEPPER_HEX="${ICED_ADMIN_VERIFIER_PEPPER_HEX:-$(rand_hex32)}"
+ICED_RATE_LIMIT_PEPPER_HEX="${ICED_RATE_LIMIT_PEPPER_HEX:-$(rand_hex32)}"
+ICED_TOKEN_SIGNING_KEY_HEX="${ICED_TOKEN_SIGNING_KEY_HEX:-$(rand_hex32)}"
+ICED_ADMIN_SETUP_TOKEN="${ICED_ADMIN_SETUP_TOKEN:-$(rand_hex32)}"
+
+PUBLIC_BASE_URL="https://${DOMAIN}"
+COOKIE_SECURE="true"
+ENV_MODE="production"
+if [[ "${DOMAIN}" == "localhost" || "${DOMAIN}" == "127.0.0.1" ]]; then
+  PUBLIC_BASE_URL="https://localhost"
+fi
+
+if [[ "${DEPLOY_MODE}" == "binary" ]]; then
+  API_BIND_ADDR="127.0.0.1:8080"
+  DB_HOST="127.0.0.1"
+  VK_HOST="127.0.0.1"
+  GEOIP_PATH_PREFIX="${INSTALL_DIR}/data/geoip"
+  REP_PATH_PREFIX="${INSTALL_DIR}/data/reputation"
+else
+  API_BIND_ADDR="0.0.0.0:8080"
+  DB_HOST="postgres"
+  VK_HOST="valkey"
+  GEOIP_PATH_PREFIX="/var/lib/iced/geoip"
+  REP_PATH_PREFIX="/var/lib/iced/reputation"
+fi
+
+write_secret_file "${INSTALL_DIR}/.env" <<EOF
+# Generated by iced.cloud install.sh on $(date -u +%Y-%m-%dT%H:%M:%SZ)
+# Deployment mode: ${DEPLOY_MODE} | Adaptive profile: ${DETECTED_PROFILE} (${HOST_CPUS} vCPU / ${HOST_RAM_MB} MiB RAM)
+ICED_VERSION=${DOCKER_TAG}
+ICED_DOMAIN=${DOMAIN}
+ACME_EMAIL=${ACME_EMAIL}
+
+# Adaptive resource auto-tuning (used by docker-compose.yml & systemd units)
+ICED_RESOURCE_PROFILE=${DETECTED_PROFILE}
+ICED_API_MEM_LIMIT=${ICED_API_MEM_LIMIT}
+ICED_API_CPU_LIMIT=${ICED_API_CPU_LIMIT}
+ICED_WEB_MEM_LIMIT=${ICED_WEB_MEM_LIMIT}
+ICED_WEB_CPU_LIMIT=${ICED_WEB_CPU_LIMIT}
+ICED_WEB_NODE_HEAP_MB=${ICED_WEB_NODE_HEAP_MB}
+ICED_PG_MEM_LIMIT=${ICED_PG_MEM_LIMIT}
+ICED_PG_CPU_LIMIT=${ICED_PG_CPU_LIMIT}
+ICED_PG_SHARED_BUFFERS=${ICED_PG_SHARED_BUFFERS}
+ICED_PG_EFFECTIVE_CACHE=${ICED_PG_EFFECTIVE_CACHE}
+ICED_PG_WORK_MEM=${ICED_PG_WORK_MEM}
+ICED_PG_MAX_CONNECTIONS=${ICED_PG_MAX_CONNECTIONS}
+ICED_PG_SERVER_MAX_CONN=${ICED_PG_SERVER_MAX_CONN}
+ICED_VALKEY_MEM_LIMIT=${ICED_VALKEY_MEM_LIMIT}
+ICED_VALKEY_CPU_LIMIT=${ICED_VALKEY_CPU_LIMIT}
+VALKEY_MAXMEMORY=${VALKEY_MAXMEMORY}
+ICED_CADDY_MEM_LIMIT=${ICED_CADDY_MEM_LIMIT}
+ICED_CADDY_CPU_LIMIT=${ICED_CADDY_CPU_LIMIT}
+ICED_NOFILE_LIMIT=${ICED_NOFILE_LIMIT}
+ICED_ROOM_ADMIT_GLOBAL_PER_MIN=${ICED_ROOM_ADMIT_GLOBAL_PER_MIN}
+
+ICED_ENV=${ENV_MODE}
+ICED_BIND_ADDR=${API_BIND_ADDR}
+ICED_PUBLIC_BASE_URL=${PUBLIC_BASE_URL}
+ICED_ALLOWED_ORIGINS=${PUBLIC_BASE_URL}
+
+POSTGRES_PASSWORD=${POSTGRES_PASSWORD}
+DATABASE_URL=postgres://iced:${POSTGRES_PASSWORD}@${DB_HOST}:5432/iced_cloud
+
+VALKEY_PASSWORD=${VALKEY_PASSWORD}
+VALKEY_URL=redis://:${VALKEY_PASSWORD}@${VK_HOST}:6379
+
+ICED_MASTER_KEK_HEX=${ICED_MASTER_KEK_HEX}
+ICED_KEK_VERSION=1
+ICED_ADMIN_VERIFIER_PEPPER_HEX=${ICED_ADMIN_VERIFIER_PEPPER_HEX}
+ICED_RATE_LIMIT_PEPPER_HEX=${ICED_RATE_LIMIT_PEPPER_HEX}
+ICED_TOKEN_SIGNING_KEY_HEX=${ICED_TOKEN_SIGNING_KEY_HEX}
+ICED_ADMIN_SETUP_TOKEN=${ICED_ADMIN_SETUP_TOKEN}
+
+ICED_TRUSTED_PROXIES=127.0.0.1/32,::1/128,172.16.0.0/12,10.0.0.0/8,192.168.0.0/16
+ICED_COOKIE_SECURE=${COOKIE_SECURE}
+ICED_POW_DIFFICULTY=16
+
+ICED_GEOIP_COUNTRY_DB=${GEOIP_PATH_PREFIX}/GeoLite2-Country.mmdb
+ICED_GEOIP_ANONYMOUS_DB=${GEOIP_PATH_PREFIX}/GeoIP2-Anonymous-IP.mmdb
+ICED_TOR_EXIT_LIST_PATH=${GEOIP_PATH_PREFIX}/tor-exit-nodes.txt
+ICED_REPUTATION_FEED_DIR=${REP_PATH_PREFIX}
+
+ICED_GOOGLE_SAFE_BROWSING_KEY=${GSB_KEY}
+ICED_VIRUSTOTAL_API_KEY=${VT_KEY}
+ICED_VT_RATE_PER_MIN=4
+ICED_VT_RATE_PER_DAY=500
+
+ICED_DOMAIN_MIN_AGE_DAYS=30
+ICED_DOMAIN_CACHE_TTL_HOURS=24
+ICED_DOMAIN_CACHE_RETENTION_DAYS=30
+ICED_RDAP_ENABLED=true
+
+ICED_REDIRECT_UNROLL_ENABLED=true
+ICED_REDIRECT_UNROLL_MAX_HOPS=5
+
+ICED_STUN_SERVERS=stun:stun.l.google.com:19302
+ICED_MAX_ROOM_LIFETIME_SECS=86400
+ICED_ROOM_HOST_RECONNECT_SECS=120
+
+ICED_REGISTRATION_ENABLED=${ENABLE_REGISTRATION}
+ICED_WEBAUTHN_RP_ID=${DOMAIN}
+ICED_WEBAUTHN_RP_ORIGIN=${PUBLIC_BASE_URL}
+
+RUST_LOG=info,iced_api=info
+EOF
+ok "Atomically wrote hardened ${INSTALL_DIR}/.env (mode 0600, ICED_ADMIN_SETUP_TOKEN generated — not logged)"
+
+# 6. Populate GeoIP (MaxMind + Tor) and Local Threat-Intelligence Feeds
+mkdir -p "${INSTALL_DIR}/data/geoip" "${INSTALL_DIR}/data/reputation"
+
+if [[ -n "${MAXMIND_ACCOUNT_ID}" && -n "${MAXMIND_LICENSE_KEY}" ]]; then
+  write_secret_file "${INSTALL_DIR}/.maxmind.env" <<EOF
+MAXMIND_ACCOUNT_ID=${MAXMIND_ACCOUNT_ID}
+MAXMIND_LICENSE_KEY=${MAXMIND_LICENSE_KEY}
+EOF
+fi
+
+log "Downloading Tor exit list & MaxMind GeoIP (if configured)..."
+ICED_MAXMIND_ENV_FILE="${INSTALL_DIR}/.maxmind.env" \
+  bash "${INSTALL_DIR}/scripts/update-geoip.sh" "${INSTALL_DIR}/data/geoip"
+
+log "Downloading local anti-phishing & anti-malware threat feeds..."
+ICED_REPUTATION_FEED_DIR="${INSTALL_DIR}/data/reputation" \
+  bash "${INSTALL_DIR}/infrastructure/reputation/update-feeds.sh"
+
+# 7. Install automatic refresh cron jobs (threat feeds every 30m, Tor/GeoIP daily)
+if [[ "${SKIP_CRON}" -eq 0 && -d /etc/cron.d ]]; then
+  cat > /etc/cron.d/iced-cloud-feeds <<EOF
+SHELL=/bin/bash
+PATH=/usr/local/sbin:/usr/local/bin:/sbin:/bin:/usr/sbin:/usr/bin
+*/30 * * * * root ICED_REPUTATION_FEED_DIR=${INSTALL_DIR}/data/reputation ${INSTALL_DIR}/infrastructure/reputation/update-feeds.sh >/var/log/iced-feeds.log 2>&1
+15 3 * * * root ICED_MAXMIND_ENV_FILE=${INSTALL_DIR}/.maxmind.env ${INSTALL_DIR}/scripts/update-geoip.sh ${INSTALL_DIR}/data/geoip >/var/log/iced-geoip.log 2>&1
+EOF
+  chmod 644 /etc/cron.d/iced-cloud-feeds
+  ok "Installed automatic threat-feed & GeoIP refresh schedule (/etc/cron.d/iced-cloud-feeds)"
+fi
+
+# ==============================================================================
+# 8A. Docker Compose Deployment (prebuilt GHCR images OR local --build)
+# ==============================================================================
+deploy_docker() {
+  if [[ "${FORCE_BUILD}" -eq 1 ]]; then
+    log "Building and starting iced.cloud containers locally (--build requested)..."
+    docker compose up -d --build
+  else
+    log "Pulling official signed prebuilt GHCR images (tag: ${DOCKER_TAG}) — zero compilation required..."
+    if docker compose pull; then
+      ok "Pulled prebuilt images cleanly; starting stack with adaptive profile '${DETECTED_PROFILE}'..."
+      docker compose up -d --no-build
+    else
+      warn "Prebuilt image pull unavailable for tag '${DOCKER_TAG}'; falling back to local Docker build..."
+      docker compose up -d --build
+    fi
+  fi
+}
+
+# ==============================================================================
+# 8B. Native Linux Binary + systemd Deployment (prebuilt Release OR local --build)
+# ==============================================================================
+install_binary_prereqs() {
+  log "Ensuring native runtime dependencies (PostgreSQL, Valkey/Redis, Node.js, Caddy)..."
+  apt-get update -qq
+  DEBIAN_FRONTEND=noninteractive apt-get install -y -qq postgresql curl gnupg apt-transport-https
+
+  # Valkey or Redis server
+  if ! command -v valkey-server >/dev/null 2>&1 && ! command -v redis-server >/dev/null 2>&1; then
+    DEBIAN_FRONTEND=noninteractive apt-get install -y -qq valkey-server 2>/dev/null \
+      || DEBIAN_FRONTEND=noninteractive apt-get install -y -qq redis-server
+  fi
+
+  # Node.js 26 (or >= 22) for SvelteKit SSR
+  if ! command -v node >/dev/null 2>&1 || [[ "$(node -v | tr -d 'v' | cut -d. -f1)" -lt 22 ]]; then
+    log "Installing Node.js 26..."
+    curl -fsSL https://deb.nodesource.com/setup_26.x | bash -
+    DEBIAN_FRONTEND=noninteractive apt-get install -y -qq nodejs
+  fi
+
+  # Caddy for automatic Let's Encrypt HTTPS
+  if ! command -v caddy >/dev/null 2>&1; then
+    log "Installing Caddy (Automatic Let's Encrypt HTTPS)..."
+    DEBIAN_FRONTEND=noninteractive apt-get install -y -qq caddy 2>/dev/null || {
+      curl -1sLf 'https://dl.cloudsmith.io/public/caddy/stable/gpg.key' | gpg --dearmor -o /usr/share/keyrings/caddy-stable-archive-keyring.gpg
+      curl -1sLf 'https://dl.cloudsmith.io/public/caddy/stable/debian.deb.txt' > /etc/apt/sources.list.d/caddy-stable.list
+      apt-get update -qq
+      DEBIAN_FRONTEND=noninteractive apt-get install -y -qq caddy
+    }
+  fi
+
+  # Provision local PostgreSQL role & database idempotently
+  systemctl enable --now postgresql
+  su - postgres -c "psql -v ON_ERROR_STOP=1" <<SQL >/dev/null
+DO \$\$
+BEGIN
+  IF NOT EXISTS (SELECT FROM pg_catalog.pg_roles WHERE rolname = 'iced') THEN
+    CREATE ROLE iced LOGIN PASSWORD '${POSTGRES_PASSWORD}';
+  ELSE
+    ALTER ROLE iced WITH PASSWORD '${POSTGRES_PASSWORD}';
+  END IF;
+END
+\$\$;
+SQL
+  if ! su - postgres -c "psql -tAc \"SELECT 1 FROM pg_database WHERE datname='iced_cloud'\"" | grep -q 1; then
+    su - postgres -c "createdb -O iced iced_cloud"
+  fi
+  ok "Local PostgreSQL database 'iced_cloud' ready"
+
+  # Configure Valkey/Redis ephemeral noeviction + password
+  local vk_svc="valkey-server"
+  local vk_conf="/etc/valkey/valkey.conf"
+  if ! systemctl list-unit-files | grep -q '^valkey-server'; then
+    vk_svc="redis-server"
+    vk_conf="/etc/redis/redis.conf"
+  fi
+  if [[ -f "${vk_conf}" ]]; then
+    sed -i -E '/^(requirepass|maxmemory|maxmemory-policy|appendonly|save) /d' "${vk_conf}"
+    cat >> "${vk_conf}" <<VKCONF
+# Managed by iced.cloud install.sh (adaptive profile: ${DETECTED_PROFILE})
+save ""
+appendonly no
+maxmemory ${VALKEY_MAXMEMORY}
+maxmemory-policy noeviction
+requirepass ${VALKEY_PASSWORD}
+VKCONF
+  fi
+  systemctl enable --now "${vk_svc}"
+  systemctl restart "${vk_svc}"
+  ok "Local ephemeral ${vk_svc} ready (maxmemory=${VALKEY_MAXMEMORY}, policy=noeviction)"
+}
+
+install_prebuilt_binaries() {
+  local arch
+  arch="$(uname -m)"
+  if [[ "${arch}" != "x86_64" ]]; then
+    warn "Prebuilt GitHub Release binaries are built for linux-x86_64 (detected: ${arch}); switching to local --build."
+    build_native_binaries
+    return
+  fi
+
+  local tag="${RELEASE_TAG}"
+  if [[ "${tag}" == "latest" ]]; then
+    log "Resolving latest GitHub Release tag for ${REPO_SLUG}..."
+    tag="$(curl -fsSL "https://api.github.com/repos/${REPO_SLUG}/releases/latest" \
+      | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1 || true)"
+    [[ -n "${tag}" ]] || { warn "Could not resolve latest release tag; falling back to local build."; build_native_binaries; return; }
+  fi
+
+  local base_url="https://github.com/${REPO_SLUG}/releases/download/${tag}"
+  local api_tar="iced-api-${tag}-linux-x86_64.tar.gz"
+  local web_tar="iced-web-${tag}-node26.tar.gz"
+  local tmp_dl
+  tmp_dl="$(mktemp -d)"
+  trap 'rm -rf "${tmp_dl}"' RETURN
+
+  log "Downloading official release binaries (${tag}) from ${base_url}..."
+  if ! (
+    curl -fsSL "${base_url}/SHA256SUMS" -o "${tmp_dl}/SHA256SUMS" &&
+    curl -fsSL "${base_url}/${api_tar}" -o "${tmp_dl}/${api_tar}" &&
+    curl -fsSL "${base_url}/${web_tar}" -o "${tmp_dl}/${web_tar}"
+  ); then
+    warn "Release archives for '${tag}' not yet published; falling back to local source compilation..."
+    build_native_binaries
+    return
+  fi
+
+  log "Verifying SHA-256 checksums against SHA256SUMS..."
+  (cd "${tmp_dl}" && sha256sum --ignore-missing -c SHA256SUMS)
+  ok "SHA-256 checksums verified for ${api_tar} and ${web_tar}"
+
+  mkdir -p "${INSTALL_DIR}/bin" "${INSTALL_DIR}/web"
+  tar -xzf "${tmp_dl}/${api_tar}" -C "${INSTALL_DIR}/bin"
+  chmod 0755 "${INSTALL_DIR}/bin/iced-api"
+  rm -rf "${INSTALL_DIR}/web/build" "${INSTALL_DIR}/web/node_modules"
+  tar -xzf "${tmp_dl}/${web_tar}" -C "${INSTALL_DIR}/web"
+  ok "Installed official prebuilt binaries into ${INSTALL_DIR}/bin/iced-api and ${INSTALL_DIR}/web"
+}
+
+build_native_binaries() {
+  log "Compiling iced.cloud Rust API + WASM + SvelteKit locally from source..."
+  DEBIAN_FRONTEND=noninteractive apt-get install -y -qq build-essential pkg-config libssl-dev
+
+  if ! command -v cargo >/dev/null 2>&1; then
+    curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+    # shellcheck disable=SC1091
+    source "${HOME}/.cargo/env"
+  fi
+  rustup target add wasm32-unknown-unknown
+  if ! command -v wasm-bindgen >/dev/null 2>&1; then
+    cargo install --locked wasm-bindgen-cli --version 0.2.130
+  fi
+  if ! command -v pnpm >/dev/null 2>&1; then
+    corepack enable || npm install -g pnpm
+  fi
+
+  (
+    cd "${INSTALL_DIR}"
+    cargo build --release --locked --bin iced-api
+    cargo build --release --locked --target wasm32-unknown-unknown -p iced-crypto-wasm
+    mkdir -p apps/web/static/wasm
+    wasm-bindgen --target web --out-dir apps/web/static/wasm \
+      target/wasm32-unknown-unknown/release/iced_crypto_wasm.wasm
+    (cd apps/web && pnpm install --frozen-lockfile && pnpm run build)
+  )
+
+  mkdir -p "${INSTALL_DIR}/bin" "${INSTALL_DIR}/web"
+  install -m 0755 "${INSTALL_DIR}/target/release/iced-api" "${INSTALL_DIR}/bin/iced-api"
+  rm -rf "${INSTALL_DIR}/web/build"
+  cp -a "${INSTALL_DIR}/apps/web/build" "${INSTALL_DIR}/web/build"
+  cp -a "${INSTALL_DIR}/apps/web/package.json" "${INSTALL_DIR}/web/package.json"
+  ok "Built and installed local binaries into ${INSTALL_DIR}/bin/iced-api and ${INSTALL_DIR}/web"
+}
+
+deploy_binary() {
+  install_binary_prereqs
+  if [[ "${FORCE_BUILD}" -eq 1 ]]; then
+    build_native_binaries
+  else
+    install_prebuilt_binaries
+  fi
+
+  local node_bin
+  node_bin="$(command -v node)"
+  local api_cpu_quota_pct
+  api_cpu_quota_pct="$(awk -v c="${ICED_API_CPU_LIMIT}" 'BEGIN { printf "%d%%", c * 100 }')"
+  local web_cpu_quota_pct
+  web_cpu_quota_pct="$(awk -v c="${ICED_WEB_CPU_LIMIT}" 'BEGIN { printf "%d%%", c * 100 }')"
+
+  cat > /etc/systemd/system/iced-api.service <<UNIT
+[Unit]
+Description=iced.cloud Rust API & Post-Quantum Signaling Server
+After=network-online.target postgresql.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=${INSTALL_DIR}
+EnvironmentFile=${INSTALL_DIR}/.env
+ExecStart=${INSTALL_DIR}/bin/iced-api
+Restart=always
+RestartSec=2
+LimitNOFILE=${ICED_NOFILE_LIMIT}
+LimitCORE=0
+MemoryMax=${ICED_API_MEM_LIMIT}
+CPUQuota=${api_cpu_quota_pct}
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=${INSTALL_DIR}/data /tmp
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+
+  cat > /etc/systemd/system/iced-web.service <<UNIT
+[Unit]
+Description=iced.cloud SvelteKit 3 + WASM Frontend Server
+After=network-online.target iced-api.service
+Wants=iced-api.service
+
+[Service]
+Type=simple
+WorkingDirectory=${INSTALL_DIR}/web
+Environment=HOST=127.0.0.1
+Environment=PORT=3000
+Environment=ORIGIN=${PUBLIC_BASE_URL}
+Environment=NODE_OPTIONS=--max-old-space-size=${ICED_WEB_NODE_HEAP_MB}
+ExecStart=${node_bin} ${INSTALL_DIR}/web/build/index.js
+Restart=always
+RestartSec=2
+LimitCORE=0
+MemoryMax=${ICED_WEB_MEM_LIMIT}
+CPUQuota=${web_cpu_quota_pct}
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+
+  # Configure Caddy reverse proxy for Automatic Let's Encrypt HTTPS
+  cat > /etc/caddy/Caddyfile <<CADDY
+{
+    servers {
+        protocols h1 h2 h3
+    }
+}
+
+${DOMAIN} {
+    encode zstd gzip
+    header {
+        Strict-Transport-Security "max-age=63072000; includeSubDomains; preload"
+        X-Content-Type-Options "nosniff"
+        Referrer-Policy "no-referrer"
+        X-Frame-Options "DENY"
+        Permissions-Policy "geolocation=(), microphone=(), camera=(), payment=(), usb=(), interest-cohort=(), local-network=(self), local-network-access=(self)"
+        -Server
+    }
+    handle /api/* {
+        reverse_proxy 127.0.0.1:8080
+    }
+    handle /healthz {
+        reverse_proxy 127.0.0.1:8080
+    }
+    handle /readyz {
+        reverse_proxy 127.0.0.1:8080
+    }
+    handle {
+        reverse_proxy 127.0.0.1:3000
+    }
+}
+CADDY
+
+  systemctl daemon-reload
+  systemctl enable --now iced-api.service iced-web.service caddy.service
+  systemctl restart iced-api.service iced-web.service caddy.service
+  ok "Started hardened systemd units (iced-api, iced-web, caddy) with adaptive profile '${DETECTED_PROFILE}'"
+}
+
+if [[ "${DEPLOY_MODE}" == "binary" ]]; then
+  deploy_binary
+else
+  deploy_docker
+fi
+
+# 9. Wait for readiness and run live smoke checks
+log "Waiting for services and TLS certificate provisioning on ${PUBLIC_BASE_URL}..."
+READY=0
+READYZ_TMP="$(mktemp)"
+trap 'rm -f "${READYZ_TMP}"' EXIT
+for _ in $(seq 1 45); do
+  if curl -fsS --max-time 5 "${PUBLIC_BASE_URL}/readyz" >"${READYZ_TMP}" 2>/dev/null; then
+    READY=1
+    break
+  fi
+  sleep 2
+done
+
+if [[ "${READY}" -eq 1 ]]; then
+  ok "iced.cloud is LIVE with valid HTTPS at ${PUBLIC_BASE_URL}!"
+  echo "    /readyz: $(cat "${READYZ_TMP}")"
+  rm -f "${READYZ_TMP}"
+
+  smoke_code="$(curl -s -o /dev/null -w '%{http_code}' -X POST "${PUBLIC_BASE_URL}/api/v1/links/preview" \
+    -H 'Content-Type: application/json' \
+    -H "Origin: ${PUBLIC_BASE_URL}" \
+    -d '{"url":"https://example.org/payload.exe"}' || true)"
+  if [[ "${smoke_code}" == "403" ]]; then
+    ok "Anti-malware smoke test passed (.exe blocked with HTTP 403)"
+  else
+    warn "Anti-malware smoke test returned HTTP ${smoke_code}"
+  fi
+else
+  warn "HTTPS readiness check timed out on ${PUBLIC_BASE_URL}/readyz."
+  warn "Ensure DNS A/AAAA for ${DOMAIN} points to this server and ports 80/443 are open."
+  if [[ "${DEPLOY_MODE}" == "docker" ]]; then
+    docker compose ps
+  else
+    systemctl status iced-api.service iced-web.service caddy.service --no-pager || true
+  fi
+fi
+
+echo ""
+echo -e "${GREEN}==================================================================${NC}"
+echo -e "  ${BLUE}iced.cloud${NC} (${RELEASE_TAG}) deployed at: ${GREEN}${PUBLIC_BASE_URL}${NC}"
+echo -e "  Mode / Source:           ${DEPLOY_MODE} ($( [[ "${FORCE_BUILD}" -eq 1 ]] && echo 'local source build' || echo 'official prebuilt' ))"
+echo -e "  Adaptive profile:        ${DETECTED_PROFILE} (${HOST_CPUS} vCPU / ${HOST_RAM_MB} MiB RAM)"
+echo -e "  Install directory:       ${INSTALL_DIR}"
+if [[ "${DEPLOY_MODE}" == "docker" ]]; then
+  echo -e "  View logs:               cd ${INSTALL_DIR} && docker compose logs -f"
+else
+  echo -e "  View logs:               journalctl -u iced-api -u iced-web -f"
+fi
+echo -e "  Update feeds manually:   ICED_REPUTATION_FEED_DIR=${INSTALL_DIR}/data/reputation ${INSTALL_DIR}/infrastructure/reputation/update-feeds.sh"
+echo -e "${GREEN}==================================================================${NC}"

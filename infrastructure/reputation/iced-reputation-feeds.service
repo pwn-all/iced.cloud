@@ -1,0 +1,14 @@
+[Unit]
+Description=Update iced.cloud local anti-phishing & anti-malware threat feeds
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+EnvironmentFile=-/etc/iced-cloud/iced.env
+ExecStart=/usr/local/bin/iced-update-feeds.sh
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/lib/iced/reputation

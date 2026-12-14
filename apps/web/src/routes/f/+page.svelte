@@ -1,0 +1,3253 @@
+<script lang="ts">
+	import { onDestroy, onMount } from 'svelte';
+	import { appPath } from '@lib/paths';
+	import {
+		apiRequest,
+		ApiClientError,
+		formatBytes,
+		formatDuration,
+		resolveSignalingWsUrl
+	} from '@lib/api';
+	import {
+		generateResumeTicket,
+		parseRoomFragment
+	} from '@lib/crypto/p2pCrypto';
+	import {
+		loadAsyncCryptoEngine,
+		type AsyncCryptoEngine,
+		type AsyncHostHandshake,
+		type AsyncReceiverHandshake,
+		type AsyncTransferSession
+	} from '@lib/crypto/cryptoWorkerClient';
+	import {
+		createBoundedSerialQueue,
+		createOrderedDcMessageQueue,
+		HostPakeBudget,
+		MAX_HOST_PAKE_ATTEMPTS
+	} from '@lib/webrtc/admissionGuards';
+	import {
+		buildRtcConfiguration,
+		createEmptyIceDiag as makeEmptyIceDiag,
+		failedStagesForWinner,
+		formatHostDiagReport as buildHostDiagReport,
+		formatReceiverDiagReport,
+		formatRouteBadge,
+		hasTcpOrTlsTurnServer,
+		hasTurnServer,
+		mapConnTypeToStage,
+		queryLocalNetworkPermissionState,
+		recordCandidateDiag,
+		type IceDiagSummary,
+		type LanProbeResult,
+		type PeerRow
+	} from '@lib/webrtc/iceHelpers';
+	import {
+		clearPendingHostRoom,
+		collectFileList,
+		detectConnectionDetails,
+		getPendingHostRoom,
+		getSessionHostRoomMeta,
+		HostFileSender,
+		ReceiverFileSaver,
+		setPendingHostRoom,
+		type FileManifest,
+		type PendingHostRoomHandoff,
+		type ResumeCheckpoint,
+		type SelectedFileItem,
+		type SessionHostRoomMeta,
+		type TransferTelemetry
+	} from '@lib/webrtc/transferEngine';
+	import {
+		AdaptiveLaneController,
+		ADAPTIVE_STRIPE_MIN_BYTES
+	} from '@lib/webrtc/adaptiveLanes';
+	import {
+		unthrottledClearInterval,
+		unthrottledSetInterval,
+		type UnthrottledTimerHandle
+	} from '@lib/webrtc/unthrottledTimer';
+	import { ScreenWakeLockController, type WakeLockState } from '@lib/webrtc/wakeLock';
+	import { t } from '@lib/i18n';
+	import MaterialIcons from '@lib/components/MaterialIcons.svelte';
+	import QrModal from '@lib/components/QrModal.svelte';
+	import ConnectionStageTracker, {
+		type ConnectionStage
+	} from '@lib/components/ConnectionStageTracker.svelte';
+
+	// P0: Simultaneous ICE gathers host/LAN + STUN + UDP TURN (3478 & 443) in ONE PeerConnection
+	// (eliminates 20+ seconds of sequential 4-PC teardown delays & NAT-mapping resets).
+	// TLS/TCP TURN (5349) is only tried as an explicit fallback if UDP fails completely.
+	const SIMULTANEOUS_ICE_TIMEOUT_MS = 12_000;
+	const DTLS_HANDSHAKE_GRACE_MS = 6_000;
+	const TURN_TLS_FALLBACK_TIMEOUT_MS = 10_000;
+	const LANE_SCALE_TICK_MS = 500;
+	const LANE_DRAIN_TIMEOUT_MS = 5_000;
+
+	let lanProbeState: LanProbeResult = 'idle';
+	let localNetworkPrewarmPromise: Promise<LanProbeResult> | null = null;
+
+	function createEmptyIceDiag(): IceDiagSummary {
+		return makeEmptyIceDiag(lanProbeState, cryptoEngine?.isWorkerBacked ?? false);
+	}
+
+	let copiedDiagKey = '';
+
+	function copyDiagText(key: string, text: string) {
+		void navigator.clipboard?.writeText(text).then(() => {
+			copiedDiagKey = key;
+			setTimeout(() => {
+				if (copiedDiagKey === key) copiedDiagKey = '';
+			}, 1500);
+		});
+	}
+
+	function formatHostDiagReport(peer: PeerRow): string {
+		return buildHostDiagReport(peer, wakeLockState);
+	}
+
+	let roomId = '';
+	let mode: 'loading' | 'host' | 'host_resume' | 'receiver' | 'frozen' | 'closed' | 'unsupported' =
+		'loading';
+	let errorMsg = '';
+	let noticeMsg = '';
+
+	// Host state
+	let hostData: PendingHostRoomHandoff | null = null;
+	let resumeHostMeta: SessionHostRoomMeta | null = null;
+	let resumePin = '';
+	let resumeFiles: SelectedFileItem[] = [];
+	let resumeFileInput: HTMLInputElement | null = null;
+	let hostWs: WebSocket | null = null;
+	let peers: PeerRow[] = [];
+	let frozenBanner: { title: string; message: string } | null = null;
+	let copiedShare = false;
+	let qrOpen = false;
+
+	const hostHandshakes = new Map<string, { hs: AsyncHostHandshake; epoch: number }>();
+	const hostSessions = new Map<string, AsyncTransferSession>();
+	const hostPcs = new Map<string, RTCPeerConnection>();
+	const hostDcs = new Map<string, RTCDataChannel>();
+	const hostPendingIce = new Map<string, RTCIceCandidateInit[]>();
+	// Secondary parallel PQ lanes per peer (laneId 1..8) + monotonic incarnations + adaptive lane scaler
+	const hostLanePcs = new Map<string, Map<number, RTCPeerConnection>>();
+	const hostLaneDcs = new Map<string, Map<number, RTCDataChannel>>();
+	const hostLaneSessions = new Map<string, Map<number, AsyncTransferSession>>();
+	const hostLanePendingIce = new Map<string, Map<number, RTCIceCandidateInit[]>>();
+	const hostLaneIncarnations = new Map<string, Map<number, number>>();
+	const hostLaneControllers = new Map<string, AdaptiveLaneController>();
+	const hostLaneScaleTimers = new Map<string, UnthrottledTimerHandle>();
+	const hostLaneDrainTimers = new Map<string, Map<number, ReturnType<typeof setTimeout>>>();
+	const hostIceDiags = new Map<string, IceDiagSummary>();
+	const hostStageTimers = new Map<string, ReturnType<typeof setTimeout>>();
+	const hostSenders = new Map<string, HostFileSender>();
+	const hostAttemptSeq = new Map<string, number>();
+	const hostActiveAttempt = new Map<string, number>();
+	const hostPeerQueues = new Map<string, Promise<void>>();
+	const RESUME_TICKET_TTL_MS = 600_000; // 10-minute rolling resume ticket window (refreshed on live progress)
+	const RECEIVER_RECONNECT_GRACE_MS = 180_000; // 3-minute partial-file retention window on unexpected disconnect
+	const hostResumeTickets = new Map<string, { ticket: string; peerId: string; expiresAt: number }>();
+	const hostPeerResumeExpected = new Set<string>();
+	let hostPingTimer: ReturnType<typeof setInterval> | null = null;
+	let hostReconnectTimer: ReturnType<typeof setTimeout> | null = null;
+	let hostReconnectAttempts = 0;
+	let hostExplicitlyClosed = false;
+	const hostPakeBudget = new HostPakeBudget(MAX_HOST_PAKE_ATTEMPTS); // Independent host-side online PAKE cap (C-01)
+
+	// Screen Wake Lock controller (keeps phone/desktop screen awake while transferring)
+	let wakeLock: ScreenWakeLockController | null = null;
+	let wakeLockState: WakeLockState = 'idle';
+
+	// Receiver state
+	let receiverPin = '';
+	let receiverStage:
+		| 'enter_pin'
+		| 'authenticating'
+		| 'awaiting_approval'
+		| 'connected'
+		| 'transferring'
+		| 'reconnecting'
+		| 'completed'
+		| 'rejected' = 'enter_pin';
+	let receiverPeerName = '';
+	let receiverSas = '';
+	let receiverConnStage: ConnectionStage | null = null;
+	let receiverFailedStages: ConnectionStage[] = [];
+	let receiverConnectedStage: ConnectionStage | null = null;
+	let receiverStageDeadlineMs: number | null = null;
+	let receiverTurnAvailable = false;
+	let receiverTurnAttemptCount = 0;
+	let receiverConnError = '';
+	let receiverManifest: FileManifest | null = null;
+	let receiverTelemetry: TransferTelemetry | null = null;
+	let receiverWs: WebSocket | null = null;
+	let receiverPingTimer: ReturnType<typeof setInterval> | null = null;
+	let receiverPc: RTCPeerConnection | null = null;
+	let receiverPrimaryDc: RTCDataChannel | null = null;
+	let receiverActiveAttempt: number | null = null;
+	const receiverPendingIceByAttempt = new Map<number, RTCIceCandidateInit[]>();
+	// Receiver secondary parallel PQ lanes (laneId >= 1)
+	const receiverLanePcs = new Map<number, RTCPeerConnection>();
+	const receiverLaneSessions = new Map<number, AsyncTransferSession>();
+	const receiverLanePendingIce = new Map<number, RTCIceCandidateInit[]>();
+	let activeReceiverSaver: ReceiverFileSaver | null = null;
+	let receiverSession: AsyncTransferSession | null = null;
+	let receiverDirHandle: FileSystemDirectoryHandle | null = null;
+	let supportsDirectoryPicker = false;
+	let receiverSignalQueue: Promise<void> = Promise.resolve();
+	let receiverStallTimer: ReturnType<typeof setTimeout> | null = null;
+	let receiverResumeTicket: string | null = null;
+	let receiverResumeCheckpoint: ResumeCheckpoint | null = null;
+	let receiverReconnectTimer: ReturnType<typeof setTimeout> | null = null;
+	let receiverGraceTimer: ReturnType<typeof setTimeout> | null = null;
+	let receiverReconnectAttempts = 0;
+	let receiverReconnectInFlight = false;
+	let receiverSuspending = false;
+	let receiverSessionGen = 0;
+	let receiverUserCancelled = false;
+	let receiverIceDiag: IceDiagSummary | null = null;
+
+	$: hasActiveHostTransfer = peers.some(
+		(p) => p.stage === 'approved' || p.telemetry?.state === 'transferring'
+	);
+	$: transferScreenAwakeNeeded =
+		(mode === 'host' && hasActiveHostTransfer) ||
+		(mode === 'receiver' &&
+			(receiverStage === 'authenticating' ||
+				receiverStage === 'awaiting_approval' ||
+				receiverStage === 'connected' ||
+				receiverStage === 'transferring' ||
+				receiverStage === 'reconnecting'));
+	$: if (wakeLock) {
+		void wakeLock.setActive(transferScreenAwakeNeeded);
+	}
+
+	let cryptoEngine: AsyncCryptoEngine | null = null;
+
+	/**
+	 * Best-effort local-only WebRTC ICE gather on an isolated temporary PeerConnection
+	 * (zero signaling, never transmits candidates, never requests camera/mic) triggered on explicit
+	 * user click so Local Network Access prompts appear before ICE timers begin.
+	 */
+	async function prewarmLocalNetworkAccess(): Promise<LanProbeResult> {
+		if (lanProbeState === 'host-candidate') return lanProbeState;
+		if (typeof RTCPeerConnection === 'undefined') return 'no-host-candidate';
+		if (localNetworkPrewarmPromise) return localNetworkPrewarmPromise;
+
+		localNetworkPrewarmPromise = (async (): Promise<LanProbeResult> => {
+			const perm = await queryLocalNetworkPermissionState();
+			if (perm === 'denied') {
+				lanProbeState = 'permission-denied';
+				return lanProbeState;
+			}
+			const maxWaitMs = perm === 'prompt' ? 8000 : 1200;
+			let probePc: RTCPeerConnection | null = null;
+			try {
+				probePc = new RTCPeerConnection({
+					iceServers: [],
+					iceTransportPolicy: 'all',
+					iceCandidatePoolSize: 0
+				});
+				probePc.createDataChannel('iced-lan-prewarm');
+				// Attach listeners BEFORE setLocalDescription, and await AFTER setLocalDescription!
+				const resultPromise = new Promise<LanProbeResult>((resolve) => {
+					let settled = false;
+					const finish = (res: LanProbeResult) => {
+						if (settled) return;
+						settled = true;
+						clearTimeout(timer);
+						resolve(res);
+					};
+					const timer = setTimeout(() => finish('timeout'), maxWaitMs);
+					if (probePc) {
+						probePc.onicecandidate = (ev) => {
+							if (ev.candidate && (ev.candidate.type === 'host' || /\btyp\s+host\b/i.test(ev.candidate.candidate))) {
+								finish('host-candidate');
+							} else if (ev.candidate === null) {
+								finish('no-host-candidate');
+							}
+						};
+						probePc.onicegatheringstatechange = () => {
+							if (probePc?.iceGatheringState === 'complete') finish('no-host-candidate');
+						};
+					}
+				});
+				const offer = await probePc.createOffer();
+				await probePc.setLocalDescription(offer);
+				const result = await resultPromise;
+				lanProbeState = result;
+				return result;
+			} catch {
+				lanProbeState = 'no-host-candidate';
+				return lanProbeState;
+			} finally {
+				if (probePc) {
+					probePc.onicecandidate = null;
+					probePc.onicegatheringstatechange = null;
+					probePc.close();
+				}
+				localNetworkPrewarmPromise = null;
+			}
+		})();
+
+		return localNetworkPrewarmPromise;
+	}
+
+	onMount(async () => {
+		if (typeof RTCPeerConnection === 'undefined' || typeof WebAssembly === 'undefined') {
+			mode = 'unsupported';
+			return;
+		}
+		wakeLock = new ScreenWakeLockController((s) => {
+			wakeLockState = s;
+		});
+		if (typeof document !== 'undefined') {
+			document.addEventListener('visibilitychange', handleReceiverWakeOrOnline);
+		}
+		if (typeof window !== 'undefined') {
+			window.addEventListener('online', handleReceiverWakeOrOnline);
+		}
+		supportsDirectoryPicker =
+			typeof (window as unknown as { showDirectoryPicker?: unknown }).showDirectoryPicker ===
+			'function';
+		const id = parseRoomFragment(window.location.hash);
+		if (!id) {
+			mode = 'closed';
+			errorMsg = 'Invalid or missing 7-character room identifier.';
+			return;
+		}
+		roomId = id;
+
+		const handoff = getPendingHostRoom(id);
+		if (handoff) {
+			hostData = handoff;
+			mode = 'host';
+			await startHostSignaling(handoff);
+		} else {
+			const sessionMeta = getSessionHostRoomMeta(id);
+			if (sessionMeta) {
+				resumeHostMeta = sessionMeta;
+				mode = 'host_resume';
+			} else {
+				mode = 'receiver';
+			}
+		}
+	});
+
+	async function resumeAsHost() {
+		if (!resumeHostMeta) return;
+		errorMsg = '';
+		if (resumeFiles.length === 0) {
+			errorMsg = 'Select the files you want to share in this room.';
+			return;
+		}
+		if (resumePin.length < 6) {
+			errorMsg = 'Re-enter your room PIN or password (minimum 6 characters).';
+			return;
+		}
+		// Refresh fresh short-lived HMAC TURN credentials from server (sessionStorage deliberately strips them)
+		let freshIceServers = resumeHostMeta.iceServers;
+		try {
+			const iceRes = await apiRequest<{ ice_servers: RTCIceServer[] }>('/api/v1/rooms/ice', {
+				method: 'POST',
+				body: { room_id: resumeHostMeta.roomId, host_token: resumeHostMeta.hostToken }
+			});
+			if (Array.isArray(iceRes.ice_servers) && iceRes.ice_servers.length > 0) {
+				freshIceServers = iceRes.ice_servers;
+			}
+		} catch {
+			// Fall back to existing STUN/custom servers if refresh endpoint is momentarily unreachable
+		}
+		const restored: PendingHostRoomHandoff = {
+			...resumeHostMeta,
+			iceServers: freshIceServers,
+			pinOrPassword: resumePin,
+			files: resumeFiles
+		};
+		setPendingHostRoom(restored);
+		hostData = restored;
+		mode = 'host';
+		await startHostSignaling(restored);
+	}
+
+	onDestroy(() => {
+		if (typeof document !== 'undefined') {
+			document.removeEventListener('visibilitychange', handleReceiverWakeOrOnline);
+		}
+		if (typeof window !== 'undefined') {
+			window.removeEventListener('online', handleReceiverWakeOrOnline);
+		}
+		wakeLock?.destroy();
+		wakeLock = null;
+		cleanupAll();
+	});
+
+	function clearHostStageTimer(peerId: string) {
+		const tmr = hostStageTimers.get(peerId);
+		if (tmr) {
+			clearTimeout(tmr);
+			hostStageTimers.delete(peerId);
+		}
+	}
+
+	function clearHostPingTimer() {
+		if (hostPingTimer) {
+			clearInterval(hostPingTimer);
+			hostPingTimer = null;
+		}
+	}
+
+	function clearHostReconnectTimer() {
+		if (hostReconnectTimer) {
+			clearTimeout(hostReconnectTimer);
+			hostReconnectTimer = null;
+		}
+	}
+
+	function clearReceiverPingTimer() {
+		if (receiverPingTimer) {
+			clearInterval(receiverPingTimer);
+			receiverPingTimer = null;
+		}
+	}
+
+	function clearReceiverStallTimer() {
+		if (receiverStallTimer) {
+			clearTimeout(receiverStallTimer);
+			receiverStallTimer = null;
+		}
+	}
+
+	function clearReceiverReconnectTimers() {
+		if (receiverReconnectTimer) {
+			clearTimeout(receiverReconnectTimer);
+			receiverReconnectTimer = null;
+		}
+		if (receiverGraceTimer) {
+			clearTimeout(receiverGraceTimer);
+			receiverGraceTimer = null;
+		}
+		receiverReconnectInFlight = false;
+	}
+
+	function handleReceiverWakeOrOnline() {
+		if (
+			mode === 'receiver' &&
+			receiverStage === 'reconnecting' &&
+			!receiverUserCancelled &&
+			!receiverReconnectInFlight &&
+			(typeof document === 'undefined' || document.visibilityState === 'visible') &&
+			(typeof navigator === 'undefined' || navigator.onLine !== false)
+		) {
+			if (receiverReconnectTimer) {
+				clearTimeout(receiverReconnectTimer);
+				receiverReconnectTimer = null;
+			}
+			void attemptReceiverReconnect();
+		}
+	}
+
+	function pruneExpiredResumeTickets() {
+		const now = Date.now();
+		for (const [key, entry] of hostResumeTickets.entries()) {
+			if (entry.expiresAt <= now) {
+				hostResumeTickets.delete(key);
+			}
+		}
+	}
+
+	function revokeHostTicketsForPeer(peerId: string) {
+		for (const [key, entry] of hostResumeTickets.entries()) {
+			if (entry.peerId === peerId) {
+				hostResumeTickets.delete(key);
+			}
+		}
+	}
+
+	function clearHostLaneScaler(peerId: string) {
+		const scaleTmr = hostLaneScaleTimers.get(peerId);
+		if (scaleTmr) {
+			unthrottledClearInterval(scaleTmr);
+			hostLaneScaleTimers.delete(peerId);
+		}
+		const drains = hostLaneDrainTimers.get(peerId);
+		if (drains) {
+			for (const t of drains.values()) clearTimeout(t);
+			hostLaneDrainTimers.delete(peerId);
+		}
+		hostLaneControllers.delete(peerId);
+	}
+
+	function closeSingleHostLane(peerId: string, laneId: number) {
+		if (laneId === 0) return;
+		const drains = hostLaneDrainTimers.get(peerId);
+		const drainTmr = drains?.get(laneId);
+		if (drainTmr) {
+			clearTimeout(drainTmr);
+			drains?.delete(laneId);
+		}
+		hostSenders.get(peerId)?.detachLane(laneId);
+		const dcs = hostLaneDcs.get(peerId);
+		const dc = dcs?.get(laneId);
+		if (dc) {
+			dc.onopen = null;
+			dc.onmessage = null;
+			dc.onclose = null;
+			dc.onerror = null;
+			try {
+				dc.close();
+			} catch {
+				// ignore
+			}
+			dcs?.delete(laneId);
+		}
+		const pcs = hostLanePcs.get(peerId);
+		const pc = pcs?.get(laneId);
+		if (pc) {
+			pc.onicecandidate = null;
+			pc.oniceconnectionstatechange = null;
+			pc.onconnectionstatechange = null;
+			pc.close();
+			pcs?.delete(laneId);
+		}
+		const sessMap = hostLaneSessions.get(peerId);
+		const sess = sessMap?.get(laneId);
+		if (sess) {
+			sessMap?.delete(laneId);
+			void sess.free();
+		}
+		hostLanePendingIce.get(peerId)?.delete(laneId);
+	}
+
+	function gracefullyScaleDownHostLane(peerId: string, laneId: number) {
+		const sender = hostSenders.get(peerId);
+		if (!sender || !sender.startDrainingLane(laneId)) {
+			closeSingleHostLane(peerId, laneId);
+			return;
+		}
+		let drains = hostLaneDrainTimers.get(peerId);
+		if (!drains) {
+			drains = new Map();
+			hostLaneDrainTimers.set(peerId, drains);
+		}
+		const existing = drains.get(laneId);
+		if (existing) clearTimeout(existing);
+		const deadline = performance.now() + LANE_DRAIN_TIMEOUT_MS;
+		const pollDrain = () => {
+			const curSender = hostSenders.get(peerId);
+			if (!curSender || curSender.isLaneDrained(laneId) || performance.now() >= deadline) {
+				closeSingleHostLane(peerId, laneId);
+				return;
+			}
+			const nextTmr = setTimeout(pollDrain, 150);
+			hostLaneDrainTimers.get(peerId)?.set(laneId, nextTmr);
+		};
+		const tmr = setTimeout(pollDrain, 150);
+		drains.set(laneId, tmr);
+	}
+
+	function closeHostLanes(peerId: string) {
+		clearHostLaneScaler(peerId);
+		const dcs = hostLaneDcs.get(peerId);
+		if (dcs) {
+			for (const dc of dcs.values()) {
+				dc.onopen = null;
+				dc.onmessage = null;
+				dc.onclose = null;
+				dc.onerror = null;
+				try {
+					dc.close();
+				} catch {
+					// ignore
+				}
+			}
+			hostLaneDcs.delete(peerId);
+		}
+		const pcs = hostLanePcs.get(peerId);
+		if (pcs) {
+			for (const pc of pcs.values()) {
+				pc.onicecandidate = null;
+				pc.oniceconnectionstatechange = null;
+				pc.onconnectionstatechange = null;
+				pc.close();
+			}
+			hostLanePcs.delete(peerId);
+		}
+		const sessMap = hostLaneSessions.get(peerId);
+		if (sessMap) {
+			for (const s of sessMap.values()) void s.free();
+			hostLaneSessions.delete(peerId);
+		}
+		hostLanePendingIce.delete(peerId);
+	}
+
+	function closeHostPc(peerId: string) {
+		clearHostStageTimer(peerId);
+		closeHostLanes(peerId);
+		const oldDc = hostDcs.get(peerId);
+		if (oldDc) {
+			oldDc.onopen = null;
+			oldDc.onmessage = null;
+			oldDc.onclose = null;
+			oldDc.onerror = null;
+			try {
+				oldDc.close();
+			} catch {
+				// Ignore close errors
+			}
+			hostDcs.delete(peerId);
+		}
+		const old = hostPcs.get(peerId);
+		if (old) {
+			old.onicecandidate = null;
+			old.oniceconnectionstatechange = null;
+			old.onconnectionstatechange = null;
+			old.close();
+			hostPcs.delete(peerId);
+		}
+		hostPendingIce.delete(peerId);
+	}
+
+	function cleanupPeer(peerId: string) {
+		hostSenders.get(peerId)?.cancel();
+		hostSenders.delete(peerId);
+		closeHostPc(peerId);
+		hostActiveAttempt.delete(peerId);
+		hostPeerQueues.delete(peerId);
+		const hsEntry = hostHandshakes.get(peerId);
+		if (hsEntry) {
+			void hsEntry.hs.free();
+			hostHandshakes.delete(peerId);
+		}
+		// Never refund PAKE budget on peer disconnect/cleanup — only confirmed ClientConfirm refunds!
+		hostPakeBudget.forgetPeer(peerId);
+		const sess = hostSessions.get(peerId);
+		if (sess) {
+			void sess.free();
+			hostSessions.delete(peerId);
+		}
+	}
+
+	function closeReceiverLanes() {
+		for (const pc of receiverLanePcs.values()) {
+			pc.onicecandidate = null;
+			pc.ondatachannel = null;
+			pc.onconnectionstatechange = null;
+			pc.close();
+		}
+		receiverLanePcs.clear();
+		for (const sess of receiverLaneSessions.values()) {
+			void sess.free();
+		}
+		receiverLaneSessions.clear();
+		receiverLanePendingIce.clear();
+	}
+
+	function closeReceiverPc(preserveAttemptId?: number, preserveSaver = false) {
+		clearReceiverStallTimer();
+		closeReceiverLanes();
+		if (receiverPrimaryDc) {
+			receiverPrimaryDc.onopen = null;
+			receiverPrimaryDc.onmessage = null;
+			receiverPrimaryDc.onclose = null;
+			receiverPrimaryDc.onerror = null;
+			try {
+				receiverPrimaryDc.close();
+			} catch {
+				// Ignore close errors
+			}
+			receiverPrimaryDc = null;
+		}
+		if (activeReceiverSaver && !preserveSaver) {
+			void activeReceiverSaver.abort();
+			activeReceiverSaver = null;
+		}
+		if (receiverPc) {
+			receiverPc.onicecandidate = null;
+			receiverPc.ondatachannel = null;
+			receiverPc.oniceconnectionstatechange = null;
+			receiverPc.onconnectionstatechange = null;
+			receiverPc.close();
+			receiverPc = null;
+		}
+		if (typeof preserveAttemptId === 'number') {
+			for (const key of Array.from(receiverPendingIceByAttempt.keys())) {
+				if (key < preserveAttemptId) receiverPendingIceByAttempt.delete(key);
+			}
+		} else {
+			receiverPendingIceByAttempt.clear();
+			receiverActiveAttempt = null;
+		}
+	}
+
+	function cleanupAll() {
+		hostExplicitlyClosed = true;
+		clearHostPingTimer();
+		clearHostReconnectTimer();
+		clearReceiverPingTimer();
+		clearReceiverReconnectTimers();
+		hostResumeTickets.clear();
+		hostPeerResumeExpected.clear();
+		receiverResumeTicket = null;
+		receiverResumeCheckpoint = null;
+		hostWs?.close();
+		hostWs = null;
+		receiverWs?.close();
+		receiverWs = null;
+		closeReceiverPc();
+		for (const peerId of Array.from(
+			new Set([...hostPcs.keys(), ...hostSenders.keys(), ...hostSessions.keys(), ...hostHandshakes.keys()])
+		)) {
+			cleanupPeer(peerId);
+		}
+		hostAttemptSeq.clear();
+		hostPakeBudget.unlock();
+		void receiverSession?.free();
+		receiverSession = null;
+	}
+
+	function signalingUrl(): string {
+		return resolveSignalingWsUrl();
+	}
+
+	async function ensureCrypto(): Promise<AsyncCryptoEngine> {
+		if (!cryptoEngine) {
+			cryptoEngine = await loadAsyncCryptoEngine();
+		}
+		return cryptoEngine;
+	}
+
+	function updatePeer(peerId: string, patch: Partial<PeerRow>) {
+		peers = peers.map((p) => (p.peerId === peerId ? { ...p, ...patch } : p));
+	}
+
+	// ==================== HOST FLOW ====================
+
+	async function startHostSignaling(data: PendingHostRoomHandoff) {
+		try {
+			await ensureCrypto();
+		} catch (e) {
+			errorMsg = e instanceof Error ? e.message : 'WASM crypto unavailable.';
+			return;
+		}
+
+		hostExplicitlyClosed = false;
+		clearHostReconnectTimer();
+		clearHostPingTimer();
+
+		const ws = new WebSocket(signalingUrl());
+		hostWs = ws;
+
+		ws.onopen = () => {
+			if (hostWs !== ws) return;
+			hostReconnectAttempts = 0;
+			if (noticeMsg.startsWith('Signaling disconnected')) {
+				noticeMsg = '';
+			}
+			const current = hostData ?? data;
+			ws.send(
+				JSON.stringify({
+					type: 'auth_host',
+					room_id: current.roomId,
+					host_token: current.hostToken
+				})
+			);
+			clearHostPingTimer();
+			hostPingTimer = setInterval(() => {
+				if (hostWs === ws && ws.readyState === WebSocket.OPEN) {
+					ws.send(JSON.stringify({ type: 'ping' }));
+				}
+			}, 25_000);
+		};
+
+		ws.onmessage = (ev) => {
+			if (hostWs !== ws) return;
+			let parsed: Record<string, unknown>;
+			try {
+				parsed = JSON.parse(String(ev.data)) as Record<string, unknown>;
+			} catch {
+				return;
+			}
+			// Serialize per peer (not globally across all peers) and self-prune settled tails
+			const queueKey = String(parsed.from_peer_id ?? parsed.peer_id ?? '__room__');
+			const prev = hostPeerQueues.get(queueKey) ?? Promise.resolve();
+			const run = prev
+				.then(() => handleHostServerSignal(parsed))
+				.catch((err) => {
+					errorMsg = err instanceof Error ? err.message : 'Signaling error.';
+				});
+			const tail = run.finally(() => {
+				if (hostPeerQueues.get(queueKey) === tail) {
+					hostPeerQueues.delete(queueKey);
+				}
+			});
+			hostPeerQueues.set(queueKey, tail);
+		};
+
+		ws.onclose = () => {
+			if (hostWs !== ws) return;
+			clearHostPingTimer();
+			if (hostExplicitlyClosed || mode !== 'host' || !hostData) return;
+
+			if (hostReconnectAttempts < 5) {
+				hostReconnectAttempts += 1;
+				const delayMs = 1500 * hostReconnectAttempts;
+				noticeMsg = `Signaling disconnected — reconnecting (attempt ${hostReconnectAttempts}/5)... Active P2P transfers continue uninterrupted.`;
+				hostReconnectTimer = setTimeout(() => {
+					if (!hostExplicitlyClosed && mode === 'host' && hostData) {
+						void startHostSignaling(hostData);
+					}
+				}, delayMs);
+			} else {
+				noticeMsg = 'Signaling disconnected. Active P2P transfers continue, but new peers cannot join.';
+			}
+		};
+	}
+
+	async function handleHostServerSignal(msg: Record<string, unknown>) {
+		if (!hostData || !hostWs) return;
+
+		switch (msg.type) {
+			case 'pong': {
+				break;
+			}
+			case 'peer_joined': {
+				const pid = String(msg.peer_id);
+				const existing = peers.find((p) => p.peerId === pid);
+				if (existing) {
+					// Host reconnect replay: preserve local transfer/approval state
+					updatePeer(pid, {
+						peerName: String(msg.peer_name),
+						browserFamily: String(msg.browser_family),
+						osLabel: String(msg.os_label)
+					});
+					break;
+				}
+				const peer: PeerRow = {
+					peerId: pid,
+					peerName: String(msg.peer_name),
+					browserFamily: String(msg.browser_family),
+					osLabel: String(msg.os_label),
+					stage: 'authenticating',
+					sasCode: null,
+					connStage: null,
+					failedStages: [],
+					connectedStage: null,
+					stageDeadlineMs: null,
+					connError: null,
+					telemetry: null
+				};
+				peers = [...peers, peer];
+				break;
+			}
+			case 'peer_auth_updated': {
+				const pid = String(msg.peer_id);
+				const stage = String(msg.stage);
+				const existing = peers.find((p) => p.peerId === pid);
+				if (existing && existing.stage === 'authenticating') {
+					if (stage === 'awaiting_host_approval') {
+						updatePeer(pid, {
+							stage: 'awaiting_host_approval',
+							sasCode: msg.sas_code ? String(msg.sas_code) : existing.sasCode
+						});
+					} else if (stage === 'approved') {
+						updatePeer(pid, { stage: 'approved' });
+					}
+				}
+				break;
+			}
+			case 'crypto_client_hello': {
+				const fromPeer = String(msg.from_peer_id);
+				// Reserve online PAKE attempt SYNCHRONOUSLY before first await & before sending ServerHello (C-01).
+				// Abandoned handshakes that omit ClientConfirm keep this attempt consumed.
+				const reservation = hostPakeBudget.reserve(fromPeer);
+				if (!reservation.allowed) {
+					if (!frozenBanner) {
+						frozenBanner = {
+							title: 'Room locally locked (PAKE attempt limit reached)',
+							message:
+								'Too many unconfirmed or failed PIN handshake attempts were received. Click Unlock to reset the local host attempt budget.'
+						};
+					}
+					hostWs.send(
+						JSON.stringify({
+							type: 'host_auth_outcome',
+							peer_id: fromPeer,
+							authenticated: false,
+							sas_code: null
+						})
+					);
+					return;
+				}
+				try {
+					const crypto = await ensureCrypto();
+					// Free any superseded handshake for the same peer (do NOT refund its reservation!)
+					const prevHs = hostHandshakes.get(fromPeer);
+					if (prevHs) {
+						hostHandshakes.delete(fromPeer);
+						await prevHs.hs.free();
+					}
+					const hs = await crypto.hostHandshakeRespond(
+						hostData.roomId,
+						hostData.hostPeerId,
+						fromPeer,
+						hostData.pinOrPassword,
+						String(msg.payload)
+					);
+					hostHandshakes.set(fromPeer, { hs, epoch: reservation.epoch });
+					hostWs.send(
+						JSON.stringify({
+							type: 'crypto_server_hello',
+							to_peer_id: fromPeer,
+							payload: hs.serverHelloJson
+						})
+					);
+				} catch {
+					hostPakeBudget.forgetPeer(fromPeer);
+					hostWs.send(
+						JSON.stringify({
+							type: 'host_auth_outcome',
+							peer_id: fromPeer,
+							authenticated: false,
+							sas_code: null
+						})
+					);
+				}
+				break;
+			}
+			case 'crypto_client_confirm': {
+				const fromPeer = String(msg.from_peer_id);
+				const hsEntry = hostHandshakes.get(fromPeer);
+				hostHandshakes.delete(fromPeer);
+				if (!hsEntry) return;
+				try {
+					const session = await hsEntry.hs.finish(String(msg.payload));
+					// Cryptographically verified confirm -> refund reservation ONLY within the same unlock epoch!
+					hostPakeBudget.refundConfirmed(fromPeer, hsEntry.epoch);
+					const sas = session.sasCode;
+					await hostSessions.get(fromPeer)?.free();
+					hostSessions.set(fromPeer, session);
+					// Fresh PQ parent session -> reset monotonic lane incarnation counter safely
+					hostLaneIncarnations.delete(fromPeer);
+					updatePeer(fromPeer, { stage: 'awaiting_host_approval', sasCode: sas });
+					hostWs.send(
+						JSON.stringify({
+							type: 'host_auth_outcome',
+							peer_id: fromPeer,
+							authenticated: true,
+							sas_code: sas
+						})
+					);
+				} catch {
+					await hsEntry.hs.free();
+					hostPakeBudget.forgetPeer(fromPeer);
+					updatePeer(fromPeer, { stage: 'rejected' });
+					hostWs.send(
+						JSON.stringify({
+							type: 'host_auth_outcome',
+							peer_id: fromPeer,
+							authenticated: false,
+							sas_code: null
+						})
+					);
+				}
+				break;
+			}
+			case 'crypto_resume_proof': {
+				const fromPeer = String(msg.from_peer_id);
+				const proof = String(msg.proof || '');
+				const session = hostSessions.get(fromPeer);
+				if (!session || !proof) break;
+				pruneExpiredResumeTickets();
+				const crypto = await ensureCrypto();
+				const sid = session.sessionIdHex;
+				let matchedTicket: string | null = null;
+				let matchedEntry: { ticket: string; peerId: string; expiresAt: number } | null = null;
+				for (const [key, entry] of Array.from(hostResumeTickets.entries())) {
+					if (entry.expiresAt <= Date.now()) continue;
+					if (await crypto.verifyResumeProof(entry.ticket, sid, proof)) {
+						matchedTicket = key;
+						matchedEntry = entry;
+						break;
+					}
+				}
+				// Atomic synchronous recheck + delete (prevents concurrent double-redemption!)
+				if (
+					matchedTicket &&
+					matchedEntry &&
+					hostResumeTickets.get(matchedTicket) === matchedEntry &&
+					matchedEntry.expiresAt > Date.now() &&
+					hostResumeTickets.delete(matchedTicket)
+				) {
+					noticeMsg = 'Reconnected peer verified with fresh post-quantum keys — resuming from checkpoint.';
+					await approveAndSendToPeer(fromPeer, true);
+				}
+				break;
+			}
+			case 'rtc_answer': {
+				const fromPeer = String(msg.from_peer_id);
+				const expectedAttempt = hostActiveAttempt.get(fromPeer);
+				if (typeof msg.attempt_id === 'number' && expectedAttempt !== undefined && msg.attempt_id !== expectedAttempt) {
+					break;
+				}
+				const laneId = typeof msg.lane_id === 'number' ? msg.lane_id : 0;
+				if (laneId > 0) {
+					const expectedInc = hostLaneIncarnations.get(fromPeer)?.get(laneId);
+					if (
+						typeof msg.lane_incarnation === 'number' &&
+						expectedInc !== undefined &&
+						msg.lane_incarnation !== expectedInc
+					) {
+						break;
+					}
+					const lanePc = hostLanePcs.get(fromPeer)?.get(laneId);
+					if (lanePc && lanePc.signalingState === 'have-local-offer') {
+						try {
+							await lanePc.setRemoteDescription({ type: 'answer', sdp: String(msg.sdp) });
+							const queued = hostLanePendingIce.get(fromPeer)?.get(laneId) ?? [];
+							hostLanePendingIce.get(fromPeer)?.delete(laneId);
+							for (const cand of queued) {
+								await lanePc.addIceCandidate(cand).catch(() => {});
+							}
+						} catch {
+							// Ignore closed/superseded secondary lane answer
+						}
+					}
+					break;
+				}
+				const pc = hostPcs.get(fromPeer);
+				if (pc && pc.signalingState === 'have-local-offer') {
+					try {
+						await pc.setRemoteDescription({ type: 'answer', sdp: String(msg.sdp) });
+						const queued = hostPendingIce.get(fromPeer) ?? [];
+						hostPendingIce.delete(fromPeer);
+						for (const cand of queued) {
+							try {
+								await pc.addIceCandidate(cand);
+							} catch {
+								// Ignore stale ICE candidate
+							}
+						}
+					} catch {
+						// Ignore closed/superseded attempt
+					}
+				}
+				break;
+			}
+			case 'rtc_ice_candidate': {
+				const fromPeer = String(msg.from_peer_id);
+				const expectedAttempt = hostActiveAttempt.get(fromPeer);
+				if (typeof msg.attempt_id === 'number' && expectedAttempt !== undefined && msg.attempt_id !== expectedAttempt) {
+					break;
+				}
+				const laneId = typeof msg.lane_id === 'number' ? msg.lane_id : 0;
+				if (laneId > 0) {
+					const expectedInc = hostLaneIncarnations.get(fromPeer)?.get(laneId);
+					if (
+						typeof msg.lane_incarnation === 'number' &&
+						expectedInc !== undefined &&
+						msg.lane_incarnation !== expectedInc
+					) {
+						break;
+					}
+					const lanePc = hostLanePcs.get(fromPeer)?.get(laneId);
+					if (lanePc && msg.candidate) {
+						const cand = msg.candidate as RTCIceCandidateInit;
+						if (lanePc.remoteDescription) {
+							await lanePc.addIceCandidate(cand).catch(() => {});
+						} else {
+							let pmap = hostLanePendingIce.get(fromPeer);
+							if (!pmap) {
+								pmap = new Map();
+								hostLanePendingIce.set(fromPeer, pmap);
+							}
+							const list = pmap.get(laneId) ?? [];
+							if (list.length < 128) {
+								list.push(cand);
+								pmap.set(laneId, list);
+							}
+						}
+					}
+					break;
+				}
+				const pc = hostPcs.get(fromPeer);
+				if (pc && msg.candidate) {
+					const cand = msg.candidate as RTCIceCandidateInit;
+					const diag = hostIceDiags.get(fromPeer);
+					if (diag) {
+						recordCandidateDiag(diag, 'remote', cand.candidate);
+						updatePeer(fromPeer, { iceDiag: { ...diag } });
+					}
+					if (pc.remoteDescription) {
+						try {
+							await pc.addIceCandidate(cand);
+						} catch {
+							// Ignore stale candidate
+						}
+					} else {
+						const list = hostPendingIce.get(fromPeer) ?? [];
+						if (list.length < 256) {
+							list.push(cand);
+							hostPendingIce.set(fromPeer, list);
+						}
+					}
+				}
+				break;
+			}
+			case 'room_frozen': {
+				frozenBanner = {
+					title: String(msg.title || t('room.frozenTitle')),
+					message: String(msg.message || t('room.frozenMessage'))
+				};
+				break;
+			}
+			case 'room_closed': {
+				hostExplicitlyClosed = true;
+				cleanupAll();
+				mode = 'closed';
+				errorMsg = String(msg.reason || 'Room closed.');
+				break;
+			}
+			case 'error': {
+				errorMsg = String(msg.message || 'Signaling error');
+				break;
+			}
+			case 'peer_disconnected': {
+				const pid = String(msg.peer_id);
+				const peerRow = peers.find((p) => p.peerId === pid);
+				const dc = hostDcs.get(pid);
+				const hasActiveDataChannel =
+					dc?.readyState === 'open' &&
+					(peerRow?.telemetry?.state === 'transferring' || peerRow?.telemetry?.state === 'paused');
+				if (hasActiveDataChannel) {
+					// Preserve active direct P2P transfer even if signaling WebSocket dropped
+					break;
+				}
+				const alreadyCompleted = peerRow?.telemetry?.state === 'completed';
+				cleanupPeer(pid);
+				if (!alreadyCompleted) {
+					updatePeer(pid, { stage: 'disconnected' });
+				}
+				break;
+			}
+		}
+	}
+
+	async function approveAndSendToPeer(peerId: string, isResume = false) {
+		if (!hostData || !hostWs || hostWs.readyState !== WebSocket.OPEN) return;
+		if (!hostSessions.has(peerId)) return;
+
+		// Acquire Screen Wake Lock synchronously inside user click gesture (critical for Safari iOS!)
+		void wakeLock?.setActive(true);
+
+		// Best-effort local-only prewarm from explicit user click (never prompts mic/cam)
+		if (!isResume) {
+			void prewarmLocalNetworkAccess();
+		}
+
+		if (isResume) {
+			hostPeerResumeExpected.add(peerId);
+		} else {
+			hostPeerResumeExpected.delete(peerId);
+		}
+
+		// Explicitly authorize this single peer on signaling server -> unlocks SDP/ICE!
+		hostWs.send(JSON.stringify({ type: 'host_approve_peer', peer_id: peerId }));
+		updatePeer(peerId, {
+			stage: 'approved',
+			connStage: 'lan',
+			failedStages: [],
+			connectedStage: null,
+			stageDeadlineMs: null,
+			connError: null
+		});
+
+		// P0: Single Simultaneous ICE connection gathering host/LAN + STUN + UDP TURN (3478/443) together!
+		await startHostConnection(peerId, false);
+	}
+
+	async function startHostParallelLane(
+		peerId: string,
+		laneId: number,
+		includeTcpTurn: boolean,
+		primaryAttemptId: number
+	) {
+		if (!hostData || !hostWs || hostWs.readyState !== WebSocket.OPEN) return;
+		if (hostActiveAttempt.get(peerId) !== primaryAttemptId) return;
+		const primarySession = hostSessions.get(peerId);
+		const sender = hostSenders.get(peerId);
+		if (!primarySession || !sender) return;
+
+		try {
+			// P0 cryptographic safety: strictly monotonic, non-reusable incarnation per (parentSession, laneId)
+			let incMap = hostLaneIncarnations.get(peerId);
+			if (!incMap) {
+				incMap = new Map();
+				hostLaneIncarnations.set(peerId, incMap);
+			}
+			const incarnation = (incMap.get(laneId) ?? 0) + 1;
+			incMap.set(laneId, incarnation);
+
+			const laneSession = await primarySession.deriveLane(laneId, incarnation);
+			if (hostActiveAttempt.get(peerId) !== primaryAttemptId) {
+				await laneSession.free();
+				return;
+			}
+			const rtcCfg = buildRtcConfiguration(
+				hostData.iceServers,
+				hostData.fallbackEnabled,
+				includeTcpTurn
+			);
+			const lanePc = new RTCPeerConnection(rtcCfg);
+			if (!hostLanePcs.has(peerId)) hostLanePcs.set(peerId, new Map());
+			if (!hostLaneDcs.has(peerId)) hostLaneDcs.set(peerId, new Map());
+			if (!hostLaneSessions.has(peerId)) hostLaneSessions.set(peerId, new Map());
+			if (!hostLanePendingIce.has(peerId)) hostLanePendingIce.set(peerId, new Map());
+
+			hostLanePcs.get(peerId)!.set(laneId, lanePc);
+			hostLaneSessions.get(peerId)!.set(laneId, laneSession);
+
+			let sentPrimaryRelay = false;
+			lanePc.onicecandidate = (e) => {
+				if (
+					e.candidate &&
+					e.candidate.candidate &&
+					hostWs?.readyState === WebSocket.OPEN &&
+					hostLanePcs.get(peerId)?.get(laneId) === lanePc
+				) {
+					// In symmetric TURN TCP/TLS mode, send only the first proven-working relay candidate
+					// so multi-interface macOS hosts never create asymmetric out/in TURN pairs with Safari iOS.
+					if (includeTcpTurn && /\btyp\s+relay\b/i.test(e.candidate.candidate || '')) {
+						if (sentPrimaryRelay) return;
+						sentPrimaryRelay = true;
+					}
+					hostWs.send(
+						JSON.stringify({
+							type: 'rtc_ice_candidate',
+							to_peer_id: peerId,
+							candidate: e.candidate.toJSON(),
+							attempt_id: primaryAttemptId,
+							lane_id: laneId,
+							lane_incarnation: incarnation
+						})
+					);
+				}
+			};
+
+			lanePc.onconnectionstatechange = () => {
+				if (
+					hostLanePcs.get(peerId)?.get(laneId) === lanePc &&
+					lanePc.connectionState === 'failed'
+				) {
+					hostLaneControllers.get(peerId)?.notifyLaneOpenFailed(laneId, performance.now());
+					closeSingleHostLane(peerId, laneId);
+				}
+			};
+
+			const laneDc = lanePc.createDataChannel(`iced-pq-lane-${laneId}`, { ordered: true });
+			laneDc.binaryType = 'arraybuffer';
+			hostLaneDcs.get(peerId)!.set(laneId, laneDc);
+
+			laneDc.onopen = () => {
+				if (hostLanePcs.get(peerId)?.get(laneId) !== lanePc) return;
+				sender.attachLane(laneId, lanePc, laneDc, laneSession);
+			};
+			laneDc.onclose = () => {
+				if (hostLanePcs.get(peerId)?.get(laneId) === lanePc) {
+					closeSingleHostLane(peerId, laneId);
+				}
+			};
+			laneDc.onerror = () => {
+				if (hostLanePcs.get(peerId)?.get(laneId) === lanePc) {
+					hostLaneControllers.get(peerId)?.notifyLaneOpenFailed(laneId, performance.now());
+					closeSingleHostLane(peerId, laneId);
+				}
+			};
+
+			const offer = await lanePc.createOffer();
+			await lanePc.setLocalDescription(offer);
+			if (hostLanePcs.get(peerId)?.get(laneId) !== lanePc || hostWs.readyState !== WebSocket.OPEN) {
+				return;
+			}
+			hostWs.send(
+				JSON.stringify({
+					type: 'rtc_offer',
+					to_peer_id: peerId,
+					sdp: offer.sdp,
+					stage: includeTcpTurn ? 'turn_tls' : 'auto',
+					attempt_id: primaryAttemptId,
+					lane_id: laneId,
+					lane_incarnation: incarnation
+				})
+			);
+		} catch {
+			// Secondary lane failure never interrupts primary transfer on lane 0
+			hostLaneControllers.get(peerId)?.notifyLaneOpenFailed(laneId, performance.now());
+			closeSingleHostLane(peerId, laneId);
+		}
+	}
+
+	async function startHostConnection(peerId: string, includeTcpTurn: boolean) {
+		if (!hostData || !hostWs || hostWs.readyState !== WebSocket.OPEN) return;
+		const session = hostSessions.get(peerId);
+		if (!session) return;
+
+		closeHostPc(peerId);
+		const attemptId = (hostAttemptSeq.get(peerId) ?? 0) + 1;
+		hostAttemptSeq.set(peerId, attemptId);
+		hostActiveAttempt.set(peerId, attemptId);
+
+		const canFallbackTcpTurn =
+			!includeTcpTurn &&
+			hostData.fallbackEnabled &&
+			hasTcpOrTlsTurnServer(hostData.iceServers);
+		const timeoutMs = includeTcpTurn ? TURN_TLS_FALLBACK_TIMEOUT_MS : SIMULTANEOUS_ICE_TIMEOUT_MS;
+		const uiStage: ConnectionStage = includeTcpTurn ? 'turn' : 'lan';
+		const priorFailed: ConnectionStage[] = includeTcpTurn ? ['lan', 'p2p'] : [];
+
+		updatePeer(peerId, {
+			connStage: uiStage,
+			failedStages: priorFailed,
+			connectedStage: null,
+			stageDeadlineMs: null,
+			connError: null
+		});
+
+		const rtcCfg = buildRtcConfiguration(
+			hostData.iceServers,
+			hostData.fallbackEnabled,
+			includeTcpTurn
+		);
+		let pc: RTCPeerConnection;
+		let dc: RTCDataChannel;
+
+		let opened = false;
+		let escalated = false;
+
+		const escalateOrFail = () => {
+			if (opened || escalated || hostActiveAttempt.get(peerId) !== attemptId) return;
+			escalated = true;
+			clearHostStageTimer(peerId);
+
+			if (canFallbackTcpTurn) {
+				void startHostConnection(peerId, true);
+				return;
+			}
+
+			closeHostPc(peerId);
+			updatePeer(peerId, {
+				connStage: null,
+				failedStages: hostData?.fallbackEnabled ? ['lan', 'p2p', 'turn'] : ['lan', 'p2p'],
+				stageDeadlineMs: null,
+				connError:
+					hostData?.fallbackEnabled && hasTurnServer(hostData.iceServers)
+						? 'All connection routes (LAN, Direct P2P, UDP & TLS TURN) failed. Check firewall or custom TURN credentials.'
+						: 'Direct (LAN) and Direct P2P were blocked by NAT/firewall. Enable STUN/TURN fallback with a valid TURN server.'
+			});
+		};
+
+		try {
+			const diag = createEmptyIceDiag();
+			hostIceDiags.set(peerId, diag);
+			updatePeer(peerId, { iceDiag: { ...diag } });
+
+			pc = new RTCPeerConnection(rtcCfg);
+			hostPcs.set(peerId, pc);
+			hostPendingIce.set(peerId, []);
+
+			let sentPrimaryRelay = false;
+			pc.onicecandidate = (e) => {
+				if (
+					e.candidate &&
+					e.candidate.candidate &&
+					hostWs?.readyState === WebSocket.OPEN &&
+					hostPcs.get(peerId) === pc &&
+					hostActiveAttempt.get(peerId) === attemptId
+				) {
+					if (includeTcpTurn && /\btyp\s+relay\b/i.test(e.candidate.candidate || '')) {
+						if (sentPrimaryRelay) return;
+						sentPrimaryRelay = true;
+					}
+					recordCandidateDiag(diag, 'local', e.candidate.candidate);
+					updatePeer(peerId, { iceDiag: { ...diag } });
+					hostWs.send(
+						JSON.stringify({
+							type: 'rtc_ice_candidate',
+							to_peer_id: peerId,
+							candidate: e.candidate.toJSON(),
+							attempt_id: attemptId,
+							lane_id: 0
+						})
+					);
+				}
+			};
+			let earlyUdpFallbackArmed = false;
+			pc.addEventListener('icecandidateerror', (ev) => {
+				if (hostPcs.get(peerId) !== pc) return;
+				const errEv = ev as RTCPeerConnectionIceErrorEvent;
+				diag.iceErrors += 1;
+				diag.lastErrorCode = typeof errEv.errorCode === 'number' ? errEv.errorCode : diag.lastErrorCode;
+				updatePeer(peerId, { iceDiag: { ...diag } });
+				// When UDP STUN/TURN immediately report 701/timeout errors with zero srflx/UDP-relay gathered,
+				// arm a 4.5s grace window (plenty of time for Direct LAN host candidates) then escalate to TURN TCP/TLS
+				// instead of making UDP-blocked users wait the full 12s!
+				if (
+					!opened &&
+					!escalated &&
+					!earlyUdpFallbackArmed &&
+					canFallbackTcpTurn &&
+					diag.iceErrors >= 2 &&
+					diag.localSrflx === 0 &&
+					diag.localRelay === 0 &&
+					diag.remoteSrflx === 0 &&
+					diag.remoteRelay === 0 &&
+					pc.iceConnectionState !== 'connected' &&
+					pc.iceConnectionState !== 'completed'
+				) {
+					earlyUdpFallbackArmed = true;
+					const earlyGraceMs = 4_500;
+					clearHostStageTimer(peerId);
+					updatePeer(peerId, { stageDeadlineMs: Date.now() + earlyGraceMs });
+					hostStageTimers.set(peerId, setTimeout(() => {
+						if (
+							!opened &&
+							!escalated &&
+							hostPcs.get(peerId) === pc &&
+							diag.localSrflx === 0 &&
+							diag.localRelay === 0 &&
+							diag.remoteSrflx === 0 &&
+							diag.remoteRelay === 0 &&
+							pc.iceConnectionState !== 'connected' &&
+							pc.iceConnectionState !== 'completed'
+						) {
+							escalateOrFail();
+						}
+					}, earlyGraceMs));
+				}
+			});
+
+			pc.onicegatheringstatechange = () => {
+				if (
+					!opened &&
+					!escalated &&
+					canFallbackTcpTurn &&
+					hostPcs.get(peerId) === pc &&
+					pc.iceGatheringState === 'complete' &&
+					diag.localSrflx === 0 &&
+					diag.localRelay === 0 &&
+					diag.remoteSrflx === 0 &&
+					diag.remoteRelay === 0 &&
+					pc.iceConnectionState !== 'connected' &&
+					pc.iceConnectionState !== 'completed'
+				) {
+					// UDP STUN & TURN completely blocked (0 srflx & 0 UDP relay gathered):
+					// Give LAN host candidates a brief 1.8s grace window then immediately escalate to TURN TCP/TLS!
+					const fastGraceMs = 1_800;
+					clearHostStageTimer(peerId);
+					updatePeer(peerId, { stageDeadlineMs: Date.now() + fastGraceMs });
+					hostStageTimers.set(peerId, setTimeout(escalateOrFail, fastGraceMs));
+				}
+			};
+			pc.oniceconnectionstatechange = () => {
+				if (hostPcs.get(peerId) !== pc) return;
+				if (pc.iceConnectionState === 'failed') {
+					escalateOrFail();
+				} else if (
+					!opened &&
+					(pc.iceConnectionState === 'connected' || pc.iceConnectionState === 'completed')
+				) {
+					// P1 fix: ICE already succeeded! Never kill it mid-DTLS/SCTP — give a dedicated 6s DTLS grace window
+					clearHostStageTimer(peerId);
+					updatePeer(peerId, { stageDeadlineMs: Date.now() + DTLS_HANDSHAKE_GRACE_MS });
+					hostStageTimers.set(peerId, setTimeout(escalateOrFail, DTLS_HANDSHAKE_GRACE_MS));
+				}
+			};
+			pc.onconnectionstatechange = () => {
+				if (pc.connectionState === 'failed') {
+					escalateOrFail();
+				}
+			};
+
+			dc = pc.createDataChannel('iced-pq-transfer', { ordered: true });
+			dc.binaryType = 'arraybuffer';
+			hostDcs.set(peerId, dc);
+
+			const sender = new HostFileSender();
+			hostSenders.set(peerId, sender);
+
+			const abortHostCtrl = (err: Error) => {
+				if (hostPcs.get(peerId) !== pc) return;
+				sender.cancel();
+				errorMsg = err.message || 'Invalid receiver control frame — transfer aborted.';
+				try {
+					dc.close();
+				} catch {
+					// Ignore close errors
+				}
+			};
+			const enqueueHostCtrl = createBoundedSerialQueue(
+				async (bytes) => {
+					if (hostPcs.get(peerId) !== pc) return;
+					await sender.handleReceiverControlFrame(session, bytes);
+				},
+				{ onError: abortHostCtrl }
+			);
+			const dispatchHostCtrl = createOrderedDcMessageQueue(
+				(bytes) => {
+					if (hostPcs.get(peerId) !== pc) return;
+					enqueueHostCtrl(bytes);
+				},
+				{ onError: abortHostCtrl }
+			);
+			dc.onmessage = (msgEv) => {
+				if (hostPcs.get(peerId) !== pc) return;
+				dispatchHostCtrl(msgEv.data);
+			};
+
+			dc.onclose = () => {
+				if (hostDcs.get(peerId) === dc) {
+					// Mark transport lost (NOT user cancel) so resume ticket survives recoverable disconnects!
+					sender.markTransportLost();
+					closeHostLanes(peerId);
+					hostDcs.delete(peerId);
+				}
+			};
+
+			dc.onerror = () => {
+				if (hostDcs.get(peerId) === dc) {
+					sender.markTransportLost();
+				}
+			};
+
+			dc.onopen = async () => {
+				if (hostPcs.get(peerId) !== pc) return;
+				opened = true;
+				clearHostStageTimer(peerId);
+
+				const details = await detectConnectionDetails(pc);
+				const winnerStage = mapConnTypeToStage(details.connectionType, includeTcpTurn ? 'turn' : 'p2p');
+				updatePeer(peerId, {
+					connStage: winnerStage,
+					failedStages: failedStagesForWinner(winnerStage),
+					connectedStage: winnerStage,
+					stageDeadlineMs: null,
+					connError: null
+				});
+
+				// Universal self-regulating parallel PQ lane architecture:
+				// For transfers >= 4 MiB, PC0 (L0) is a dedicated Control Plane while L1..LN are disposable bulk data lanes.
+				const totalBytes = hostData!.files.reduce((acc, f) => acc + f.size, 0);
+				const useDedicatedControlPlane = totalBytes >= ADAPTIVE_STRIPE_MIN_BYTES;
+				const lastLaneReplacedAt = new Map<number, number>();
+				if (useDedicatedControlPlane) {
+					const isHostIos =
+						/iphone|ipad|ipod/i.test(navigator.userAgent) ||
+						(navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+					const isHostAndroid = !isHostIos && /android/i.test(navigator.userAgent);
+					const peerInfo = peers.find((p) => p.peerId === peerId);
+					const peerOs = peerInfo?.osLabel ?? '';
+					const isPeerIos = /ios|iphone|ipad/i.test(peerOs);
+					const isPeerAndroid = !isPeerIos && /android/i.test(peerOs);
+					const controller = new AdaptiveLaneController({
+						connectionType: details.connectionType,
+						isIos: isHostIos || isPeerIos,
+						isAndroid: isHostAndroid || isPeerAndroid,
+						totalBytes
+					});
+					hostLaneControllers.set(peerId, controller);
+					const limits = controller.getLimits();
+					// Prewarm initial bulk data lanes L1..L(initialLanes) in parallel with manifest exchange
+					for (let lid = 1; lid <= limits.initialLanes; lid++) {
+						void startHostParallelLane(peerId, lid, includeTcpTurn, attemptId);
+					}
+					if (limits.hardMaxLanes > 1) {
+						const scaleTmr = unthrottledSetInterval(() => {
+							if (hostPcs.get(peerId) !== pc || hostActiveAttempt.get(peerId) !== attemptId) {
+								clearHostLaneScaler(peerId);
+								return;
+							}
+							const nowTick = performance.now();
+							const snap = sender.getScalingSnapshot();
+							const action = controller.step(snap, nowTick);
+							updatePeer(peerId, { scalerDiag: controller.getDiagSummary(nowTick) });
+							if (action.type === 'scale_up') {
+								void startHostParallelLane(peerId, action.laneId, includeTcpTurn, attemptId);
+							} else if (action.type === 'scale_down') {
+								gracefullyScaleDownHostLane(peerId, action.laneId);
+							} else if (
+								snap.activeLanes === 0 &&
+								snap.drainingLaneIds.length === 0 &&
+								(snap.quarantinedLaneIds?.length ?? 0) === 0 &&
+								(hostLanePcs.get(peerId)?.size ?? 0) === 0
+							) {
+								// All bulk lanes closed while L0 is still open -> immediately recover L1
+								void startHostParallelLane(peerId, 1, includeTcpTurn, attemptId);
+							}
+						}, LANE_SCALE_TICK_MS);
+						hostLaneScaleTimers.set(peerId, scaleTmr);
+					}
+				}
+
+				const expectResume = hostPeerResumeExpected.has(peerId);
+				hostPeerResumeExpected.delete(peerId);
+				pruneExpiredResumeTickets();
+				const ticket = generateResumeTicket();
+				const ticketEntry = {
+					ticket,
+					peerId,
+					expiresAt: Date.now() + RESUME_TICKET_TTL_MS
+				};
+				hostResumeTickets.set(ticket, ticketEntry);
+				try {
+					const crypto = await ensureCrypto();
+					await sender.sendFiles(
+						pc,
+						dc,
+						session,
+						hostData!.files,
+						(telemetry) => {
+							// Keep resume ticket alive with rolling expiry while active transfer progresses!
+							if (telemetry.state === 'transferring' && hostResumeTickets.get(ticket) === ticketEntry) {
+								ticketEntry.expiresAt = Date.now() + RESUME_TICKET_TTL_MS;
+							}
+							updatePeer(peerId, { telemetry });
+						},
+						{
+							resumeTicket: ticket,
+							expectResumeRequest: expectResume,
+							createSha256: () => crypto.createSha256(),
+							dedicatedControlLane: useDedicatedControlPlane,
+							onRequestLaneReplacement: (laneId) => {
+								if (
+									laneId <= 0 ||
+									hostPcs.get(peerId) !== pc ||
+									hostActiveAttempt.get(peerId) !== attemptId
+								) {
+									return false;
+								}
+								const nowRep = performance.now();
+								const prevRep = lastLaneReplacedAt.get(laneId) ?? 0;
+								// Never rate-limit replacement when ZERO healthy bulk lanes remain; otherwise enforce 8s cooldown
+								if (sender.getActiveBulkLaneCount() > 0 && nowRep - prevRep < 8_000) {
+									return false;
+								}
+								lastLaneReplacedAt.set(laneId, nowRep);
+								closeSingleHostLane(peerId, laneId);
+								void startHostParallelLane(peerId, laneId, includeTcpTurn, attemptId);
+								return true;
+							}
+						}
+					);
+					// Only revoke ticket on clean completion or explicit user cancel — NEVER on transport loss!
+					if (!sender.wasTransportLost()) {
+						hostResumeTickets.delete(ticket);
+					}
+					closeHostLanes(peerId);
+				} catch (err) {
+					if (hostDcs.get(peerId) === dc) {
+						errorMsg =
+							err instanceof Error ? err.message : 'Transfer interrupted — awaiting peer reconnect.';
+					}
+				}
+			};
+
+			const offer = await pc.createOffer();
+			await pc.setLocalDescription(offer);
+			if (hostPcs.get(peerId) !== pc || hostActiveAttempt.get(peerId) !== attemptId) return;
+
+			hostWs.send(
+				JSON.stringify({
+					type: 'rtc_offer',
+					to_peer_id: peerId,
+					sdp: offer.sdp,
+					stage: includeTcpTurn ? 'turn_tls' : 'auto',
+					attempt_id: attemptId,
+					lane_id: 0
+				})
+			);
+
+			updatePeer(peerId, { stageDeadlineMs: Date.now() + timeoutMs });
+			const timer = setTimeout(escalateOrFail, timeoutMs);
+			hostStageTimers.set(peerId, timer);
+		} catch {
+			escalateOrFail();
+		}
+	}
+
+	function rejectPeer(peerId: string) {
+		revokeHostTicketsForPeer(peerId);
+		hostPeerResumeExpected.delete(peerId);
+		hostWs?.send(JSON.stringify({ type: 'host_reject_peer', peer_id: peerId }));
+		cleanupPeer(peerId);
+		updatePeer(peerId, { stage: 'rejected' });
+	}
+
+	async function unlockRoom() {
+		if (!hostData) return;
+		try {
+			await apiRequest('/api/v1/rooms/unlock', {
+				method: 'POST',
+				body: { room_id: hostData.roomId, host_token: hostData.hostToken }
+			});
+			hostPakeBudget.unlock();
+			frozenBanner = null;
+			noticeMsg = 'Room unlocked for new peers (offending IP ban remains active).';
+		} catch (err) {
+			errorMsg = err instanceof ApiClientError ? err.message : 'Failed to unlock room.';
+		}
+	}
+
+	async function rotateInvitation() {
+		if (!hostData) return;
+		try {
+			const res = await apiRequest<{ new_room_id: string; new_share_url: string }>(
+				'/api/v1/rooms/rotate',
+				{
+					method: 'POST',
+					body: { room_id: hostData.roomId, host_token: hostData.hostToken }
+				}
+			);
+			hostData = { ...hostData, roomId: res.new_room_id, shareUrl: res.new_share_url };
+			clearPendingHostRoom(roomId);
+			setPendingHostRoom(hostData);
+			roomId = res.new_room_id;
+			window.history.replaceState(null, '', appPath(`/f#${res.new_room_id}`));
+			frozenBanner = null;
+			noticeMsg = 'Invitation rotated. Old link can no longer accept new joins.';
+		} catch (err) {
+			errorMsg = err instanceof ApiClientError ? err.message : 'Failed to rotate invitation.';
+		}
+	}
+
+	async function closeRoom() {
+		if (!hostData) return;
+		const hasActiveTransfer = peers.some(
+			(p) => p.telemetry?.state === 'transferring' || p.telemetry?.state === 'paused'
+		);
+		if (hasActiveTransfer && !confirm('An encrypted transfer is in progress. Close the room and disconnect?')) {
+			return;
+		}
+		try {
+			await apiRequest('/api/v1/rooms/close', {
+				method: 'POST',
+				body: { room_id: hostData.roomId, host_token: hostData.hostToken }
+			});
+			clearPendingHostRoom(hostData.roomId);
+			cleanupAll();
+			mode = 'closed';
+			noticeMsg = 'Room closed and ephemeral state destroyed.';
+		} catch (err) {
+			errorMsg = err instanceof ApiClientError ? err.message : 'Failed to close room on server.';
+		}
+	}
+
+	// ==================== RECEIVER FLOW ====================
+
+	async function pickStreamingFolder(): Promise<boolean> {
+		const w = window as unknown as {
+			showDirectoryPicker?: (opts?: { mode?: 'read' | 'readwrite' }) => Promise<
+				FileSystemDirectoryHandle & {
+					queryPermission?: (opts: { mode: 'read' | 'readwrite' }) => Promise<string>;
+				}
+			>;
+		};
+		if (typeof w.showDirectoryPicker === 'function') {
+			try {
+				const handle = await w.showDirectoryPicker({ mode: 'readwrite' });
+				if (typeof handle.queryPermission === 'function') {
+					const perm = await handle.queryPermission({ mode: 'readwrite' });
+					if (perm !== 'granted') {
+						errorMsg = 'Write permission to the selected folder was not granted.';
+						return false;
+					}
+				}
+				receiverDirHandle = handle;
+				errorMsg = '';
+				noticeMsg = `Save folder selected: ${handle.name || 'chosen directory'} (direct disk streaming enabled).`;
+				return true;
+			} catch {
+				// User cancelled picker
+				return false;
+			}
+		}
+		return false;
+	}
+
+	async function cancelReceiverTransfer() {
+		receiverUserCancelled = true;
+		clearReceiverReconnectTimers();
+		receiverResumeTicket = null;
+		receiverResumeCheckpoint = null;
+		receiverWs?.close();
+		receiverWs = null;
+		closeReceiverPc(undefined, false);
+		receiverStage = 'enter_pin';
+		noticeMsg = '';
+		errorMsg = 'Transfer cancelled and partial data discarded.';
+	}
+
+	async function triggerReceiverReconnect(failedPc: RTCPeerConnection) {
+		// P0 single-entry synchronous guard BEFORE any await (prevents concurrent pc/dc error races!)
+		if (receiverSuspending) return;
+		if (
+			receiverUserCancelled ||
+			receiverStage !== 'transferring' ||
+			receiverPc !== failedPc ||
+			!activeReceiverSaver ||
+			!receiverResumeTicket
+		) {
+			if (receiverPc === failedPc && receiverStage === 'transferring') {
+				void activeReceiverSaver?.abort();
+				activeReceiverSaver = null;
+				errorMsg = 'Peer connection lost during transfer. Please restart the transfer.';
+			}
+			return;
+		}
+
+		receiverSuspending = true;
+		receiverStage = 'reconnecting';
+		const saver = activeReceiverSaver;
+		try {
+			// Suspend saver without aborting open disk/OPFS writer so exact byte offset + SHA-256 prefix survive sleep
+			const checkpoint = await saver.suspendForReconnect();
+			if (!checkpoint || receiverUserCancelled) {
+				if (!receiverUserCancelled) {
+					void saver.abort();
+					activeReceiverSaver = null;
+					receiverStage = 'enter_pin';
+					errorMsg = 'Connection lost before transfer could be checkpointed. Please restart.';
+				}
+				return;
+			}
+
+			// Tear down dead RTCPeerConnection & WebSocket while preserving activeReceiverSaver!
+			closeReceiverPc(undefined, true);
+			receiverWs?.close();
+			receiverWs = null;
+			clearReceiverPingTimer();
+
+			receiverResumeCheckpoint = checkpoint;
+			receiverReconnectAttempts = 0;
+			errorMsg = '';
+			noticeMsg = '';
+
+			clearReceiverReconnectTimers();
+			receiverGraceTimer = setTimeout(() => {
+				if (receiverStage === 'reconnecting') {
+					clearReceiverReconnectTimers();
+					receiverResumeTicket = null;
+					receiverResumeCheckpoint = null;
+					closeReceiverPc(undefined, false);
+					receiverStage = 'enter_pin';
+					errorMsg = 'Reconnect window expired (3 minutes). Partial data was discarded — please restart the transfer.';
+				}
+			}, RECEIVER_RECONNECT_GRACE_MS);
+
+			scheduleReceiverReconnect(1200);
+		} finally {
+			receiverSuspending = false;
+		}
+	}
+
+	function scheduleReceiverReconnect(delayMs: number) {
+		if (receiverUserCancelled || receiverStage !== 'reconnecting') return;
+		if (receiverReconnectTimer) {
+			clearTimeout(receiverReconnectTimer);
+			receiverReconnectTimer = null;
+		}
+		receiverReconnectTimer = setTimeout(() => {
+			receiverReconnectTimer = null;
+			void attemptReceiverReconnect();
+		}, delayMs);
+	}
+
+	async function attemptReceiverReconnect() {
+		if (receiverUserCancelled || receiverStage !== 'reconnecting' || receiverReconnectInFlight) {
+			return;
+		}
+		// Wait until screen is awake and network is back so we don't burn admission attempts while asleep
+		if (
+			(typeof document !== 'undefined' && document.visibilityState !== 'visible') ||
+			(typeof navigator !== 'undefined' && navigator.onLine === false)
+		) {
+			return;
+		}
+		receiverReconnectInFlight = true;
+		receiverReconnectAttempts += 1;
+		try {
+			await joinRoomAsReceiver(true);
+		} finally {
+			receiverReconnectInFlight = false;
+		}
+	}
+
+	async function joinRoomAsReceiver(isReconnect = false) {
+		if (!isReconnect) {
+			receiverUserCancelled = false;
+			clearReceiverReconnectTimers();
+			receiverResumeTicket = null;
+			receiverResumeCheckpoint = null;
+			errorMsg = '';
+		}
+		receiverConnError = '';
+		receiverConnStage = null;
+		receiverFailedStages = [];
+		receiverConnectedStage = null;
+
+		if (receiverPin.length < 6) {
+			errorMsg = 'Enter the PIN or password (minimum 6 characters).';
+			return;
+		}
+
+		// Acquire Screen Wake Lock synchronously inside the user submit/tap gesture (required by Safari iOS!)
+		if (!isReconnect) {
+			void wakeLock?.setActive(true);
+		}
+
+		// Require choosing destination folder immediately on browsers supporting File System Access API
+		// so large files stream directly to disk and never hit in-memory RAM caps.
+		if (!isReconnect && supportsDirectoryPicker && !receiverDirHandle) {
+			const picked = await pickStreamingFolder();
+			if (!picked || !receiverDirHandle) {
+				errorMsg = 'Please choose a folder to save incoming files directly to disk.';
+				return;
+			}
+		}
+
+		if (!isReconnect) {
+			// Best-effort local-only prewarm after folder picker user activation
+			void prewarmLocalNetworkAccess();
+			receiverStage = 'authenticating';
+		}
+
+		let crypto: AsyncCryptoEngine;
+		try {
+			crypto = await ensureCrypto();
+		} catch (e) {
+			errorMsg = e instanceof Error ? e.message : 'WASM PQ crypto module unavailable.';
+			if (!isReconnect) receiverStage = 'enter_pin';
+			return;
+		}
+
+		try {
+			const adm = await apiRequest<{
+				room_id: string;
+				admission_token: string;
+				peer_id: string;
+				peer_name: string;
+				host_peer_id: string;
+				ice_servers: RTCIceServer[];
+			}>('/api/v1/rooms/admission', {
+				method: 'POST',
+				body: { room_id: roomId }
+			});
+			receiverPeerName = adm.peer_name;
+			receiverTurnAvailable = hasTurnServer(adm.ice_servers);
+
+			clearReceiverPingTimer();
+			const ws = new WebSocket(signalingUrl());
+			receiverWs = ws;
+			let hs: AsyncReceiverHandshake | null = null;
+
+			ws.onopen = () => {
+				if (receiverWs !== ws) return;
+				ws.send(
+					JSON.stringify({
+						type: 'auth_peer',
+						room_id: adm.room_id,
+						admission_token: adm.admission_token
+					})
+				);
+				clearReceiverPingTimer();
+				receiverPingTimer = setInterval(() => {
+					if (receiverWs === ws && ws.readyState === WebSocket.OPEN) {
+						ws.send(JSON.stringify({ type: 'ping' }));
+					}
+				}, 25_000);
+			};
+
+			ws.onclose = () => {
+				if (receiverWs === ws) {
+					clearReceiverPingTimer();
+					if (receiverStage === 'reconnecting' && !receiverUserCancelled) {
+						const backoff = Math.min(8000, 1500 * Math.pow(1.6, Math.min(receiverReconnectAttempts, 5)));
+						scheduleReceiverReconnect(backoff);
+					}
+				}
+			};
+
+			ws.onmessage = (ev) => {
+				if (receiverWs !== ws) return;
+				const raw = String(ev.data);
+				// Strictly serialize incoming messages so peer_approved -> rtc_offer -> rtc_ice_candidate never race!
+				receiverSignalQueue = receiverSignalQueue
+					.then(async () => {
+						const msg = JSON.parse(raw);
+						if (msg.type === 'pong') {
+							return;
+						} else if (msg.type === 'authenticated') {
+							await hs?.free();
+							hs = await crypto.receiverHandshakeStart(
+								adm.room_id,
+								adm.host_peer_id,
+								adm.peer_id,
+								receiverPin
+							);
+							ws.send(
+								JSON.stringify({
+									type: 'crypto_client_hello',
+									payload: hs.clientHelloJson
+								})
+							);
+						} else if (msg.type === 'crypto_server_hello' && hs) {
+							try {
+								const finishRes = await hs.finish(String(msg.payload));
+								hs = null;
+								await receiverSession?.free();
+								receiverSession = finishRes.session;
+								receiverSas = receiverSession.sasCode;
+								ws.send(
+									JSON.stringify({
+										type: 'crypto_client_confirm',
+										payload: finishRes.clientConfirmJson
+									})
+								);
+							} catch {
+								await hs?.free();
+								hs = null;
+								errorMsg = 'Authentication failed (incorrect PIN/password or tampered handshake).';
+								receiverPeerName = '';
+								receiverStage = 'enter_pin';
+								ws.close();
+							}
+						} else if (
+							msg.type === 'peer_auth_updated' &&
+							msg.stage === 'awaiting_host_approval'
+						) {
+							if (isReconnect && receiverResumeTicket && receiverSession) {
+								const proof = await crypto.computeResumeProof(
+									receiverResumeTicket,
+									receiverSession.sessionIdHex
+								);
+								ws.send(JSON.stringify({ type: 'crypto_resume_proof', proof }));
+							} else {
+								receiverStage = 'awaiting_approval';
+							}
+						} else if (msg.type === 'peer_approved') {
+							if (!isReconnect) {
+								receiverStage = 'connected';
+							}
+							receiverConnStage = 'lan';
+							receiverFailedStages = [];
+							receiverConnectedStage = null;
+							receiverTurnAttemptCount = 0;
+							receiverConnError = '';
+						} else if (msg.type === 'peer_rejected') {
+							closeReceiverPc();
+							receiverStage = 'rejected';
+							errorMsg = 'The host rejected your connection request.';
+							ws.close();
+						} else if (msg.type === 'rtc_offer') {
+							const laneId = typeof msg.lane_id === 'number' ? msg.lane_id : 0;
+							const laneIncarnation =
+								typeof msg.lane_incarnation === 'number' && msg.lane_incarnation >= 1
+									? msg.lane_incarnation
+									: 1;
+							const includeTcpTurn = msg.stage === 'turn_tls' || msg.stage === 'turn';
+							const attemptId =
+								typeof msg.attempt_id === 'number'
+									? msg.attempt_id
+									: (receiverActiveAttempt ?? 0) + 1;
+							if (includeTcpTurn) receiverTurnAvailable = true;
+							if (laneId > 0) {
+								if (receiverActiveAttempt !== null && attemptId !== receiverActiveAttempt) {
+									return;
+								}
+								await handleReceiverParallelLaneOffer(
+									laneId,
+									laneIncarnation,
+									includeTcpTurn,
+									attemptId,
+									String(msg.sdp),
+									adm.ice_servers,
+									adm.host_peer_id,
+									ws,
+									crypto
+								);
+							} else {
+								await handleReceiverOffer(
+									includeTcpTurn,
+									attemptId,
+									String(msg.sdp),
+									adm.ice_servers,
+									adm.host_peer_id,
+									ws,
+									crypto
+								);
+							}
+						} else if (msg.type === 'rtc_ice_candidate' && msg.candidate) {
+							const cand = msg.candidate as RTCIceCandidateInit;
+							const laneId = typeof msg.lane_id === 'number' ? msg.lane_id : 0;
+							const attemptId =
+								typeof msg.attempt_id === 'number'
+									? msg.attempt_id
+									: (receiverActiveAttempt ?? 0);
+							if (laneId > 0) {
+								if (receiverActiveAttempt !== null && attemptId !== receiverActiveAttempt) {
+									return;
+								}
+								const lanePc = receiverLanePcs.get(laneId);
+								if (lanePc && lanePc.remoteDescription) {
+									await lanePc.addIceCandidate(cand).catch(() => {});
+								} else {
+									const list = receiverLanePendingIce.get(laneId) ?? [];
+									if (list.length < 128) {
+										list.push(cand);
+										receiverLanePendingIce.set(laneId, list);
+									}
+								}
+								return;
+							}
+							if (receiverIceDiag) {
+								recordCandidateDiag(receiverIceDiag, 'remote', cand.candidate);
+								receiverIceDiag = { ...receiverIceDiag };
+							}
+							if (
+								receiverPc &&
+								receiverPc.remoteDescription &&
+								receiverActiveAttempt === attemptId
+							) {
+								try {
+									await receiverPc.addIceCandidate(cand);
+								} catch {
+									// Ignore stale ICE candidate
+								}
+							} else if (
+								receiverActiveAttempt === null ||
+								attemptId >= receiverActiveAttempt
+							) {
+								const list = receiverPendingIceByAttempt.get(attemptId) ?? [];
+								if (list.length < 256) {
+									list.push(cand);
+									receiverPendingIceByAttempt.set(attemptId, list);
+								}
+							}
+						} else if (msg.type === 'room_frozen') {
+							frozenBanner = {
+								title: String(msg.title || t('room.frozenTitle')),
+								message: String(msg.message || t('room.frozenMessage'))
+							};
+						} else if (msg.type === 'room_closed') {
+							closeReceiverPc();
+							mode = 'closed';
+							errorMsg = String(msg.reason || 'Room closed by Host.');
+						} else if (msg.type === 'error') {
+							errorMsg = String(msg.message || 'Signaling error');
+							if (msg.code === 'ROOM_FROZEN') mode = 'frozen';
+							else {
+								receiverPeerName = '';
+								receiverStage = 'enter_pin';
+							}
+						}
+					})
+					.catch((err) => {
+						errorMsg = err instanceof Error ? err.message : 'Signaling error.';
+					});
+			};
+		} catch (err) {
+			if (err instanceof ApiClientError && err.code === 'ROOM_FROZEN') {
+				clearReceiverReconnectTimers();
+				closeReceiverPc(undefined, false);
+				mode = 'frozen';
+			} else if (err instanceof ApiClientError && err.code === 'ROOM_UNAVAILABLE') {
+				clearReceiverReconnectTimers();
+				closeReceiverPc(undefined, false);
+				mode = 'closed';
+				errorMsg = err.message;
+			} else if (isReconnect && receiverStage === 'reconnecting' && !receiverUserCancelled) {
+				const backoff = Math.min(8000, 1500 * Math.pow(1.6, Math.min(receiverReconnectAttempts, 5)));
+				scheduleReceiverReconnect(backoff);
+			} else {
+				errorMsg = err instanceof ApiClientError ? err.message : 'Unable to join room.';
+				receiverStage = 'enter_pin';
+			}
+		}
+	}
+
+	async function handleReceiverParallelLaneOffer(
+		laneId: number,
+		laneIncarnation: number,
+		includeTcpTurn: boolean,
+		attemptId: number,
+		sdp: string,
+		allIceServers: RTCIceServer[],
+		hostPeerId: string,
+		ws: WebSocket,
+		crypto: AsyncCryptoEngine
+	) {
+		if (!receiverSession || !activeReceiverSaver || !receiverPc) return;
+		const myGen = receiverSessionGen;
+		const mySaver = activeReceiverSaver;
+		const myPrimarySession = receiverSession;
+		const myPrimaryPc = receiverPc;
+		try {
+			// Rust TransferSession strictly enforces monotonic non-reusable laneIncarnation!
+			const laneSession = await myPrimarySession.deriveLane(laneId, laneIncarnation);
+			if (myGen !== receiverSessionGen) {
+				await laneSession.free();
+				return;
+			}
+			const existingPc = receiverLanePcs.get(laneId);
+			if (existingPc) {
+				existingPc.onicecandidate = null;
+				existingPc.ondatachannel = null;
+				existingPc.onconnectionstatechange = null;
+				existingPc.close();
+			}
+			const existingSess = receiverLaneSessions.get(laneId);
+			if (existingSess) {
+				receiverLaneSessions.delete(laneId);
+				await mySaver.waitForLaneDecryptIdle(laneId);
+				await existingSess.free();
+			}
+
+			const rtcCfg = buildRtcConfiguration(allIceServers, receiverTurnAvailable, includeTcpTurn);
+			const lanePc = new RTCPeerConnection(rtcCfg);
+			receiverLanePcs.set(laneId, lanePc);
+			receiverLaneSessions.set(laneId, laneSession);
+
+			let sentReceiverLaneRelay = false;
+			lanePc.onicecandidate = (e) => {
+				if (
+					e.candidate &&
+					e.candidate.candidate &&
+					ws.readyState === WebSocket.OPEN &&
+					receiverLanePcs.get(laneId) === lanePc &&
+					myGen === receiverSessionGen
+				) {
+					if (includeTcpTurn && /\btyp\s+relay\b/i.test(e.candidate.candidate || '')) {
+						if (sentReceiverLaneRelay) return;
+						sentReceiverLaneRelay = true;
+					}
+					ws.send(
+						JSON.stringify({
+							type: 'rtc_ice_candidate',
+							to_peer_id: hostPeerId,
+							candidate: e.candidate.toJSON(),
+							attempt_id: attemptId,
+							lane_id: laneId,
+							lane_incarnation: laneIncarnation
+						})
+					);
+				}
+			};
+
+			const cleanupReceiverLane = () => {
+				if (receiverLanePcs.get(laneId) !== lanePc) return;
+				receiverLanePcs.delete(laneId);
+				receiverLanePendingIce.delete(laneId);
+				lanePc.onicecandidate = null;
+				lanePc.ondatachannel = null;
+				lanePc.onconnectionstatechange = null;
+				try {
+					lanePc.close();
+				} catch {
+					// ignore
+				}
+				if (myGen === receiverSessionGen) {
+					mySaver.setActiveLaneCount(1 + receiverLanePcs.size);
+				}
+				void mySaver.waitForLaneDecryptIdle(laneId).then(() => {
+					if (receiverLaneSessions.get(laneId) === laneSession) {
+						receiverLaneSessions.delete(laneId);
+					}
+					void laneSession.free();
+				});
+			};
+
+			lanePc.onconnectionstatechange = () => {
+				if (lanePc.connectionState === 'failed' || lanePc.connectionState === 'closed') {
+					cleanupReceiverLane();
+				}
+			};
+
+			let acceptedLaneDc = false;
+			lanePc.ondatachannel = (ev) => {
+				const laneDc = ev.channel;
+				if (
+					acceptedLaneDc ||
+					receiverLanePcs.get(laneId) !== lanePc ||
+					myGen !== receiverSessionGen
+				) {
+					try {
+						laneDc.close();
+					} catch {
+						// Ignore duplicate/stale DC close errors
+					}
+					return;
+				}
+				acceptedLaneDc = true;
+				laneDc.binaryType = 'arraybuffer';
+				laneDc.onopen = () => {
+					if (myGen !== receiverSessionGen) return;
+					mySaver.setActiveLaneCount(1 + receiverLanePcs.size);
+				};
+				laneDc.onclose = () => {
+					cleanupReceiverLane();
+				};
+				const abortLaneReceiver = (err: unknown) => {
+					if (myGen !== receiverSessionGen) return;
+					clearReceiverReconnectTimers();
+					receiverResumeTicket = null;
+					receiverResumeCheckpoint = null;
+					void mySaver.abort();
+					activeReceiverSaver = null;
+					errorMsg =
+						err instanceof Error
+							? err.message
+							: 'Decryption or authentication tag verification failed on parallel lane — transfer aborted.';
+					closeReceiverPc();
+				};
+				const dispatchLaneMsg = createOrderedDcMessageQueue(
+					(bytes) => {
+						if (
+							myGen !== receiverSessionGen ||
+							receiverLanePcs.get(laneId) !== lanePc ||
+							!receiverPrimaryDc
+						) {
+							return;
+						}
+						void mySaver
+							.enqueueEncryptedFrame(
+								myPrimaryPc,
+								receiverPrimaryDc,
+								laneSession,
+								myPrimarySession,
+								bytes,
+								(json) => crypto.validateManifestJson(json),
+								(m) => {
+									if (myGen !== receiverSessionGen) return;
+									receiverManifest = m;
+									receiverStage = 'transferring';
+								},
+								(t) => {
+									if (myGen !== receiverSessionGen) return;
+									receiverTelemetry = t;
+									if (t.state === 'completed') {
+										clearReceiverReconnectTimers();
+										receiverResumeTicket = null;
+										receiverResumeCheckpoint = null;
+										closeReceiverLanes();
+										receiverStage = 'completed';
+									}
+								},
+								laneId
+							)
+							.catch(abortLaneReceiver);
+					},
+					{ onError: abortLaneReceiver }
+				);
+				laneDc.onmessage = (msgEv) => {
+					if (
+						myGen !== receiverSessionGen ||
+						receiverLanePcs.get(laneId) !== lanePc ||
+						!receiverPrimaryDc
+					) {
+						return;
+					}
+					dispatchLaneMsg(msgEv.data);
+				};
+			};
+
+			await lanePc.setRemoteDescription({ type: 'offer', sdp });
+			const queued = receiverLanePendingIce.get(laneId) ?? [];
+			receiverLanePendingIce.delete(laneId);
+			for (const cand of queued) {
+				await lanePc.addIceCandidate(cand).catch(() => {});
+			}
+			const ans = await lanePc.createAnswer();
+			await lanePc.setLocalDescription(ans);
+			if (
+				receiverLanePcs.get(laneId) === lanePc &&
+				myGen === receiverSessionGen &&
+				ws.readyState === WebSocket.OPEN
+			) {
+				ws.send(
+					JSON.stringify({
+						type: 'rtc_answer',
+						to_peer_id: hostPeerId,
+						sdp: ans.sdp,
+						attempt_id: attemptId,
+						lane_id: laneId,
+						lane_incarnation: laneIncarnation
+					})
+				);
+			}
+		} catch {
+			// Secondary lane failure never interrupts primary lane 0
+		}
+	}
+
+	async function handleReceiverOffer(
+		includeTcpTurn: boolean,
+		attemptId: number,
+		sdp: string,
+		allIceServers: RTCIceServer[],
+		hostPeerId: string,
+		ws: WebSocket,
+		crypto: AsyncCryptoEngine
+	) {
+		const stageTimeoutMs = includeTcpTurn
+			? TURN_TLS_FALLBACK_TIMEOUT_MS
+			: SIMULTANEOUS_ICE_TIMEOUT_MS;
+		const isResumingTransfer = Boolean(activeReceiverSaver?.isSuspended());
+		closeReceiverPc(attemptId, isResumingTransfer);
+		receiverSessionGen += 1;
+		receiverActiveAttempt = attemptId;
+		if (!isResumingTransfer) {
+			receiverStage = 'connected';
+		}
+		receiverConnStage = includeTcpTurn ? 'turn' : 'lan';
+		receiverConnectedStage = null;
+		receiverStageDeadlineMs = Date.now() + stageTimeoutMs;
+		receiverConnError = '';
+		receiverFailedStages = includeTcpTurn ? ['lan', 'p2p'] : [];
+
+		const diag = createEmptyIceDiag();
+		receiverIceDiag = diag;
+
+		const rtcCfg = buildRtcConfiguration(allIceServers, receiverTurnAvailable, includeTcpTurn);
+		const pc = new RTCPeerConnection(rtcCfg);
+		receiverPc = pc;
+		pc.addEventListener('icecandidateerror', (ev) => {
+			if (receiverPc !== pc) return;
+			const errEv = ev as RTCPeerConnectionIceErrorEvent;
+			diag.iceErrors += 1;
+			diag.lastErrorCode = typeof errEv.errorCode === 'number' ? errEv.errorCode : diag.lastErrorCode;
+			receiverIceDiag = { ...diag };
+		});
+		const saver =
+			isResumingTransfer && activeReceiverSaver
+				? activeReceiverSaver
+				: new ReceiverFileSaver(receiverDirHandle, {
+						createSha256: () => crypto.createSha256(),
+						onResumeTicket: (ticket) => {
+							receiverResumeTicket = ticket;
+						},
+						onResumeState: (accepted) => {
+							clearReceiverReconnectTimers();
+							receiverResumeCheckpoint = null;
+							if (accepted) {
+								receiverStage = 'transferring';
+								noticeMsg =
+									'Reconnected with fresh post-quantum keys — resumed from exact checkpoint.';
+							} else {
+								noticeMsg = 'Checkpoint could not be verified — restarting cleanly from 0%.';
+							}
+						}
+					});
+		activeReceiverSaver = saver;
+
+		const isFinalAttempt =
+			includeTcpTurn || !receiverTurnAvailable || !hasTcpOrTlsTurnServer(allIceServers);
+		if (isFinalAttempt) {
+			receiverStallTimer = setTimeout(() => {
+				if (receiverPc === pc && !receiverConnectedStage) {
+					receiverFailedStages = receiverTurnAvailable ? ['lan', 'p2p', 'turn'] : ['lan', 'p2p'];
+					receiverConnStage = null;
+					receiverStageDeadlineMs = null;
+					receiverConnError = receiverTurnAvailable
+						? 'Unable to connect via LAN, Direct P2P, or STUN/TURN relay.'
+						: 'Direct (LAN) and Direct P2P could not traverse NAT/firewall. Ask Host to enable STUN/TURN fallback.';
+				}
+			}, stageTimeoutMs + 1500);
+		}
+
+		let sentReceiverRelay = false;
+		pc.onicecandidate = (e) => {
+			if (
+				e.candidate &&
+				e.candidate.candidate &&
+				ws.readyState === WebSocket.OPEN &&
+				receiverPc === pc &&
+				receiverActiveAttempt === attemptId
+			) {
+				if (includeTcpTurn && /\btyp\s+relay\b/i.test(e.candidate.candidate || '')) {
+					if (sentReceiverRelay) return;
+					sentReceiverRelay = true;
+				}
+				recordCandidateDiag(diag, 'local', e.candidate.candidate);
+				receiverIceDiag = { ...diag };
+				ws.send(
+					JSON.stringify({
+						type: 'rtc_ice_candidate',
+						to_peer_id: hostPeerId,
+						candidate: e.candidate.toJSON(),
+						attempt_id: attemptId,
+						lane_id: 0
+					})
+				);
+			}
+		};
+
+		pc.onconnectionstatechange = () => {
+			if (
+				receiverPc === pc &&
+				(pc.connectionState === 'failed' || pc.connectionState === 'closed') &&
+				receiverStage === 'transferring'
+			) {
+				void triggerReceiverReconnect(pc);
+			}
+		};
+
+		let acceptedPrimaryDc = false;
+		pc.ondatachannel = (ev) => {
+			const dc = ev.channel;
+			if (acceptedPrimaryDc || receiverPc !== pc) {
+				try {
+					dc.close();
+				} catch {
+					// Ignore duplicate/stale DC close errors
+				}
+				return;
+			}
+			acceptedPrimaryDc = true;
+			dc.binaryType = 'arraybuffer';
+			receiverPrimaryDc = dc;
+			dc.onopen = async () => {
+				if (receiverPc !== pc) return;
+				clearReceiverStallTimer();
+				const details = await detectConnectionDetails(pc);
+				const winnerStage = mapConnTypeToStage(
+					details.connectionType,
+					includeTcpTurn ? 'turn' : 'p2p'
+				);
+				receiverConnectedStage = winnerStage;
+				receiverConnStage = winnerStage;
+				receiverFailedStages = failedStagesForWinner(winnerStage);
+				receiverStageDeadlineMs = null;
+				receiverConnError = '';
+				if (saver.isSuspended() && receiverSession) {
+					await saver.sendResumeRequest(dc, receiverSession);
+				}
+			};
+			dc.onclose = () => {
+				if (receiverPc === pc && receiverStage === 'transferring') {
+					void triggerReceiverReconnect(pc);
+				}
+			};
+			dc.onerror = () => {
+				if (receiverPc === pc && receiverStage === 'transferring') {
+					void triggerReceiverReconnect(pc);
+				}
+			};
+			const abortPrimaryReceiver = (err: unknown) => {
+				if (receiverPc !== pc) return;
+				clearReceiverReconnectTimers();
+				receiverResumeTicket = null;
+				receiverResumeCheckpoint = null;
+				void saver.abort();
+				activeReceiverSaver = null;
+				errorMsg =
+					err instanceof Error
+						? err.message
+						: 'Decryption or authentication tag verification failed — transfer aborted.';
+				closeReceiverPc();
+			};
+			const dispatchPrimaryMsg = createOrderedDcMessageQueue(
+				(bytes) => {
+					if (!receiverSession || receiverPc !== pc) return;
+					if (!receiverConnectedStage) {
+						clearReceiverStallTimer();
+						void detectConnectionDetails(pc).then((d) => {
+							const w = mapConnTypeToStage(d.connectionType, includeTcpTurn ? 'turn' : 'p2p');
+							receiverConnectedStage = w;
+							receiverConnStage = w;
+							receiverFailedStages = failedStagesForWinner(w);
+						});
+						receiverStageDeadlineMs = null;
+					}
+					void saver
+						.enqueueEncryptedFrame(
+							pc,
+							dc,
+							receiverSession,
+							receiverSession,
+							bytes,
+							(json) => crypto.validateManifestJson(json),
+							(m) => {
+								clearReceiverReconnectTimers();
+								receiverManifest = m;
+								receiverStage = 'transferring';
+							},
+							(t) => {
+								receiverTelemetry = t;
+								if (t.state === 'completed') {
+									clearReceiverReconnectTimers();
+									receiverResumeTicket = null;
+									receiverResumeCheckpoint = null;
+									closeReceiverLanes();
+									receiverStage = 'completed';
+								}
+							},
+							0
+						)
+						.catch(abortPrimaryReceiver);
+				},
+				{ onError: abortPrimaryReceiver }
+			);
+			dc.onmessage = (msgEv) => {
+				if (!receiverSession || receiverPc !== pc) return;
+				dispatchPrimaryMsg(msgEv.data);
+			};
+		};
+
+		await pc.setRemoteDescription({ type: 'offer', sdp });
+		const queued = receiverPendingIceByAttempt.get(attemptId) ?? [];
+		receiverPendingIceByAttempt.delete(attemptId);
+		for (const cand of queued) {
+			try {
+				await pc.addIceCandidate(cand);
+			} catch {
+				// Ignore stale ICE candidate
+			}
+		}
+
+		const ans = await pc.createAnswer();
+		await pc.setLocalDescription(ans);
+		if (
+			receiverPc === pc &&
+			receiverActiveAttempt === attemptId &&
+			ws.readyState === WebSocket.OPEN
+		) {
+			ws.send(
+				JSON.stringify({
+					type: 'rtc_answer',
+					to_peer_id: hostPeerId,
+					sdp: ans.sdp,
+					attempt_id: attemptId,
+					lane_id: 0
+				})
+			);
+		}
+	}
+
+	async function copyShareUrl() {
+		if (!hostData) return;
+		try {
+			await navigator.clipboard.writeText(hostData.shareUrl);
+			copiedShare = true;
+			setTimeout(() => (copiedShare = false), 2000);
+		} catch {
+			errorMsg = 'Clipboard access denied. Copy the room link shown below manually.';
+		}
+	}
+</script>
+
+{#if mode === 'unsupported'}
+	<section class="card exec-card">
+		<span class="status-pill"><span class="status-dot"></span>UNSUPPORTED</span>
+		<h1 class="state-title">Unsupported Browser</h1>
+		<p class="muted">
+			Secure P2P File Sharing requires WebRTC DataChannel and WebAssembly support. Please use a
+			modern version of Chrome, Firefox, Edge, or Safari.
+		</p>
+		<a href={appPath('/')} class="btn btn-sm">Back to iced.cloud</a>
+	</section>
+{:else if mode === 'frozen'}
+	<section class="card exec-card">
+		<span class="status-pill warning"><span class="status-dot"></span>FROZEN</span>
+		<h1 class="state-title" style="color:var(--warning)">{t('room.frozenTitle')}</h1>
+		<p class="muted">{t('room.frozenMessage')}</p>
+		<a href={appPath('/')} class="btn btn-sm">Return to iced.cloud</a>
+	</section>
+{:else if mode === 'closed'}
+	<section class="card exec-card">
+		<span class="status-pill"><span class="status-dot"></span>CLOSED</span>
+		<h1 class="state-title">Room Unavailable</h1>
+		<p class="muted">{errorMsg || noticeMsg || 'This file room has expired or been closed.'}</p>
+		<a href={appPath('/')} class="btn btn-primary btn-sm">Create a new room</a>
+	</section>
+{:else if mode === 'host_resume' && resumeHostMeta}
+	<section class="card exec-card">
+		<span class="status-pill accent mono-id"><span class="status-dot"></span>HOST · #{resumeHostMeta.roomId}</span>
+		<h1 class="state-title">Resume Hosting Room</h1>
+		<p class="muted">
+			The page was reloaded, so the browser cleared your in-memory files and PIN. Re-select your
+			files and re-enter the PIN to resume hosting <span class="mono-id">#{resumeHostMeta.roomId}</span>
+			without changing the room link.
+		</p>
+		{#if errorMsg}<div class="alert alert-error" role="alert">{errorMsg}</div>{/if}
+		<form class="stack" on:submit|preventDefault={resumeAsHost}>
+			<button type="button" class="btn" on:click={() => resumeFileInput?.click()}>
+				{resumeFiles.length > 0
+					? `✓ ${resumeFiles.length} file(s) selected`
+					: 'Select files to share'}
+			</button>
+			<input
+				bind:this={resumeFileInput}
+				type="file"
+				multiple
+				hidden
+				on:change={(e) => {
+					const inp = e.currentTarget as HTMLInputElement;
+					if (inp.files) resumeFiles = collectFileList(inp.files);
+				}}
+			/>
+			<label class="sr-only-field">
+				<span class="field-lbl">Room PIN or password</span>
+				<input
+					type="password"
+					class="field-input mono-id"
+					bind:value={resumePin}
+					placeholder="Re-enter room PIN or password"
+					autocomplete="off"
+					required
+				/>
+			</label>
+			<button type="submit" class="btn btn-primary">Resume Host Room</button>
+		</form>
+	</section>
+{:else if mode === 'host' && hostData}
+	<section class="page-shell">
+		<header class="page-head">
+			<div class="page-identity">
+				<div class="page-title-row">
+					<span class="status-pill active">
+						<span class="status-dot"></span>
+						HOST · LIVE
+					</span>
+					<h1 class="page-title">File Room <span class="mono-id">#{hostData.roomId}</span></h1>
+				</div>
+				<p class="page-sub">
+					<span>{hostData.files.length} file{hostData.files.length === 1 ? '' : 's'} ready</span>
+					<span class="sub-sep">·</span>
+					<span>Zero server storage</span>
+					<span class="sub-sep">·</span>
+					<span>ML-KEM-768 + X25519</span>
+				</p>
+			</div>
+			<div class="page-actions">
+				<button type="button" class="btn md-btn-tonal btn-sm" on:click={copyShareUrl}>
+					<MaterialIcons name={copiedShare ? 'check' : 'copy'} size={15} />
+					<span>{copiedShare ? 'Copied' : 'Copy Link'}</span>
+				</button>
+				<button type="button" class="btn md-btn-tonal btn-sm" on:click={() => (qrOpen = true)}>
+					<MaterialIcons name="qr" size={15} />
+					<span>QR</span>
+				</button>
+				<button type="button" class="btn btn-sm" on:click={rotateInvitation}>
+					<MaterialIcons name="key" size={15} />
+					<span>Rotate</span>
+				</button>
+				<button type="button" class="btn btn-danger btn-sm" on:click={closeRoom}>
+					<MaterialIcons name="delete" size={15} />
+					<span>Close</span>
+				</button>
+			</div>
+		</header>
+
+		<QrModal
+			open={qrOpen}
+			url={hostData.shareUrl}
+			title={`File Room #${hostData.roomId}`}
+			subtitle="Scan to join room (PIN/password still required)"
+			filename={`iced-room-${hostData.roomId}.svg`}
+			onClose={() => (qrOpen = false)}
+		/>
+
+		{#if frozenBanner}
+			<div class="alert alert-warning" role="alert">
+				<div>
+					<strong>{frozenBanner.title}</strong>
+					<p>{frozenBanner.message}</p>
+					<div class="row" style="margin-top:0.55rem">
+						<button type="button" class="btn btn-primary btn-sm" on:click={unlockRoom}>Unlock room</button>
+						<button type="button" class="btn btn-sm" on:click={rotateInvitation}>Rotate</button>
+						<button type="button" class="btn btn-danger btn-sm" on:click={closeRoom}>Close</button>
+					</div>
+				</div>
+			</div>
+		{/if}
+
+		{#if errorMsg}<div class="alert alert-error" role="alert">{errorMsg}</div>{/if}
+		{#if noticeMsg}<div class="alert alert-success" role="status">{noticeMsg}</div>{/if}
+
+		<article class="exec-card block">
+			<div class="card-head">
+				<h2 class="card-title">Connected &amp; Waiting Peers</h2>
+				<span class="muted-tag">{peers.length} {peers.length === 1 ? 'peer' : 'peers'}</span>
+			</div>
+			<p class="muted">
+				No peer sees your filenames or receives data until PAKE + Post-Quantum authentication
+				succeeds and you explicitly click <strong>Send</strong>. Verify the Short Authentication
+				String (SAS) out-of-band for sensitive files.
+			</p>
+
+			{#if peers.length === 0}
+				<div class="empty-peers">
+					<p class="muted">
+						Waiting for receiver to open <code class="mono-id share-inline">{hostData.shareUrl}</code>
+					</p>
+				</div>
+			{:else}
+				<div class="peer-list">
+					{#each peers as peer (peer.peerId)}
+						<div class="peer-row">
+							<div class="peer-top">
+								<div class="peer-meta-name">
+									<strong>{peer.peerName}</strong>
+									<span class="muted"> · {peer.browserFamily} · {peer.osLabel}</span>
+								</div>
+								<div class="row">
+									<span class="badge">{peer.stage.replaceAll('_', ' ')}</span>
+									{#if peer.sasCode}
+										<span class="badge badge-pq mono-id">SAS: {peer.sasCode}</span>
+									{/if}
+								</div>
+							</div>
+
+							{#if peer.stage === 'awaiting_host_approval'}
+								<div class="row">
+									<button
+										type="button"
+										class="btn btn-primary btn-sm"
+										on:click={() => approveAndSendToPeer(peer.peerId)}
+									>
+										Send files to {peer.peerName}
+									</button>
+									<button
+										type="button"
+										class="btn btn-danger btn-sm"
+										on:click={() => rejectPeer(peer.peerId)}
+									>
+										Reject
+									</button>
+								</div>
+							{/if}
+
+							{#if peer.stage === 'approved' && (peer.connStage || peer.failedStages.length > 0 || peer.connectedStage)}
+								<ConnectionStageTracker
+									currentStage={peer.connStage}
+									failedStages={peer.failedStages}
+									connectedStage={peer.connectedStage}
+									stageDeadlineMs={peer.stageDeadlineMs}
+									turnEnabled={hostData.fallbackEnabled}
+								/>
+							{/if}
+
+							{#if peer.connError}
+								<div class="alert alert-error">{peer.connError}</div>
+							{/if}
+
+							{#if peer.iceDiag}
+								<details class="ice-diag-details">
+									<summary class="muted" style="font-size:0.74rem;cursor:pointer">
+										Connection diagnostics (host {peer.iceDiag.localHost}/{peer.iceDiag.remoteHost} · mDNS {peer.iceDiag.localMdns}/{peer.iceDiag.remoteMdns} · relay {peer.iceDiag.localRelay}/{peer.iceDiag.remoteRelay})
+									</summary>
+									<pre class="diag-pre mono-id">{formatHostDiagReport(peer)}</pre>
+									<button
+										type="button"
+										class="btn btn-sm"
+										style="margin-top:0.35rem;font-size:0.72rem;padding:0.2rem 0.55rem"
+										on:click={() => copyDiagText(`host_${peer.peerId}`, formatHostDiagReport(peer))}
+									>
+										{copiedDiagKey === `host_${peer.peerId}` ? 'Copied diagnostics' : 'Copy diagnostics'}
+									</button>
+								</details>
+							{/if}
+
+							{#if peer.telemetry}
+								<div class="telemetry">
+									<div class="row" style="justify-content:space-between">
+										<span class="badge badge-pq">Post-Quantum Protected (ML-KEM-768 + X25519)</span>
+										<div class="row" style="gap:0.4rem">
+											{#if peer.telemetry.state === 'transferring' && wakeLockState === 'active'}
+												<span class="muted-tag">Screen awake</span>
+											{/if}
+											<span class="muted-tag">{formatRouteBadge(peer.telemetry)}</span>
+										</div>
+									</div>
+									{#if peer.telemetry.state === 'transferring' && peer.telemetry.transportDetail === 'TURN TCP/TLS'}
+										<p class="muted" style="font-size:0.76rem;margin:0">
+											Using TCP/TLS relay (UDP blocked or timed out) — speed may fluctuate on lossy links.
+										</p>
+									{/if}
+									<div
+										class="md-progress"
+										role="progressbar"
+										aria-label={`Transfer to ${peer.peerName}`}
+										aria-valuemin={0}
+										aria-valuemax={100}
+										aria-valuenow={Math.round(peer.telemetry.progressPercent)}
+									>
+										<div
+											class="md-progress-bar"
+											style={`width:${peer.telemetry.progressPercent}%`}
+										></div>
+									</div>
+									<div class="meta-grid">
+										<strong>{peer.telemetry.progressPercent.toFixed(1)}%</strong>
+										<span
+											>{formatBytes(peer.telemetry.transferredBytes)} / {formatBytes(
+												peer.telemetry.totalBytes
+											)}</span
+										>
+										<span>{formatBytes(peer.telemetry.currentSpeedBps)}/s</span>
+										<span>ETA {formatDuration(peer.telemetry.etaSeconds)}</span>
+										<span>Files {peer.telemetry.filesCompleted}/{peer.telemetry.totalFiles}</span>
+									</div>
+									{#if peer.telemetry.state === 'transferring' || peer.telemetry.state === 'paused'}
+										<div class="row">
+											<button
+												type="button"
+												class="btn btn-sm"
+												on:click={() =>
+													peer.telemetry?.state === 'paused'
+														? hostSenders.get(peer.peerId)?.resume()
+														: hostSenders.get(peer.peerId)?.pause()}
+											>
+												{peer.telemetry.state === 'paused' ? 'Resume' : 'Pause'}
+											</button>
+											<button
+												type="button"
+												class="btn btn-danger btn-sm"
+												on:click={() => rejectPeer(peer.peerId)}
+											>
+												Cancel &amp; Disconnect
+											</button>
+										</div>
+									{/if}
+								</div>
+							{/if}
+						</div>
+					{/each}
+				</div>
+			{/if}
+		</article>
+	</section>
+{:else if mode === 'receiver'}
+	<section class="card exec-card">
+		<div class="receiver-badges">
+			<span class="status-pill accent mono-id"><span class="status-dot"></span>ROOM #{roomId}</span>
+			{#if receiverPeerName && receiverStage !== 'enter_pin'}
+				<span class="badge badge-device">
+					<MaterialIcons name="devices" size={14} />
+					<span>You: <strong>{receiverPeerName}</strong></span>
+				</span>
+			{/if}
+		</div>
+		<h1 class="state-title">Join Encrypted File Room</h1>
+
+		{#if frozenBanner}
+			<div class="alert alert-warning">
+				<strong>{frozenBanner.title}</strong> — {frozenBanner.message}
+			</div>
+		{/if}
+		{#if errorMsg}<div class="alert alert-error" role="alert">{errorMsg}</div>{/if}
+		{#if noticeMsg}<div class="alert alert-success" role="status">{noticeMsg}</div>{/if}
+
+		{#if receiverStage === 'enter_pin'}
+			<p class="muted">
+				Enter the room PIN or password provided by the sender. Your credential is verified
+				peer-to-peer via SPAKE2 and is never sent to the server.
+			</p>
+			<form class="stack" on:submit|preventDefault={() => joinRoomAsReceiver(false)}>
+				<label class="sr-only-field">
+					<span class="field-lbl">Room PIN or password</span>
+					<input
+						type="password"
+						class="field-input mono-id"
+						bind:value={receiverPin}
+						placeholder="Enter PIN or password"
+						autocomplete="off"
+						required
+					/>
+				</label>
+				{#if supportsDirectoryPicker}
+					<button type="button" class="btn btn-sm" on:click={pickStreamingFolder}>
+						{receiverDirHandle
+							? `✓ Save folder: ${receiverDirHandle.name || 'selected'}`
+							: 'Choose save folder (required)'}
+					</button>
+				{/if}
+				<button type="submit" class="btn btn-primary">
+					{supportsDirectoryPicker && !receiverDirHandle
+						? 'Choose Save Folder & Connect'
+						: 'Authenticate & Request Access'}
+				</button>
+			</form>
+		{:else if receiverStage === 'authenticating'}
+			<p class="muted">Performing PAKE + Hybrid ML-KEM-768 / X25519 key establishment...</p>
+		{:else if receiverStage === 'awaiting_approval'}
+			<span class="badge badge-pq mono-id">Session SAS: {receiverSas}</span>
+			<p class="muted">
+				Authenticated! Ask the Host to approve your device and verify the SAS code.
+			</p>
+		{:else if receiverStage === 'connected'}
+			<span class="badge badge-pq mono-id">Session SAS: {receiverSas}</span>
+			<ConnectionStageTracker
+				currentStage={receiverConnStage}
+				failedStages={receiverFailedStages}
+				connectedStage={receiverConnectedStage}
+				stageDeadlineMs={receiverStageDeadlineMs}
+				turnEnabled={receiverTurnAvailable}
+			/>
+			{#if receiverConnError}
+				<div class="alert alert-error">{receiverConnError}</div>
+			{:else}
+				<p class="muted">
+					{#if receiverConnStage === 'lan'}
+						Trying Direct (LAN) local connection...
+					{:else if receiverConnStage === 'p2p'}
+						Direct (LAN) unavailable — trying Direct P2P via STUN...
+					{:else if receiverConnStage === 'turn'}
+						Direct P2P unavailable — connecting via encrypted STUN/TURN relay...
+					{:else}
+						Approved by Host. Negotiating encrypted WebRTC DataChannel...
+					{/if}
+				</p>
+			{/if}
+		{:else if receiverStage === 'reconnecting'}
+			<div class="alert alert-warning" role="status">
+				<strong>Connection interrupted</strong> — waiting for screen/network to re-authenticate with fresh post-quantum keys and resume
+				{#if receiverResumeCheckpoint}
+					from {formatBytes(receiverResumeCheckpoint.transferredBytes)} / {formatBytes(
+						receiverResumeCheckpoint.totalBytes
+					)}
+				{/if}
+				...
+			</div>
+			{#if receiverConnStage}
+				<ConnectionStageTracker
+					currentStage={receiverConnStage}
+					failedStages={receiverFailedStages}
+					connectedStage={receiverConnectedStage}
+					stageDeadlineMs={receiverStageDeadlineMs}
+					turnEnabled={receiverTurnAvailable}
+				/>
+			{/if}
+			<div class="row" style="justify-content:center">
+				<button type="button" class="btn btn-primary btn-sm" on:click={() => void attemptReceiverReconnect()}>
+					Retry now
+				</button>
+				<button type="button" class="btn btn-danger btn-sm" on:click={() => void cancelReceiverTransfer()}>
+					Cancel &amp; discard partial file
+				</button>
+			</div>
+		{:else if (receiverStage === 'transferring' || receiverStage === 'completed') && receiverTelemetry}
+			<ConnectionStageTracker
+				currentStage={receiverConnStage}
+				failedStages={receiverFailedStages}
+				connectedStage={receiverConnectedStage}
+				stageDeadlineMs={receiverStageDeadlineMs}
+				turnEnabled={receiverTurnAvailable}
+			/>
+			<div class="row" style="justify-content:center">
+				<span class="badge badge-pq">Post-Quantum Protected</span>
+				{#if receiverStage === 'transferring' && wakeLockState === 'active'}
+					<span class="muted-tag">Screen awake</span>
+				{/if}
+				<span class="muted-tag">{formatRouteBadge(receiverTelemetry)}</span>
+			</div>
+			{#if receiverStage === 'transferring' && receiverTelemetry.transportDetail === 'TURN TCP/TLS'}
+				<p class="muted" style="font-size:0.76rem">
+					Using TCP/TLS relay (UDP blocked or timed out) — speed may fluctuate on lossy links.
+				</p>
+			{/if}
+			{#if receiverStage === 'transferring' && (wakeLockState === 'denied' || wakeLockState === 'unsupported')}
+				<p class="muted" style="font-size:0.78rem">
+					Keep this screen awake until the transfer finishes (auto-resume is active if interrupted).
+				</p>
+			{/if}
+			<div
+				class="md-progress"
+				role="progressbar"
+				aria-label="Incoming file transfer"
+				aria-valuemin={0}
+				aria-valuemax={100}
+				aria-valuenow={Math.round(receiverTelemetry.progressPercent)}
+			>
+				<div
+					class="md-progress-bar"
+					style={`width:${receiverTelemetry.progressPercent}%`}
+				></div>
+			</div>
+			<div class="meta-grid">
+				<strong>{receiverTelemetry.progressPercent.toFixed(1)}%</strong>
+				<span
+					>{formatBytes(receiverTelemetry.transferredBytes)} / {formatBytes(
+						receiverTelemetry.totalBytes
+					)}</span
+				>
+				{#if receiverTelemetry.state === 'transferring'}
+					<span>{formatBytes(receiverTelemetry.currentSpeedBps)}/s</span>
+					<span>ETA {formatDuration(receiverTelemetry.etaSeconds)}</span>
+				{/if}
+				<span>Avg {formatBytes(receiverTelemetry.averageSpeedBps)}/s</span>
+				<span>Files {receiverTelemetry.filesCompleted}/{receiverTelemetry.totalFiles}</span>
+			</div>
+			{#if receiverManifest}
+				<p class="muted file-cur">Current: {receiverTelemetry.currentFileName || 'Completed'}</p>
+			{/if}
+			{#if receiverTelemetry.diagDetail || receiverIceDiag}
+				<details class="ice-diag-details" style="width:100%;text-align:left">
+					<summary class="muted" style="font-size:0.74rem;cursor:pointer">
+						Transfer flow diagnostics{receiverIceDiag ? ` (relay ${receiverIceDiag.localRelay}/${receiverIceDiag.remoteRelay})` : ''}
+					</summary>
+					<pre class="diag-pre mono-id">{formatReceiverDiagReport(receiverStage, receiverTelemetry, receiverIceDiag, wakeLockState)}</pre>
+					<button
+						type="button"
+						class="btn btn-sm"
+						style="margin-top:0.35rem;font-size:0.72rem;padding:0.2rem 0.55rem"
+						on:click={() => copyDiagText('rx_diag', formatReceiverDiagReport(receiverStage, receiverTelemetry, receiverIceDiag, wakeLockState))}
+					>
+						{copiedDiagKey === 'rx_diag' ? 'Copied diagnostics' : 'Copy diagnostics'}
+					</button>
+				</details>
+			{/if}
+			<p class="muted" style="font-size:0.76rem">
+				Security reminder: Because transfers are end-to-end encrypted, iced.cloud cannot scan
+				received files for malware. Only accept files from trusted senders.
+			</p>
+		{:else if receiverStage === 'rejected'}
+			<p class="muted">Connection was declined by the Host.</p>
+			<a href={appPath('/')} class="btn btn-sm">Return home</a>
+		{/if}
+	</section>
+{/if}
+
+<style>
+	.card {
+		max-width: 500px;
+		width: 100%;
+		padding: 1.65rem 1.75rem;
+		display: flex;
+		flex-direction: column;
+		align-items: center;
+		gap: 0.9rem;
+		text-align: center;
+	}
+	.diag-pre {
+		margin: 0.35rem 0 0;
+		padding: 0.45rem 0.55rem;
+		font-size: 0.68rem;
+		line-height: 1.4;
+		white-space: pre-wrap;
+		word-break: break-word;
+		border-radius: 6px;
+		background: var(--surface-subtle, rgba(127, 149, 167, 0.08));
+		color: var(--text-muted);
+		text-align: left;
+	}
+	.card > .stack,
+	.card > .alert,
+	.card > .md-progress,
+	.card > .meta-grid {
+		width: 100%;
+	}
+	.state-title {
+		font-size: 1.24rem;
+		font-weight: 600;
+		letter-spacing: -0.02em;
+		color: var(--md-on-surface);
+	}
+	.block {
+		padding: 1.45rem 1.65rem;
+		display: flex;
+		flex-direction: column;
+		gap: 0.95rem;
+	}
+	.empty-peers {
+		padding: 1.25rem 0.25rem 0.5rem;
+		border-top: 1px solid var(--md-outline-variant);
+	}
+	.share-inline {
+		color: var(--md-primary-bright);
+		font-size: 0.84rem;
+	}
+	.peer-list {
+		display: flex;
+		flex-direction: column;
+		border-top: 1px solid var(--md-outline-variant);
+	}
+	.peer-row {
+		padding: 1rem 0.25rem;
+		border-bottom: 1px solid var(--md-outline-variant);
+		display: flex;
+		flex-direction: column;
+		gap: 0.7rem;
+	}
+	.peer-row:last-child {
+		border-bottom: none;
+		padding-bottom: 0.25rem;
+	}
+	.peer-top {
+		display: flex;
+		justify-content: space-between;
+		align-items: center;
+		gap: 0.75rem;
+		flex-wrap: wrap;
+	}
+	.peer-meta-name {
+		font-size: 0.92rem;
+	}
+	.telemetry {
+		display: flex;
+		flex-direction: column;
+		gap: 0.55rem;
+	}
+	.meta-grid {
+		display: flex;
+		justify-content: space-between;
+		gap: 0.7rem;
+		flex-wrap: wrap;
+		font-size: 0.8rem;
+		color: var(--md-on-surface-variant);
+		font-variant-numeric: tabular-nums;
+	}
+	.meta-grid strong {
+		color: var(--md-on-surface);
+	}
+	.stack {
+		display: flex;
+		flex-direction: column;
+		gap: 0.7rem;
+	}
+	.row {
+		display: flex;
+		gap: 0.5rem;
+		flex-wrap: wrap;
+		align-items: center;
+	}
+	.muted {
+		color: var(--md-on-surface-variant);
+		font-size: 0.84rem;
+		line-height: 1.5;
+	}
+	.file-cur {
+		overflow-wrap: anywhere;
+	}
+	.sr-only-field {
+		display: flex;
+		flex-direction: column;
+		text-align: left;
+		gap: 0.28rem;
+		width: 100%;
+	}
+	.field-lbl {
+		font-size: 0.78rem;
+		color: var(--md-on-surface-variant);
+	}
+	.receiver-badges {
+		display: flex;
+		align-items: center;
+		justify-content: center;
+		gap: 0.45rem;
+		flex-wrap: wrap;
+	}
+	.badge-device {
+		border-color: rgba(121, 184, 215, 0.32);
+		background: var(--md-primary-container);
+		color: var(--md-on-primary-container);
+	}
+</style>

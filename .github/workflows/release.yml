@@ -1,0 +1,304 @@
+name: Release & Signed Prebuilt Images
+
+on:
+  push:
+    branches: [main]
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  verify-release:
+    name: Gate release on full CI verification
+    permissions:
+      contents: read
+      checks: write
+    uses: ./.github/workflows/ci.yml
+
+  publish-images:
+    name: Build, sign (Cosign), SBOM & attest (${{ matrix.component }})
+    needs: [verify-release]
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - component: api
+            dockerfile: infrastructure/docker/Dockerfile.api
+          - component: web
+            dockerfile: infrastructure/docker/Dockerfile.web
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set deterministic SOURCE_DATE_EPOCH for reproducible builds
+        run: |
+          echo "SOURCE_DATE_EPOCH=$(git log -1 --pretty=%ct)" >> "$GITHUB_ENV"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Compute image metadata and tags
+        id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ghcr.io/${{ github.repository }}/${{ matrix.component }}
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern=v{{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=sha,prefix=sha-
+            type=raw,value=latest,enable=${{ github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v') }}
+
+      - name: Build and push reproducible container image with OCI SBOM & SLSA provenance
+        id: build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: ${{ matrix.dockerfile }}
+          push: true
+          provenance: mode=max
+          sbom: true
+          build-args: |
+            SOURCE_DATE_EPOCH=${{ env.SOURCE_DATE_EPOCH }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha,scope=iced-${{ matrix.component }}
+          cache-to: type=gha,mode=max,scope=iced-${{ matrix.component }}
+
+      - name: Install Sigstore Cosign
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+
+      - name: Sign published image digest keylessly with Sigstore Cosign (OIDC)
+        env:
+          REPO_LOWER: ${{ github.repository }}
+          COMPONENT: ${{ matrix.component }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          set -euo pipefail
+          REPO_LC="$(printf '%s' "$REPO_LOWER" | tr '[:upper:]' '[:lower:]')"
+          IMG_REF="ghcr.io/${REPO_LC}/${COMPONENT}@${DIGEST}"
+          cosign sign --yes "$IMG_REF"
+
+      - name: Generate GitHub SLSA Build Provenance Attestation for OCI image
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ghcr.io/${{ github.repository }}/${{ matrix.component }}
+          subject-digest: ${{ steps.build.outputs.digest }}
+          push-to-registry: true
+
+  publish-github-release:
+    name: Publish signed GitHub Release with SBOMs & provenance
+    needs: [publish-images]
+    if: startsWith(github.ref, 'refs/tags/v')
+    permissions:
+      contents: write
+      packages: read
+      id-token: write
+      attestations: write
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract prebuilt Linux x86_64 binaries & web bundle from signed GHCR images
+        id: extract
+        env:
+          REPO_LOWER: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          REPO_LC="$(printf '%s' "$REPO_LOWER" | tr '[:upper:]' '[:lower:]')"
+          VER="${TAG#v}"
+          API_IMG="ghcr.io/${REPO_LC}/api:${VER}"
+          WEB_IMG="ghcr.io/${REPO_LC}/web:${VER}"
+          EPOCH="$(git log -1 --pretty=%ct)"
+
+          mkdir -p release-dist/api release-dist/web
+
+          docker pull "$API_IMG"
+          API_DIGEST="$(docker inspect --format='{{index .RepoDigests 0}}' "$API_IMG")"
+          API_CID="$(docker create "$API_IMG")"
+          docker cp "${API_CID}:/app/iced-api" release-dist/api/iced-api
+          docker cp "${API_CID}:/app/migrations" release-dist/api/migrations
+          docker rm -f "$API_CID"
+          tar --sort=name --mtime="@${EPOCH}" --owner=0 --group=0 --numeric-owner \
+            -C release-dist/api -czf "release-dist/iced-api-${TAG}-linux-x86_64.tar.gz" iced-api migrations
+
+          docker pull "$WEB_IMG"
+          WEB_DIGEST="$(docker inspect --format='{{index .RepoDigests 0}}' "$WEB_IMG")"
+          WEB_CID="$(docker create "$WEB_IMG")"
+          docker cp "${WEB_CID}:/app/build" release-dist/web/build
+          docker cp "${WEB_CID}:/app/package.json" release-dist/web/package.json
+          docker cp "${WEB_CID}:/app/node_modules" release-dist/web/node_modules
+          docker rm -f "$WEB_CID"
+          tar --sort=name --mtime="@${EPOCH}" --owner=0 --group=0 --numeric-owner \
+            -C release-dist/web -czf "release-dist/iced-web-${TAG}-node26.tar.gz" build package.json node_modules
+
+          echo "api_digest=${API_DIGEST}" >> "$GITHUB_OUTPUT"
+          echo "web_digest=${WEB_DIGEST}" >> "$GITHUB_OUTPUT"
+
+      - name: Set up pnpm & Node 26 to package portable static offline frontend ZIP
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          version: 12.29.0
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 26.15.0
+          cache: pnpm
+          cache-dependency-path: apps/web/pnpm-lock.yaml
+
+      - name: Build portable static frontend ZIP (host-independent, works with any iced.cloud API)
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          mkdir -p apps/web/static/wasm
+          cp -a release-dist/web/build/client/wasm/. apps/web/static/wasm/
+          (
+            cd apps/web
+            pnpm install --frozen-lockfile
+            STATIC_PAGES=1 PUBLIC_BASE_PATH="" VITE_DEFAULT_API_BASE="https://iced.cloud" pnpm run build:static
+            cp build-static/404.html build-static/index.html
+            touch build-static/.nojekyll
+          )
+          (cd apps/web/build-static && zip -r -q "../../../release-dist/iced-web-static-${TAG}.zip" .)
+
+      - name: Generate standalone SPDX SBOM for repository & dependencies
+        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
+        with:
+          format: spdx-json
+          output-file: release-dist/iced-cloud-${{ github.ref_name }}.spdx.json
+
+      - name: Generate SHA256SUMS and attest release archives
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          cp docker-compose.yml release-dist/docker-compose.yml
+          cp scripts/install.sh release-dist/install.sh
+          (
+            cd release-dist
+            sha256sum \
+              "iced-api-${TAG}-linux-x86_64.tar.gz" \
+              "iced-web-${TAG}-node26.tar.gz" \
+              "iced-web-static-${TAG}.zip" \
+              "iced-cloud-${TAG}.spdx.json" \
+              docker-compose.yml \
+              install.sh > SHA256SUMS
+          )
+          ls -lh release-dist
+
+      - name: Attest Build Provenance for release archives
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            release-dist/iced-api-${{ github.ref_name }}-linux-x86_64.tar.gz
+            release-dist/iced-web-${{ github.ref_name }}-node26.tar.gz
+            release-dist/iced-web-static-${{ github.ref_name }}.zip
+            release-dist/iced-cloud-${{ github.ref_name }}.spdx.json
+            release-dist/SHA256SUMS
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
+          API_DIGEST: ${{ steps.extract.outputs.api_digest }}
+          WEB_DIGEST: ${{ steps.extract.outputs.web_digest }}
+        run: |
+          set -euo pipefail
+          REPO_LC="$(printf '%s' "$REPO" | tr '[:upper:]' '[:lower:]')"
+          VER="${TAG#v}"
+
+          cat > release-notes.md <<EOF
+          ## iced.cloud ${TAG}
+
+          Signed, reproducible production Docker images (with attached OCI SPDX SBOM + SLSA build provenance) and standalone Linux x86_64 bundles — **zero compilation required on your server**.
+
+          ### One-Click Install (Adaptive Resource Auto-Tuning)
+
+          \`\`\`bash
+          # Docker Compose — official signed prebuilt images (zero compile)
+          curl -fsSL https://raw.githubusercontent.com/${REPO}/${TAG}/scripts/install.sh | sudo bash -s -- --mode docker --version ${VER}
+
+          # Docker Compose — build containers locally from source
+          curl -fsSL https://raw.githubusercontent.com/${REPO}/${TAG}/scripts/install.sh | sudo bash -s -- --mode docker --build
+
+          # Native Linux Binary + systemd — official SHA-256-verified release binaries
+          curl -fsSL https://raw.githubusercontent.com/${REPO}/${TAG}/scripts/install.sh | sudo bash -s -- --mode binary --version ${VER}
+
+          # Native Linux Binary + systemd — compile Rust + WASM + Web locally from source
+          curl -fsSL https://raw.githubusercontent.com/${REPO}/${TAG}/scripts/install.sh | sudo bash -s -- --mode binary --build
+          \`\`\`
+
+          ### Signed Container Images (GHCR)
+
+          - \`${API_DIGEST}\`
+          - \`${WEB_DIGEST}\`
+
+          ### Verify Signatures & Provenance
+
+          \`\`\`bash
+          # Verify Sigstore Cosign keyless signature
+          cosign verify "${API_DIGEST}" \\
+            --certificate-identity-regexp="^https://github.com/${REPO}/" \\
+            --certificate-oidc-issuer="https://token.actions.githubusercontent.com"
+
+          # Verify GitHub SLSA Build Provenance
+          gh attestation verify "oci://${API_DIGEST}" --repo "${REPO}"
+          \`\`\`
+
+          ### Release Artifacts
+
+          - \`iced-api-${TAG}-linux-x86_64.tar.gz\` — stripped Rust API binary + SQL migrations
+          - \`iced-web-${TAG}-node26.tar.gz\` — production SvelteKit 3 + Rust/WASM bundle for Node.js 26
+          - \`iced-web-static-${TAG}.zip\` — host-independent static frontend + WASM bundle (serve locally or on any static host and connect to any \`iced.cloud\` API instance)
+          - \`iced-cloud-${TAG}.spdx.json\` — SPDX Software Bill of Materials (SBOM)
+          - \`SHA256SUMS\` — deterministic SHA-256 verification checksums
+          EOF
+
+          ASSETS=(
+            "release-dist/iced-api-${TAG}-linux-x86_64.tar.gz"
+            "release-dist/iced-web-${TAG}-node26.tar.gz"
+            "release-dist/iced-web-static-${TAG}.zip"
+            "release-dist/iced-cloud-${TAG}.spdx.json"
+            "release-dist/docker-compose.yml"
+            "release-dist/install.sh"
+            "release-dist/SHA256SUMS"
+          )
+
+          if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
+            gh release edit "$TAG" --repo "$REPO" --title "iced.cloud ${TAG}" --notes-file release-notes.md
+            gh release upload "$TAG" --repo "$REPO" --clobber "${ASSETS[@]}"
+          else
+            gh release create "$TAG" --repo "$REPO" \
+              --title "iced.cloud ${TAG}" \
+              --notes-file release-notes.md \
+              "${ASSETS[@]}"
+          fi

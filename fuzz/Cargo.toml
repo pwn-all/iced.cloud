@@ -1,0 +1,42 @@
+[package]
+name = "iced-cloud-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+iced-crypto = { path = "../crates/crypto" }
+iced-links = { path = "../crates/links" }
+iced-security = { path = "../crates/security" }
+
+[[bin]]
+name = "fuzz_frame_header"
+path = "fuzz_targets/fuzz_frame_header.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_manifest_path"
+path = "fuzz_targets/fuzz_manifest_path.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_abuse_sanitizer"
+path = "fuzz_targets/fuzz_abuse_sanitizer.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_url_validator"
+path = "fuzz_targets/fuzz_url_validator.rs"
+test = false
+doc = false
+bench = false

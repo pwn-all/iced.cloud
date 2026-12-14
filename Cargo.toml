@@ -1,0 +1,92 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/common",
+    "crates/core",
+    "crates/crypto",
+    "crates/crypto-wasm",
+    "crates/security",
+    "crates/geoip",
+    "crates/reputation",
+    "crates/storage",
+    "crates/links",
+    "crates/rooms",
+    "crates/signaling",
+    "crates/api",
+]
+exclude = ["fuzz"]
+
+[workspace.package]
+version = "1.0.4"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+# Async & HTTP
+axum = { version = "0.8.9", features = ["ws", "macros"] }
+axum-extra = { version = "0.12.6", features = ["cookie"] }
+tokio = { version = "1.54.2", features = ["full"] }
+tower = "0.5.3"
+futures-util = "0.3.34"
+reqwest = { version = "0.13.5", default-features = false, features = ["json", "query", "form", "rustls"] }
+async-trait = "0.1.92"
+
+# Serialization & Types
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+chrono = { version = "0.4.46", features = ["serde"] }
+uuid = { version = "1.29.3", features = ["v4", "serde"] }
+thiserror = "2.0.21"
+url = "2.5.9"
+idna = "1.1.0"
+ipnet = "2.12.3"
+base64 = "0.23.1"
+hex = "0.4.3"
+arc-swap = "1.9.5"
+percent-encoding = "2.3.2"
+
+# Logging & Observability
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["json", "env-filter"] }
+
+# Persistence & Ephemeral State
+sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "tls-rustls", "postgres", "chrono", "uuid", "json", "migrate", "macros"] }
+redis = { version = "1.8.5", features = ["tokio-comp", "connection-manager"] }
+maxminddb = "0.33.0"
+
+# Cryptography (reviewed standard crates)
+getrandom = { version = "0.4.4", features = ["sys_rng"] }
+subtle = "2.6.1"
+zeroize = { version = "1.9.2", features = ["derive"] }
+sha1 = "0.11.0"
+sha2 = "0.11.3"
+hmac = "0.13.0"
+hkdf = "0.13.0"
+chacha20poly1305 = { version = "0.11.0", features = ["getrandom", "zeroize"] }
+x25519-dalek = { version = "3.0.0", features = ["static_secrets", "zeroize", "getrandom"] }
+ml-kem = { version = "0.3.8", features = ["zeroize", "getrandom"] }
+spake2 = "0.4.0"
+
+# WebAuthn / Passkeys
+webauthn-rs = { version = "0.6.3", features = ["danger-allow-state-serialisation"] }
+
+# Testing
+proptest = "1.12.0"
+
+# Internal crates
+iced-common = { path = "crates/common" }
+iced-core = { path = "crates/core" }
+iced-crypto = { path = "crates/crypto" }
+iced-security = { path = "crates/security" }
+iced-geoip = { path = "crates/geoip" }
+iced-reputation = { path = "crates/reputation" }
+iced-storage = { path = "crates/storage" }
+iced-links = { path = "crates/links" }
+iced-rooms = { path = "crates/rooms" }
+iced-signaling = { path = "crates/signaling" }
+
+[profile.release]
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
