@@ -9,7 +9,7 @@
 `iced.cloud` is a privacy-first, security-by-design modular monolith uniting two ephemeral information-sharing products under a single minimalist interface:
 
 1. **Secure URL Shortener (`/l#<7-char-base58>`)** — policy-governed, auto-expiring links with server-side GeoIP / Tor / VPN / OS enforcement, URL reputation screening, tracking-parameter sanitization, mini Proof-of-Work anti-bot protection, and capability-authorized private analytics (`!ADMIN_SECRET`).
-2. **Secure File Sharing (`/f#<7-char-base58>`)** — zero-server-storage, direct peer-to-peer (LAN-first, WebRTC DataChannel) file and folder transfer protected by an application-layer PAKE + Hybrid Post-Quantum (X25519 + ML-KEM-768) + XChaCha20-Poly1305 cryptographic protocol compiled from Rust to WebAssembly.
+2. **Secure File Sharing (`/f#<7-char-base58>`)** — zero-server-storage, WebRTC DataChannel (direct or TURN-relayed) file and folder transfer protected by an application-layer PAKE + Hybrid Post-Quantum (X25519 + ML-KEM-768) + XChaCha20-Poly1305 cryptographic protocol compiled from Rust to WebAssembly.
 
 ### Priority Hierarchy
 1. Security
@@ -122,8 +122,9 @@ iced-cloud/
    - Stores strictly ephemeral state with explicit TTLs: active room metadata, admission attempt tokens, single-use PoW challenges, HMAC-hashed IP rate limits/bans, short-lived management/auth sessions, and URL reputation TTL cache.
    - Persistence disabled (`save ""`, `appendonly no`) for the ephemeral instance.
 4. **Peer ↔ Peer (WebRTC DataChannel):**
-   - Direct LAN (host/mDNS candidates) preferred over Direct Internet P2P (STUN).
-   - TURN relay is disabled by default and never activated silently.
+   - New web rooms use `automatic_direct` with hosted STUN/TURN fallback enabled. ICE prefers a direct route. When UDP TURN is available, the first attempt gathers host, STUN and UDP relay candidates in parallel. A relay candidate alone does not establish which route carried the file.
+   - If that attempt fails and the deployment offers TURN over TCP or TLS, both peers can retry with relay-only ICE. If only TCP/TLS TURN is configured, those URLs can already participate in the first attempt.
+   - Turning fallback off keeps configured STUN for direct P2P and excludes TURN. Choosing a custom provider adds its ICE servers locally on the host. See the [room API](../api/API_SPECIFICATION.md#file-sharing-rooms--signaling) for the separate API defaults.
    - DTLS-SCTP transport is treated as untrusted against future quantum adversaries; application-layer PAKE + X25519 + ML-KEM-768 + XChaCha20-Poly1305 runs end-to-end above DataChannel.
 5. **Backend ↔ External Intelligence Providers:**
    - GeoIP and Tor exit lists operate locally from periodically refreshed files/databases (zero per-request visitor IP leakage).

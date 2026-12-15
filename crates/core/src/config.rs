@@ -66,7 +66,7 @@ pub struct AppConfig {
     pub pow_base_difficulty: u8,
     /// Configurable STUN servers for Direct P2P mode.
     pub stun_servers: Vec<String>,
-    /// Optional TURN server URL(s), comma-separated (disabled by default; never used without user consent).
+    /// Comma-separated TURN URLs. The web app requests hosted fallback by default.
     pub turn_server_url: Option<String>,
     /// Shared secret for ephemeral coturn REST API HMAC-SHA1 TURN credentials.
     pub turn_shared_secret: Option<SecretString>,

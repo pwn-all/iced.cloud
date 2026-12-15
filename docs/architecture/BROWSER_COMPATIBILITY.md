@@ -21,19 +21,17 @@ This document honestly records real-world browser capabilities and limitations a
 
 ### 2.1. Streaming File Save & Large File RAM Limits
 - **Chromium Desktop:** Uses **File System Access API** (`showSaveFilePicker` / `showDirectoryPicker`) to stream decrypted chunks directly to disk via `FileSystemWritableFileStream` with bounded RAM usage (~1–4 MiB regardless of multi-GB transfer size).
-- **Firefox / Safari / Mobile Browsers (No direct disk streaming API):**
-  - We **never** silently accumulate multi-gigabyte files into an in-memory `Blob` that crashes the browser tab.
-  - When File System Access API is unavailable, the receiver enforces an explicit safe in-memory ceiling (**256 MiB** on desktop fallback, **64 MiB** on mobile) and warns the user clearly before starting larger transfers.
-  - For multiple files without `showDirectoryPicker`, individual files are downloaded cleanly or streamed into a bounded archive with explicit size warnings.
+- **Browsers without a file picker** can use the origin private file system (OPFS) when available. A transfer can fail partway through if the site runs out of storage quota, especially in private browsing. For large files, use a regular browser profile with sufficient free space. When no streaming destination is available, the receiver limits in-memory buffering.
 
 ### 2.2. Local Network Only Mode & mDNS Restrictions
 - Modern browsers conceal local LAN IPs behind `.local` mDNS hostnames unless media permissions are granted (which `iced.cloud` intentionally does **not** request to preserve privacy).
 - In `Local Network Only` mode, `iceServers: []` is configured so zero STUN/TURN servers are contacted. However, `RTCPeerConnection.getStats()` may report `candidateType: "host"` for either a true LAN interface, a local VPN tunnel, or a loopback interface. We validate candidate pair stats carefully and display **"Local network"** only when `local.candidateType === "host"` AND `remote.candidateType === "host"` with no relay/srflx candidates, while clearly documenting that browser ICE stats alone are not a cryptographic proof of physical LAN locality.
-- **Guest Wi-Fi / AP Isolation / iOS Local Network Permission:** Devices on isolated wireless networks cannot communicate over LAN even on the same SSID; the UI displays an explicit diagnostic message rather than silently falling back to relay.
+- **Guest Wi-Fi, AP isolation and iOS local network permissions** can prevent a LAN connection even on the same SSID. The web app uses automatic routing by default. The separate `local_network_only` API mode restricts ICE to host candidates.
 
 ### 2.3. NAT, CGNAT, and Corporate Firewalls
-- Direct P2P (STUN-only) succeeds for Full Cone, Restricted Cone, and Port-Restricted NATs, but **cannot** punch through dual Symmetric NATs or restrictive UDP-blocking corporate firewalls without a TURN relay.
-- Because `iced.cloud` disables TURN relay by default and never activates it silently, users encountering NAT traversal failure receive a clear `P2P_UNAVAILABLE` explanation.
+- **Fallback to TURN / STUN** starts on with the hosted provider. The browser can contact STUN to discover a public address and gather UDP TURN candidates while it checks direct routes. The connection badge shows **Secure Relay** when TURN carries the transfer.
+- Restrictive NATs and firewalls can block direct connectivity. When configured, TURN over TCP or TLS can provide an alternative if UDP fails. Throughput depends on the relay path, congestion and browser resources.
+- Turn fallback off in **File Sharing Settings** to allow direct paths only. Configured STUN servers can still be contacted. If no direct route works, the transfer cannot start in this mode.
 
 ### 2.4. OS Detection for URL Shortener
 - Server-side OS enforcement uses `Sec-CH-UA-Platform` (User-Agent Client Hints) combined with `User-Agent` parsing and consistency validation. Browser headers are client-supplied heuristics and can be spoofed by determined attackers; `iced.cloud` explicitly documents that OS restrictions are not hardware device attestation.

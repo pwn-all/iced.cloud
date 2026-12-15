@@ -341,7 +341,7 @@ impl RoomService {
         if req.connection_mode == ConnectionMode::SecureRelay && !req.explicit_relay_consent {
             return Err(ApiError::new(
                 ErrorCode::PolicyConflict,
-                "Secure Relay mode requires explicit user consent and is disabled by default.",
+                "Secure Relay mode requires explicit_relay_consent=true.",
             ));
         }
 

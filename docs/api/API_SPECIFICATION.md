@@ -41,6 +41,11 @@ Every error response uses:
 | `POST` | `/api/v1/manage/links/{id}/rotate-key` | Mgmt session + CSRF OR owner | Generate new 44-char Base58 admin secret, replace verifier, invalidate all prior management sessions |
 
 ### File Sharing Rooms & Signaling
+
+The web app sends `{"connection_mode":"automatic_direct","explicit_relay_consent":true}` by default. This allows the API to include configured TURN URLs alongside STUN. Turning fallback off or choosing custom servers sets the flag to `false`. The host adds custom servers locally.
+
+For raw API requests, omitting both fields selects `automatic_direct` with `explicit_relay_consent=false`. Configured STUN servers remain available. The `local_network_only` mode returns an empty ICE list. The separate `secure_relay` mode requires both the flag and a configured TURN server.
+
 | Method | Path | Auth | Purpose |
 |---|---|---|---|
 | `POST` | `/api/v1/rooms` | Public | Create room; returns `{ room_id, share_url, host_token, host_peer_id, expires_at, connection_mode, ice_servers }` |

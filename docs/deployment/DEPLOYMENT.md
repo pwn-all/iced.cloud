@@ -23,6 +23,16 @@ sudo ./scripts/install.sh \
   --non-interactive
 ```
 
+### WebRTC connectivity
+
+The web app enables hosted STUN/TURN fallback for new rooms. The provider uses the selected API deployment. The sample environment and installer configure STUN and leave TURN unconfigured.
+
+- `ICED_STUN_SERVERS` lists comma-separated STUN URLs for direct Internet connectivity.
+- Set `ICED_TURN_SERVER_URL` to the comma-separated URLs served by your TURN deployment. Include a UDP endpoint for the first attempt and a TCP or TLS endpoint for restrictive networks.
+- Set `ICED_TURN_SHARED_SECRET` on the API to match the TURN service when using shared-secret authentication. The API then issues credentials valid for one hour.
+
+Check the route badge during a transfer. **Secure Relay** means the relay forwards encrypted traffic. A direct connection can still have gathered relay candidates. Plan for relay bandwidth separately from the signaling API. [Measured transfer rates](../architecture/BENCHMARKS.md#500-mib-file-transfers)
+
 ### Automatic HTTPS (Let's Encrypt)
 Caddy 2.9 automatically requests, validates (HTTP-01 / TLS-ALPN-01), and renews **Let's Encrypt** certificates for `ICED_DOMAIN` as soon as DNS `A`/`AAAA` points to the server and ports `80`/`443` are open. Certificates are persisted in the `caddy_data` Docker volume.
 

@@ -38,6 +38,34 @@ test.describe('iced.cloud UI & Legal E2E flows', () => {
 		await expect(page.getByRole('slider', { name: /Freeze Selector/i })).toBeVisible();
 	});
 
+	for (const hosted of [true, false]) {
+		test(`File rooms request hosted TURN ${hosted ? 'by default' : 'only when enabled'}`, async ({ page }) => {
+			await page.goto('/file');
+			await page.getByRole('button', { name: 'File sharing settings' }).click();
+			const toggle = page.getByRole('switch', { name: /Fallback to TURN/i });
+			await expect(toggle).toBeChecked();
+			const provider = page.getByRole('button', { name: 'iced.cloud (Ours)' });
+			await expect(provider).toHaveAttribute('aria-pressed', 'true');
+			if (!hosted) {
+				await toggle.uncheck();
+				await expect(provider).toBeHidden();
+			}
+			await page.keyboard.press('Escape');
+			await page.locator('input[type="file"]:not([webkitdirectory])').setInputFiles({
+				name: 'route.txt', mimeType: 'text/plain', buffer: Buffer.from('route test')
+			});
+			await page.getByRole('button', { name: /Set PIN \/ Password/i }).click();
+			await page.getByRole('textbox', { name: 'Room PIN' }).fill('849203');
+			await page.route('**/api/v1/rooms', route => route.fulfill({ status: 400, json: {} }));
+			const request = page.waitForRequest('**/api/v1/rooms');
+			await page.getByRole('button', { name: /^Freeze Room$/i }).click();
+			expect((await request).postDataJSON()).toMatchObject({
+				connection_mode: 'automatic_direct',
+				explicit_relay_consent: hosted
+			});
+		});
+	}
+
 	test('File Sharing enforces weak PIN blocklist and accepts strong PIN', async ({ page }) => {
 		await page.goto('/file');
 		await expect(page.getByRole('region', { name: 'Drop files or folders here' })).toBeVisible();

@@ -40,7 +40,9 @@
 | Product | Route | Highlights |
 | :--- | :--- | :--- |
 | **🔗 Ephemeral URL Shortener** | `/l#<id>` | Envelope-encrypted destination URLs, auto-expiry & one-time links, server-side GeoIP / Tor / VPN / OS access policies, ClearURLs tracking parameter stripping, Mini PoW anti-bot shield, 5-layer anti-phishing & anti-malware screening, and capability-based private analytics (`#ID!ADMIN_SECRET`). |
-| **🧊 Zero-Storage P2P File Rooms** | `/f#<id>` | Direct browser-to-browser / LAN-first WebRTC DataChannel file & folder transfers. Zero file upload endpoints exist on the server. End-to-end encrypted in Rust/WASM with **SPAKE2 PAKE + Hybrid X25519 & ML-KEM-768 (FIPS 203) + HKDF-SHA-384 + XChaCha20-Poly1305**. |
+| **🧊 Zero-Storage P2P File Rooms** | `/f#<id>` | WebRTC file and folder transfers with direct connections preferred and encrypted TURN relay available by default. Zero file upload endpoints exist on the server. End-to-end encrypted in Rust/WASM with **SPAKE2 PAKE + Hybrid X25519 & ML-KEM-768 (FIPS 203) + HKDF-SHA-384 + XChaCha20-Poly1305**. |
+
+**How file rooms connect.** New rooms in the iced.cloud web app have **Fallback to TURN / STUN** enabled with the hosted provider. The browser can contact STUN and TURN while checking direct paths. The route badge shows whether file traffic actually uses **Secure Relay**. To prevent relay use, turn off the switch in **File Sharing Settings** before creating the room. STUN can still help establish a direct connection. [Self-hosted TURN setup](docs/deployment/DEPLOYMENT.md#webrtc-connectivity)
 
 > **Security Transparency Notice:** All cryptographic primitives come from reviewed Rust crates (`x25519-dalek`, `ml-kem`, `spake2`, `hkdf`, `chacha20poly1305`), but this repository has not yet completed an independent third-party cryptographic audit. See [SECURITY.md](SECURITY.md) for honest scope & limitations.
 
@@ -66,7 +68,7 @@ Unlike single-purpose tools, **iced.cloud** combines an ephemeral privacy URL sh
 
 | Feature | **iced.cloud** | **WeTransfer** | **Wormhole.app** | **PairDrop** | **Send (`timvisee/send`)** |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| **Transfer & Storage** | Direct WebRTC DataChannel P2P (LAN-first); **zero server file storage** & no upload API | Server-hosted object storage | Hybrid WebRTC P2P + temporary server ciphertext storage (`≤5 GB / 24h`) | WebRTC P2P (LAN-first; optional WebSocket fallback) | Temporary encrypted ciphertext upload to host disk/S3 |
+| **Transfer & Storage** | WebRTC over direct LAN, Internet P2P or encrypted TURN · **zero server file storage** & no upload API | Server-hosted object storage | Hybrid WebRTC P2P + temporary server ciphertext storage (`≤5 GB / 24h`) | WebRTC P2P (LAN-first; optional WebSocket fallback) | Temporary encrypted ciphertext upload to host disk/S3 |
 | **Encryption** | In-browser **Rust/WASM E2EE**: **SPAKE2 PAKE + Hybrid X25519 + ML-KEM-768 (FIPS 203)** + HKDF-SHA-384 + XChaCha20-Poly1305 | TLS + AES-256 with operator keys (E2EE is Enterprise add-on only) | Browser AES-128-GCM E2EE (`#fragment` key) + WebRTC DTLS | WebRTC DTLS only (no app-layer E2EE; signaling server must be trusted) | Browser AES-128-GCM E2EE (`#fragment` key) + HKDF-SHA-256 |
 | **Post-Quantum / PAKE** | **Yes** (`ML-KEM-768` + `SPAKE2` + SAS verification) | No | No | No | No |
 | **Both Peers Online?** | **Yes** (live room) | No | Only for `>5 GB` P2P transfers | **Yes** | No |

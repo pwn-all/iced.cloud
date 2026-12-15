@@ -18,15 +18,13 @@
 	<div class="doc-grid">
 		<article class="exec-card doc-card">
 			<div class="card-head">
-				<h2 class="card-title">Direct Peer-to-Peer File Sharing</h2>
+				<h2 class="card-title">WebRTC File Sharing</h2>
 				<span class="muted-tag">WebRTC</span>
 			</div>
 			<p>
-				Files and folders are transferred directly between browsers over WebRTC DataChannels. When
-				both devices share a compatible local network, ICE host/mDNS candidates establish a direct
-				LAN route. The iced.cloud backend never receives file contents, filenames, directory trees,
-				or encryption keys, and contains zero file upload endpoints. Both sender and receiver must
-				remain online during transfer.
+				Both browsers must stay online. WebRTC prefers a direct LAN or Internet connection.
+				A TURN relay can forward encrypted packets when needed. The signaling API has no file
+				upload endpoint. File contents, filenames, folder structure and keys stay private to the peers.
 			</p>
 		</article>
 
@@ -96,9 +94,10 @@
 				your IP address to the peer you approve.
 			</li>
 			<li>
-				<strong>NAT &amp; Firewalls:</strong> Symmetric NATs, CGNAT, or restrictive corporate
-				firewalls can prevent direct P2P connections. Relay (TURN) is opt-in and never
-				activated silently.
+				<strong>STUN and TURN</strong> are enabled by default on iced.cloud. Both services can see
+				your IP address during connection setup. A selected TURN relay also sees traffic timing
+				and volume. To prevent relay use, turn off <strong>Fallback to TURN / STUN</strong> in
+				File Sharing Settings before creating a room. STUN can still help establish a direct connection.
 			</li>
 			<li>
 				<strong>No Malware Scanning of Encrypted Files:</strong> Because transfers are end-to-end

@@ -176,10 +176,8 @@
 				return;
 			}
 
-			// Progressive 3-stage connection pipeline:
-			// Stage 1: Direct (LAN) with zero external servers
-			// Stage 2: Direct P2P (STUN NAT hole-punching, no relay)
-			// Stage 3: STUN/TURN fallback (only if enabled by user: iced.cloud TURN or Custom STUN/TURN)
+			// Hosted fallback is on for new rooms. Direct-only keeps STUN.
+			// Custom ICE servers are added on the host after room creation.
 			const backendConnectionMode = 'automatic_direct';
 			const backendRelayConsent = fallbackEnabled && fallbackProvider === 'hosted';
 
@@ -257,7 +255,7 @@
 	<label class="md-switch-row">
 		<span class="md-switch-copy">
 			<span class="md-switch-title">Fallback to TURN / STUN</span>
-			<span class="md-switch-sub">Use STUN/TURN if direct LAN connection cannot be established</span>
+			<span class="md-switch-sub">Allow encrypted TURN relay. Turning this off keeps STUN for direct connections.</span>
 		</span>
 		<span class="md-switch">
 			<input type="checkbox" role="switch" bind:checked={fallbackEnabled} />
@@ -288,7 +286,7 @@
 
 			{#if fallbackProvider === 'hosted'}
 				<p class="muted">
-					Uses iced.cloud's configured STUN/TURN infrastructure. All file traffic remains encrypted
+					The browser can contact the backend’s STUN and TURN servers while checking direct routes. File traffic stays encrypted
 					with ML-KEM-768 + XChaCha20-Poly1305 above WebRTC.
 				</p>
 			{:else}

@@ -22,8 +22,8 @@
 | Actor | Sees | Does NOT See |
 |---|---|---|
 | **Signaling Server (`iced-api`)** | Public room ID, peer random IDs, client public IP, connection timestamps, opaque PAKE/PQ handshake messages, host approval decisions, SDP/ICE only *after* host approval | PIN/password, file contents, filenames, folder structure, manifest, file sizes, transfer session keys |
-| **STUN Server** | Client public IP & reflexive port during ICE gathering (when Direct P2P mode enabled) | Room ID, peer identity, PIN, files, signaling payloads |
-| **TURN Server (disabled by default)** | Relayed UDP/TCP packets (double-encrypted: DTLS + app-layer PQ AEAD), client IPs | Plaintext files, filenames, manifest, PIN, application keys |
+| **STUN server** | Client public IP and port during discovery, including direct-only transfers with STUN configured | PIN, file contents, filenames, signaling payloads |
+| **TURN server (enabled by default in hosted web rooms)** | Client addresses during allocation, plus timing, volume and encrypted packets if selected (DTLS and application AEAD) | Plaintext files, filenames, manifest, PIN, application keys |
 | **Other Peer (Receiver)** | Host's IP (via ICE in direct P2P), SAS fingerprint; after approval: manifest & transferred files | Host's other local files, absolute filesystem paths, host capability token |
 | **External URL Reputation & DNS Providers** | Normalized **domain/hostnames only** (`1.1.1.3` / `94.140.14.15` protective DNS, optional VirusTotal `/domains/{host}`, Google Safe Browsing v4 root domain, RDAP); full URLs, paths, query secrets, and sensitive tokens are never sent to external reputation APIs | Visitor IPs, full URL paths/query tokens, admin secrets, file sharing data |
 | **Destination Origin (Create-Time Redirect Guard)** | When `ICED_REDIRECT_UNROLL_ENABLED=true` and URL has **no** sensitive query/path parameters: server-originated `HEAD` (or `GET` with `Range: bytes=0-0` on `405`/`501`) probe with `User-Agent: iced-cloud-safety-check/1.0`, no cookies, no `Referer` | Visitor IPs, admin secrets, sensitive/signed URLs (probing skipped automatically), file sharing data |
