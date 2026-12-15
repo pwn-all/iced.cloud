@@ -68,7 +68,7 @@ For a standalone client, open [GitHub Pages](https://pwn-all.github.io/iced.clou
 
 All **20 transfers of 500 MiB** passed SHA-256 in a separate high-latency test with two concurrent pairs. The [test report](docs/architecture/BENCHMARKS.md) also covers six unsuccessful attempts in the German route study.
 
-[Compare four services by route and latency](docs/architecture/TRANSFERS.md) · [Signaling capacity](docs/architecture/CAPACITY.md) · [Feature comparison](docs/COMPARISON.md)
+[Direct P2P comparison](docs/architecture/P2P.md) · [Sharing services](docs/architecture/TRANSFERS.md) · [Signaling capacity](docs/architecture/CAPACITY.md) · [Feature comparison](docs/COMPARISON.md)
 
 ## Reference
 

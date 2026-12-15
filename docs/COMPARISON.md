@@ -1,6 +1,6 @@
 # Feature comparison
 
-These tables are a December 2026 snapshot of project descriptions. For measured transfer times, see the [browser comparison](architecture/TRANSFERS.md).
+These tables are a December 2026 snapshot of project descriptions. For measured transfer times, see the [direct P2P tests](architecture/P2P.md) and [browser comparison](architecture/TRANSFERS.md).
 
 ## Ephemeral & Self-Hostable URL Shorteners
 

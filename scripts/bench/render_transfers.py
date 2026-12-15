@@ -196,7 +196,95 @@ def directions(rows, size):
     chart.save("directions.svg" if small else "large.svg")
 
 
+def direct_large(rows):
+    public = {r["service"]: r for r in rows
+              if r["series"] == "matched-large" and r["build"] == "public"}
+    assert set(public) == {"FilePizza", "iced.cloud", "PairDrop", "WebWormhole"}
+    chart = Chart(371, "500 MiB  /  Direct transfer between browsers",
+                  "Public sites   ·   180 ms to each site, 2 ms between clients   ·   One attempt per service")
+    chart.dot(40, 105, 7, BLUE)
+    chart.label(57, 111, "Start to WebRTC connection", 17, BLUE, 600)
+    chart.dot(349, 105, 7, MINT)
+    chart.label(366, 111, "Connection to saved file", 17, MINT, 600)
+    chart.label(925, 111, "Total time", 16, MUTED, 600, "end")
+    scale = 600 / max(int(r["totalMs"]) for r in public.values() if r["status"] == "verified")
+    for i, row in enumerate(sorted(public.values(), key=lambda r: float(r["totalMs"] or "inf"))):
+        y = 154 + i * 51
+        chart.label(32, y + 6, row["service"], 18, INK, 600)
+        if row["status"] != "verified":
+            chart.label(925, y + 6, "Incomplete", 17, MUTED, 600, "end")
+            continue
+        total, connected = int(row["totalMs"]), int(row["connectedMs"])
+        chart.rect(200, y - 10, connected * scale, 20, BLUE, 0)
+        chart.rect(200 + connected * scale, y - 10, (total - connected) * scale, 20, MINT, 0)
+        chart.label(925, y + 6, f"{total / 1000:.2f} s", 18, INK, 700, "end")
+    chart.label(32, 353, "Shared German host   /   Simulated latency   /   File size and SHA-256 verified after timing", 15, MUTED)
+    chart.save("direct-large.svg")
+
+
+def startup(rows):
+    trials = set()
+    for row in rows:
+        key = tuple(row[field] for field in ("series", "route", "service", "build", "round"))
+        assert key not in trials, key
+        trials.add(key)
+        if row["status"] == "incomplete":
+            assert not row["totalMs"]
+            continue
+        assert row["status"] == "verified" and row["ice"] == "direct", key
+        assert int(row["bytes"]) == (524288000 if row["route"] in ("DE-DE", "180ms-2ms") else 204800)
+        total = int(row["totalMs"])
+        assert 0 < int(row["shareMs"]) + int(row["handoffMs"]) < total
+        assert 0 <= int(row["selectionMs"]) < total
+        assert 0 < int(row["connectedMs"]) < total
+        if row["service"] == "iced.cloud":
+            assert 0 < int(row["requestMs"]) < int(row["authSentMs"]) < int(row["approvedMs"]) < total
+        for field in ("iceRttMs", "srcSiteMs", "dstSiteMs"):
+            assert float(row[field]) > 0, (key, field)
+            if row["series"] == "matched-large" and field == "iceRttMs":
+                assert 1 <= float(row[field]) <= 5, (key, field)
+            elif row["series"] in ("control", "matched-large"):
+                assert 175 <= float(row[field]) <= 185, (key, field)
+
+    for series, route in [("control", "180ms"), ("public", "DE-BR"), ("public", "BR-DE")]:
+        for service in ("iced.cloud", "PairDrop", "WebWormhole", "FilePizza"):
+            group = [r for r in rows if r["series"] == series and r["route"] == route
+                     and r["build"] == "public" and r["service"] == service]
+            assert sorted(int(r["round"]) for r in group if r["status"] == "verified") == [1, 2, 3]
+
+    chart = Chart(371, "200 KiB  /  Time to save a file",
+                  "iced.cloud test builds   ·   Median elapsed time, including room setup   ·   Shorter is faster")
+    chart.dot(40, 105, 7, BLUE)
+    chart.label(57, 111, "Baseline", 17, BLUE, 600)
+    chart.dot(182, 105, 7, MINT)
+    chart.label(199, 111, "Optimized", 17, MINT, 600)
+    chart.label(925, 111, "Change", 16, MUTED, 600, "end")
+    for i, (series, route, label, count) in enumerate([
+        ("control", "180ms", "Matched RTT", 3),
+        ("both", "DE-BR", "Germany → Brazil", 5),
+        ("both", "BR-DE", "Brazil → Germany", 5),
+    ]):
+        group = [r for r in rows if r["series"] == series and r["route"] == route]
+        y = 161 + i * 72
+        chart.label(32, y + 6, label, 18, INK, 600)
+        times = []
+        for j, (build, color) in enumerate([("baseline", BLUE), ("optimized", MINT)]):
+            samples = [r for r in group if r["build"] == build and r["service"] == "iced.cloud"]
+            assert sorted(int(r["round"]) for r in samples) == list(range(1, count + 1))
+            seconds = median(int(r["totalMs"]) for r in samples) / 1000
+            times.append(seconds)
+            line = y - 12 + j * 24
+            chart.rect(217, line - 7, seconds * 65, 14, color, 7)
+            chart.label(812, line + 6, f"{seconds:.2f} s", 17, color, 700, "end")
+        chart.label(925, y + 6, f"{(times[1] / times[0] - 1):+.1%}", 19, INK, 700, "end")
+    chart.label(32, 353, "Three trials per build at 180 ms RTT   /   Five per build in each direction between countries", 15, MUTED)
+    chart.save("startup.svg")
+
+
 if __name__ == "__main__":
+    trials = read("p2p-startup.csv")
+    startup(trials)
+    direct_large(trials)
     data = read("transfers-public.csv")
     validate(data)
     check_samples(data)

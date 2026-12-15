@@ -1,6 +1,6 @@
 # Performance measurements
 
-[Browser comparison](TRANSFERS.md) · [500 MiB transfers](#500-mib-file-transfers) · [Crypto and memory](#crypto-and-memory) · [Earlier capacity tests](CAPACITY.md)
+[Direct P2P comparison](P2P.md) · [Browser comparison](TRANSFERS.md) · [500 MiB transfers](#500-mib-file-transfers) · [Crypto and memory](#crypto-and-memory) · [Earlier capacity tests](CAPACITY.md)
 
 The [cross-service study](TRANSFERS.md) times file selection through download. The tests below start at sender approval and measure the transport. Keep these clocks separate.
 

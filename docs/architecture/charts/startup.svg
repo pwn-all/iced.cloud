@@ -1,0 +1,31 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="371" viewBox="0 0 960 371" role="img" aria-labelledby="title desc">
+<title id="title">200 KiB  /  Time to save a file</title><desc id="desc">iced.cloud test builds   ·   Median elapsed time, including room setup   ·   Shorter is faster</desc>
+<style>text{font-family:Inter,Arial,sans-serif;font-variant-numeric:tabular-nums}</style>
+<rect width="100%" height="100%" rx="22" fill="#f5f9fc"/>
+<text x="32" y="42" font-size="25" fill="#102a43" font-weight="700" text-anchor="start">200 KiB  /  Time to save a file</text>
+<text x="32" y="70" font-size="16" fill="#4b627a" font-weight="400" text-anchor="start">iced.cloud test builds   ·   Median elapsed time, including room setup   ·   Shorter is faster</text>
+<circle cx="40.0" cy="105" r="7" fill="#4261c7" stroke="#fff" stroke-width="1.5"/>
+<text x="57" y="111" font-size="17" fill="#4261c7" font-weight="600" text-anchor="start">Baseline</text>
+<circle cx="182.0" cy="105" r="7" fill="#007e73" stroke="#fff" stroke-width="1.5"/>
+<text x="199" y="111" font-size="17" fill="#007e73" font-weight="600" text-anchor="start">Optimized</text>
+<text x="925" y="111" font-size="16" fill="#4b627a" font-weight="600" text-anchor="end">Change</text>
+<text x="32" y="167" font-size="18" fill="#102a43" font-weight="600" text-anchor="start">Matched RTT</text>
+<rect x="217.0" y="142.0" width="490.7" height="14" rx="7" fill="#4261c7"/>
+<text x="812" y="155" font-size="17" fill="#4261c7" font-weight="700" text-anchor="end">7.55 s</text>
+<rect x="217.0" y="166.0" width="402.7" height="14" rx="7" fill="#007e73"/>
+<text x="812" y="179" font-size="17" fill="#007e73" font-weight="700" text-anchor="end">6.20 s</text>
+<text x="925" y="167" font-size="19" fill="#102a43" font-weight="700" text-anchor="end">-17.9%</text>
+<text x="32" y="239" font-size="18" fill="#102a43" font-weight="600" text-anchor="start">Germany → Brazil</text>
+<rect x="217.0" y="214.0" width="406.9" height="14" rx="7" fill="#4261c7"/>
+<text x="812" y="227" font-size="17" fill="#4261c7" font-weight="700" text-anchor="end">6.26 s</text>
+<rect x="217.0" y="238.0" width="346.1" height="14" rx="7" fill="#007e73"/>
+<text x="812" y="251" font-size="17" fill="#007e73" font-weight="700" text-anchor="end">5.32 s</text>
+<text x="925" y="239" font-size="19" fill="#102a43" font-weight="700" text-anchor="end">-15.0%</text>
+<text x="32" y="311" font-size="18" fill="#102a43" font-weight="600" text-anchor="start">Brazil → Germany</text>
+<rect x="217.0" y="286.0" width="363.6" height="14" rx="7" fill="#4261c7"/>
+<text x="812" y="299" font-size="17" fill="#4261c7" font-weight="700" text-anchor="end">5.59 s</text>
+<rect x="217.0" y="310.0" width="332.1" height="14" rx="7" fill="#007e73"/>
+<text x="812" y="323" font-size="17" fill="#007e73" font-weight="700" text-anchor="end">5.11 s</text>
+<text x="925" y="311" font-size="19" fill="#102a43" font-weight="700" text-anchor="end">-8.7%</text>
+<text x="32" y="353" font-size="15" fill="#4b627a" font-weight="400" text-anchor="start">Three trials per build at 180 ms RTT   /   Five per build in each direction between countries</text>
+</svg>

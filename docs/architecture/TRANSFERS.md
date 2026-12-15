@@ -1,6 +1,6 @@
 # How long does a file take to arrive?
 
-**15 December 2026**　·　[Measurements by run](transfers-public.csv)　·　[500 MiB transport tests](BENCHMARKS.md)　·　[Back to README](../../README.md)
+**15 December 2026**　·　[Direct P2P comparison](P2P.md)　·　[Measurements by run](transfers-public.csv)　·　[500 MiB transport tests](BENCHMARKS.md)　·　[Back to README](../../README.md)
 
 We sent one random file per sender and size through [FilePizza](https://file.pizza/), [iced.cloud](https://iced.cloud/file), [Send](https://send.vis.ee/) and [Wormhole](https://wormhole.app/). The clock started at file selection on the open sender page and stopped when Chromium saved the receiver’s download. We checked file length and SHA-256 afterwards.
 
