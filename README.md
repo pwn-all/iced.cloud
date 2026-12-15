@@ -1,14 +1,47 @@
-# iced.cloud
+<div align="center">
 
-**Share a link that expires or send a file while both browsers are online.** Self-host the Rust API and SvelteKit client, or use [iced.cloud](https://iced.cloud/).
+<h1>❄️ iced.cloud</h1>
 
-[![CI](https://github.com/pwn-all/iced.cloud/actions/workflows/ci.yml/badge.svg)](https://github.com/pwn-all/iced.cloud/actions/workflows/ci.yml)　[Releases](https://github.com/pwn-all/iced.cloud/releases) · [Install](#self-host) · [Benchmarks](docs/architecture/BENCHMARKS.md) · [Contributing](CONTRIBUTING.md)
+<h3><em>Freeze. Share. Disappear.</em></h3>
+
+<p>
+  <strong>Privacy-first ephemeral URL shortener &amp; post-quantum P2P file transfer platform</strong><br />
+  Built with Rust, WebAssembly, SvelteKit, PostgreSQL, Valkey, and automatic HTTPS.
+</p>
+
+<p>
+  <a href="https://github.com/pwn-all/iced.cloud/actions/workflows/ci.yml">
+    <img src="https://img.shields.io/github/actions/workflow/status/pwn-all/iced.cloud/ci.yml?branch=main&style=flat-square&label=CI&logo=githubactions&logoColor=white" alt="CI Status" />
+  </a>
+  <img src="https://img.shields.io/badge/Rust-1.100%2B-orange?style=flat-square&logo=rust&logoColor=white" alt="Rust 1.100+" />
+  <img src="https://img.shields.io/badge/Crypto-X25519%20%2B%20ML--KEM--768-0ea5e9?style=flat-square" alt="Hybrid Post-Quantum" />
+  <img src="https://img.shields.io/badge/Frontend-SvelteKit%20%2B%20WASM-ff3e00?style=flat-square&logo=svelte&logoColor=white" alt="SvelteKit + WASM" />
+  <img src="https://img.shields.io/badge/License-MIT%20OR%20Apache--2.0-22c55e?style=flat-square" alt="License" />
+</p>
+
+<p>
+  <a href="https://iced.cloud/"><strong>Open&nbsp;iced.cloud</strong></a> ·
+  <a href="#self-host">Install</a> ·
+  <a href="https://github.com/pwn-all/iced.cloud/releases">Releases</a> ·
+  <a href="docs/architecture/ARCHITECTURE.md">Architecture</a> ·
+  <a href="#reference">Docs</a> ·
+  <a href="CONTRIBUTING.md">Contributing</a>
+  <br />
+  <a href="docs/architecture/BENCHMARKS.md"><strong>Benchmarks</strong></a> ·
+  <a href="docs/architecture/BENCHMARKS.md#500-mib-file-transfers">500&nbsp;MiB&nbsp;transfers</a> ·
+  <a href="docs/architecture/TRANSFERS.md">Compare&nbsp;services</a> ·
+  <a href="docs/architecture/CAPACITY.md">Load&nbsp;tests</a>
+</p>
+
+</div>
+
+---
 
 ## Sharing
 
-**Expiring links** let you set a lifetime, cap opens, or restrict access by country or device. Keep the management link private. It lets you change a policy, view aggregate analytics, or delete the destination. [How link checks work](docs/threat-model/LINK_CHECKS.md)
+**🔗 Expiring links** let you set a lifetime, cap opens, or restrict access by country or device. Keep the management link private. It lets you change a policy, view aggregate analytics, or delete the destination. [How link checks work](docs/threat-model/LINK_CHECKS.md)
 
-**File rooms** send files and folders over WebRTC. Share the room link and PIN separately, compare the verification codes, then approve the receiver. Both browsers stay online. The service stores no file copies.
+**🧊 File rooms** send files and folders over WebRTC. Share the room link and PIN separately, compare the verification codes, then approve the receiver. Both browsers stay online. The service stores no file copies.
 
 Direct connections are preferred. Hosted STUN/TURN fallback is **on by default**. A TURN relay can forward encrypted traffic. Turn fallback off in File Sharing Settings to exclude TURN. STUN may still see your public IP. [Connection modes](docs/architecture/BROWSER_COMPATIBILITY.md)
 
