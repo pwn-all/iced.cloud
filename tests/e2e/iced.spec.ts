@@ -47,7 +47,8 @@ test.describe('iced.cloud UI & Legal E2E flows', () => {
 			const provider = page.getByRole('button', { name: 'iced.cloud (Ours)' });
 			await expect(provider).toHaveAttribute('aria-pressed', 'true');
 			if (!hosted) {
-				await toggle.uncheck();
+				await toggle.press('Space');
+				await expect(toggle).not.toBeChecked();
 				await expect(provider).toBeHidden();
 			}
 			await page.keyboard.press('Escape');
