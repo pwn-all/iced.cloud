@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
 	AdaptiveLaneController,
 	computeAdaptiveLaneLimits,
+	earlyBulkLaneCount,
 	computeEvalIntervalMs,
 	type LaneScalingSnapshot
 } from './adaptiveLanes';
@@ -572,4 +573,120 @@ describe('large iOS TURN transfers', () => {
 		expect(computeAdaptiveLaneLimits({ ...profile, connectionType: 'Direct P2P' }).hardMaxLanes).toBe(5);
 		expect(computeAdaptiveLaneLimits({ ...profile, totalBytes: 255 * MiB }).hardMaxLanes).toBe(5);
 	});
+});
+
+describe('long Android relay setup', () => {
+	const profile = {
+		connectionType: 'Secure Relay' as const, initialTransport: 'TURN TCP/TLS',
+		isIos: false, isAndroid: true, totalBytes: 32 * 1024 * 1024, initialRttMs: 385
+	};
+
+	it('prewarms four lanes only on confirmed high RTT Android TCP relays', () => {
+		expect(computeAdaptiveLaneLimits(profile)).toEqual({ minLanes: 1, initialLanes: 4, hardMaxLanes: 6 });
+		for (const change of [
+			{ isIos: true }, { isAndroid: false }, { initialRttMs: null }, { initialRttMs: 99 },
+			{ initialTransport: 'TURN UDP' }, { totalBytes: profile.totalBytes - 1 },
+			{ connectionType: 'Direct P2P' as const }
+		]) expect(computeAdaptiveLaneLimits({ ...profile, ...change }).initialLanes).toBe(2);
+	});
+
+	const four = makeSnapshot({ activeLaneIds: [1, 2, 3, 4], activeLanes: 4 });
+	const five = makeSnapshot({ activeLaneIds: [1, 2, 3, 4, 5], activeLanes: 5 });
+	const replacing = { ...four, openingLaneIds: [5] };
+	function probeFifth() {
+		const controller = new AdaptiveLaneController(profile);
+		controller.step(four, 0);
+		expect(controller.step(four, 4000)).toMatchObject({ type: 'scale_up', laneId: 5 });
+		return controller;
+	}
+
+	it('restarts evaluation for a replacement connecting after the initial deadline', () => {
+		const controller = probeFifth();
+		controller.step(five, 6500);
+		controller.step(replacing, 17000);
+		expect(controller.getDiagSummary(17000)).toContain('reopen:L5');
+		expect(controller.step(five, 19500).type).toBe('noop');
+		expect(controller.getDiagSummary(19500)).toContain('state=probing_up');
+	});
+
+	it('grants only one replacement deadline and preserves ordinary opening timeouts', () => {
+		for (const snapshot of [four, replacing, { ...four, openingLaneIds: [6] }]) {
+			const controller = probeFifth();
+			if (snapshot !== replacing) controller.step(five, 6500);
+			controller.step(snapshot, 16000);
+			expect(controller.getDiagSummary(16000)).toContain('timeout:L5');
+		}
+		const controller = probeFifth();
+		controller.step(five, 6500);
+		controller.step(replacing, 17000);
+		controller.step(replacing, 28999);
+		expect(controller.getDiagSummary(28999)).toContain('reopen:L5');
+		controller.step(replacing, 29000);
+		expect(controller.getDiagSummary(29000)).toContain('timeout:L5');
+	});
+
+	it('does not start a duplicate probe while initial channels are connecting', () => {
+		const controller = new AdaptiveLaneController(profile);
+		controller.step(makeSnapshot(), 0);
+		expect(controller.step(makeSnapshot({ openingLaneIds: [3, 4] }), 4000).type).toBe('noop');
+		expect(controller.step(makeSnapshot({ activeLaneIds: [1, 2, 3, 4], activeLanes: 4 }), 5500))
+			.toMatchObject({ type: 'scale_up', laneId: 5 });
+	});
+});
+
+describe('Android TURN TCP startup in the phone pair', () => {
+	it('also prewarms the observed Wi-Fi path but keeps two slots for probes', () => {
+		const profile = { connectionType: 'Secure Relay' as const, initialTransport: 'TURN TCP/TLS',
+			initialRttMs: 117, isAndroid: true, isIos: false, totalBytes: 64 * 1024 * 1024 };
+		expect(computeAdaptiveLaneLimits(profile)).toEqual({ initialLanes: 4, minLanes: 1, hardMaxLanes: 6 });
+		expect(computeAdaptiveLaneLimits({ ...profile, initialRttMs: 100 }).initialLanes).toBe(4);
+	});
+
+	it('overlaps L2 only on large, fresh Android relay retries', () => {
+		const size = 32 * 1024 * 1024;
+		expect(earlyBulkLaneCount(size, false, true, true)).toBe(2);
+		expect(earlyBulkLaneCount(size - 1, false, true, true)).toBe(1);
+		expect(earlyBulkLaneCount(size, true, true, true)).toBe(0);
+		expect(earlyBulkLaneCount(size, false, false, true)).toBe(1);
+		expect(earlyBulkLaneCount(size, false, true, false)).toBe(1);
+		expect(earlyBulkLaneCount(123, false, true, true)).toBe(0);
+	});
+});
+
+describe('long Android TURN TCP probe recheck', () => {
+	function probe() {
+		const ctrl = new AdaptiveLaneController({
+			isAndroid: true, isIos: false, connectionType: 'Secure Relay',
+			initialTransport: 'TURN TCP/TLS', initialRttMs: 367, totalBytes: 64 * 1024 * 1024
+		});
+		const base = makeSnapshot({ activeLanes: 5, activeLaneIds: [1, 2, 3, 4, 5],
+			rttMs: 367, confirmedGoodputBps: 937 * 1024, demandRatio: 0.94, totalDiscards: 0 });
+		ctrl.step(base, 0);
+		expect(ctrl.step(base, 4000)).toMatchObject({ type: 'scale_up', laneId: 6 });
+		const candidate = { ...base, activeLaneIds: [...base.activeLaneIds, 6], activeLanes: 6,
+			confirmedGoodputBps: 1001 * 1024,
+			laneHealthMetrics: [{ laneId: 6, goodputBps: 194 * 1024, stallAgeMs: 0, health: 'healthy' as const }] };
+		ctrl.step(candidate, 7000);
+		return (now: number, overrides: Partial<LaneScalingSnapshot> = {}) => ctrl.step({ ...candidate, ...overrides }, now);
+	}
+
+	it('keeps a borderline sixth lane only if delivery reaches the original target', () => {
+		const step = probe();
+		expect(step(11500).type).toBe('noop');
+		expect(step(12500, { confirmedGoodputBps: 1050 * 1024 }).type).toBe('noop');
+		expect(step(14500).type).toBe('noop');
+	});
+
+	it('ends the review within two seconds even on repeated near misses', () => {
+		const step = probe();
+		expect(step(11500).type).toBe('noop');
+		expect(step(12500).type).toBe('noop');
+		expect(step(13500)).toMatchObject({ type: 'scale_down', laneId: 6 });
+	});
+
+	it.each([{ totalDiscards: 1 }, { leadRatio: 0.7 }, { confirmedGoodputBps: 945 * 1024 },
+		{ etaSeconds: 5 }, { transportDetail: 'TURN UDP' }, { rttMs: 120 }, { demandRatio: 0.5 }])(
+		'does not prolong a trial under %j', overrides => {
+			expect(probe()(11500, overrides)).toMatchObject({ type: 'scale_down', laneId: 6 });
+		});
 });

@@ -1,0 +1,99 @@
+#!/usr/bin/env bash
+# Run an interleaved browser comparison on two dedicated Linux test namespaces.
+set -euo pipefail
+if (( $# != 5 )); then
+	echo "Usage: $0 HTTPS_ORIGIN BUILD_A BUILD_B SAMPLE_FILE NEW_RESULTS_DIR" >&2
+	exit 2
+fi
+origin=$1
+a=$(realpath -e "$2")
+b=$(realpath -e "$3")
+file=$(realpath -e "$4")
+mkdir -m 700 -- "$5"
+out=$(realpath -e "$5")
+cd "$(dirname "$0")"
+for ns in iced-host iced-recv; do
+	test -z "$(ip netns pids "$ns")"
+	ip -n "$ns" link show lo >/dev/null
+done
+for tool in turnserver tc ethtool node openssl ping; do command -v "$tool" >/dev/null; done
+tmp=$(mktemp -d)
+lab="iced-rate-$$"
+created=0
+server=
+cleanup() {
+	if [[ -n "$server" ]]; then
+		kill -TERM "$server" 2>/dev/null || true
+		wait "$server" || true
+	fi
+	# The veth pairs vanish with the new, unrouted relay namespace.
+	rm -rf -- "$tmp"
+	if (( created )); then ip netns del "$lab"; fi
+}
+trap cleanup EXIT
+trap 'exit 130' INT TERM
+ip netns add "$lab"
+created=1
+ip -n "$lab" link set lo up
+for i in 1 2; do
+	ns=iced-host
+	if (( i == 2 )); then ns=iced-recv; fi
+	ip -n "$lab" link add "lab$i" type veth peer name "probe$i" netns "$ns"
+	ip -n "$lab" addr add "10.237.4$i.1/30" dev "lab$i"
+	ip -n "$lab" link set "lab$i" up
+	ip -n "$ns" addr add "10.237.4$i.2/30" dev "probe$i"
+	ip -n "$ns" link set "probe$i" up
+	ip netns exec "$ns" ethtool -K "probe$i" tso off gso off gro off >/dev/null
+	ip netns exec "$lab" ethtool -K "lab$i" tso off gso off gro off >/dev/null
+done
+export ICED_NETEM_DIR=$tmp
+ICED_NETEM_PASSWORD=$(openssl rand -hex 20)
+export ICED_NETEM_PASSWORD
+printf 'user=lab:%s\n' "$ICED_NETEM_PASSWORD" >"$tmp/turn.conf"
+ip netns exec "$lab" turnserver -c "$tmp/turn.conf" --no-cli --no-tls --no-dtls --no-udp \
+	--no-tcp-relay --lt-cred-mech --no-multicast-peers -r iced-lab.invalid \
+	-L 10.237.41.1 -L 10.237.42.1 -E 10.237.41.1 --pidfile="$tmp/turn.pid" \
+	--log-file=stdout >"$tmp/turn.log" 2>&1 &
+server=$!
+sleep 1
+kill -0 "$server"
+# Resolve Chromium from the same Playwright installation as the runner.
+export ICED_LAB_CHROME
+if [[ -z ${ICED_LAB_CHROME:-} ]]; then
+	ICED_LAB_CHROME=$(node -e 'const {createRequire}=require("node:module"); const req=createRequire(require("node:path").resolve("../../apps/web/package.json"));console.log(req("@playwright/test").chromium.executablePath())')
+fi
+test -x "$ICED_LAB_CHROME"
+cat >"$tmp/launch" <<'WRAPPER'
+#!/bin/sh
+exec ip netns exec "$ICED_LAB_SIDE" "$ICED_LAB_CHROME" "$@"
+WRAPPER
+chmod 700 "$tmp/launch"
+shape() {
+	local delay rate up limit
+	case "$1" in
+		long) delay=180; rate=10; up=4; limit=240 ;;
+		short) delay=50; rate=50; up=20; limit=400 ;;
+	esac
+	ip netns exec iced-host tc qdisc replace dev probe1 root netem limit 800 delay 10ms rate 300mbit
+	ip netns exec "$lab" tc qdisc replace dev lab1 root netem limit 800 delay 10ms rate 300mbit
+	ip netns exec iced-recv tc qdisc replace dev probe2 root netem limit "$limit" delay "${delay}ms" rate "${up}mbit"
+	ip netns exec "$lab" tc qdisc replace dev lab2 root netem limit "$limit" delay "${delay}ms" rate "${rate}mbit"
+	ip netns exec iced-host ping -q -c 2 -i 0.5 -W 2 10.237.41.1
+	ip netns exec iced-recv ping -q -c 2 -i 0.5 -W 2 10.237.42.1
+}
+status=0
+trials=(A-long-1 B-long-1 B-short-1 A-short-1 A-short-2 B-short-2 B-long-2 A-long-2)
+if [[ ${ICED_NETEM_SMOKE:-0} == 1 ]]; then trials=(A-short-1); fi
+for trial in "${trials[@]}"; do
+	IFS=- read -r version profile _ <<<"$trial"
+	build=$a
+	if [[ $version == B ]]; then build=$b; fi
+	shape "$profile" >"$out/$trial.net"
+	echo "$trial" >&2
+	if ! node turn_file.mjs "$origin" "$build" "$file" >"$out/$trial.json" 2>"$out/$trial.err"; then
+		status=1
+		echo "$trial" >>"$out/failed.txt"
+	fi
+	ip netns exec "$lab" tc -s qdisc show dev lab2 >>"$out/$trial.net"
+done
+exit "$status"

@@ -5,6 +5,7 @@ export interface AdaptiveLaneProfile {
 	isIos: boolean;
 	isAndroid: boolean;
 	initialRttMs?: number | null;
+	initialTransport?: string | null;
 	totalBytes: number;
 }
 
@@ -24,6 +25,8 @@ export interface LaneHealthMetric {
 export interface LaneScalingSnapshot {
 	/** Healthy, active bulk data lanes (`laneId >= 1`, excluding control lane `L0`). */
 	activeLaneIds: number[];
+	/** Initial or replacement connections that do not yet have an open data channel. */
+	openingLaneIds?: number[];
 	drainingLaneIds: number[];
 	quarantinedLaneIds?: number[];
 	activeLanes: number;
@@ -71,7 +74,7 @@ const MIN_ETA_SECONDS_TO_SCALE_UP = 5;
 /** Minimum relative goodput improvement required to keep a newly probed lane (+10%). */
 const MIN_PROBE_GAIN_RATIO = 1.1;
 /** Maximum time to wait for a newly requested bulk DataChannel to open. */
-const LANE_OPEN_TIMEOUT_MS = 12_000;
+export const LANE_OPEN_TIMEOUT_MS = 12_000;
 /** Cooldown after a failed open or congestion scale-down before probing upward again. */
 const PROBE_COOLDOWN_MS = 20_000;
 /** Shorter cooldown after an inconclusive/no-gain probe so links recover quickly without thrashing. */
@@ -104,8 +107,13 @@ export function computeAdaptiveLaneLimits(profile: AdaptiveLaneProfile): Adaptiv
 		return { minLanes: 1, initialLanes: 2, hardMaxLanes: longRelay ? 6 : 5 };
 	}
 	if (profile.isAndroid) {
-		// 1 control PC + 2 initial (max 6) bulk PCs = max 7 PeerConnections total
-		return { minLanes: 1, initialLanes: 2, hardMaxLanes: 6 };
+		// A long TCP relay setup can consume much of a mobile transfer.
+		// Keep the last two slots for measured probes and allow scale-down.
+		const slowSetup = profile.connectionType === 'Secure Relay' &&
+			profile.initialTransport === 'TURN TCP/TLS' &&
+			Number.isFinite(profile.initialRttMs) && (profile.initialRttMs ?? 0) >= 100 &&
+			profile.totalBytes >= 32 * 1024 * 1024;
+		return { minLanes: 1, initialLanes: slowSetup ? 4 : 2, hardMaxLanes: 6 };
 	}
 	// Desktop <-> Desktop: 1 control PC + up to 8 bulk PCs (`L1..L8`, max 9 PCs total)
 	// Only prewarm a third association on confirmed nearby desktop routes.
@@ -114,6 +122,15 @@ export function computeAdaptiveLaneLimits(profile: AdaptiveLaneProfile): Adaptiv
 		profile.totalBytes >= 128 * 1024 * 1024 &&
 		typeof profile.initialRttMs === 'number' && profile.initialRttMs > 0 && profile.initialRttMs <= 10;
 	return { minLanes: 1, initialLanes: near ? 3 : 2, hardMaxLanes: MAX_SECONDARY_LANE_ID };
+}
+
+// Before L0 opens, only a forced relay retry can guarantee that the
+// route is not LAN. Start at most two data lanes alongside it.
+export function earlyBulkLaneCount(
+	totalBytes: number, resume: boolean, tcpOnly: boolean, androidPair: boolean
+): number {
+	if (resume || totalBytes < ADAPTIVE_STRIPE_MIN_BYTES) return 0;
+	return tcpOnly && androidPair && totalBytes >= 32 * 1024 * 1024 ? 2 : 1;
 }
 
 /**
@@ -150,9 +167,11 @@ export class AdaptiveLaneController {
 	private probeTargetLanes = 2;
 	private probeBaselineGoodputBps = 0;
 	private probeRequestedAtMs = 0;
+	private probeReopened = false;
 	private probeOpenedAtMs: number | null = null;
 	private probeCleanStartAtMs: number | null = null;
 	private probeStartDiscards = 0;
+	private probeReviewUntilMs: number | null = null;
 	private probeIncumbentIds: number[] = [];
 
 	// Stability & congestion tracking
@@ -377,7 +396,22 @@ export class AdaptiveLaneController {
 			}
 
 			if (!probedLaneActive) {
+				// A replacement can be negotiating under an already used ID.
+				// Give it one opening deadline, independent of time spent sending
+				// on the original channel. Repeated ticks must never renew it.
+				if (
+					!this.probeReopened && this.probeOpenedAtMs !== null &&
+					this.probeLaneId !== null && snapshot.openingLaneIds?.includes(this.probeLaneId)
+				) {
+					this.probeReopened = true;
+					this.probeRequestedAtMs = nowMs;
+					this.probeOpenedAtMs = null;
+					this.probeCleanStartAtMs = null;
+					this.probeReviewUntilMs = null;
+					this.lastActionSummary = `reopen:L${this.probeLaneId}`;
+				}
 				if (nowMs - this.probeRequestedAtMs >= LANE_OPEN_TIMEOUT_MS) {
+					const failedId = this.probeLaneId;
 					this.state = 'stable';
 					this.softMaxLanes = Math.max(this.limits.minLanes, snapshot.activeLanes);
 					this.nextProbeAllowedAtMs = nowMs + PROBE_COOLDOWN_MS;
@@ -385,7 +419,7 @@ export class AdaptiveLaneController {
 					this.probeLaneId = null;
 					this.probeOpenedAtMs = null;
 					this.probeCleanStartAtMs = null;
-					this.lastActionSummary = `timeout:L${this.probeTargetLanes}`;
+					this.lastActionSummary = `timeout:L${failedId}`;
 				}
 				return { type: 'noop' };
 			}
@@ -510,6 +544,25 @@ export class AdaptiveLaneController {
 			}
 
 			const gainThreshold = this.probeBaselineGoodputBps * MIN_PROBE_GAIN_RATIO;
+			// On a long Android relay path the last lane can take several
+			// seconds to establish. Give a near miss one bounded recheck
+			// before draining it and paying setup again. Keep the 10% bar.
+			if (
+				this.profile.isAndroid && !this.profile.isIos && baselineRttMs >= 250 &&
+				snapshot.connectionType === 'Secure Relay' && snapshot.transportDetail === 'TURN TCP/TLS' &&
+				snapshot.activeLanes === this.probeTargetLanes && this.probeTargetLanes === this.limits.hardMaxLanes &&
+				probedMetric?.health === 'healthy' && probedMetric.goodputBps >= warmupFloor &&
+				snapshot.confirmedGoodputBps >= this.probeBaselineGoodputBps * 1.05 &&
+				snapshot.confirmedGoodputBps < gainThreshold &&
+				snapshot.totalDiscards === this.probeStartDiscards && backlogRatio < 0.25 && leadRatio < 0.65 &&
+				demandRatio >= 0.75 && snapshot.flowCreditBytes >= 2 * 1024 * 1024 && snapshot.etaSeconds >= 10
+			) {
+				this.probeReviewUntilMs ??= nowMs + Math.min(2000, 5 * baselineRttMs);
+				if (nowMs < this.probeReviewUntilMs) {
+					this.lastActionSummary = `recheck:L${this.probeLaneId}`;
+					return { type: 'noop' };
+				}
+			}
 			// A single delayed chunk can temporarily push the lead above 85%.
 			// Give a profitable probe one second to drain before rejecting it.
 			if (
@@ -737,6 +790,7 @@ export class AdaptiveLaneController {
 				)
 			);
 		const canScaleUp =
+			!snapshot.openingLaneIds?.length &&
 			(!extraIosLane || canTryExtra) &&
 			!isContaminated &&
 			nowMs >= this.nextProbeAllowedAtMs &&
@@ -760,9 +814,11 @@ export class AdaptiveLaneController {
 				this.probeTargetLanes = snapshot.activeLanes + 1;
 				this.probeBaselineGoodputBps = snapshot.confirmedGoodputBps;
 				this.probeRequestedAtMs = nowMs;
+				this.probeReopened = false;
 				this.probeOpenedAtMs = null;
 				this.probeCleanStartAtMs = null;
 				this.probeStartDiscards = snapshot.totalDiscards ?? 0;
+				this.probeReviewUntilMs = null;
 				this.probeIncumbentIds = [...snapshot.activeLaneIds];
 				this.lastActionSummary = `probe_up:L${nextLaneId}(base=${Math.round(snapshot.confirmedGoodputBps / 1024)}K)`;
 				return {

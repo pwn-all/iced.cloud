@@ -28,6 +28,11 @@
 	} from '@lib/webrtc/admissionGuards';
 	import {
 		buildRtcConfiguration,
+		EMPTY_REMOTE_ICE_GRACE_MS,
+		ANDROID_ICE_CHECK_MS,
+		canShortenIceGrace,
+		noRemoteIcePath,
+		hostControlState,
 		createEmptyIceDiag as makeEmptyIceDiag,
 		failedStagesForWinner,
 		formatHostDiagReport as buildHostDiagReport,
@@ -60,6 +65,9 @@
 	} from '@lib/webrtc/transferEngine';
 	import {
 		AdaptiveLaneController,
+		computeAdaptiveLaneLimits,
+		LANE_OPEN_TIMEOUT_MS,
+		earlyBulkLaneCount,
 		ADAPTIVE_STRIPE_MIN_BYTES
 	} from '@lib/webrtc/adaptiveLanes';
 	import {
@@ -142,6 +150,11 @@
 	const hostStageTimers = new Map<string, ReturnType<typeof setTimeout>>();
 	const hostSenders = new Map<string, HostFileSender>();
 	const hostAttemptSeq = new Map<string, number>();
+	const emptyRemoteTimers = new Map<string, ReturnType<typeof setTimeout>>();
+	function clearEmptyRemoteTimer(peerId: string) {
+		clearTimeout(emptyRemoteTimers.get(peerId));
+		emptyRemoteTimers.delete(peerId);
+	}
 	const hostActiveAttempt = new Map<string, number>();
 	const hostPeerQueues = new Map<string, Promise<void>>();
 	const RESUME_TICKET_TTL_MS = 600_000; // 10-minute rolling resume ticket window (refreshed on live progress)
@@ -586,6 +599,7 @@
 	}
 
 	function closeHostPc(peerId: string) {
+		clearEmptyRemoteTimer(peerId);
 		clearHostStageTimer(peerId);
 		closeHostLanes(peerId);
 		const oldDc = hostDcs.get(peerId);
@@ -1180,7 +1194,9 @@
 		if (hostActiveAttempt.get(peerId) !== primaryAttemptId) return;
 		const primarySession = hostSessions.get(peerId);
 		const sender = hostSenders.get(peerId);
-		if (!primarySession || !sender) return;
+		const primary = hostPcs.get(peerId);
+		if (!primarySession || !sender || !primary || hostControlState(primary) !== 'ready' ||
+			sender.wasTransportLost() || sender.bulkDeliveryComplete()) return;
 
 		// P0 cryptographic safety: strictly monotonic, non-reusable incarnation per (parentSession, laneId)
 		let incMap = hostLaneIncarnations.get(peerId);
@@ -1193,10 +1209,11 @@
 
 		const current = () => hostActiveAttempt.get(peerId) === primaryAttemptId &&
 			hostSenders.get(peerId) === sender && hostSessions.get(peerId) === primarySession &&
-			hostLaneIncarnations.get(peerId)?.get(laneId) === incarnation && hostPcs.has(peerId);
+			hostLaneIncarnations.get(peerId)?.get(laneId) === incarnation && hostPcs.get(peerId) === primary &&
+			!sender.wasTransportLost() && !sender.bulkDeliveryComplete();
 		try {
 			const laneSession = await primarySession.deriveLane(laneId, incarnation);
-			if (!current()) {
+			if (!current() || hostControlState(primary) !== 'ready') {
 				await laneSession.free();
 				return;
 			}
@@ -1255,7 +1272,15 @@
 			laneDc.binaryType = 'arraybuffer';
 			hostLaneDcs.get(peerId)!.set(laneId, laneDc);
 
+			// A channel stuck in "connecting" must not block future probes.
+			const openingTimer = setTimeout(() => {
+				if (hostLaneDcs.get(peerId)?.get(laneId) !== laneDc || laneDc.readyState !== 'connecting') return;
+				hostLaneControllers.get(peerId)?.notifyLaneOpenFailed(laneId, performance.now());
+				closeSingleHostLane(peerId, laneId);
+			}, LANE_OPEN_TIMEOUT_MS);
+			laneDc.addEventListener('close', () => clearTimeout(openingTimer), { once: true });
 			laneDc.onopen = () => {
+				clearTimeout(openingTimer);
 				if (hostLanePcs.get(peerId)?.get(laneId) !== lanePc) return;
 				sender.attachLane(laneId, lanePc, laneDc, laneSession);
 			};
@@ -1305,6 +1330,11 @@
 		hostAttemptSeq.set(peerId, attemptId);
 		hostActiveAttempt.set(peerId, attemptId);
 
+		const peerOs = peers.find((p) => p.peerId === peerId)?.osLabel ?? '';
+		const iosPair = /ios|iphone|ipad|ipod/i.test(peerOs) || /iphone|ipad|ipod/i.test(navigator.userAgent) ||
+			(navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+		const androidPair = !iosPair && (/android/i.test(peerOs) || /android/i.test(navigator.userAgent));
+		const androidReceiver = androidPair && /android/i.test(peerOs);
 		const canFallbackTcpTurn =
 			!includeTcpTurn &&
 			hostData.fallbackEnabled &&
@@ -1362,6 +1392,29 @@
 			pc = new RTCPeerConnection(rtcCfg);
 			hostPcs.set(peerId, pc);
 			hostPendingIce.set(peerId, []);
+			// The sender may gather healthy UDP candidates while a roaming
+			// receiver has none. Start a separate grace period at the answer,
+			// without replacing the normal ICE timeout or extending DTLS.
+			if (canFallbackTcpTurn) {
+				pc.addEventListener('signalingstatechange', () => {
+					if (hostPcs.get(peerId) !== pc || opened || escalated ||
+						pc.signalingState !== 'stable' || pc.remoteDescription?.type !== 'answer') return;
+					clearEmptyRemoteTimer(peerId);
+					const check = (early: boolean) => {
+						if (hostPcs.get(peerId) !== pc) return;
+						emptyRemoteTimers.delete(peerId);
+						if (opened || escalated) return;
+						if (early && !canShortenIceGrace(pc, diag)) {
+							emptyRemoteTimers.set(peerId, setTimeout(() => check(false),
+								EMPTY_REMOTE_ICE_GRACE_MS - ANDROID_ICE_CHECK_MS));
+							return;
+						}
+						if (noRemoteIcePath(pc, diag)) escalateOrFail();
+					};
+					emptyRemoteTimers.set(peerId, setTimeout(() => check(androidReceiver),
+						androidReceiver ? ANDROID_ICE_CHECK_MS : EMPTY_REMOTE_ICE_GRACE_MS));
+				});
+			}
 
 			let sentPrimaryRelay = false;
 			pc.onicecandidate = (e) => {
@@ -1456,14 +1509,54 @@
 					hostStageTimers.set(peerId, setTimeout(escalateOrFail, fastGraceMs));
 				}
 			};
+			const sender = new HostFileSender();
+			const totalBytes = hostData.files.reduce((acc, f) => acc + f.size, 0);
+			const openingEarly = new Set<number>();
+			const prewarm = (count: number) => {
+				for (let lid = 1; lid <= count; lid++) {
+					if (openingEarly.has(lid) || hostLanePcs.get(peerId)?.has(lid)) continue;
+					openingEarly.add(lid);
+					void startHostParallelLane(peerId, lid, includeTcpTurn, attemptId)
+						.finally(() => openingEarly.delete(lid));
+				}
+			};
+			let checkedIcePair = false;
+			const warmSelectedRelay = async () => {
+				if (checkedIcePair || !androidPair || totalBytes < 32 * 1024 * 1024 ||
+					hostPeerResumeExpected.has(peerId)) return;
+				checkedIcePair = true;
+				const path = await detectConnectionDetails(pc);
+				if (opened || escalated || hostPcs.get(peerId) !== pc || hostActiveAttempt.get(peerId) !== attemptId ||
+					hostControlState(pc) !== 'ready' || path.transportDetail !== 'TURN TCP/TLS') return;
+				// Overlap the connection setup already budgeted for this route
+				// with the L0 handshake. Data still waits for manifest_ready.
+				prewarm(computeAdaptiveLaneLimits({
+					connectionType: path.connectionType, initialTransport: path.transportDetail,
+					initialRttMs: path.rttMs, isAndroid: androidPair, isIos: iosPair, totalBytes
+				}).initialLanes);
+			};
+			const loseControlPath = () => {
+				if (hostPcs.get(peerId) !== pc || hostActiveAttempt.get(peerId) !== attemptId) return;
+				// Stop the scaler and in-flight lane setup even if SCTP never
+				// fires close. Keep the resume ticket for a fresh handshake.
+				sender.markTransportLost();
+				closeHostPc(peerId);
+			};
+			const handleFailure = () => {
+				if (hostPcs.get(peerId) !== pc) return;
+				if (opened) loseControlPath();
+				else escalateOrFail();
+			};
 			pc.oniceconnectionstatechange = () => {
 				if (hostPcs.get(peerId) !== pc) return;
-				if (pc.iceConnectionState === 'failed') {
-					escalateOrFail();
+				if (hostControlState(pc) === 'lost') {
+					handleFailure();
 				} else if (
 					!opened &&
 					(pc.iceConnectionState === 'connected' || pc.iceConnectionState === 'completed')
 				) {
+					clearEmptyRemoteTimer(peerId);
+					void warmSelectedRelay();
 					// P1 fix: ICE already succeeded! Never kill it mid-DTLS/SCTP — give a dedicated 6s DTLS grace window
 					clearHostStageTimer(peerId);
 					updatePeer(peerId, { stageDeadlineMs: Date.now() + DTLS_HANDSHAKE_GRACE_MS });
@@ -1471,17 +1564,13 @@
 				}
 			};
 			pc.onconnectionstatechange = () => {
-				if (pc.connectionState === 'failed') {
-					escalateOrFail();
-				}
+				if (hostControlState(pc) === 'lost') handleFailure();
 			};
 
 			dc = pc.createDataChannel('iced-pq-transfer', { ordered: true });
 			dc.binaryType = 'arraybuffer';
 			hostDcs.set(peerId, dc);
 
-			const sender = new HostFileSender();
-			let firstLanePending = false;
 			hostSenders.set(peerId, sender);
 
 			const abortHostCtrl = (err: Error) => {
@@ -1513,24 +1602,13 @@
 				dispatchHostCtrl(msgEv.data);
 			};
 
-			dc.onclose = () => {
-				if (hostDcs.get(peerId) === dc) {
-					// Mark transport lost (NOT user cancel) so resume ticket survives recoverable disconnects!
-					sender.markTransportLost();
-					closeHostLanes(peerId);
-					hostDcs.delete(peerId);
-				}
-			};
-
-			dc.onerror = () => {
-				if (hostDcs.get(peerId) === dc) {
-					sender.markTransportLost();
-				}
-			};
+			dc.onclose = handleFailure;
+			dc.onerror = handleFailure;
 
 			dc.onopen = async () => {
 				if (hostPcs.get(peerId) !== pc) return;
 				opened = true;
+				clearEmptyRemoteTimer(peerId);
 				clearHostStageTimer(peerId);
 
 				const details = await detectConnectionDetails(pc);
@@ -1546,40 +1624,30 @@
 
 				// Universal self-regulating parallel PQ lane architecture:
 				// For transfers >= 4 MiB, PC0 (L0) is a dedicated Control Plane while L1..LN are disposable bulk data lanes.
-				const totalBytes = hostData!.files.reduce((acc, f) => acc + f.size, 0);
 				const useDedicatedControlPlane = totalBytes >= ADAPTIVE_STRIPE_MIN_BYTES;
 				const lastLaneReplacedAt = new Map<number, number>();
 				if (useDedicatedControlPlane) {
-					const isHostIos =
-						/iphone|ipad|ipod/i.test(navigator.userAgent) ||
-						(navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
-					const isHostAndroid = !isHostIos && /android/i.test(navigator.userAgent);
-					const peerInfo = peers.find((p) => p.peerId === peerId);
-					const peerOs = peerInfo?.osLabel ?? '';
-					const isPeerIos = /ios|iphone|ipad/i.test(peerOs);
-					const isPeerAndroid = !isPeerIos && /android/i.test(peerOs);
 					const controller = new AdaptiveLaneController({
 						connectionType: details.connectionType,
-						isIos: isHostIos || isPeerIos,
-						isAndroid: isHostAndroid || isPeerAndroid,
+						isIos: iosPair,
+						isAndroid: androidPair,
 						initialRttMs: details.rttMs,
+						initialTransport: details.transportDetail,
 						totalBytes
 					});
 					hostLaneControllers.set(peerId, controller);
 					const limits = controller.getLimits();
-					// Prewarm initial bulk data lanes L1..L(initialLanes) in parallel with manifest exchange
-					for (let lid = 1; lid <= limits.initialLanes; lid++) {
-						if ((lid === 1 && firstLanePending) || hostLanePcs.get(peerId)?.has(lid)) continue;
-						void startHostParallelLane(peerId, lid, includeTcpTurn, attemptId);
-					}
+					prewarm(limits.initialLanes);
 					if (limits.hardMaxLanes > 1) {
 						const scaleTmr = unthrottledSetInterval(() => {
-							if (hostPcs.get(peerId) !== pc || hostActiveAttempt.get(peerId) !== attemptId) {
-								clearHostLaneScaler(peerId);
-								return;
-							}
+							if (hostPcs.get(peerId) !== pc || hostActiveAttempt.get(peerId) !== attemptId ||
+								hostLaneControllers.get(peerId) !== controller) return;
+							if (sender.bulkDeliveryComplete() || hostControlState(pc) !== 'ready') return;
 							const nowTick = performance.now();
 							const snap = sender.getScalingSnapshot();
+							snap.openingLaneIds = Array.from(hostLaneDcs.get(peerId) ?? [])
+								.filter(([, channel]) => channel.readyState === 'connecting')
+								.map(([id]) => id);
 							const action = controller.step(snap, nowTick);
 							updatePeer(peerId, { scalerDiag: controller.getDiagSummary(nowTick) });
 							if (action.type === 'scale_up') {
@@ -1631,7 +1699,7 @@
 							dedicatedControlLane: useDedicatedControlPlane,
 							onRequestLaneReplacement: (laneId) => {
 								if (
-									laneId <= 0 ||
+									laneId <= 0 || hostControlState(pc) !== 'ready' ||
 									hostPcs.get(peerId) !== pc ||
 									hostActiveAttempt.get(peerId) !== attemptId
 								) {
@@ -1654,12 +1722,15 @@
 					if (!sender.wasTransportLost()) {
 						hostResumeTickets.delete(ticket);
 					}
-					closeHostLanes(peerId);
 				} catch (err) {
 					if (hostDcs.get(peerId) === dc) {
 						errorMsg =
 							err instanceof Error ? err.message : 'Transfer interrupted — awaiting peer reconnect.';
+						loseControlPath();
 					}
+				} finally {
+					// A prior transfer can finish unwinding after a new attempt.
+					if (hostPcs.get(peerId) === pc) closeHostLanes(peerId);
 				}
 			};
 
@@ -1678,14 +1749,8 @@
 				})
 			);
 
-			// Every large transfer needs L1. Queue its offer after L0 on the same
-			// signaling socket, overlapping ICE while the manifest still gates data.
-			if (!hostPeerResumeExpected.has(peerId) &&
-				hostData.files.reduce((sum, f) => sum + f.size, 0) >= ADAPTIVE_STRIPE_MIN_BYTES) {
-				firstLanePending = true;
-				void startHostParallelLane(peerId, 1, includeTcpTurn, attemptId)
-					.finally(() => { firstLanePending = false; });
-			}
+			// L0 must be offered first. The manifest still gates all file data.
+			prewarm(earlyBulkLaneCount(totalBytes, hostPeerResumeExpected.has(peerId), includeTcpTurn, androidPair));
 
 			updatePeer(peerId, { stageDeadlineMs: Date.now() + timeoutMs });
 			const timer = setTimeout(escalateOrFail, timeoutMs);

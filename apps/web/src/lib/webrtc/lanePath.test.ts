@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { AsyncTransferSession } from '@lib/crypto/cryptoWorkerClient';
 import { HostFileSender } from './transferEngine';
-import { readConnectionPath, DIRECT_COLD_PACING_BPS, RELAY_TCP_INIT_HIGH_WATER } from './protocolFrames';
+import { FRAME_CONTROL, readConnectionPath, DIRECT_COLD_HIGH_WATER, DIRECT_COLD_PACING_BPS, RELAY_TCP_INIT_HIGH_WATER } from './protocolFrames';
 
 function report(id: string, local: string, rtt: number, drops: number, remote = 'host') {
 	return new Map<string, Record<string, unknown>>([
@@ -51,11 +51,16 @@ describe('bulk ICE route isolation', () => {
 			await sender['refreshLanePath'](lane);
 		}
 		expect(sender['cumulativeDiscards']).toBe(5);
+		expect(lane.discardPending).toBe(true);
+		lane.relayWindow = { limit: 16, target: 18, lastChangeAt: performance.now(), reason: 'hold' };
+		expect(sender['getLaneOutstandingLimit'](lane)).toBe(16);
 		lane.ackP50Ms = 345;
 		sender['remoteRelayProtocol'] = 'tls';
 		stats = report('b', 'udp', 255, 500);
 		await sender['refreshLanePath'](lane);
 		expect(lane.minRttMs).toBe(255);
+		expect(lane.relayWindow).toBeUndefined();
+		expect(lane.discardPending).toBe(false);
 		expect(lane.ackP50Ms).toBeNull();
 		expect(lane.recentAuthRateBps).toBe(0);
 		expect(sender['getLaneOutstandingLimit'](lane)).toBe(12);
@@ -151,6 +156,95 @@ describe('bulk ICE route isolation', () => {
 		expect(limit()).toBe(4);
 	});
 
+	it('never expands a two-frame queue after a local discard', async () => {
+		const sender = new HostFileSender();
+		let drops = 0;
+		const lane = attach(sender, async () => report('a', 'tcp', 390, drops));
+		await vi.waitFor(() => expect(lane.pathEpoch).toBe(1));
+		lane.highWater = 32 * 1024;
+		drops++;
+		await sender['refreshLanePath'](lane);
+		expect(lane.highWater).toBe(32 * 1024);
+		expect(lane.discardCeilingHw).toBe(32 * 1024);
+	});
+
+	it.each(['frozen', 'drain', 'ack', 'silent sibling', 'new send', 'udp', 'pending', 'complete'])(
+		'checks isolated relay replacement after rescue (%s)', async (mode) => {
+			const sender = new HostFileSender();
+			const path = async () => report('selected', mode === 'udp' ? 'udp' : 'tcp', 390, 0);
+			const lane = attach(sender, path, 6);
+			const sibling = attach(sender, path, 2);
+			await vi.waitFor(() => expect(lane.pathEpoch).toBe(1));
+			const request = vi.fn(() => true);
+			sender['onRequestLaneReplacement'] = request;
+			const t = lane.openedAt + 7000;
+			Object.assign(lane, { health: 'suspect', lastAuthBytes: 1000, lastAuthProgressAt: t,
+				lastSentAt: t, highWater: 48 * 1024 });
+			Object.assign(lane.dc, { bufferedAmount: 65448 });
+			sibling.lastAuthBytes = 4096;
+			const tick = (ms: number) => {
+				if (mode !== 'silent sibling') sibling.lastAuthProgressAt = t + ms;
+				sender['evaluateLaneHealthAndRecovery'](t + ms, 1, 0, false);
+			};
+			tick(3000);
+			tick(5800);
+			expect(request).not.toHaveBeenCalled();
+			if (mode === 'ack') lane.lastAuthProgressAt = t + 5890;
+			if (mode === 'new send') lane.lastSentAt = t + 5890;
+			if (mode === 'drain') Object.assign(lane.dc, { bufferedAmount: 49086 });
+			if (mode === 'pending') sender['outstandingChunks'].set('1:0', {
+				key: '1:0', fileId: 1, chunkIndex: 0, bytes: Uint8Array.of(1), isFinal: false,
+				firstSentAt: t, lastSentAt: t, lastLaneId: 6, attempts: 1
+			});
+			if (mode === 'complete') Object.assign(sender, {
+				fileTransitionActive: true, currentTotalBytes: 1024, receiverConfirmedBytes: 1024
+			});
+			tick(5900);
+			expect(request).toHaveBeenCalledTimes(mode === 'frozen' ? 1 : 0);
+			if (mode === 'frozen') {
+				expect(request).toHaveBeenCalledWith(6, 'quarantined_stall');
+				tick(9000);
+				expect(request).toHaveBeenCalledTimes(1);
+			}
+			if (mode === 'udp') {
+				tick(9000);
+				expect(request).toHaveBeenCalledTimes(1);
+			}
+		}
+	);
+
+	it.each(['delivered', 'stale', 'queued', 'reserved', 'outstanding', 'replacing', 'expired', 'udp'])(
+		'reuses a recovered relay only before replacement and after unique delivery (%s)', async (mode) => {
+			const sender = new HostFileSender();
+			const lane = attach(sender, async () => report('selected', mode === 'udp' ? 'udp' : 'tcp', 385, 0));
+			await vi.waitFor(() => expect(lane.pathEpoch).toBe(1));
+			vi.useFakeTimers({ toFake: ['performance'] });
+			vi.advanceTimersByTime(12000);
+			const t = performance.now();
+			Object.assign(lane, { health: 'quarantined', lastAuthBytes: 16320, quarantinedAt: t,
+				lastAuthProgressAt: t - 5900,
+				replacementRequested: mode === 'replacing' });
+			if (mode === 'queued') Object.assign(lane.dc, { bufferedAmount: 16362 });
+			if (mode === 'reserved') lane.reservedWireBytes = 16362;
+			if (mode === 'outstanding') sender['outstandingChunks'].set('1:0', {
+				key: '1:0', fileId: 1, chunkIndex: 0, bytes: Uint8Array.of(1), isFinal: false,
+				firstSentAt: t, lastSentAt: t, lastLaneId: 1, attempts: 1
+			});
+			vi.advanceTimersByTime(420);
+			const feedback = { type: 'progress', lane_auth_bytes: { 1: mode === 'stale' ? 16320 : 32640 } };
+			const session = { openFrame: async () => ({
+				header: { frame_type: FRAME_CONTROL }, plaintext: new TextEncoder().encode(JSON.stringify(feedback))
+			}) } as unknown as AsyncTransferSession;
+			await sender.handleReceiverControlFrame(session, new Uint8Array());
+			const request = vi.fn(() => true);
+			sender['onRequestLaneReplacement'] = request;
+			sender['evaluateLaneHealthAndRecovery'](t + (mode === 'expired' ? 3000 : 630), 1, 0, false);
+			expect(lane.health).toBe(mode === 'delivered' ? 'healthy' : 'quarantined');
+			expect(lane.quarantinedAt).toBe(mode === 'delivered' ? 0 : t);
+			expect(request).toHaveBeenCalledTimes(mode === 'delivered' || mode === 'replacing' ? 0 : 1);
+		}
+	);
+
 	it('counts ownership through retry, orphaning, replacement, ACK and clear', () => {
 		const chunks = new HostFileSender()['outstandingChunks'];
 		const rec = { key: '1:0', lastLaneId: 1, fileId: 1, chunkIndex: 0, bytes: Uint8Array.of(1),
@@ -169,4 +263,35 @@ describe('bulk ICE route isolation', () => {
 		chunks.clear();
 		expect(chunks.count(2)).toBe(0);
 	});
+});
+
+describe('long TURN TCP queue during startup', () => {
+	it.each([120, 249, 250, 380])('starts from the selected pair at %i ms', async rtt => {
+		const sender = new HostFileSender();
+		let path = report('probe', 'tls', rtt, 0);
+		const lane = attach(sender, async () => path, 1);
+		await vi.waitFor(() => expect(lane.pathEpoch).toBe(1));
+		expect(lane.highWater).toBe(rtt < 250 ? RELAY_TCP_INIT_HIGH_WATER : 32 * 1024);
+		expect(lane.discardCeilingHw).toBeGreaterThan(lane.highWater);
+		path = report('nearby', 'tcp', 120, 0);
+		await sender['refreshLanePath'](lane);
+		expect(lane.highWater).toBe(RELAY_TCP_INIT_HIGH_WATER);
+		path = report('direct', 'host', 380, 0);
+		await sender['refreshLanePath'](lane);
+		expect(lane.highWater).toBe(DIRECT_COLD_HIGH_WATER);
+		sender.cancel();
+	});
+});
+
+describe('route during the primary handshake', () => {
+	it.each(['connected', 'completed', 'checking', 'disconnected', 'failed'] as const)(
+		'reads a selected TCP pair during DTLS only when ICE is ready (%s)', async iceConnectionState => {
+			const getStats = vi.fn(async () => report('selected', 'tcp', 380, 0));
+			const pc = { connectionState: 'connecting', iceConnectionState, getStats } as unknown as RTCPeerConnection;
+			const path = await readConnectionPath(pc);
+			const ready = iceConnectionState === 'connected' || iceConnectionState === 'completed';
+			expect(getStats).toHaveBeenCalledTimes(ready ? 1 : 0);
+			expect(path.details.connectionType).toBe(ready ? 'Secure Relay' : 'Connecting');
+		}
+	);
 });

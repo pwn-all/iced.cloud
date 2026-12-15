@@ -1,0 +1,95 @@
+"""Summarize individual turn_file.mjs JSON files without combining trials."""
+
+import argparse
+import csv
+import json
+from pathlib import Path
+import re
+from statistics import median
+import sys
+
+
+def summarize(path, lanes):
+    trial = json.loads(path.read_text(encoding="utf-8"))
+    row = {"run": path.stem}
+    for key in ("startWall", "version", "bytes", "ok", "relay", "counts", "total",
+                "fromApproval", "toFirst", "bulk", "tail"):
+        row[key] = trial.get(key)
+
+    def rate(milliseconds):
+        if not (row["ok"] and row["relay"] and milliseconds and milliseconds > 0):
+            return ""
+        return round(row["bytes"] * 1000 / (1024 ** 2 * milliseconds), 3)
+
+    row["bulkMiBs"] = rate(row["bulk"])
+    row["approvalMiBs"] = rate(row["fromApproval"])
+    # Rates and worker messages cover the full run. Only diagnostics are
+    # restricted to samples at the requested number of active bulk lanes.
+    samples = []
+    first_four = first_six = ""
+    max_active = 0
+    events = set()
+    for elapsed, *lines in trial["logs"]:
+        text = " ".join(lines)
+        if "state=transferring" not in text:
+            continue
+        active = re.search(r"\b(\d+) lanes?\b", text)
+        if not active:
+            continue
+        count = int(active.group(1))
+        max_active = max(max_active, count)
+        if count >= 4 and first_four == "":
+            first_four = elapsed
+        if count >= 6 and first_six == "":
+            first_six = elapsed
+        events.update(re.findall(r"last=((?:reopen|timeout):L\d+)", text))
+        if count == lanes:
+            samples.append(text)
+    row[f"samples{lanes}"] = len(samples)
+    text = "\n".join(samples)
+
+    def values(pattern):
+        return [int(value) for value in re.findall(pattern, text)]
+
+    for name, pattern in {
+        "rttMs": r"TCP/TLS · (\d+) ms",
+        "cap": r"out=\d+/(\d+)",
+        "ackMs": r"ack=\d+/(\d+)",
+        "qMs": r",q=(\d+)ms",
+        "out": r"out=(\d+) ·",
+        "lead": r"lead=(\d+)/",
+        "reorderKiB": r"reorder=(\d+)K/",
+        "bufWaitPct": r"bufWait=(\d+)%",
+    }.items():
+        data = values(pattern)
+        row[name + "Median"] = median(data) if data else ""
+
+    for name, pattern in {
+        "drops": r"totDisc=(\d+)", "retry": r"retry=(\d+)", "rescue": r"rescue=(\d+)",
+        "feedback": r"ctrlRx=(\d+)", "groupedFrames": r"grouped=(\d+)",
+        "groups": r"grouped=\d+/(\d+)",
+    }.items():
+        row[name + "Max"] = max(values(pattern), default="")
+
+    windows = re.findall(r"out=(\d+)/(\d+)", text)
+    hits = sum(int(used) >= int(cap) for used, cap in windows)
+    row["capHitPct"] = round(100 * hits / len(windows), 1) if windows else ""
+    rtts = values(r"p=\d+K,(?:\d+/)?(\d+)ms,ack")
+    row["bulkRttMsMedian"] = median(rtts) if rtts else ""
+    for key in ("calls", "frames", "groupCalls", "groupFrames", "largest"):
+        row[key] = trial.get("dataSeals", {}).get(key, "")
+    # Startup observations must include transfers that never reached six lanes.
+    row.update(firstFourMs=first_four, firstSixMs=first_six, maxActive=max_active,
+               observedLaneEvents=" ".join(sorted(events)))
+    return row
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--lanes", type=int, default=6, help="active bulk lanes for diagnostics")
+    parser.add_argument("files", type=Path, nargs="+")
+    args = parser.parse_args()
+    rows = [summarize(path, args.lanes) for path in args.files]
+    writer = csv.DictWriter(sys.stdout, fieldnames=list(rows[0]), lineterminator="\n")
+    writer.writeheader()
+    writer.writerows(rows)

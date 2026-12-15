@@ -12,6 +12,9 @@ const [origin, directory, payload] = process.argv.slice(2);
 if (!payload || !directory || !origin || new URL(origin).origin !== origin || !origin.startsWith('https://')) {
 	throw new Error('Expected HTTPS origin without trailing slash, static build directory and test data file.');
 }
+// Only the optional isolated Linux harness supplies a local relay and
+// launches separate browsers. The ordinary test keeps deployment TURN.
+const isolated = process.env.ICED_NETEM_DIR;
 const bytes = (await stat(payload)).size;
 if (bytes < 1024 * 1024) throw new Error('Use a test file of at least 1 MiB.');
 const build = resolve(directory);
@@ -32,12 +35,37 @@ async function instrument(page, receiver) {
 		if (/^\/(wasm|_app)\//.test(path)) return route.fulfill({ path: build + path });
 		return route.continue();
 	});
-	await page.addInitScript((receiver) => {
+	await page.addInitScript(({ receiver, labRelay }) => {
 		if (receiver) Object.defineProperty(window, 'showDirectoryPicker', { value: undefined, configurable: true });
 		window.pairChecks = [];
+		if (!receiver) {
+			// Count messages that reach the worker, independently of scheduler
+			// diagnostics. Never retain payloads, file IDs, keys or session handles.
+			const stats = { calls: 0, frames: 0, groupCalls: 0, groupFrames: 0, largest: 0 };
+			window.dataSeals = stats;
+			const post = Worker.prototype.postMessage;
+			Worker.prototype.postMessage = function (message, ...args) {
+				const sent = post.call(this, message, ...args);
+				const grouped = message?.op === 'sessions_seal_frames';
+				const batch = grouped || message?.op === 'session_seal_batch';
+				const frames = batch
+					? message.items.reduce((sum, item) => sum + Number(item.frameType === 3), 0)
+					: Number(message?.op === 'session_seal_frame' && message.frameType === 3);
+				if (frames > 0) {
+					stats.calls++;
+					stats.frames += frames;
+					stats.largest = Math.max(stats.largest, frames);
+					if (grouped) {
+						stats.groupCalls++;
+						stats.groupFrames += frames;
+					}
+				}
+				return sent;
+			};
+		}
 		window.RTCPeerConnection = class extends window.RTCPeerConnection {
 			constructor(config, ...rest) {
-				const iceServers = (config.iceServers ?? []).map((server) => ({
+				const iceServers = labRelay ? [labRelay] : (config.iceServers ?? []).map((server) => ({
 					...server,
 					urls: [server.urls].flat().filter((url) => url.startsWith('turn:') && url.endsWith('transport=tcp'))
 				})).filter((server) => server.urls.length);
@@ -68,18 +96,33 @@ async function instrument(page, receiver) {
 				}, 50);
 			}
 		};
-	}, receiver);
+	}, {
+		receiver,
+		labRelay: isolated ? {
+			urls: [`turn:10.237.4${receiver ? 2 : 1}.1:3478?transport=tcp`],
+			username: 'lab', credential: process.env.ICED_NETEM_PASSWORD
+		} : null
+	});
 }
 
 const expected = await digest(payload);
-const browser = await chromium.launch({ args: [
-	'--disable-features=WebRtcHideLocalIpsWithMdns',
-	'--force-webrtc-ip-handling-policy=default_public_and_private_interfaces'
-] });
+const launch = (side) => chromium.launch({
+	...(isolated ? {
+		executablePath: resolve(isolated, 'launch'),
+		env: { ...process.env, ICED_LAB_SIDE: side, ICED_NETEM_PASSWORD: '' }
+	} : {}),
+	args: [
+		'--disable-features=WebRtcHideLocalIpsWithMdns',
+		'--force-webrtc-ip-handling-policy=default_public_and_private_interfaces'
+	]
+});
+const browser = await launch('iced-host');
+let second;
 let ticker;
 try {
 	const host = await browser.newPage();
-	const peer = await browser.newPage({ ...devices['Pixel 7'], acceptDownloads: true });
+	if (isolated) second = await launch('iced-recv');
+	const peer = await (second ?? browser).newPage({ ...devices['Pixel 7'], acceptDownloads: true });
 	await instrument(host, false);
 	await instrument(peer, true);
 	await host.goto(origin + '/file');
@@ -105,7 +148,7 @@ try {
 		if (!diag) return;
 		const rows = diag.split('\n').filter((s) => /^(route:|blk=|lanes:|scaler:|rateKiB|bytes:)/.test(s));
 		if (rows.length) samples.push([Date.now() - approved, ...rows]);
-	}, 1200);
+	}, isolated ? 500 : 1200);
 	const [download] = await Promise.all([
 		peer.waitForEvent('download', { timeout: 600000 }),
 		host.getByRole('button', { name: /Send files to/i }).click()
@@ -113,8 +156,8 @@ try {
 	const file = await download.path();
 	const done = Date.now();
 	clearInterval(ticker);
-	const [hostPairs, { first, last, peerPairs }] = await Promise.all([
-		host.evaluate(() => window.pairChecks),
+	const [{ hostPairs, dataSeals }, { first, last, peerPairs }] = await Promise.all([
+		host.evaluate(() => ({ hostPairs: window.pairChecks, dataSeals: window.dataSeals })),
 		peer.evaluate(() => ({ first: window.firstData, last: window.lastData, peerPairs: window.pairChecks }))
 	]);
 	const relay = [hostPairs, peerPairs].every((pairs) => pairs.length > 0 && pairs.every(Boolean));
@@ -123,10 +166,10 @@ try {
 	console.log(JSON.stringify({
 		startWall: new Date(start).toISOString(), version: browser.version(), bytes, ok, relay,
 		counts: hostPairs.length + peerPairs.length, total: done - start, fromApproval: done - approved,
-		toFirst: first - approved, bulk, tail: done - last, logs: samples
+		toFirst: first - approved, bulk, tail: done - last, dataSeals, logs: samples
 	}));
 	if (!ok || !relay || !(bulk > 0)) process.exitCode = 1;
 } finally {
 	clearInterval(ticker);
-	await browser.close();
+	await Promise.all([browser.close(), second?.close()]);
 }

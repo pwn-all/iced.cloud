@@ -4,6 +4,11 @@
 // instances exclusively off the main UI thread so AEAD/SHA-256 never stalls UI or WebRTC callbacks.
 
 import type {
+	SealFrameOutcome,
+	SealFrameRequest,
+	SealFrameResult
+} from '@lib/crypto/cryptoWorkerProtocol';
+import type {
 	WasmHostHandshakeInstance,
 	WasmReceiverHandshakeInstance,
 	WasmSha256Instance,
@@ -20,6 +25,23 @@ const hashers = new Map<number, WasmSha256Instance>();
 
 function allocHandle(): number {
 	return nextHandle++;
+}
+
+function sealFrame(item: SealFrameRequest): SealFrameResult {
+	const sess = sessions.get(item.sessionHandle);
+	if (!sess) throw new Error('Session handle not found.');
+	const wire = sess.seal_frame(
+		item.frameType,
+		item.fileId,
+		BigInt(item.chunkIndex),
+		item.flags,
+		new Uint8Array(item.plaintext)
+	);
+	return {
+		wireBuf: toExactArrayBuffer(wire),
+		txDataSeq: sess.tx_data_seq().toString(),
+		txControlSeq: sess.tx_control_seq ? sess.tx_control_seq().toString() : '0'
+	};
 }
 
 self.onmessage = async (ev: MessageEvent) => {
@@ -174,29 +196,24 @@ self.onmessage = async (ev: MessageEvent) => {
 				break;
 			}
 			case 'session_seal_frame': {
-				const sess = sessions.get(Number(req.sessionHandle));
-				if (!sess) throw new Error('Session handle not found.');
-				const plaintext = new Uint8Array(req.plaintext as ArrayBuffer);
-				const wire = sess.seal_frame(
-					Number(req.frameType),
-					Number(req.fileId),
-					BigInt(req.chunkIndex as string | number | bigint),
-					Number(req.flags),
-					plaintext
-				);
-				const wireBuf = toExactArrayBuffer(wire);
-				self.postMessage(
-					{
-						id,
-						ok: true,
-						result: {
-							wireBuf,
-							txDataSeq: sess.tx_data_seq().toString(),
-							txControlSeq: sess.tx_control_seq ? sess.tx_control_seq().toString() : '0'
-						}
-					},
-					[wireBuf]
-				);
+				const result = sealFrame(ev.data);
+				self.postMessage({ id, ok: true, result }, [result.wireBuf]);
+				break;
+			}
+			case 'sessions_seal_frames': {
+				const result: SealFrameOutcome[] = [];
+				const transfers: ArrayBuffer[] = [];
+				for (const item of req.items as SealFrameRequest[]) {
+					// One failed session must not discard another session's advanced sequence.
+					try {
+						const sealed = sealFrame(item);
+						result.push(sealed);
+						transfers.push(sealed.wireBuf);
+					} catch (err) {
+						result.push({ error: err instanceof Error ? err.message : String(err) });
+					}
+				}
+				self.postMessage({ id, ok: true, result }, transfers);
 				break;
 			}
 			case 'session_seal_batch': {

@@ -1,6 +1,9 @@
 import { describe, expect, it } from 'vitest';
 import {
 	buildRtcConfiguration,
+	hostControlState,
+	noRemoteIcePath,
+	canShortenIceGrace,
 	createEmptyIceDiag,
 	failedStagesForWinner,
 	formatHostDiagReport,
@@ -122,5 +125,56 @@ describe('iceHelpers', () => {
 		const rxReport = formatReceiverDiagReport('transferring', tel, diag, 'active');
 		expect(rxReport).toContain('[RECEIVER] wake=active · stage=transferring');
 		expect(rxReport).toContain('crypto=worker');
+	});
+});
+
+describe('asymmetric ICE gathering', () => {
+	const pc = {
+		remoteDescription: { type: 'answer', sdp: 'v=0' } as RTCSessionDescription,
+		iceConnectionState: 'new', connectionState: 'new'
+	} as const;
+	const diag = { ...createEmptyIceDiag('idle', false), localRelay: 1, localSrflx: 2 };
+
+	it('allows early fallback only with an answer and local candidates', () => {
+		expect(noRemoteIcePath(pc, diag)).toBe(true);
+		expect(noRemoteIcePath({ ...pc, remoteDescription: null }, diag)).toBe(false);
+		expect(noRemoteIcePath(pc, createEmptyIceDiag('idle', false))).toBe(false);
+	});
+
+	it('keeps late trickle candidates, embedded SDP candidates and established ICE pairs', () => {
+		for (const field of ['remoteHost', 'remoteMdns', 'remoteSrflx', 'remoteRelay']) {
+			expect(noRemoteIcePath(pc, { ...diag, [field]: 1 })).toBe(false);
+		}
+		expect(noRemoteIcePath({ ...pc, remoteDescription: {
+			type: 'answer', sdp: 'v=0\r\na=candidate:1'
+		} as RTCSessionDescription }, diag)).toBe(false);
+		for (const iceConnectionState of ['connected', 'completed', 'disconnected', 'closed'] as const) {
+			expect(noRemoteIcePath({ ...pc, iceConnectionState }, diag)).toBe(false);
+		}
+	});
+});
+
+it('reserves the shorter grace for completed local STUN and relay discovery without errors', () => {
+	const diag = { ...createEmptyIceDiag('idle', true), localSrflx: 2, localRelay: 1 };
+	const pc = { iceGatheringState: 'complete' as const };
+	expect(canShortenIceGrace(pc, diag)).toBe(true);
+	expect(canShortenIceGrace({ iceGatheringState: 'gathering' }, diag)).toBe(false);
+	for (const change of [{ localSrflx: 0 }, { localRelay: 0 }, { iceErrors: 1 }]) {
+		expect(canShortenIceGrace(pc, { ...diag, ...change })).toBe(false);
+	}
+});
+
+describe('primary control path', () => {
+	it.each([
+		['new', 'checking', 'ready'],
+		['connected', 'completed', 'ready'],
+		['disconnected', 'connected', 'hold'],
+		['connected', 'disconnected', 'hold'],
+		['disconnected', 'failed', 'lost'],
+		['failed', 'connected', 'lost'],
+		['closed', 'checking', 'lost'],
+		['connected', 'closed', 'lost']
+	] as const)('handles PC %s with ICE %s', (connectionState, iceConnectionState, expected) => {
+		expect(hostControlState({ connectionState, iceConnectionState })).toBe(expected);
 	});
 });

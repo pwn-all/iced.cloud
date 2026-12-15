@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { AsyncTransferSession } from '@lib/crypto/cryptoWorkerClient';
 import { CHUNK_PAYLOAD_BYTES as chunk, FRAME_CONTROL, FRAME_FILE_CHUNK, HostFileSender, ReceiverFileSaver } from './transferEngine';
-import { tcpQueueCeiling } from './relayFlow';
+import { relayFileReader, tcpFeedbackDelay, tcpQueueCeiling } from './relayFlow';
 
 const KiB = 1024;
 
@@ -52,6 +52,28 @@ describe('relay feedback', () => {
 			expect(feedback()).toMatchObject([{ type: 'credit', bytes: 2 * chunk }]);
 		}
 	);
+
+	it('scales the deadline with RTT and bounds unknown or very slow paths', () => {
+		expect([1, 68, 175, 319, null, 0].map(tcpFeedbackDelay)).toEqual([12, 14, 35, 40, 40, 40]);
+	});
+
+	it('merges nearby small gap closures without deferring the earliest deadline', async () => {
+		const { receive, feedback } = receiver('tcp');
+		await receive(1);
+		await receive(0);
+		expect(feedback()).toMatchObject([{ bytes: 2 * chunk }]);
+		await vi.advanceTimersByTimeAsync(2);
+		await receive(3);
+		await receive(2);
+		await vi.advanceTimersByTimeAsync(5);
+		await receive(5);
+		await receive(4);
+		expect(feedback()).toHaveLength(1);
+		await vi.advanceTimersByTimeAsync(1);
+		expect(feedback()).toMatchObject([{ bytes: 2 * chunk }, { bytes: 4 * chunk }]);
+		await vi.advanceTimersByTimeAsync(80);
+		expect(feedback()).toHaveLength(2);
+	});
 
 	it('reports unique out-of-order bytes early and grants them once on gap closure', async () => {
 		const { receive, feedback } = receiver('tcp');
@@ -128,10 +150,21 @@ describe('TCP relay queue and pacing', () => {
 		const rates = [223, 197, 214, 197, 214, 170];
 		const floors = [315, 330, 325, 377, 312, 315];
 		expect(rates.map((rate, i) => tcpQueueCeiling(rate * KiB, floors[i]) / KiB))
-			.toEqual([48, 48, 48, 48, 48, 48]);
+			.toEqual([48, 32, 48, 32, 48, 32]);
 		expect(tcpQueueCeiling(982 * KiB, 59)).toBe(112 * KiB);
 		expect(tcpQueueCeiling(754 * KiB, 220)).toBe(96 * KiB);
 		expect(tcpQueueCeiling(4 * 1024 * KiB, 315)).toBe(112 * KiB);
+	});
+
+	it('filters short rate dips and keeps two frames until sustained recovery on long paths', () => {
+		const cap = (rate: number, peak: number, prev: number, rtt = 390) =>
+			tcpQueueCeiling(rate * KiB, rtt, peak * KiB, prev * KiB) / KiB;
+		expect(cap(150, 400, 48)).toBe(48);
+		expect(cap(150, 180, 48, 120)).toBe(48);
+		expect(cap(150, 180, 48)).toBe(32);
+		expect(cap(215, 230, 32)).toBe(32);
+		expect(cap(245, 245, 32)).toBe(48);
+		expect(cap(0, 0, 48)).toBe(48);
 	});
 
 	it('only probes on fresh, confirmed delivery with available room', () => {
@@ -168,5 +201,45 @@ describe('TCP relay queue and pacing', () => {
 		host.getScalingSnapshot();
 		expect(host['lastBufferShare']).toBe(92);
 		host.cancel();
+	});
+});
+
+describe('aligned relay file reads', () => {
+	it('prefetches one block, preserves byte order and returns a short tail once', async () => {
+		const bytes = Uint8Array.from({ length: 3 * 16 * 256 + 73 }, (_, i) => i % 251);
+		const slice = vi.fn((a: number, b: number) => ({
+			arrayBuffer: async () => bytes.slice(a, b).buffer
+		}));
+		const reader = relayFileReader({ size: bytes.length, slice } as unknown as Blob, 256);
+		expect(slice).not.toHaveBeenCalled();
+		const first = await reader.read();
+		expect(slice).toHaveBeenCalledTimes(2);
+		expect(first.value).toEqual(bytes.slice(0, 4096));
+		for (let i = 1; i <= 3; i++) {
+			const part = await reader.read();
+			expect(part.value).toEqual(bytes.slice(i * 4096, (i + 1) * 4096));
+		}
+		expect((await reader.read()).done).toBe(true);
+		expect(slice).toHaveBeenCalledTimes(4);
+	});
+
+	it('surfaces a speculative read failure only when consuming the failed block', async () => {
+		const blob = {
+			size: 8192,
+			slice: (a: number) => ({
+				arrayBuffer: async () => {
+					if (a) throw new Error('read failed');
+					return new ArrayBuffer(4096);
+				}
+			})
+		} as unknown as Blob;
+		const reader = relayFileReader(blob, 256);
+		expect((await reader.read()).value?.byteLength).toBe(4096);
+		await expect(reader.read()).rejects.toThrow('read failed');
+	});
+
+	it('rejects truncated snapshots before sending a partial block', async () => {
+		const blob = { size: 4096, slice: () => ({ arrayBuffer: async () => new ArrayBuffer(31) }) };
+		await expect(relayFileReader(blob as unknown as Blob, 256).read()).rejects.toThrow('Incomplete');
 	});
 });

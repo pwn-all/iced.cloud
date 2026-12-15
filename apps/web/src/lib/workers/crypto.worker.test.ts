@@ -1,6 +1,8 @@
 // @vitest-environment node
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import type { AsyncCryptoEngine } from '@lib/crypto/cryptoWorkerClient';
+import type { AsyncCryptoEngine, AsyncTransferSession } from '@lib/crypto/cryptoWorkerClient';
+import type { WasmTransferSessionInstance } from '@lib/crypto/p2pCrypto';
+import { CHUNK_PAYLOAD_BYTES, FRAME_CONTROL, FRAME_FILE_CHUNK } from '@lib/webrtc/protocolFrames';
 
 const loadWasm = vi.hoisted(() => vi.fn());
 vi.mock('@lib/crypto/p2pCrypto', async (importOriginal) => ({
@@ -8,12 +10,16 @@ vi.mock('@lib/crypto/p2pCrypto', async (importOriginal) => ({
 	loadP2pCryptoWasm: loadWasm
 }));
 
+const requests = vi.fn();
+const replies = vi.fn();
+
 // Exercise the worker and client together with real transfer/detachment in both directions.
 async function installLoopbackWorker() {
 	let client: LoopbackWorker;
 	const scope = {
 		onmessage: (_event: { data: unknown }) => {},
 		postMessage(data: unknown, transfer: Transferable[] = []) {
+			replies(data, transfer);
 			client.onmessage({ data: structuredClone(data, { transfer }) });
 		}
 	};
@@ -23,6 +29,7 @@ async function installLoopbackWorker() {
 			client = this;
 		}
 		postMessage(data: unknown, transfer: Transferable[]) {
+			requests(data, transfer);
 			scope.onmessage({ data: structuredClone(data, { transfer }) });
 		}
 		terminate() {}
@@ -34,10 +41,7 @@ async function installLoopbackWorker() {
 
 let engine: AsyncCryptoEngine | undefined;
 async function startSession(
-	methods: {
-		open_frame_binary?: (wire: Uint8Array) => Uint8Array;
-		open_frame?: (wire: Uint8Array) => Uint8Array;
-	},
+	methods: Partial<WasmTransferSessionInstance>,
 	worker = true
 ) {
 	const session = { sas_code: () => '', session_id_hex: () => '', ...methods };
@@ -55,14 +59,16 @@ async function startSession(
 	return handshake.finish('');
 }
 
-describe('opened frame ownership', () => {
-	afterEach(() => {
-		engine?.terminate();
-		engine = undefined;
-		vi.unstubAllGlobals();
-		vi.resetModules();
-	});
+afterEach(() => {
+	engine?.terminate();
+	engine = undefined;
+	requests.mockReset();
+	replies.mockReset();
+	vi.unstubAllGlobals();
+	vi.resetModules();
+});
 
+describe('opened frame ownership', () => {
 	it('transfers an owned wire and the exact packed allocation, retaining only the payload view', async () => {
 		const packed = new Uint8Array(26);
 		packed[0] = 2;
@@ -127,5 +133,146 @@ describe('opened frame ownership', () => {
 		expect(header.frame_type).toBe(7);
 		expect(plaintext.byteOffset).toBe(4 + json.byteLength);
 		expect(plaintext.byteLength).toBe(0);
+	});
+});
+
+async function startLanes(count: number) {
+	const session = await startSession({
+		derive_lane(laneId) {
+			let data = BigInt(laneId * 10);
+			let control = BigInt(laneId);
+			return {
+				sas_code: () => '',
+				session_id_hex: () => '',
+				tx_data_seq: () => data,
+				tx_control_seq: () => control,
+				seal_frame(type, file, chunk, flags, bytes) {
+					if (file === 0) throw new Error('Invalid file');
+					if (type === FRAME_FILE_CHUNK) data++;
+					else control++;
+					return Uint8Array.of(laneId, file, Number(chunk), flags, ...bytes);
+				},
+				seal_rekey_and_ratchet() {
+					data = control = 0n;
+					return Uint8Array.of(laneId);
+				},
+				rekey_epoch: vi.fn(),
+				open_frame: vi.fn(),
+				derive_lane: vi.fn(),
+				free: vi.fn()
+			};
+		}
+	});
+	const lanes = await Promise.all(
+		Array.from({ length: count }, (_, i) => session.deriveLane((i % 8) + 1, Math.floor(i / 8)))
+	);
+	requests.mockClear();
+	replies.mockClear();
+	return lanes;
+}
+
+function seal(lane: AsyncTransferSession, bytes = Uint8Array.of(1)) {
+	return lane.sealFrame(FRAME_FILE_CHUNK, 5, 6n, 1, bytes);
+}
+
+describe('independent data seals', () => {
+	it('uses one RPC and transfers exact snapshots and results for concurrent lanes', async () => {
+		const [a, b] = await startLanes(2);
+		const source = Uint8Array.of(9, 4, 5, 9);
+		const first = seal(a, source.subarray(1, 3));
+		const second = b.sealFrame(FRAME_FILE_CHUNK, 7, 8n, 0, source);
+		source.fill(0);
+		expect([...source]).toEqual([0, 0, 0, 0]);
+		expect(requests).not.toHaveBeenCalled();
+		const wires = await Promise.all([first, second]);
+		expect(wires).toEqual([Uint8Array.of(1, 5, 6, 1, 4, 5), Uint8Array.of(2, 7, 8, 0, 9, 4, 5, 9)]);
+		expect([a.getTxDataSeq(), a.getTxControlSeq()]).toEqual([11n, 1n]);
+		expect([b.getTxDataSeq(), b.getTxControlSeq()]).toEqual([21n, 2n]);
+		expect(requests).toHaveBeenCalledOnce();
+		expect(requests.mock.calls[0][0].op).toBe('sessions_seal_frames');
+		expect(replies).toHaveBeenCalledOnce();
+		for (const [, transfer] of [requests.mock.calls[0], replies.mock.calls[0]]) {
+			expect(transfer).toHaveLength(2);
+			for (const buffer of transfer) expect(buffer.byteLength).toBe(0);
+		}
+	});
+
+	it('keeps successful wires and sequence counters on either side of a failed seal', async () => {
+		const [a, b, c] = await startLanes(3);
+		const results = await Promise.allSettled([
+			seal(a),
+			b.sealFrame(FRAME_FILE_CHUNK, 0, 6n, 1, Uint8Array.of(2)),
+			seal(c)
+		]);
+		expect(requests).toHaveBeenCalledOnce();
+		expect(results).toEqual([
+			{ status: 'fulfilled', value: Uint8Array.of(1, 5, 6, 1, 1) },
+			{ status: 'rejected', reason: new Error('Invalid file') },
+			{ status: 'fulfilled', value: Uint8Array.of(3, 5, 6, 1, 1) }
+		]);
+		expect([a.getTxDataSeq(), b.getTxDataSeq(), c.getTxDataSeq()]).toEqual([11n, 0n, 31n]);
+	});
+
+	it('settles unaffected callers even when one result is missing', async () => {
+		const [a, b] = await startLanes(2);
+		replies.mockImplementationOnce((reply) => { reply.result[0] = null; });
+		const results = await Promise.allSettled([seal(a), seal(b)]);
+		expect(results[0].status).toBe('rejected');
+		expect(results[1].status).toBe('fulfilled');
+		expect(b.getTxDataSeq()).toBe(21n);
+	});
+
+	it('flushes before repeated handles, control, explicit batches, rekeys and free', async () => {
+		const [a, b] = await startLanes(2);
+		await Promise.all([
+			seal(a),
+			seal(b),
+			seal(a),
+			a.sealFrame(FRAME_CONTROL, 1, 0n, 0, new Uint8Array()),
+			seal(a),
+			a.sealFrameBatch([
+				{ frameType: FRAME_FILE_CHUNK, fileId: 1, chunkIndex: 1n, flags: 0, plaintext: Uint8Array.of(1) }
+			]),
+			seal(a),
+			seal(b),
+			a.sealRekeyAndRatchet(),
+			seal(b),
+			b.free()
+		]);
+		expect(requests.mock.calls.map(([req]) => req.op)).toEqual([
+			'sessions_seal_frames', 'session_seal_frame', 'session_seal_frame',
+			'session_seal_frame', 'session_seal_batch',
+			'sessions_seal_frames', 'session_rekey',
+			'session_seal_frame', 'session_free'
+		]);
+		expect([a.getTxDataSeq(), a.getTxControlSeq()]).toEqual([0n, 0n]);
+		expect(b.getTxDataSeq()).toBe(23n);
+	});
+
+	it('flushes eight chunks immediately and keeps oversized frames out of the queue', async () => {
+		const lanes = await startLanes(10);
+		const seals = lanes.map((lane) => seal(lane));
+		expect(requests).toHaveBeenCalledOnce();
+		const oversized = seal(lanes[0], new Uint8Array(CHUNK_PAYLOAD_BYTES + 1));
+		expect(requests.mock.calls.map(([, transfers]) => transfers.length)).toEqual([8, 2, 1]);
+		await Promise.all([...seals, oversized]);
+	});
+
+	it('rejects all queued callers on shutdown without posting their bytes', async () => {
+		const [a, b] = await startLanes(2);
+		const seals = [seal(a), seal(b)];
+		engine!.terminate();
+		for (const pending of seals) await expect(pending).rejects.toThrow('Crypto worker terminated');
+		expect(requests).not.toHaveBeenCalled();
+	});
+
+	it('rejects every caller after a failed post and allows a subsequent seal', async () => {
+		const [a, b] = await startLanes(2);
+		requests.mockImplementationOnce(() => { throw new Error('post failed'); });
+		const seals = [seal(a), seal(b)];
+		for (const pending of seals) await expect(pending).rejects.toThrow('post failed');
+		await seal(a);
+		expect(a.getTxDataSeq()).toBe(11n);
+		expect(requests.mock.calls[1][0].op).toBe('session_seal_frame');
 	});
 });

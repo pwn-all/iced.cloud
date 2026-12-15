@@ -73,7 +73,10 @@ test.describe('iced.cloud UI & Legal E2E flows', () => {
 			if (response.ok()) loaded.add(new URL(response.url()).pathname);
 		});
 		await context.route('**/wasm/simd/*', route => route.fulfill({ status: 404, body: '' }));
+		const worker = page.waitForEvent('worker', (w) => w.url().includes('crypto.worker'));
 		await page.goto('/file');
+		// The input exists in server HTML before onMount installs the file handlers.
+		await worker;
 		const file = { name: 'same.txt', mimeType: 'text/plain', buffer: Buffer.from('same') };
 		await page.locator('input[type="file"]:not([webkitdirectory])').setInputFiles([file, file]);
 		await page.getByRole('button', { name: /Set PIN \/ Password/i }).click();
@@ -96,9 +99,10 @@ test.describe('iced.cloud UI & Legal E2E flows', () => {
 		});
 		const worker = page.waitForEvent('worker', (w) => w.url().includes('crypto.worker'));
 		await page.goto('/file');
+		// The input exists in server HTML before onMount installs the file handlers.
+		await worker;
 		const file = { name: 'duplicate.txt', mimeType: 'text/plain', buffer: Buffer.from('test') };
 		await page.locator('input[type="file"]:not([webkitdirectory])').setInputFiles([file, file]);
-		await worker;
 		await page.getByRole('button', { name: /Set PIN \/ Password/i }).click();
 		await page.getByRole('textbox', { name: 'Room PIN' }).fill('849203');
 		await page.getByRole('button', { name: /^Freeze Room$/i }).click();

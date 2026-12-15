@@ -96,7 +96,83 @@ The samples cover only the six-lane transfer phase. `ackMsMedian` summarizes the
 ### Control and queues
 
 - With a known TCP/TLS relay control path, the receiver schedules a combined feedback message after 40 ms. While a gap remains it can send earlier after 128 KiB of new authenticated data. Only contiguous bytes replenish credit. The 256 KiB contiguous threshold and immediate gap closure still apply. Other paths keep the 150 ms fallback.
-- After eight first-attempt ACK samples, each TCP lane targets 100–200 ms of recently confirmed throughput in the browser queue, rounded up to 16 KiB and bounded by 48–112 KiB. The original high-water steps and lower discard ceiling still apply. Slow lanes drain naturally without dropping their queued frames.
+- After eight first-attempt ACK samples, each TCP lane targets 100–200 ms of recently confirmed throughput in the browser queue, rounded up to 16 KiB and normally bounded by 48–112 KiB. At base RTT ≥250 ms the sender tries 32 KiB when both recent delivery and 75% of the decaying peak are at most 200 KiB/s. The exit threshold is 240 KiB/s. Local discards cannot increase this limit. Slow lanes drain naturally without dropping their queued frames.
 - A faster pacing increase requires fresh delivery, spare queue capacity, low reorder pressure, adequate credit and a stable RTT. The sender still enforces per-frame pacing, at most 36 outstanding frames per TCP bulk lane, and the shared receiver lead and credit limits.
 
 Across the two observations per build, the median bulk interval changed from 160.287 s to 158.237 s. The isolated runs A2 and B2 achieved 3.201 and 3.306 MiB/s during that interval.
+
+## Relay scheduler and crypto pipeline
+
+[Measurements](relay-pipeline.csv) · [Single-file harness](../../scripts/bench/README.md#one-browser-transfer-over-turn-tcp)
+
+Each transfer used the same 500 MiB random payload and a real European TURN TCP relay with two Chromium contexts on a single Linux host. The receiver used the Pixel 7 browser profile. This setup does not simulate the radio, processor, storage or thermal behavior of a phone. Each result includes a comparison of the SAS codes and an independent SHA-256 check after the browser download.
+
+- A1 and A2 use the static build from `e9fac44`. Local checks overlapped part of A1.
+- B1 uses the adaptive window, shorter feedback deadlines on lower RTT routes, aligned file reads, and same-turn sealing of frames on independently ready TCP lanes.
+- C1 also lets an already eligible sibling seal up to 4 ms before its pacing deadline and preserves evidence of a saturated window across a one-frame ACK dip.
+- D1 adds one-frame window recovery below both estimates. C1, A2 and D1 use the same worker message counter and ran separately from builds and tests.
+
+### How the controls interact
+
+Every 250 ms the sender checks remaining credit, reorder occupancy, lead, retries and recovery for the whole transfer. Each healthy TCP bulk lane estimates the required number of outstanding frames from authenticated bytes per second and a bounded sample of send-to-ACK time. ACK samples already include receiver hold time. The legacy estimate covers startup. The new controller limits each increase to three frames, requires fresh delivery, and permits only a one-frame probe when RTT is elevated. New discards cut the window immediately. C1 hit the outstanding limit in 31.1% of sampled lanes, compared to 21.1% in A2. Its median cap fell to 14 frames, compared to 18 for A2. In D1, if both the propagation estimate and measured feedback support a higher limit, the sender can reclaim one slot after a fresh interval even on a partially drained queue. This recovery requires a near-full outstanding window, at least half the local queue free, an RTT consistent with measured ACKs and no signs of receiver overload. A path change drops the estimate. The unconfirmed cold limit stays at 12 frames and the proven range is 14–36.
+
+The scheduler ranks available lanes by estimated arrival time. It reserves credit and space on each lane before sealing. One crypto worker message can serve up to eight distinct sessions. Each frame keeps its own sequence and authentication tag. Independent lanes dispatch their frames at their own deadlines. The sender waits for all reservations in the group to settle before the next group or end-of-file marker. Single-lane retransmissions, rekey and control messages retain their separate ordering. For large files on a confirmed TCP relay, a 16-frame slice is read ahead while the current slice is consumed. The two source slices occupy at most 522,240 payload bytes at the normal frame size, excluding worker and retransmission buffers.
+
+The receiver scales the feedback deadline between 12 and 40 ms on known TCP relay paths. Small gap closures within 8 ms can share a response. Large credit grants and the end of a gap at the file boundary bypass this delay. Selective acknowledgements release confirmed outstanding frames, while the receiver grants credit for contiguous bytes only.
+
+### Reading the data
+
+The time columns through `tail` use milliseconds. The speed columns use MiB/s. The diagnostic medians cover sampled periods with six bulk lanes. `ackMsMedian` summarizes the rolling per-lane medians, and `qMsMedian` estimates drain time for nonempty browser queues. `capHitPct` counts sampled lanes at or above their current outstanding limit. `groupedFramesMax` and `groupsMax` are scheduler counters at the last observed six-lane sample. The last five columns count actual sender worker operations over the full transfer. Blank entries indicate missing instrumentation. A single run per variant cannot establish a reliable speedup.
+
+### Matched runs
+
+The comparison uses A2 as the reference. A1 and B1 are also in the CSV for context.
+
+| Run | Bulk MiB/s | vs A2 | Seconds from approval | Worker requests for data frames | vs A2 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| C1 | 3.062 | -4.1% | 167.873 | 19,308 | -39.9% |
+| A2 | 3.194 | +0.0% | 161.028 | 32,126 | +0.0% |
+| D1 | 3.127 | -2.1% | 166.711 | 20,271 | -36.9% |
+
+Each of these runs sealed 32,126 file data frames. The requests column counts messages from the sender to the worker. It does not measure CPU time or energy consumption. These single comparisons do not isolate the effect of each change.
+
+In D1 the median outstanding limit rose from C1's 14 to 16 frames. The fraction of sampled lanes at the limit fell from 31.1% to 29.1%. Compared with A2, median reorder occupancy increased from 199 to 446 KiB. The 5.683 s gap from approval to download comprises 0.282 s before the first large message, 3.355 s in the bulk interval and 2.046 s after the last large message. These timers cannot attribute that last interval to one browser operation. Around 66 seconds in D1 the reported rate dipped to 1.6 MiB/s and recovered to 3.6 MiB/s by 70 seconds. The data do not establish a sustained throughput improvement.
+
+### Recovery on a stalled TCP relay
+
+The sender still waits for the normal startup grace and quarantine deadline. It can skip the extra three-second replacement delay for a previously productive TCP relay when another lane is delivering, all outstanding chunks have moved off the stalled lane, and the full local queue has stayed unchanged for at least two RTTs and one second. A send, a new authenticated byte count, a queue change or a new path invalidates the observation. The room controller still enforces the replacement cooldown. Measure the interval from the last useful delivery to the first send on the replacement connection separately from whole-file completion.
+
+### Control path loss and long-delay probes
+
+The host suspends new bulk connections while the primary PC or ICE state is disconnected. An established primary that fails or closes stops the scaler and tears down its bulk connections, even when the control data channel still reports open. Before the channel opens, the existing ICE fallback still runs. A new authenticated attempt can use the live resume ticket. Stale callbacks cannot tear down another attempt.
+
+On Android TURN TCP/TLS paths with at least 250 ms baseline RTT, the last permitted bulk connection can have one additional evaluation period of up to two seconds if observed gain is between 5% and 10%. This requires a productive lane, high demand, spare receiver credit, low backlog, sufficient remaining time and no new discards. The original 10% gain threshold still applies.
+
+### Shaped TURN TCP and lane recovery, 32 MiB
+
+[Individual results](relay-netem.csv) · [Runner and prerequisites](../../scripts/bench/README.md#isolated-turn-tcp-comparison-on-linux)
+
+Two separate Chromium 160 processes ran in Linux network namespaces on one server. The receiver used Pixel 7 emulation. All 32 timed transfers used the same random file, matched the session SAS, reported relay pairs on both sides and passed a byte count and SHA-256 check. An initial lab configuration attempt using anonymous TURN failed before data transfer. We switched to an isolated authenticated relay and excluded setup and the warm-up from the timed series.
+
+Sender RTT to the relay was 20 ms at 300 Mbit/s. The receiver added 360 ms with 10/4 Mbit/s down/up for the long profile (roam in the CSV) or 100 ms with 50/20 Mbit/s for the short profile (wifi). Signaling was separate. The labels describe emulated conditions. No random loss was injected. Each series used ABBA for the long profile and BAAB for the short profile. Times below run from the approval action to download availability, in seconds. The independent hash check ran afterwards.
+
+| Series | Profile | A | A times | B | B times | Median time change |
+| --- | --- | --- | --- | --- | --- | ---: |
+| 1 | 380 ms | E4 | 53.593, 45.879 | E5 | 49.609, 46.488 | -3.4% |
+| 1 | 120 ms | E4 | 14.466, 14.094 | E5 | 13.653, 14.031 | -3.1% |
+| 2 | 380 ms | E6 | 45.993, 46.049 | E7 | 46.281, 43.033 | -3.0% |
+| 2 | 120 ms | E6 | 13.785, 13.655 | E7 | 14.037, 14.017 | +2.2% |
+| 3 | 380 ms | E4 | 43.637, 44.142 | E8 | 46.305, 44.265 | +3.2% |
+| 3 | 120 ms | E4 | 14.262, 13.351 | E8 | 13.331, 13.786 | -1.8% |
+| 4 | 380 ms | E4 | 46.726, 44.401 | E9 | 43.519, 43.770 | -4.2% |
+| 4 | 120 ms | E4 | 13.934, 14.086 | E9 | 13.869, 13.722 | -1.5% |
+
+Changes across the series
+
+- E4 was the last sender used in the phone tests. E5 limited the startup queue on late high-delay TCP lanes when most proven sibling queues were already small.
+- E6 began opening the initial Android relay lanes as soon as the selected TCP pair qualified. The size threshold is 32 MiB and the initial RTT threshold for four lanes is 100 ms. The connection limit and manifest gate remain in force.
+- E7 replaced the sibling test with a 32 KiB initial queue for each TCP bulk path reporting at least 250 ms RTT. Growth requires at least eight ACK samples and a positive recent delivery rate.
+- In series 1 a stalled E4 lane had already opened before it was replaced. The original deadline expired while the new channel was opening. E8 grants one new opening deadline for a connecting replacement with the same ID. A never-opened channel keeps its original timeout.
+- In series 3 an E8 lane drained and received additional authenticated data during quarantine. E9 allows that connection to recover before replacement starts when unique authenticated bytes advance after quarantine, the queue has drained and no pending or reserved data remains on the lane. The three-second grace period does not restart.
+
+The experiment is descriptive. Two observations per build and profile are sensitive to isolated stalls. Compare versions within each series. The CSV preserves all timings even for transfers that never reached six active lanes. The diagnostic medians and maxima use six-lane samples. Worker counts, firstFourMs, firstSixMs and maxActive cover all lane counts. Sampling every 500 ms limits precision for lane transitions.

@@ -29,6 +29,43 @@ export interface IceDiagSummary {
 	workerBacked: boolean;
 }
 
+// Preserve the normal ICE/DTLS deadlines as soon as the remote side
+// supplies any candidate, including a candidate embedded in the answer.
+export const EMPTY_REMOTE_ICE_GRACE_MS = 4_500;
+export const ANDROID_ICE_CHECK_MS = 2_000;
+
+// A healthy local STUN and TURN response distinguishes asymmetric
+// gathering from a slow or incomplete setup at both ends.
+export function canShortenIceGrace(
+	pc: Pick<RTCPeerConnection, 'iceGatheringState'>, diag: IceDiagSummary
+): boolean {
+	return pc.iceGatheringState === 'complete' && diag.localSrflx > 0 &&
+		diag.localRelay > 0 && diag.iceErrors === 0;
+}
+
+export function noRemoteIcePath(
+	pc: Pick<RTCPeerConnection, 'remoteDescription' | 'iceConnectionState' | 'connectionState'>,
+	diag: IceDiagSummary
+): boolean {
+	const answer = pc.remoteDescription;
+	return answer?.type === 'answer' && !/^a=candidate:/im.test(answer.sdp) &&
+		pc.connectionState !== 'connected' && pc.connectionState !== 'closed' &&
+		(pc.iceConnectionState === 'new' || pc.iceConnectionState === 'checking') &&
+		diag.remoteHost + diag.remoteMdns + diag.remoteSrflx + diag.remoteRelay === 0 &&
+		diag.localHost + diag.localSrflx + diag.localRelay > 0;
+}
+
+// A data channel can still report "open" after its underlying ICE pair
+// has failed. A transient disconnection only pauses new bulk connections.
+export function hostControlState(
+	pc: Pick<RTCPeerConnection, 'iceConnectionState' | 'connectionState'>
+): 'lost' | 'hold' | 'ready' {
+	const { iceConnectionState: ice, connectionState: state } = pc;
+	if (state === 'failed' || state === 'closed' || ice === 'failed' || ice === 'closed') return 'lost';
+	if (state === 'disconnected' || ice === 'disconnected') return 'hold';
+	return 'ready';
+}
+
 export interface PeerRow {
 	peerId: string;
 	peerName: string;

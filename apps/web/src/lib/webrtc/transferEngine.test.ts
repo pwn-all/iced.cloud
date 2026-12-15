@@ -1175,3 +1175,23 @@ describe('TURN propagation delay changes on a dedicated control connection', () 
 		sender.cancel();
 	});
 });
+
+it('does not replace a closed data lane while awaiting the final ACK for a confirmed file', () => {
+	const sender = new HostFileSender();
+	sender['dedicatedControlLane'] = true;
+	sender['currentTotalBytes'] = 1024;
+	sender['fileTransitionActive'] = true;
+	sender['receiverConfirmedBytes'] = 1000;
+	expect(sender.bulkDeliveryComplete()).toBe(false);
+	sender['receiverConfirmedBytes'] = 1024;
+	expect(sender.bulkDeliveryComplete()).toBe(true);
+	const replace = vi.fn();
+	sender['onRequestLaneReplacement'] = replace;
+	sender.attachLane(1, { getStats: async () => new Map() } as unknown as RTCPeerConnection,
+		Object.assign(new EventTarget(), { readyState: 'open', bufferedAmount: 0 }) as RTCDataChannel,
+		{} as AsyncTransferSession);
+	sender.detachLane(1);
+	expect(replace).not.toHaveBeenCalled();
+	sender['fileTransitionActive'] = false;
+	expect(sender.bulkDeliveryComplete()).toBe(false);
+});

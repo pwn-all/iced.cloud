@@ -2,6 +2,9 @@
 // Uses zero-copy transferable ArrayBuffers and transparently falls back to main-thread WASM
 // if dedicated module Workers are unavailable (e.g. restricted environments or jsdom tests).
 
+import { MAX_SECONDARY_LANE_ID } from '@lib/webrtc/adaptiveLanes';
+import { CHUNK_PAYLOAD_BYTES, FRAME_FILE_CHUNK } from '@lib/webrtc/protocolFrames';
+import type { SealFrameOutcome, SealFrameRequest, SealFrameResult } from './cryptoWorkerProtocol';
 import {
 	loadP2pCryptoWasm,
 	openSessionFrame,
@@ -100,10 +103,18 @@ function copyToExactBuffer(bytes: Uint8Array): ArrayBuffer {
 	return copy.buffer;
 }
 
+interface PendingSeal {
+	item: SealFrameRequest;
+	resolve: (value: SealFrameResult) => void;
+	reject: (error: Error) => void;
+}
+
 class WorkerBackedCryptoEngine implements AsyncCryptoEngine {
 	readonly isWorkerBacked = true;
 	private worker: Worker;
 	private nextReqId = 1;
+	private queuedSeals: PendingSeal[] = [];
+	private flushScheduled = false;
 	private terminalError: Error | null = null;
 	private onTerminalFailure?: () => void;
 	private pending = new Map<
@@ -122,43 +133,113 @@ class WorkerBackedCryptoEngine implements AsyncCryptoEngine {
 			if (msg.ok) entry.resolve(msg.result);
 			else entry.reject(new Error(msg.error || 'Crypto worker operation failed.'));
 		};
-		const failAll = (reason: string) => {
-			if (this.terminalError) return;
-			this.terminalError = new Error(reason);
-			for (const entry of this.pending.values()) entry.reject(this.terminalError);
-			this.pending.clear();
-			try {
-				this.worker.terminate();
-			} catch {
-				// Ignore terminate errors
-			}
-			this.onTerminalFailure?.();
-		};
 		this.worker.onerror = (ev) => {
-			failAll(ev.message || 'Crypto worker terminated unexpectedly.');
+			this.failAll(ev.message || 'Crypto worker terminated unexpectedly.');
 		};
 		this.worker.onmessageerror = () => {
-			failAll('Crypto worker message deserialization error.');
+			this.failAll('Crypto worker message deserialization error.');
 		};
 	}
 
-	private call<T>(payload: Record<string, unknown>, transfer: Transferable[] = []): Promise<T> {
+	private failAll(reason: string): void {
+		if (this.terminalError) return;
+		this.terminalError = new Error(reason);
+		for (const seal of this.queuedSeals) seal.reject(this.terminalError);
+		this.queuedSeals = [];
+		for (const entry of this.pending.values()) entry.reject(this.terminalError);
+		this.pending.clear();
+		try {
+			this.worker.terminate();
+		} catch {
+			// Ignore terminate errors
+		}
+		this.onTerminalFailure?.();
+	}
+
+	private post<T>(
+		payload: Record<string, unknown>,
+		transfer: Transferable[],
+		resolve: (value: T) => void,
+		reject: (error: Error) => void
+	): void {
 		if (this.terminalError) {
-			return Promise.reject(this.terminalError);
+			reject(this.terminalError);
+			return;
 		}
 		const id = this.nextReqId++;
-		return new Promise<T>((resolve, reject) => {
-			this.pending.set(id, {
-				resolve: resolve as (v: unknown) => void,
-				reject
-			});
-			try {
-				this.worker.postMessage({ ...payload, id }, transfer);
-			} catch (err) {
-				this.pending.delete(id);
-				reject(err instanceof Error ? err : new Error(String(err)));
+		this.pending.set(id, { resolve: resolve as (v: unknown) => void, reject });
+		try {
+			this.worker.postMessage({ ...payload, id }, transfer);
+		} catch (err) {
+			this.pending.delete(id);
+			reject(err instanceof Error ? err : new Error(String(err)));
+		}
+	}
+
+	private call<T>(payload: Record<string, unknown>, transfer: Transferable[] = []): Promise<T> {
+		// A control frame, rekey, explicit batch or free must never overtake a data seal.
+		this.flushSeals();
+		return new Promise<T>((resolve, reject) => this.post<T>(payload, transfer, resolve, reject));
+	}
+
+	private seal(item: SealFrameRequest): Promise<SealFrameResult> {
+		if (item.frameType !== FRAME_FILE_CHUNK || item.plaintext.byteLength > CHUNK_PAYLOAD_BYTES) {
+			return this.call({ op: 'session_seal_frame', ...item }, [item.plaintext]);
+		}
+		if (this.terminalError) return Promise.reject(this.terminalError);
+		if (this.queuedSeals.some((seal) => seal.item.sessionHandle === item.sessionHandle)) {
+			this.flushSeals();
+		}
+		return new Promise((resolve, reject) => {
+			this.queuedSeals.push({ item, resolve, reject });
+			// At most one normal chunk per bulk lane, with no timer or wait for a full batch.
+			if (this.queuedSeals.length === MAX_SECONDARY_LANE_ID) {
+				this.flushSeals();
+			} else if (!this.flushScheduled) {
+				this.flushScheduled = true;
+				queueMicrotask(() => {
+					this.flushScheduled = false;
+					this.flushSeals();
+				});
 			}
 		});
+	}
+
+	private flushSeals(): void {
+		const seals = this.queuedSeals;
+		if (!seals.length) return;
+		this.queuedSeals = [];
+		if (seals.length === 1) {
+			const { item, resolve, reject } = seals[0];
+			this.post({ op: 'session_seal_frame', ...item }, [item.plaintext], resolve, reject);
+			return;
+		}
+		const rejectAll = (error: Error) => {
+			for (const seal of seals) seal.reject(error);
+		};
+		this.post<SealFrameOutcome[]>(
+			{ op: 'sessions_seal_frames', items: seals.map(({ item }) => item) },
+			seals.map(({ item }) => item.plaintext),
+			(results) => {
+				if (!Array.isArray(results) || results.length !== seals.length) {
+					rejectAll(new Error('Invalid crypto worker batch response.'));
+					return;
+				}
+				for (const [i, seal] of seals.entries()) {
+					const result = results[i];
+					if (!result || typeof result !== 'object') {
+						seal.reject(new Error('Invalid crypto worker seal result.'));
+					} else if ('error' in result) {
+						seal.reject(new Error(result.error || 'Crypto worker operation failed.'));
+					} else if (!(result.wireBuf instanceof ArrayBuffer)) {
+						seal.reject(new Error('Missing crypto worker wire buffer.'));
+					} else {
+						seal.resolve(result);
+					}
+				}
+			},
+			rejectAll
+		);
 	}
 
 	async init(): Promise<void> {
@@ -221,23 +302,14 @@ class WorkerBackedCryptoEngine implements AsyncCryptoEngine {
 				return this.wrapSession(res.sessionHandle, res.sasCode, res.sessionIdHex);
 			},
 			sealFrame: async (frameType, fileId, chunkIndex, flags, plaintext) => {
-				const buf = copyToExactBuffer(plaintext);
-				const res = await this.call<{
-					wireBuf: ArrayBuffer;
-					txDataSeq: string;
-					txControlSeq?: string;
-				}>(
-					{
-						op: 'session_seal_frame',
-						sessionHandle,
-						frameType,
-						fileId,
-						chunkIndex: chunkIndex.toString(),
-						flags,
-						plaintext: buf
-					},
-					[buf]
-				);
+				const res = await this.seal({
+					sessionHandle,
+					frameType,
+					fileId,
+					chunkIndex: chunkIndex.toString(),
+					flags,
+					plaintext: copyToExactBuffer(plaintext)
+				});
 				txSeq = BigInt(res.txDataSeq);
 				if (res.txControlSeq !== undefined) txCtrlSeq = BigInt(res.txControlSeq);
 				return new Uint8Array(res.wireBuf);
@@ -359,17 +431,7 @@ class WorkerBackedCryptoEngine implements AsyncCryptoEngine {
 	}
 
 	terminate(): void {
-		if (!this.terminalError) {
-			this.terminalError = new Error('Crypto worker terminated.');
-		}
-		for (const entry of this.pending.values()) entry.reject(this.terminalError);
-		this.pending.clear();
-		try {
-			this.worker.terminate();
-		} catch {
-			// Ignore terminate errors
-		}
-		this.onTerminalFailure?.();
+		this.failAll('Crypto worker terminated.');
 	}
 }
 
