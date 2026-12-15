@@ -539,10 +539,17 @@ export async function loadAsyncCryptoEngine(): Promise<AsyncCryptoEngine> {
 					worker = new Worker(new URL('@lib/workers/crypto.worker.ts', import.meta.url), {
 						type: 'module'
 					});
+					// Failure during init still has a pending main-thread fallback.
+					// Only an already published worker may invalidate the cache.
+					let initialized = false;
 					const eng = new WorkerBackedCryptoEngine(worker, () => {
-						cachedEngine = null;
+						if (initialized) {
+							initialized = false;
+							cachedEngine = null;
+						}
 					});
 					await eng.init();
+					initialized = true;
 					return eng;
 				} catch {
 					try {

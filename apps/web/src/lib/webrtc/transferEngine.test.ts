@@ -59,6 +59,36 @@ describe('SCTP chunking & adaptive backpressure tuning', () => {
 		expect(gigabitLan.high).toBe(2 * 1024 * 1024);
 	});
 
+	it('resumes when the send buffer drains without a bufferedamountlow event', async () => {
+		vi.useFakeTimers();
+		try {
+			const dc = Object.assign(new EventTarget(), {
+				readyState: 'open',
+				bufferedAmount: 1024 * 1024,
+				bufferedAmountLowThreshold: 0
+			});
+			const lane = { dc, closed: false };
+			const sender = new HostFileSender() as unknown as {
+				lanes: Map<number, typeof lane>;
+				waitForLaneBackpressure(target: typeof lane, high: number, low: number): Promise<void>;
+				wakeResolvers: unknown[];
+			};
+			sender.lanes.set(0, lane);
+			const resumed = vi.fn();
+			const pending = sender.waitForLaneBackpressure(lane, 512 * 1024, 256 * 1024).then(resumed);
+			await vi.advanceTimersByTimeAsync(100);
+			expect(resumed).not.toHaveBeenCalled();
+			dc.bufferedAmount = dc.bufferedAmountLowThreshold;
+			await vi.advanceTimersByTimeAsync(100);
+			expect(resumed).toHaveBeenCalledOnce();
+			await pending;
+			expect(sender.wakeResolvers).toHaveLength(0);
+			expect(vi.getTimerCount()).toBe(0);
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
 	it('uses authoritative transport.selectedCandidatePairId and local.relayProtocol without misclassifying TURN TCP/TLS as UDP', async () => {
 		const mkPc = (relayProtocol: string, rttSec: number) =>
 			({

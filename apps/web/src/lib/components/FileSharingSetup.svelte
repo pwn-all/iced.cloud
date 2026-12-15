@@ -5,11 +5,8 @@
 	import { goto, preloadCode } from '$app/navigation';
 	import { appPath } from '@lib/paths';
 	import { apiRequest, ApiClientError, formatBytes } from '@lib/api';
-	import {
-		generateRandomPin,
-		loadP2pCryptoWasm,
-		validatePinOrPassword
-	} from '@lib/crypto/p2pCrypto';
+	import { generateRandomPin, validatePinOrPassword } from '@lib/crypto/p2pCrypto';
+	import { loadAsyncCryptoEngine } from '@lib/crypto/cryptoWorkerClient';
 	import {
 		collectDroppedFiles,
 		collectFileList,
@@ -71,6 +68,12 @@
 		// and never falls back to a hard browser reload that drops in-memory File handles.
 		void preloadCode('/f').catch(() => {});
 	});
+
+	// Reuse the worker for preflight and the room. Load it only after a file is
+	// selected, while the sender chooses a PIN. Freeze retries failed warmups.
+	$: if (files.length && typeof window !== 'undefined') {
+		void loadAsyncCryptoEngine().catch(() => {});
+	}
 
 	$: totalBytes = files.reduce((sum, f) => sum + f.size, 0);
 	$: credValidation = credential ? validatePinOrPassword(credential, credKind) : null;
@@ -154,7 +157,7 @@
 		try {
 			// Validate manifest via Rust/WASM BEFORE creating room (catches duplicate paths, reserved Windows names, etc. early!)
 			try {
-				const wasm = await loadP2pCryptoWasm();
+				const crypto = await loadAsyncCryptoEngine();
 				const preManifest = {
 					protocol_version: 1,
 					total_files: files.length,
@@ -167,7 +170,7 @@
 						sha256_hex: null
 					}))
 				};
-				wasm.wasm_validate_manifest_json(JSON.stringify(preManifest));
+				await crypto.validateManifestJson(JSON.stringify(preManifest));
 			} catch (e) {
 				errorMsg =
 					e instanceof Error

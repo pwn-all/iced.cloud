@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { onDestroy, onMount } from 'svelte';
+	import { prepareReceiverSignaling } from '@lib/webrtc/receiverStartup';
 	import { appPath } from '@lib/paths';
 	import {
 		apiRequest,
@@ -204,6 +205,7 @@
 	let receiverSuspending = false;
 	let receiverSessionGen = 0;
 	let receiverUserCancelled = false;
+	let receiverJoin: AbortController | null = null;
 	let receiverIceDiag: IceDiagSummary | null = null;
 
 	$: hasActiveHostTransfer = peers.some(
@@ -329,6 +331,9 @@
 				mode = 'host_resume';
 			} else {
 				mode = 'receiver';
+				// Only load static assets. The worker loader shares an in-flight
+				// promise and clears it on failure so submit can retry.
+				void loadAsyncCryptoEngine().catch(() => {});
 			}
 		}
 	});
@@ -680,6 +685,7 @@
 	}
 
 	function cleanupAll() {
+		receiverJoin?.abort();
 		hostExplicitlyClosed = true;
 		clearHostPingTimer();
 		clearHostReconnectTimer();
@@ -710,9 +716,8 @@
 	}
 
 	async function ensureCrypto(): Promise<AsyncCryptoEngine> {
-		if (!cryptoEngine) {
-			cryptoEngine = await loadAsyncCryptoEngine();
-		}
+		// The shared loader invalidates failed workers between attempts.
+		cryptoEngine = await loadAsyncCryptoEngine();
 		return cryptoEngine;
 	}
 
@@ -1774,6 +1779,8 @@
 
 	async function cancelReceiverTransfer() {
 		receiverUserCancelled = true;
+		receiverJoin?.abort();
+		clearReceiverPingTimer();
 		clearReceiverReconnectTimers();
 		receiverResumeTicket = null;
 		receiverResumeCheckpoint = null;
@@ -1833,6 +1840,10 @@
 			clearReceiverReconnectTimers();
 			receiverGraceTimer = setTimeout(() => {
 				if (receiverStage === 'reconnecting') {
+					receiverJoin?.abort();
+					receiverWs?.close();
+					receiverWs = null;
+					clearReceiverPingTimer();
 					clearReceiverReconnectTimers();
 					receiverResumeTicket = null;
 					receiverResumeCheckpoint = null;
@@ -1898,6 +1909,11 @@
 			return;
 		}
 
+		receiverJoin?.abort();
+		const join = new AbortController();
+		receiverJoin = join;
+		const { signal } = join;
+
 		// Acquire Screen Wake Lock synchronously inside the user submit/tap gesture (required by Safari iOS!)
 		if (!isReconnect) {
 			void wakeLock?.setActive(true);
@@ -1907,6 +1923,7 @@
 		// so large files stream directly to disk and never hit in-memory RAM caps.
 		if (!isReconnect && supportsDirectoryPicker && !receiverDirHandle) {
 			const picked = await pickStreamingFolder();
+			if (signal.aborted) return;
 			if (!picked || !receiverDirHandle) {
 				errorMsg = 'Please choose a folder to save incoming files directly to disk.';
 				return;
@@ -1919,37 +1936,45 @@
 			receiverStage = 'authenticating';
 		}
 
-		let crypto: AsyncCryptoEngine;
 		try {
-			crypto = await ensureCrypto();
-		} catch (e) {
-			errorMsg = e instanceof Error ? e.message : 'WASM PQ crypto module unavailable.';
-			if (!isReconnect) receiverStage = 'enter_pin';
-			return;
-		}
-
-		try {
-			const adm = await apiRequest<{
-				room_id: string;
-				admission_token: string;
-				peer_id: string;
-				peer_name: string;
-				host_peer_id: string;
-				ice_servers: RTCIceServer[];
-			}>('/api/v1/rooms/admission', {
-				method: 'POST',
-				body: { room_id: roomId }
+			const { ws, prepared } = await prepareReceiverSignaling(signalingUrl(), signal, async () => {
+				const crypto = await ensureCrypto();
+				signal.throwIfAborted();
+				const adm = await apiRequest<{
+					room_id: string;
+					admission_token: string;
+					peer_id: string;
+					peer_name: string;
+					host_peer_id: string;
+					ice_servers: RTCIceServer[];
+				}>('/api/v1/rooms/admission', {
+					method: 'POST',
+					body: { room_id: roomId },
+					signal
+				});
+				return { crypto, adm };
 			});
+			if (signal.aborted) {
+				ws.close();
+				return;
+			}
+			const { crypto, adm } = prepared;
 			receiverPeerName = adm.peer_name;
 			receiverTurnAvailable = hasTurnServer(adm.ice_servers);
 
 			clearReceiverPingTimer();
-			const ws = new WebSocket(signalingUrl());
+			receiverWs?.close();
 			receiverWs = ws;
 			let hs: AsyncReceiverHandshake | null = null;
+			const current = () => !signal.aborted && receiverWs === ws;
+			const releaseHandshake = async () => {
+				const pending = hs;
+				hs = null;
+				await pending?.free().catch(() => {});
+			};
 
-			ws.onopen = () => {
-				if (receiverWs !== ws) return;
+			const authenticate = () => {
+				if (!current()) return;
 				ws.send(
 					JSON.stringify({
 						type: 'auth_peer',
@@ -1965,33 +1990,54 @@
 				}, 25_000);
 			};
 
-			ws.onclose = () => {
-				if (receiverWs === ws) {
-					clearReceiverPingTimer();
+			const disconnected = () => {
+				if (current()) clearReceiverPingTimer();
+				// Process a final server error before deciding whether to retry.
+				receiverSignalQueue = receiverSignalQueue.then(async () => {
+					await releaseHandshake();
+					if (!current()) return;
+					if (
+						mode === 'receiver' &&
+						(receiverStage === 'authenticating' || receiverStage === 'awaiting_approval')
+					) {
+						const waiting = receiverStage === 'awaiting_approval';
+						void receiverSession?.free().catch(() => {});
+						receiverSession = null;
+						receiverSas = '';
+						receiverPeerName = '';
+						receiverStage = 'enter_pin';
+						errorMsg = waiting
+							? 'Signaling disconnected before host approval. Please retry.'
+							: 'Signaling disconnected during authentication. Please retry.';
+					}
 					if (receiverStage === 'reconnecting' && !receiverUserCancelled) {
 						const backoff = Math.min(8000, 1500 * Math.pow(1.6, Math.min(receiverReconnectAttempts, 5)));
 						scheduleReceiverReconnect(backoff);
 					}
-				}
+				});
 			};
+			ws.onclose = disconnected;
 
 			ws.onmessage = (ev) => {
-				if (receiverWs !== ws) return;
+				if (!current()) return;
 				const raw = String(ev.data);
 				// Strictly serialize incoming messages so peer_approved -> rtc_offer -> rtc_ice_candidate never race!
 				receiverSignalQueue = receiverSignalQueue
 					.then(async () => {
+						if (!current()) return;
 						const msg = JSON.parse(raw);
 						if (msg.type === 'pong') {
 							return;
 						} else if (msg.type === 'authenticated') {
-							await hs?.free();
+							await releaseHandshake();
+							if (!current()) return;
 							hs = await crypto.receiverHandshakeStart(
 								adm.room_id,
 								adm.host_peer_id,
 								adm.peer_id,
 								receiverPin
 							);
+							if (!current()) return releaseHandshake();
 							ws.send(
 								JSON.stringify({
 									type: 'crypto_client_hello',
@@ -2002,7 +2048,11 @@
 							try {
 								const finishRes = await hs.finish(String(msg.payload));
 								hs = null;
-								await receiverSession?.free();
+								if (current()) await receiverSession?.free();
+								if (!current()) {
+									await finishRes.session.free();
+									return;
+								}
 								receiverSession = finishRes.session;
 								receiverSas = receiverSession.sasCode;
 								ws.send(
@@ -2012,8 +2062,8 @@
 									})
 								);
 							} catch {
-								await hs?.free();
-								hs = null;
+								await releaseHandshake();
+								if (!current()) return;
 								errorMsg = 'Authentication failed (incorrect PIN/password or tampered handshake).';
 								receiverPeerName = '';
 								receiverStage = 'enter_pin';
@@ -2028,7 +2078,7 @@
 									receiverResumeTicket,
 									receiverSession.sessionIdHex
 								);
-								ws.send(JSON.stringify({ type: 'crypto_resume_proof', proof }));
+								if (current()) ws.send(JSON.stringify({ type: 'crypto_resume_proof', proof }));
 							} else {
 								receiverStage = 'awaiting_approval';
 							}
@@ -2150,10 +2200,16 @@
 						}
 					})
 					.catch((err) => {
-						errorMsg = err instanceof Error ? err.message : 'Signaling error.';
+						if (current()) errorMsg = err instanceof Error ? err.message : 'Signaling error.';
 					});
 			};
+			// The upgrade can finish before admission or after the handlers are attached.
+			if (ws.readyState === WebSocket.OPEN) authenticate();
+			else if (ws.readyState === WebSocket.CONNECTING) ws.onopen = authenticate;
+			else disconnected();
 		} catch (err) {
+			if (signal.aborted) return;
+			join.abort();
 			if (err instanceof ApiClientError && err.code === 'ROOM_FROZEN') {
 				clearReceiverReconnectTimers();
 				closeReceiverPc(undefined, false);
@@ -2167,7 +2223,7 @@
 				const backoff = Math.min(8000, 1500 * Math.pow(1.6, Math.min(receiverReconnectAttempts, 5)));
 				scheduleReceiverReconnect(backoff);
 			} else {
-				errorMsg = err instanceof ApiClientError ? err.message : 'Unable to join room.';
+				errorMsg = err instanceof ApiClientError ? err.message : 'Unable to join room. Check your connection and retry.';
 				receiverStage = 'enter_pin';
 			}
 		}

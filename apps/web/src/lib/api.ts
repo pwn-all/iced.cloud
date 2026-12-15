@@ -116,6 +116,7 @@ export async function apiRequest<T>(
 		method?: string;
 		body?: unknown;
 		csrfToken?: string;
+		signal?: AbortSignal;
 	} = {}
 ): Promise<T> {
 	const headers: Record<string, string> = {};
@@ -128,6 +129,7 @@ export async function apiRequest<T>(
 
 	const res = await fetch(resolveApiUrl(path), {
 		method: options.method ?? 'GET',
+		signal: options.signal,
 		headers,
 		credentials: 'include',
 		body: options.body !== undefined ? JSON.stringify(options.body) : undefined

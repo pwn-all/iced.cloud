@@ -4,40 +4,19 @@
 // instances exclusively off the main UI thread so AEAD/SHA-256 never stalls UI or WebRTC callbacks.
 
 import type {
-	WasmCryptoModule,
 	WasmHostHandshakeInstance,
 	WasmReceiverHandshakeInstance,
 	WasmSha256Instance,
 	WasmTransferSessionInstance
 } from '@lib/crypto/p2pCrypto';
-import { unpackOpenedFrame, unpackOpenedFrameBinary } from '@lib/crypto/p2pCrypto';
+import { loadP2pCryptoWasm, unpackOpenedFrame, unpackOpenedFrameBinary } from '@lib/crypto/p2pCrypto';
 
-let wasmPromise: Promise<WasmCryptoModule> | null = null;
 let nextHandle = 1;
 
 const hostHandshakes = new Map<number, WasmHostHandshakeInstance>();
 const receiverHandshakes = new Map<number, WasmReceiverHandshakeInstance>();
 const sessions = new Map<number, WasmTransferSessionInstance>();
 const hashers = new Map<number, WasmSha256Instance>();
-
-async function ensureWasm(): Promise<WasmCryptoModule> {
-	if (!wasmPromise) {
-		wasmPromise = (async () => {
-			const basePrefix =
-				typeof __ICED_BASE_PATH__ === 'string' && __ICED_BASE_PATH__.startsWith('/')
-					? __ICED_BASE_PATH__.replace(/\/+$/, '')
-					: '';
-			const url = `${self.location.origin}${basePrefix}/wasm/iced_crypto_wasm.js`;
-			const mod = (await import(/* @vite-ignore */ url)) as WasmCryptoModule;
-			await mod.default();
-			return mod;
-		})().catch((err) => {
-			wasmPromise = null;
-			throw err;
-		});
-	}
-	return wasmPromise;
-}
 
 function allocHandle(): number {
 	return nextHandle++;
@@ -56,7 +35,7 @@ self.onmessage = async (ev: MessageEvent) => {
 	const req = ev.data as { id: number; op: string; [k: string]: unknown };
 	const id = req.id;
 	try {
-		const mod = await ensureWasm();
+		const mod = await loadP2pCryptoWasm();
 
 		switch (req.op) {
 			case 'init': {

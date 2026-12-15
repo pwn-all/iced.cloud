@@ -243,9 +243,15 @@ export async function loadP2pCryptoWasm(): Promise<WasmCryptoModule> {
 					? __ICED_BASE_PATH__.replace(/\/+$/, '')
 					: '';
 			const origin = typeof globalThis.location !== 'undefined' ? globalThis.location.origin : '';
-			const url = `${origin}${basePrefix}/wasm/iced_crypto_wasm.js`;
-			const mod = (await import(/* @vite-ignore */ url)) as WasmCryptoModule;
-			await mod.default();
+			const base = `${origin}${basePrefix}/wasm/iced_crypto_wasm`;
+			// Fetch both assets in the same round trip. Passing a Response to
+			// wasm-bindgen preserves its streaming compilation and MIME fallback.
+			const [mod, binary] = await Promise.all([
+				import(/* @vite-ignore */ `${base}.js`) as Promise<WasmCryptoModule>,
+				fetch(`${base}_bg.wasm`)
+			]);
+			if (!binary.ok) throw new Error(`WASM download failed (HTTP ${binary.status}).`);
+			await mod.default({ module_or_path: binary });
 			return mod;
 		})().catch((err) => {
 			cachedWasm = null;

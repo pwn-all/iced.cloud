@@ -67,6 +67,115 @@ test.describe('iced.cloud UI & Legal E2E flows', () => {
 		});
 	}
 
+	test('Sender preflight validates the manifest before opening a room', async ({ page }) => {
+		let rooms = 0;
+		await page.route('**/api/v1/rooms', (route) => {
+			rooms++;
+			return route.fulfill({ status: 400, json: {} });
+		});
+		await page.goto('/file');
+		const worker = page.waitForEvent('worker', (w) => w.url().includes('crypto.worker'));
+		const file = { name: 'duplicate.txt', mimeType: 'text/plain', buffer: Buffer.from('test') };
+		await page.locator('input[type="file"]:not([webkitdirectory])').setInputFiles([file, file]);
+		await worker;
+		await page.getByRole('button', { name: /Set PIN \/ Password/i }).click();
+		await page.getByRole('textbox', { name: 'Room PIN' }).fill('849203');
+		await page.getByRole('button', { name: /^Freeze Room$/i }).click();
+		await expect(page.getByRole('alert')).toContainText(/path collision/i);
+		expect(rooms).toBe(0);
+	});
+
+	test('Cancelling the save picker never starts receiver signaling', async ({ page }) => {
+		let joins = 0;
+		await page.addInitScript(() => {
+			Object.defineProperty(window, 'showDirectoryPicker', {
+				value: async () => { throw new DOMException('Cancelled', 'AbortError'); }
+			});
+		});
+		await page.routeWebSocket('**/api/v1/signaling', () => { joins++; });
+		await page.route('**/api/v1/rooms/admission', (route) => {
+			joins++;
+			return route.abort();
+		});
+		await page.goto('/f#Abc1234');
+		await page.getByPlaceholder('Enter PIN or password').fill('849203');
+		await page.getByRole('button', { name: /Choose Save Folder & Connect/i }).click();
+		await expect(page.getByText('Please choose a folder to save incoming files directly to disk.')).toBeVisible();
+		expect(joins).toBe(0);
+	});
+
+	test('Receiver warms crypto locally and authenticates once after admission', async ({ page }) => {
+		await page.addInitScript(() => {
+			Object.defineProperty(window, 'showDirectoryPicker', { value: undefined });
+		});
+		const frames: string[] = [];
+		let sockets = 0;
+		let admissions = 0;
+		let release!: () => void;
+		const pending = new Promise<void>((resolve) => { release = resolve; });
+		await page.routeWebSocket('**/api/v1/signaling', (socket) => {
+			sockets++;
+			socket.onMessage((data) => {
+				frames.push(String(data));
+				void socket.close();
+			});
+		});
+		await page.route('**/api/v1/rooms/admission', async (route) => {
+			admissions++;
+			await pending;
+			await route.fulfill({ json: {
+				room_id: 'Abc1234', admission_token: 'test', peer_id: 'peer',
+				peer_name: 'Receiver', host_peer_id: 'host', ice_servers: []
+			} });
+		});
+		const worker = page.waitForEvent('worker', (w) => w.url().includes('crypto.worker'));
+		await page.goto('/f#Abc1234');
+		await worker;
+		await page.getByPlaceholder('Enter PIN or password').fill('849203');
+		expect([sockets, admissions]).toEqual([0, 0]);
+		try {
+			await page.getByRole('button', { name: /Authenticate & Request Access/i }).click();
+			await expect.poll(() => [sockets, admissions]).toEqual([1, 1]);
+			expect(frames).toHaveLength(0);
+		} finally {
+			release();
+		}
+		await expect.poll(() => frames.length).toBe(1);
+		expect(JSON.parse(frames[0])).toEqual({
+			type: 'auth_peer', room_id: 'Abc1234', admission_token: 'test'
+		});
+		await expect(page.getByText(/Signaling disconnected during authentication/)).toBeVisible();
+		await expect(page.getByRole('button', { name: /Authenticate & Request Access/i })).toBeVisible();
+		expect([sockets, admissions, frames.length]).toEqual([1, 1, 1]);
+	});
+
+	for (const [state, message, expected] of [
+		['pending approval', { type: 'peer_auth_updated', stage: 'awaiting_host_approval' }, 'Signaling disconnected before host approval'],
+		['server error', { type: 'error', code: 'ROOM_UNAVAILABLE', message: 'Room is unavailable' }, 'Room is unavailable']
+	] as const) {
+		test(`Receiver handles a disconnect after ${state}`, async ({ page }) => {
+			await page.addInitScript(() => {
+				Object.defineProperty(window, 'showDirectoryPicker', { value: undefined });
+			});
+			await page.route('**/api/v1/rooms/admission', (route) => route.fulfill({ json: {
+				room_id: 'Abc1234', admission_token: 'test', peer_id: 'peer',
+				peer_name: 'Receiver', host_peer_id: 'host', ice_servers: []
+			} }));
+			await page.routeWebSocket('**/api/v1/signaling', (socket) => {
+				socket.onMessage(() => {
+					socket.send(JSON.stringify(message));
+					void socket.close();
+				});
+			});
+			await page.goto('/f#Abc1234');
+			await page.getByPlaceholder('Enter PIN or password').fill('849203');
+			const submit = page.getByRole('button', { name: /Authenticate & Request Access/i });
+			await submit.click();
+			await expect(page.getByText(expected)).toBeVisible();
+			await expect(submit).toBeVisible();
+		});
+	}
+
 	test('File Sharing enforces weak PIN blocklist and accepts strong PIN', async ({ page }) => {
 		await page.goto('/file');
 		await expect(page.getByRole('region', { name: 'Drop files or folders here' })).toBeVisible();
