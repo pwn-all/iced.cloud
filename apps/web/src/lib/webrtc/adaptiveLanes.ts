@@ -96,10 +96,11 @@ export function computeAdaptiveLaneLimits(profile: AdaptiveLaneProfile): Adaptiv
 		return { minLanes: 1, initialLanes: 1, hardMaxLanes: 2 };
 	}
 	if (profile.isIos) {
-		// Safari / WKWebView with lightweight 112 KiB zero-discard buffers:
-		// 1 control PC + 2 initial (up to 5) bulk PCs = max 6 PeerConnections total
-		// (breaks right past single-TCP rwnd/RTT limit to 4-5+ MiB/s on high-RTT TURN TCP/TLS!)
-		return { minLanes: 1, initialLanes: 2, hardMaxLanes: 5 };
+		// Reserve one extra probe for long relay transfers. The controller
+		// checks feedback and remaining work before opening a sixth bulk PC.
+		const longRelay =
+			profile.connectionType === 'Secure Relay' && profile.totalBytes >= 256 * 1024 * 1024;
+		return { minLanes: 1, initialLanes: 2, hardMaxLanes: longRelay ? 6 : 5 };
 	}
 	if (profile.isAndroid) {
 		// 1 control PC + 2 initial (max 6) bulk PCs = max 7 PeerConnections total
@@ -137,6 +138,7 @@ export class AdaptiveLaneController {
 	private cooldownRelaxedAtMs = 0;
 
 	// Probe tracking
+	private triedExtraIosLane = false;
 	private probeLaneId: number | null = null;
 	private probeFromLanes = 1;
 	private probeTargetLanes = 2;
@@ -347,6 +349,7 @@ export class AdaptiveLaneController {
 
 		// 2) Active upward probe evaluation
 		if (this.state === 'probing_up') {
+			const extraIosProbe = this.profile.isIos && this.probeTargetLanes > 5;
 			const probedLaneActive =
 				this.probeLaneId !== null && snapshot.activeLaneIds.includes(this.probeLaneId);
 			const probedLaneQuarantined =
@@ -401,12 +404,19 @@ export class AdaptiveLaneController {
 			if (isContaminated) {
 				this.probeCleanStartAtMs = null;
 				if (nowMs - this.probeOpenedAtMs >= evalWindowMs * 2.5 + PROBE_WARMUP_MAX_MS) {
-					// Too disturbed to judge fairly -> settle neutrally without lowering softMaxLanes
+					// Do not keep an unverified extra connection under prolonged pressure.
+					const closeId = extraIosProbe && snapshot.activeLanes > this.probeFromLanes
+						? this.probeLaneId : null;
 					this.state = 'stable';
 					this.probeLaneId = null;
 					this.probeOpenedAtMs = null;
 					this.probeCleanStartAtMs = null;
 					this.lastEvalAtMs = nowMs;
+					if (closeId !== null) {
+						this.softMaxLanes = this.probeFromLanes;
+						this.lastActionSummary = `down:L${closeId}(unverified)`;
+						return { type: 'scale_down', laneId: closeId, targetLanes: this.probeFromLanes, reason: 'unverified_probe' };
+					}
 					this.lastActionSummary = 'probe_deferred(contaminated)';
 				}
 				return { type: 'noop' };
@@ -459,6 +469,7 @@ export class AdaptiveLaneController {
 			const fastWindowMs = Math.min(evalWindowMs, Math.max(1_000, Math.round(baselineRttMs * 4.5)));
 			let earlySuccess = false;
 			if (
+				!extraIosProbe &&
 				cleanElapsedMs >= fastWindowMs &&
 				cleanElapsedMs < evalWindowMs &&
 				probedMetric &&
@@ -485,11 +496,25 @@ export class AdaptiveLaneController {
 			}
 
 			// Wait full clean RTT-scaled stabilization window unless earlySuccess fired
-			if (!earlySuccess && cleanElapsedMs < evalWindowMs) {
+			// On high RTT paths the sender reports a five-second moving average.
+			// Wait for a full post-warmup window before judging the extra PC.
+			const requiredMs = extraIosProbe ? Math.max(5_000, evalWindowMs) : evalWindowMs;
+			if (!earlySuccess && cleanElapsedMs < requiredMs) {
 				return { type: 'noop' };
 			}
 
 			const gainThreshold = this.probeBaselineGoodputBps * MIN_PROBE_GAIN_RATIO;
+			// A single delayed chunk can temporarily push the lead above 85%.
+			// Give a profitable probe one second to drain before rejecting it.
+			if (
+				extraIosProbe &&
+				cleanElapsedMs < requiredMs + 1_000 &&
+				snapshot.confirmedGoodputBps >= gainThreshold &&
+				snapshot.totalDiscards === this.probeStartDiscards &&
+				(leadRatio >= 0.85 || backlogRatio >= 0.4)
+			) {
+				return { type: 'noop' };
+			}
 			const keptLaneId = this.probeLaneId;
 			const prevLanes = this.probeFromLanes;
 			this.state = 'stable';
@@ -498,7 +523,22 @@ export class AdaptiveLaneController {
 			this.probeCleanStartAtMs = null;
 			this.lastEvalAtMs = nowMs;
 
-			if (earlySuccess || (snapshot.confirmedGoodputBps >= gainThreshold && backlogRatio < 0.78)) {
+			if (extraIosProbe && snapshot.activeLanes <= prevLanes) {
+				// An incumbent disappeared during the trial. The new lane now
+				// replaces it, so rolling back would remove capacity twice.
+				this.softMaxLanes = Math.min(prevLanes, this.limits.hardMaxLanes);
+				this.lastActionSummary = `replacement:L${keptLaneId}`;
+				return { type: 'noop' };
+			}
+			const extraProbeHealthy =
+				!extraIosProbe ||
+				(probedMetric &&
+					probedMetric.goodputBps >= warmupFloor &&
+					snapshot.totalDiscards === this.probeStartDiscards &&
+					backlogRatio < 0.4 &&
+					leadRatio < 0.85);
+			const gained = snapshot.confirmedGoodputBps >= gainThreshold && backlogRatio < 0.78;
+			if (earlySuccess || (extraProbeHealthy && gained)) {
 				// Meaningful goodput gain! Keep the lane and allow next probe after brief settle
 				this.peakStableGoodputBps = snapshot.confirmedGoodputBps;
 				this.peakUpdatedAtMs = nowMs;
@@ -523,7 +563,7 @@ export class AdaptiveLaneController {
 			this.nextProbeAllowedAtMs = nowMs + PROBE_NO_GAIN_COOLDOWN_MS;
 			this.cooldownRelaxedAtMs = this.nextProbeAllowedAtMs;
 			let preferredVictim: number | null = keptLaneId;
-			if (keptLaneId !== null && snapshot.laneHealthMetrics && snapshot.laneHealthMetrics.length >= 2) {
+			if (!extraIosProbe && keptLaneId !== null && snapshot.laneHealthMetrics && snapshot.laneHealthMetrics.length >= 2) {
 				const probedM = snapshot.laneHealthMetrics.find((m) => m.laneId === keptLaneId);
 				const incumbents = snapshot.laneHealthMetrics.filter(
 					(m) => m.laneId !== keptLaneId && snapshot.activeLaneIds.includes(m.laneId)
@@ -541,13 +581,17 @@ export class AdaptiveLaneController {
 				snapshot.laneHealthMetrics
 			);
 			if (closeId !== null && snapshot.activeLanes > this.limits.minLanes) {
-				const tag = closeId !== keptLaneId ? `swap_out:L${closeId}(keep_L${keptLaneId})` : `no_gain:${Math.round(snapshot.confirmedGoodputBps / 1024)}K<${Math.round(gainThreshold / 1024)}K`;
+				const tag = !extraProbeHealthy
+					? 'probe_pressure'
+					: closeId !== keptLaneId
+						? `swap_out:L${closeId}(keep_L${keptLaneId})`
+						: `no_gain:${Math.round(snapshot.confirmedGoodputBps / 1024)}K<${Math.round(gainThreshold / 1024)}K`;
 				this.lastActionSummary = `down:L${closeId}(${tag})`;
 				return {
 					type: 'scale_down',
 					laneId: closeId,
 					targetLanes: snapshot.activeLanes - 1,
-					reason: 'no_goodput_gain'
+					reason: extraProbeHealthy ? 'no_goodput_gain' : 'probe_pressure'
 				};
 			}
 			return { type: 'noop' };
@@ -665,7 +709,29 @@ export class AdaptiveLaneController {
 		}
 
 		// 3c) Probe UP (+1 bulk lane) only when healthy lanes are transport-demanded & uncontaminated
+		const extraIosLane = this.profile.isIos && snapshot.activeLanes >= 5;
+		// At most one extra connection attempt per transfer. Leave enough room
+		// for its in-flight chunks and for out-of-order delivery on mobile.
+		const canTryExtra =
+			extraIosLane &&
+			!this.triedExtraIosLane &&
+			snapshot.transportDetail === 'TURN TCP/TLS' &&
+			(snapshot.rttMs ?? 0) >= 250 &&
+			snapshot.remainingBytes >= 64 * 1024 * 1024 &&
+			snapshot.etaSeconds >= 20 &&
+			demandRatio >= 0.75 &&
+			rawBufRatio < 0.75 &&
+			leadRatio < 0.65 &&
+			backlogRatio < 0.25 &&
+			snapshot.flowCreditBytes >= 2 * 1024 * 1024 &&
+			snapshot.totalDiscards === 0 &&
+			snapshot.activeLaneIds.every((id) =>
+				snapshot.laneHealthMetrics?.some(
+					(m) => m.laneId === id && m.health === 'healthy' && m.goodputBps >= 128 * 1024
+				)
+			);
 		const canScaleUp =
+			(!extraIosLane || canTryExtra) &&
 			!isContaminated &&
 			nowMs >= this.nextProbeAllowedAtMs &&
 			snapshot.activeLanes < this.softMaxLanes &&
@@ -681,6 +747,7 @@ export class AdaptiveLaneController {
 		if (canScaleUp) {
 			const nextLaneId = this.pickNextFreeLaneId(usedLaneIds);
 			if (nextLaneId !== null) {
+				if (extraIosLane) this.triedExtraIosLane = true;
 				this.state = 'probing_up';
 				this.probeLaneId = nextLaneId;
 				this.probeFromLanes = snapshot.activeLanes;

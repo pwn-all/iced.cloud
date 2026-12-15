@@ -469,3 +469,93 @@ describe('AdaptiveLaneController', () => {
 		expect(ctrl.getDiagSummary(5_100)).toContain('keep:L3(fast +47%)');
 	});
 });
+
+describe('large iOS TURN transfers', () => {
+	const MiB = 1024 * 1024;
+	const profile = {
+		connectionType: 'Secure Relay' as const, isIos: true, isAndroid: false, totalBytes: 500 * MiB
+	};
+
+	function sample(count = 5, overrides: Partial<LaneScalingSnapshot> = {}) {
+		const ids = Array.from({ length: count }, (_, i) => i + 1);
+		return makeSnapshot({
+			rttMs: 631, activeLaneIds: ids, activeLanes: count, totalDiscards: 0,
+			confirmedGoodputBps: count * 400_000, demandRatio: 0.92, rawBufferRatio: 0.71,
+			leadRatio: 79 / 257, receiverReorderBytes: 175 * 1024,
+			laneHealthMetrics: ids.map((laneId) => ({
+				laneId, goodputBps: 400_000, health: 'healthy', stallAgeMs: 800
+			})),
+			...overrides
+		});
+	}
+
+	function probing() {
+		const ctrl = new AdaptiveLaneController(profile);
+		ctrl.step(sample(), 0);
+		expect(ctrl.step(sample(), 3000)).toMatchObject({ type: 'scale_up', laneId: 6 });
+		ctrl.step(sample(6), 4000);
+		return ctrl;
+	}
+
+	it('requires the full measurement window even with a fast initial gain', () => {
+		const ctrl = probing();
+		ctrl.step(sample(6), 7000);
+		expect(ctrl.getDiagSummary(7000)).toContain('state=probing_up');
+		ctrl.step(sample(6), 9500);
+		expect(ctrl.getDiagSummary(9500)).toContain('keep:L6');
+		expect(ctrl.step(sample(6), 15000).type).toBe('noop');
+	});
+
+	it.each([
+		{ totalDiscards: 1 }, { rawBufferRatio: 0.8 }, { leadRatio: 0.7 },
+		{ transportDetail: 'TURN UDP' }, { recoveryActive: true }, { rttMs: 120 },
+		{ flowCreditBytes: MiB }, { receiverReorderBytes: MiB }, { remainingBytes: 60 * MiB },
+		{ etaSeconds: 15 }, { laneHealthMetrics: [] }, { demandRatio: 0.5 }
+	])('skips the extra connection under %j', (overrides) => {
+		const ctrl = new AdaptiveLaneController(profile);
+		ctrl.step(sample(), 0);
+		expect(ctrl.step(sample(5, overrides), 3000).type).toBe('noop');
+	});
+
+	it.each([
+		{ confirmedGoodputBps: 2_100_000 }, { totalDiscards: 2 }, { leadRatio: 0.9 },
+		{ receiverReorderBytes: 2 * MiB }
+	])('drains an unhelpful probe and does not repeat it under %j', (overrides) => {
+		const ctrl = probing();
+		expect(ctrl.step(sample(6, overrides), 10500)).toMatchObject({
+			type: 'scale_down', laneId: 6, targetLanes: 5
+		});
+		expect(ctrl.step(sample(), 50000).type).toBe('noop');
+	});
+
+	it('allows a transient reorder spike to drain before rejecting a profitable probe', () => {
+		const ctrl = probing();
+		expect(ctrl.step(sample(6, { leadRatio: 0.93 }), 9500).type).toBe('noop');
+		expect(ctrl.getDiagSummary(9500)).toContain('state=probing_up');
+		ctrl.step(sample(6), 10000);
+		expect(ctrl.getDiagSummary(10000)).toContain('keep:L6');
+	});
+
+	it('does not drop a second lane if an incumbent disappeared during the trial', () => {
+		const ctrl = probing();
+		const survivors = sample(6);
+		survivors.activeLaneIds.shift();
+		survivors.activeLanes--;
+		survivors.laneHealthMetrics?.shift();
+		survivors.confirmedGoodputBps = 1_900_000;
+		expect(ctrl.step(survivors, 9500).type).toBe('noop');
+		expect(ctrl.getDiagSummary(9500)).toContain('replacement:L6');
+	});
+
+	it('rolls back a sixth lane when prolonged recovery prevents verification', () => {
+		const ctrl = probing();
+		expect(ctrl.step(sample(6, { recoveryActive: true }), 21000)).toMatchObject({
+			type: 'scale_down', laneId: 6, reason: 'unverified_probe'
+		});
+	});
+
+	it('keeps the previous iOS ceiling for direct or shorter transfers', () => {
+		expect(computeAdaptiveLaneLimits({ ...profile, connectionType: 'Direct P2P' }).hardMaxLanes).toBe(5);
+		expect(computeAdaptiveLaneLimits({ ...profile, totalBytes: 255 * MiB }).hardMaxLanes).toBe(5);
+	});
+});

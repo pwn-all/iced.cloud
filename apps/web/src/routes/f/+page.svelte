@@ -1476,7 +1476,7 @@
 
 			const abortHostCtrl = (err: Error) => {
 				if (hostPcs.get(peerId) !== pc) return;
-				sender.cancel();
+				sender.cancel('control_error');
 				errorMsg = err.message || 'Invalid receiver control frame — transfer aborted.';
 				try {
 					dc.close();

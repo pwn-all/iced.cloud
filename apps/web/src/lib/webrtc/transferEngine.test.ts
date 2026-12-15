@@ -1014,3 +1014,134 @@ describe('Dedicated Control Plane (L0), Selective ACK Bitmap, Quarantine & Recov
 		expect(sent.map((b) => b[0])).toEqual([0x05, FRAME_CONTROL]);
 	});
 });
+
+describe('high latency TURN feedback', () => {
+	it('requires two distinct pacing intervals before reducing the rate', () => {
+		const sender = new HostFileSender();
+		const dc = Object.assign(new EventTarget(), { readyState: 'open', bufferedAmount: 112 * 1024 });
+		sender.attachLane(1, {} as RTCPeerConnection, dc as RTCDataChannel, {} as AsyncTransferSession);
+		const lane = sender['lanes'].get(1)!;
+		Object.assign(lane, {
+			lastPacingAdjustAt: 0, highWater: 112 * 1024,
+			pacingRateBps: 1024 * 1024, recentAuthRateBps: 350 * 1024
+		});
+		const tick = (now: number) => sender['adjustTcpPacing'](lane, now, 631, 0, false, true);
+		tick(1000);
+		tick(1250);
+		expect(lane.pacingRateBps).toBe(1024 * 1024);
+		expect(lane.fullBufStrikes).toBe(1);
+		dc.bufferedAmount = 0;
+		tick(2000);
+		expect(lane.fullBufStrikes).toBe(0);
+		dc.bufferedAmount = 112 * 1024;
+		tick(3000);
+		tick(4000);
+		expect(lane.pacingRateBps).toBe(Math.round(1024 * 1024 * 0.78));
+		sender.cancel();
+	});
+
+	it('keeps live evidence and clears stale ETA exactly once on transport loss', () => {
+		const sender = new HostFileSender();
+		const onProgress = vi.fn();
+		sender['progressCb'] = onProgress;
+		sender['lastTelemetry'] = {
+			state: 'transferring', transferredBytes: 439, totalBytes: 1024, progressPercent: 42.9,
+			currentSpeedBps: 1936 * 1024, averageSpeedBps: 3200 * 1024, etaSeconds: 315,
+			currentFileName: '', filesCompleted: 0, totalFiles: 1, connectionType: 'Secure Relay',
+			postQuantumActive: true, diagDetail: 'out=67'
+		};
+		sender.markTransportLost();
+		sender.cancel();
+		expect(onProgress).toHaveBeenCalledTimes(1);
+		expect(onProgress).toHaveBeenCalledWith(expect.objectContaining({
+			state: 'cancelled', currentSpeedBps: 0, etaSeconds: 0, transferredBytes: 439,
+			diagDetail: 'out=67\nstop=transport_lost · lastRate=1936K/s'
+		}));
+	});
+});
+
+describe('host setup and route classification', () => {
+	it('reports cancellation during getStats and never reattaches the closed lane', async () => {
+		const sender = new HostFileSender();
+		const progress = vi.fn();
+		const dc = { addEventListener: vi.fn(), send: vi.fn() } as unknown as RTCDataChannel;
+		const pc = {
+			connectionState: 'connected',
+			getStats: async () => new Map()
+		} as unknown as RTCPeerConnection;
+		const pending = sender.sendFiles(pc, dc, {} as AsyncTransferSession, [], progress);
+		sender.cancel('control_error');
+		sender.markTransportLost();
+		await pending;
+		expect(progress).toHaveBeenCalledTimes(1);
+		expect(progress).toHaveBeenCalledWith(expect.objectContaining({
+			state: 'cancelled', diagDetail: 'stop=control_error · lastRate=0K/s'
+		}));
+		expect(sender.wasTransportLost()).toBe(false);
+		expect(dc.addEventListener).not.toHaveBeenCalled();
+		expect(dc.send).not.toHaveBeenCalled();
+	});
+
+	it('uses the same TCP classification for a mixed relay in the scheduler and report', () => {
+		const sender = new HostFileSender();
+		const route = {
+			connectionType: 'Secure Relay' as const, transportDetail: 'TURN UDP',
+			rttMs: 314, localRelayProtocol: 'udp'
+		};
+		expect(sender['resolveTransportLabel'](route)).toBe('TURN UDP');
+		sender['remoteRelayProtocol'] = 'tls';
+		expect(sender['isTcpTurnRoute'](route)).toBe(true);
+		expect(sender['resolveTransportLabel'](route)).toBe('TURN TCP/TLS');
+		expect(sender['resolveTransportLabel']({
+			...route, connectionType: 'Direct P2P', transportDetail: 'UDP'
+		})).toBe('UDP');
+	});
+});
+
+describe('TURN propagation delay changes on a dedicated control connection', () => {
+	it('resizes a proven lane only after sustained L0 RTT increases and clears on recovery', () => {
+		const sender = new HostFileSender();
+		const route = {
+			connectionType: 'Secure Relay' as const, transportDetail: 'TURN TCP/TLS',
+			rttMs: 315, localRelayProtocol: 'tls'
+		};
+		sender['currentCachedConn'] = route;
+		sender['dedicatedControlLane'] = true;
+		const dc = Object.assign(new EventTarget(), { readyState: 'open', bufferedAmount: 0 });
+		sender.attachLane(1, {} as RTCPeerConnection, dc as RTCDataChannel, {} as AsyncTransferSession);
+		const lane = sender['lanes'].get(1)!;
+		const cap = () => sender['getLaneOutstandingLimit'](lane);
+		const poll = (rttMs: number | null) => sender['sampleControlRtt']({ ...route, rttMs });
+		Object.assign(lane, {
+			minRttMs: 315, rttMs: 1400, ackP25Ms: 1050, ackP50Ms: 1150,
+			recentAuthRateBps: 350 * 1024, lastAuthBytes: CHUNK_PAYLOAD_BYTES
+		});
+		expect(cap()).toBe(18);
+		poll(315);
+		poll(631);
+		poll(645);
+		expect(cap()).toBe(18);
+		poll(630);
+		expect(cap()).toBe(29);
+		lane.lastAuthBytes = 0;
+		expect(cap()).toBe(12);
+		lane.lastAuthBytes = CHUNK_PAYLOAD_BYTES;
+		lane.packetsDiscardedOnSend = 1;
+		expect(cap()).toBe(18);
+		lane.packetsDiscardedOnSend = 0;
+		lane.recentAuthRateBps = 8 * 1024 * 1024;
+		expect(cap()).toBe(36);
+		lane.recentAuthRateBps = 350 * 1024;
+		poll(318);
+		expect(cap()).toBe(18);
+		poll(631);
+		poll(null);
+		poll(631);
+		poll(631);
+		expect(cap()).toBe(18);
+		sender['dedicatedControlLane'] = false;
+		poll(631);
+		expect(sender['controlRttFloorMs']).toBe(0);
+		sender.cancel();
+	});
+});
