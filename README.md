@@ -98,7 +98,7 @@ curl -fsSL https://raw.githubusercontent.com/pwn-all/iced.cloud/main/scripts/ins
 ### 3. One-Click Native Linux Binary Install *(Official SHA-256-Verified GitHub Release Binaries)*
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/pwn-all/iced.cloud/main/scripts/install.sh | sudo bash -s -- --mode binary --version 1.0.4
+curl -fsSL https://raw.githubusercontent.com/pwn-all/iced.cloud/main/scripts/install.sh | sudo bash -s -- --mode binary --version 1.0.5
 ```
 
 ### 4. One-Click Native Linux Binary Install *(Compile Rust + WASM + Web Locally from Source)*
@@ -112,7 +112,7 @@ curl -fsSL https://raw.githubusercontent.com/pwn-all/iced.cloud/main/scripts/ins
 ```bash
 curl -fsSL https://raw.githubusercontent.com/pwn-all/iced.cloud/main/scripts/install.sh | sudo bash -s -- \
   --mode docker \
-  --version 1.0.4 \
+  --version 1.0.5 \
   --profile auto \
   --domain iced.example.com \
   --email admin@example.com \
@@ -152,7 +152,7 @@ curl -fsSL https://raw.githubusercontent.com/pwn-all/iced.cloud/main/scripts/ins
 | `--build` | — | Compile Docker images or native Rust/WASM/Web binaries locally from source |
 | `--profile <auto\|small\|medium\|large\|xl>` | `ICED_RESOURCE_PROFILE` | Adaptive hardware resource profile (default: `auto`) |
 | `--print-profile` | — | Dry-run: print detected hardware & adaptive limits and exit |
-| `--version <VER>` | `ICED_VERSION` | Release tag/version (default: `1.0.4`, e.g. `v1.0.4` or `latest`) |
+| `--version <VER>` | `ICED_VERSION` | Release tag/version (default: `1.0.5`, e.g. `v1.0.5` or `latest`) |
 | `--domain <DOMAIN>` | `ICED_DOMAIN` | Public domain for Automatic Let's Encrypt HTTPS |
 | `--email <EMAIL>` | `ACME_EMAIL` | Optional ACME contact email |
 | `--maxmind-account-id <ID>` | `MAXMIND_ACCOUNT_ID` | Optional MaxMind Account ID (`GeoLite2-Country.mmdb`) |

@@ -70,7 +70,7 @@ services:
       - backend
 
   api:
-    image: ghcr.io/pwn-all/iced.cloud/api:${ICED_VERSION:-1.0.4}
+    image: ghcr.io/pwn-all/iced.cloud/api:${ICED_VERSION:-1.0.5}
     build:
       context: .
       dockerfile: infrastructure/docker/Dockerfile.api
@@ -107,7 +107,7 @@ services:
       - edge
 
   web:
-    image: ghcr.io/pwn-all/iced.cloud/web:${ICED_VERSION:-1.0.4}
+    image: ghcr.io/pwn-all/iced.cloud/web:${ICED_VERSION:-1.0.5}
     build:
       context: .
       dockerfile: infrastructure/docker/Dockerfile.web
