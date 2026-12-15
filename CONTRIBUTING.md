@@ -5,9 +5,9 @@ Thank you for your interest in contributing to **iced.cloud**!
 ## Development Setup
 
 ### Prerequisites
-- Rust `1.90+` with `rustfmt`, `clippy`, and target `wasm32-unknown-unknown`
+- Rust `1.100+` with `rustfmt`, `clippy`, and target `wasm32-unknown-unknown`
 - `wasm-bindgen-cli` `0.2.130` (for building the WebAssembly crypto module)
-- Node.js `22+` and `pnpm` `9.15+`
+- Node.js `26+` and `pnpm` `12+`
 - Docker & Docker Compose v2 (optional, for full stack testing)
 
 ### Running Checks Locally
@@ -15,9 +15,12 @@ Thank you for your interest in contributing to **iced.cloud**!
 ```bash
 # 1. Rust formatting, lints, and workspace tests
 cargo fmt --all -- --check
-cargo clippy --workspace --all-targets --exclude iced-crypto-wasm -- -D warnings
+cargo clippy --locked --workspace --all-targets --exclude iced-crypto-wasm -- -D warnings
 cargo test --locked --workspace --exclude iced-crypto-wasm
 cargo build --locked --release --target wasm32-unknown-unknown -p iced-crypto-wasm
+
+wasm-bindgen --target web --out-dir apps/web/static/wasm \
+  target/wasm32-unknown-unknown/release/iced_crypto_wasm.wasm
 
 # 2. Frontend typecheck, unit tests, and production build
 cd apps/web

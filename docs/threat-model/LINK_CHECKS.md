@@ -1,0 +1,25 @@
+# Link checks
+
+Every shortened link passes through a **5-layer defense pipeline** designed to stop phishing, malware droppers, and shortener-chaining immediately while preserving URL privacy:
+
+```mermaid
+flowchart LR
+  A["URL Submission"] --> B["Layer 0<br/>Hard Validator &amp;<br/>1.1.1.3 / 94.140.14.15 DNS"]
+  B --> C["Layer 1<br/>Local Heuristics<br/>(Brands, Redirects, Archives)"]
+  C --> D["Layer 2<br/>Atomic Local Feeds<br/>(460k+ Domains &amp; URL Hashes)"]
+  D --> E["Layer 3<br/>24h PostgreSQL Domain Cache<br/>VT v3 · GSB v4 · RDAP &lt;30d"]
+  E --> F["Layer 4<br/>DNS-Pinned Redirect Guard<br/>(Create-Time, Non-Sensitive)"]
+  F --> G["Envelope Encrypt<br/>&amp; Issue Short Link"]
+```
+
+- **Layer 0 — Hard Deterministic Rules & Protective DNS (`1.1.1.3` + `94.140.14.15`):**
+  - Blocks non-HTTP(S) schemes, non-standard ports (only `80`/`443`), bare IP literals, nested URL shorteners (`bit.ly`, `tinyurl.com`, `t.co`, `clck.ru`, etc.), direct executable/installer/disk-image downloads (`.exe`, `.apk`, `.msi`, `.ps1`, `.iso`, `.dmg`, double extensions like `.pdf.exe`), embedded credentials, and mixed-script IDN homographs.
+  - Resolves every domain live against **Cloudflare Family (`1.1.1.3`)** and **AdGuard Family (`94.140.14.15`)**: immediately rejects inactive/non-existent domains, private/loopback/metadata IPs, and domains blocked by protective DNS sinkholes.
+- **Layer 1 — Local Heuristic Risk Scoring:** Zero-network scoring for brand impersonation / Unicode confusables / Damerau-Levenshtein typosquatting, open-redirect query payloads (`javascript:` / external hosts), risky TLDs, disguised double-extension archives, and raw-host abuse.
+- **Layer 2 — Atomic Local Threat Feeds (`ArcSwap`):** Lock-free in-memory snapshots (URLhaus, Phishing.Database, Phishing Army, malware-filter) reloaded every 60s without downtime. Shared multi-tenant hosts (`docs.google.com`, `github.io`, `dropbox.com`, etc.) are matched strictly by exact canonical URL hash so one bad link never blocks an entire platform.
+- **Layer 3 — Domain-Only External Scanning & 24h/30d PostgreSQL Cache:**
+  - External checks scan **only the domain** — never full URL paths, query strings, or secret tokens (`GET /api/v3/domains/{host}` on VirusTotal, root domain on Google Safe Browsing v4).
+  - **Domain Age `< 30 days`**: checks registration date via VirusTotal `creation_date` with automatic RDAP fallback; newly registered domains are blocked for anonymous users (and hard-blocked for everyone when combined with any second risk signal).
+  - **24-hour deduplication & 30-day auto-purge**: results are stored in `domain_reputation_cache` so the same domain is never re-scanned more than once per 24 hours, and unused rows older than 30 days are automatically purged. Fresh local feeds always override cached `Safe` verdicts.
+- **Layer 4 — Create-Time DNS-Pinned Redirect Guard:** Unrolls up to 5 hops on non-sensitive URLs with per-hop SSRF re-validation, `SocketAddr` DNS pinning (anti-DNS-rebinding), and `Content-Type`/`Content-Disposition` executable inspection.
+- **Layer 5 — Resolve-Time Recheck, Dynamic PoW & Admin Moderation Console:** On every visit (`/api/v1/links/resolve`), the destination is peek-decrypted and re-checked against fresh local feeds and protective DNS **before** consuming one-time opens. Link creation, abuse reporting, and link opening are protected by dynamic Proof-of-Work configurable live (without restarting the server) from the hidden, password-protected moderation console (initialized once at `/admin/setup` → `/{hash}/admin`), where abuse reports are existence-checked, hard-sanitized, deduplicated, and grouped per URL/room.

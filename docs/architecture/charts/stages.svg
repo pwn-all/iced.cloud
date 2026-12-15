@@ -1,0 +1,39 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="370" viewBox="0 0 960 370" role="img" aria-labelledby="title desc">
+<title id="title">100 MiB  /  Controlled latency</title><desc id="desc">Target RTT 180 ms   ·   One trial per service   ·   Selection to saved download</desc>
+<style>text{font-family:Inter,Arial,sans-serif;font-variant-numeric:tabular-nums}</style>
+<rect width="100%" height="100%" rx="22" fill="#f5f9fc"/>
+<text x="32" y="42" font-size="25" fill="#102a43" font-weight="700" text-anchor="start">100 MiB  /  Controlled latency</text>
+<text x="32" y="70" font-size="16" fill="#4b627a" font-weight="400" text-anchor="start">Target RTT 180 ms   ·   One trial per service   ·   Selection to saved download</text>
+<circle cx="40.0" cy="108" r="7" fill="#304a66" stroke="#fff" stroke-width="1.5"/>
+<text x="55" y="114" font-size="17" fill="#102a43" font-weight="600" text-anchor="start">Create link</text>
+<circle cx="245.0" cy="108" r="7" fill="#e2a13b" stroke="#fff" stroke-width="1.5"/>
+<text x="260" y="114" font-size="17" fill="#102a43" font-weight="600" text-anchor="start">Pass link</text>
+<circle cx="424.0" cy="108" r="7" fill="#8096ed" stroke="#fff" stroke-width="1.5"/>
+<text x="439" y="114" font-size="17" fill="#102a43" font-weight="600" text-anchor="start">Open to request</text>
+<circle cx="634.0" cy="108" r="7" fill="#007e73" stroke="#fff" stroke-width="1.5"/>
+<text x="649" y="114" font-size="17" fill="#102a43" font-weight="600" text-anchor="start">Request to saved file</text>
+<text x="32" y="172" font-size="19" fill="#102a43" font-weight="600" text-anchor="start">FilePizza</text>
+<rect x="175.0" y="156.0" width="4.7" height="20" rx="0" fill="#304a66"/>
+<rect x="179.7" y="156.0" width="0.2" height="20" rx="0" fill="#e2a13b"/>
+<rect x="179.9" y="156.0" width="10.9" height="20" rx="0" fill="#8096ed"/>
+<rect x="190.8" y="156.0" width="604.2" height="20" rx="0" fill="#007e73"/>
+<text x="926" y="172" font-size="19" fill="#102a43" font-weight="700" text-anchor="end">253.57 s</text>
+<text x="32" y="225" font-size="19" fill="#102a43" font-weight="600" text-anchor="start">iced.cloud</text>
+<rect x="175.0" y="209.0" width="3.0" height="20" rx="0" fill="#304a66"/>
+<rect x="178.0" y="209.0" width="0.2" height="20" rx="0" fill="#e2a13b"/>
+<rect x="178.2" y="209.0" width="3.7" height="20" rx="0" fill="#8096ed"/>
+<rect x="181.9" y="209.0" width="168.4" height="20" rx="0" fill="#007e73"/>
+<text x="926" y="225" font-size="19" fill="#102a43" font-weight="700" text-anchor="end">71.70 s</text>
+<text x="32" y="278" font-size="19" fill="#102a43" font-weight="600" text-anchor="start">Send</text>
+<rect x="175.0" y="262.0" width="138.0" height="20" rx="0" fill="#304a66"/>
+<rect x="313.0" y="262.0" width="0.2" height="20" rx="0" fill="#e2a13b"/>
+<rect x="313.2" y="262.0" width="9.6" height="20" rx="0" fill="#8096ed"/>
+<rect x="322.8" y="262.0" width="35.7" height="20" rx="0" fill="#007e73"/>
+<text x="926" y="278" font-size="19" fill="#102a43" font-weight="700" text-anchor="end">75.02 s</text>
+<text x="32" y="331" font-size="19" fill="#102a43" font-weight="600" text-anchor="start">Wormhole</text>
+<rect x="175.0" y="315.0" width="2.4" height="20" rx="0" fill="#304a66"/>
+<rect x="177.4" y="315.0" width="0.2" height="20" rx="0" fill="#e2a13b"/>
+<rect x="177.6" y="315.0" width="4.6" height="20" rx="0" fill="#8096ed"/>
+<rect x="182.2" y="315.0" width="78.9" height="20" rx="0" fill="#007e73"/>
+<text x="926" y="331" font-size="19" fill="#102a43" font-weight="700" text-anchor="end">35.20 s</text>
+</svg>

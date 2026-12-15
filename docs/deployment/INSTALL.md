@@ -1,0 +1,103 @@
+# Installation options
+
+Deploy the complete production stack (**Rust API + Rust/WASM SvelteKit 3 Web + PostgreSQL 19 + Valkey 9 + Automatic Let's Encrypt HTTPS + Live Threat Feeds + GeoIP**) on any fresh Ubuntu / Debian server in a single command — with **automatic adaptive resource tuning** based on your server's CPU & RAM, and your choice of **Docker Compose** or **Native Linux Binaries** (either **official signed prebuilt releases** or **local compilation from source**).
+
+## Docker with signed images
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/pwn-all/iced.cloud/main/scripts/install.sh | sudo bash
+```
+
+## Docker from source
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/pwn-all/iced.cloud/main/scripts/install.sh | sudo bash -s -- --mode docker --build
+```
+
+## Native Linux binaries
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/pwn-all/iced.cloud/main/scripts/install.sh | sudo bash -s -- --mode binary --version 1.0.5
+```
+
+## Native build from source
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/pwn-all/iced.cloud/main/scripts/install.sh | sudo bash -s -- --mode binary --build
+```
+
+## Unattended installation
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/pwn-all/iced.cloud/main/scripts/install.sh | sudo bash -s -- \
+  --mode docker \
+  --version 1.0.5 \
+  --profile auto \
+  --domain iced.example.com \
+  --email admin@example.com \
+  --maxmind-account-id YOUR_MAXMIND_ACCOUNT_ID \
+  --maxmind-license-key YOUR_MAXMIND_LICENSE_KEY \
+  --gsb-key YOUR_GOOGLE_SAFE_BROWSING_KEY \
+  --vt-key YOUR_VIRUSTOTAL_KEY \
+  --non-interactive
+```
+
+### Adaptive Resource Auto-Tuning (`--profile auto`)
+
+`scripts/install.sh` inspects host `nproc` and `/proc/meminfo` automatically (preview anytime with `./scripts/install.sh --print-profile`), writes tuned limits to `.env` for `docker-compose.yml` / `systemd`, and applies high-concurrency kernel TCP/WSS sysctl defaults ([`infrastructure/sysctl/99-iced-wss.conf`](../../infrastructure/sysctl/99-iced-wss.conf)):
+
+| Auto Profile | Host Hardware | `iced-api` RAM / CPU | `iced-web` RAM / Heap | PostgreSQL RAM / `shared_buffers` / Pool | Valkey `maxmemory` (`noeviction`) | `nofile` Limit |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: |
+| **`small`** | `1–2 vCPU`, `≤ 2 GiB` | `768M` / `≤ 1.0` | `256M` / `192 MB` | `384M` / `128 MB` / `20` | `192mb` | `65,536` |
+| **`medium`** | `2–4 vCPU`, `2–6 GiB` | `1536M` / `≤ 2.0` | `384M` / `256 MB` | `768M` / `256 MB` / `40` | `384mb` | `131,072` |
+| **`large`** | `4–8 vCPU`, `6–16 GiB` | `3072M` / `≤ 4.0` | `512M` / `384 MB` | `1536M` / `512 MB` / `60` | `768mb` | `262,144` |
+| **`xl`** | `8+ vCPU`, `> 16 GiB` | `20% RAM (4–8G)` | `768M` / `512 MB` | `15% RAM (2–4G)` / `100` | `2048mb` | `262,144` |
+
+### What `install.sh` automates out of the box
+
+- **Docker or Native Binary:** Installs Docker Engine + Compose v2 (`--mode docker`) OR local PostgreSQL + Valkey + Node.js 26 + Caddy + hardened `systemd` units (`--mode binary`).
+- **Prebuilt or Local Build:** Pulls signed GHCR images / downloads SHA-256-verified GitHub Release binaries by default (`--prebuilt`), or compiles everything locally from source (`--build`).
+- **Hardened Secrets:** Atomically generates 5 independent 256-bit cryptographic secrets (`ICED_MASTER_KEK_HEX`, peppers, signing key, `ICED_ADMIN_SETUP_TOKEN`) plus PostgreSQL & Valkey passwords in `chmod 600 .env` (preserving existing keys on re-run).
+- **Automatic Let's Encrypt HTTPS:** Caddy provisions and auto-renews TLS certificates on ports `80`/`443` (or defaults to `<ip>.sslip.io` when no domain is supplied).
+- **Live Threat Feeds & GeoIP:** Downloads MaxMind GeoLite2-Country (if configured), Tor exit nodes, and 460,000+ phishing/malware domains, scheduling automatic refreshes via `/etc/cron.d/iced-cloud-feeds`.
+
+<details>
+<summary><strong>All Installer Options</strong></summary>
+
+| Flag | Environment Variable | Description |
+| :--- | :--- | :--- |
+| `--mode <docker\|binary>` | `ICED_DEPLOY_MODE` | Deployment mode: `docker` (default) or native `binary` + systemd |
+| `--prebuilt` | — | Use official signed GHCR images or SHA-256-verified GitHub Release binaries (default) |
+| `--build` | — | Compile Docker images or native Rust/WASM/Web binaries locally from source |
+| `--profile <auto\|small\|medium\|large\|xl>` | `ICED_RESOURCE_PROFILE` | Adaptive hardware resource profile (default: `auto`) |
+| `--print-profile` | — | Dry-run: print detected hardware & adaptive limits and exit |
+| `--version <VER>` | `ICED_VERSION` | Release tag/version (default: `1.0.5`, e.g. `v1.0.5` or `latest`) |
+| `--domain <DOMAIN>` | `ICED_DOMAIN` | Public domain for Automatic Let's Encrypt HTTPS |
+| `--email <EMAIL>` | `ACME_EMAIL` | Optional ACME contact email |
+| `--maxmind-account-id <ID>` | `MAXMIND_ACCOUNT_ID` | Optional MaxMind Account ID (`GeoLite2-Country.mmdb`) |
+| `--maxmind-license-key <KEY>` | `MAXMIND_LICENSE_KEY` | Optional MaxMind License Key |
+| `--gsb-key <KEY>` | `ICED_GOOGLE_SAFE_BROWSING_KEY` | Optional Google Safe Browsing v4 key (domain-only lookup) |
+| `--vt-key <KEY>` | `ICED_VIRUSTOTAL_API_KEY` | Optional VirusTotal v3 key (domain-only lookup + `creation_date`) |
+| `--dir <PATH>` | `ICED_INSTALL_DIR` | Installation path (default: `/opt/iced-cloud`) |
+| `--enable-registration` | `ICED_REGISTRATION_ENABLED=true` | Enable optional WebAuthn/Passkey accounts |
+| `--non-interactive` | — | Run unattended without TTY prompts |
+| `--skip-cron` | — | Skip installing `/etc/cron.d/iced-cloud-feeds` |
+| `--skip-sysctl` | — | Skip writing `/etc/sysctl.d/99-iced-wss.conf` |
+
+</details>
+
+[Deployment and operations](DEPLOYMENT.md) · [High availability](HIGH_AVAILABILITY.md)
+
+## Release artifacts
+
+Use the matching version from [GitHub Releases](https://github.com/pwn-all/iced.cloud/releases). Each release includes Linux x86-64 API binaries, the Node.js web bundle, a standalone static client ZIP, an SPDX software bill of materials, Docker Compose and the installer.
+
+Download the six files and the accompanying `SHA256SUMS` into one folder. On Linux, run the following command there.
+
+```bash
+sha256sum --check SHA256SUMS
+```
+
+Checksums verify the local files against the manifest. The [release workflow](../../.github/workflows/release.yml) also signs the API and web container images using Cosign and generates GitHub build provenance attestations.
+
+The standalone frontend can connect to a different API. Select **Backend** in the footer and configure `ICED_ALLOWED_ORIGINS` on that deployment to include the frontend origin.

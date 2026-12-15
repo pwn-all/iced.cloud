@@ -1,0 +1,66 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="403" viewBox="0 0 960 403" role="img" aria-labelledby="title desc">
+<title id="title">200 KiB  /  Controlled latency</title><desc id="desc">Target RTT 180 ms   ·   File selection to saved download   ·   Lower is faster</desc>
+<style>text{font-family:Inter,Arial,sans-serif;font-variant-numeric:tabular-nums}</style>
+<rect width="100%" height="100%" rx="22" fill="#f5f9fc"/>
+<text x="32" y="42" font-size="25" fill="#102a43" font-weight="700" text-anchor="start">200 KiB  /  Controlled latency</text>
+<text x="32" y="70" font-size="16" fill="#4b627a" font-weight="400" text-anchor="start">Target RTT 180 ms   ·   File selection to saved download   ·   Lower is faster</text>
+<rect x="174.0" y="120.0" width="1.0" height="213" rx="0" fill="#d1dde8"/>
+<text x="174" y="109" font-size="15" fill="#4b627a" font-weight="400" text-anchor="middle">0 s</text>
+<rect x="280.0" y="120.0" width="1.0" height="213" rx="0" fill="#d1dde8"/>
+<text x="280" y="109" font-size="15" fill="#4b627a" font-weight="400" text-anchor="middle">3 s</text>
+<rect x="386.0" y="120.0" width="1.0" height="213" rx="0" fill="#d1dde8"/>
+<text x="386" y="109" font-size="15" fill="#4b627a" font-weight="400" text-anchor="middle">6 s</text>
+<rect x="492.0" y="120.0" width="1.0" height="213" rx="0" fill="#d1dde8"/>
+<text x="492" y="109" font-size="15" fill="#4b627a" font-weight="400" text-anchor="middle">9 s</text>
+<rect x="598.0" y="120.0" width="1.0" height="213" rx="0" fill="#d1dde8"/>
+<text x="598" y="109" font-size="15" fill="#4b627a" font-weight="400" text-anchor="middle">12 s</text>
+<rect x="704.0" y="120.0" width="1.0" height="213" rx="0" fill="#d1dde8"/>
+<text x="704" y="109" font-size="15" fill="#4b627a" font-weight="400" text-anchor="middle">15 s</text>
+<text x="814" y="109" font-size="15" fill="#4b627a" font-weight="600" text-anchor="end">Median</text>
+<text x="926" y="109" font-size="15" fill="#4b627a" font-weight="600" text-anchor="end">Verified</text>
+<text x="32" y="151" font-size="19" fill="#102a43" font-weight="600" text-anchor="start">FilePizza</text>
+<rect x="441.8" y="143.0" width="35.4" height="4" rx="2" fill="#79c2bc"/>
+<circle cx="441.8" cy="129" r="4.5" fill="#007e73" stroke="#fff" stroke-width="1.5"/>
+<circle cx="450.3" cy="137" r="4.5" fill="#007e73" stroke="#fff" stroke-width="1.5"/>
+<circle cx="455.7" cy="145" r="4.5" fill="#007e73" stroke="#fff" stroke-width="1.5"/>
+<circle cx="467.3" cy="153" r="4.5" fill="#007e73" stroke="#fff" stroke-width="1.5"/>
+<circle cx="477.2" cy="161" r="4.5" fill="#007e73" stroke="#fff" stroke-width="1.5"/>
+<circle cx="455.7" cy="145" r="7" fill="#102a43" stroke="#fff" stroke-width="1.5"/>
+<text x="814" y="151" font-size="19" fill="#102a43" font-weight="700" text-anchor="end">7.97 s</text>
+<text x="926" y="151" font-size="18" fill="#4b627a" font-weight="400" text-anchor="end">5/5</text>
+<text x="32" y="204" font-size="19" fill="#102a43" font-weight="600" text-anchor="start">iced.cloud</text>
+<rect x="436.7" y="196.0" width="23.1" height="4" rx="2" fill="#79c2bc"/>
+<circle cx="436.7" cy="182" r="4.5" fill="#007e73" stroke="#fff" stroke-width="1.5"/>
+<circle cx="452.4" cy="190" r="4.5" fill="#007e73" stroke="#fff" stroke-width="1.5"/>
+<circle cx="454.8" cy="198" r="4.5" fill="#007e73" stroke="#fff" stroke-width="1.5"/>
+<circle cx="458.7" cy="206" r="4.5" fill="#007e73" stroke="#fff" stroke-width="1.5"/>
+<circle cx="459.8" cy="214" r="4.5" fill="#007e73" stroke="#fff" stroke-width="1.5"/>
+<circle cx="454.8" cy="198" r="7" fill="#102a43" stroke="#fff" stroke-width="1.5"/>
+<text x="814" y="204" font-size="19" fill="#102a43" font-weight="700" text-anchor="end">7.95 s</text>
+<text x="926" y="204" font-size="18" fill="#4b627a" font-weight="400" text-anchor="end">5/5</text>
+<text x="32" y="257" font-size="19" fill="#102a43" font-weight="600" text-anchor="start">Send</text>
+<rect x="414.6" y="249.0" width="31.2" height="4" rx="2" fill="#79c2bc"/>
+<circle cx="414.6" cy="235" r="4.5" fill="#007e73" stroke="#fff" stroke-width="1.5"/>
+<circle cx="417.0" cy="243" r="4.5" fill="#007e73" stroke="#fff" stroke-width="1.5"/>
+<circle cx="419.0" cy="251" r="4.5" fill="#007e73" stroke="#fff" stroke-width="1.5"/>
+<circle cx="422.1" cy="259" r="4.5" fill="#007e73" stroke="#fff" stroke-width="1.5"/>
+<circle cx="445.8" cy="267" r="4.5" fill="#007e73" stroke="#fff" stroke-width="1.5"/>
+<circle cx="419.0" cy="251" r="7" fill="#102a43" stroke="#fff" stroke-width="1.5"/>
+<text x="814" y="257" font-size="19" fill="#102a43" font-weight="700" text-anchor="end">6.93 s</text>
+<text x="926" y="257" font-size="18" fill="#4b627a" font-weight="400" text-anchor="end">5/5</text>
+<text x="32" y="310" font-size="19" fill="#102a43" font-weight="600" text-anchor="start">Wormhole</text>
+<rect x="634.2" y="302.0" width="69.6" height="4" rx="2" fill="#79c2bc"/>
+<circle cx="634.2" cy="288" r="4.5" fill="#007e73" stroke="#fff" stroke-width="1.5"/>
+<circle cx="636.2" cy="296" r="4.5" fill="#007e73" stroke="#fff" stroke-width="1.5"/>
+<circle cx="636.3" cy="304" r="4.5" fill="#007e73" stroke="#fff" stroke-width="1.5"/>
+<circle cx="646.1" cy="312" r="4.5" fill="#007e73" stroke="#fff" stroke-width="1.5"/>
+<circle cx="703.8" cy="320" r="4.5" fill="#007e73" stroke="#fff" stroke-width="1.5"/>
+<circle cx="636.3" cy="304" r="7" fill="#102a43" stroke="#fff" stroke-width="1.5"/>
+<text x="814" y="310" font-size="19" fill="#102a43" font-weight="700" text-anchor="end">13.08 s</text>
+<text x="926" y="310" font-size="18" fill="#4b627a" font-weight="400" text-anchor="end">5/5</text>
+<circle cx="40.0" cy="369" r="8" fill="#102a43" stroke="#fff" stroke-width="1.5"/>
+<text x="56" y="375" font-size="16" fill="#4b627a" font-weight="400" text-anchor="start">Median</text>
+<circle cx="167.0" cy="369" r="5" fill="#007e73" stroke="#fff" stroke-width="1.5"/>
+<text x="182" y="375" font-size="16" fill="#4b627a" font-weight="400" text-anchor="start">Individual run</text>
+<text x="926" y="375" font-size="16" fill="#4b627a" font-weight="400" text-anchor="end">Simulated delay   /   15 Dec 2026</text>
+</svg>

@@ -1,0 +1,32 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="408" viewBox="0 0 960 408" role="img" aria-labelledby="title desc">
+<title id="title">100 MiB  /  One transfer each way</title><desc id="desc">Public deployments   ·   Natural network paths   ·   Different server distances</desc>
+<style>text{font-family:Inter,Arial,sans-serif;font-variant-numeric:tabular-nums}</style>
+<rect width="100%" height="100%" rx="22" fill="#f5f9fc"/>
+<text x="32" y="42" font-size="25" fill="#102a43" font-weight="700" text-anchor="start">100 MiB  /  One transfer each way</text>
+<text x="32" y="70" font-size="16" fill="#4b627a" font-weight="400" text-anchor="start">Public deployments   ·   Natural network paths   ·   Different server distances</text>
+<circle cx="40.0" cy="107" r="7" fill="#007e73" stroke="#fff" stroke-width="1.5"/>
+<text x="58" y="113" font-size="17" fill="#007e73" font-weight="600" text-anchor="start">Germany → Brazil</text>
+<circle cx="290.0" cy="107" r="7" fill="#4261c7" stroke="#fff" stroke-width="1.5"/>
+<text x="308" y="113" font-size="17" fill="#4261c7" font-weight="600" text-anchor="start">Brazil → Germany</text>
+<text x="926" y="113" font-size="16" fill="#4b627a" font-weight="600" text-anchor="end">Elapsed seconds</text>
+<text x="32" y="169" font-size="19" fill="#102a43" font-weight="600" text-anchor="start">FilePizza</text>
+<rect x="175.0" y="146.0" width="628.0" height="12" rx="6" fill="#007e73"/>
+<text x="926" y="158" font-size="17" fill="#007e73" font-weight="700" text-anchor="end">479.11 s</text>
+<rect x="175.0" y="169.0" width="283.5" height="12" rx="6" fill="#4261c7"/>
+<text x="926" y="181" font-size="17" fill="#4261c7" font-weight="700" text-anchor="end">216.32 s</text>
+<text x="32" y="233" font-size="19" fill="#102a43" font-weight="600" text-anchor="start">iced.cloud</text>
+<rect x="175.0" y="210.0" width="150.1" height="12" rx="6" fill="#007e73"/>
+<text x="926" y="222" font-size="17" fill="#007e73" font-weight="700" text-anchor="end">114.55 s</text>
+<rect x="175.0" y="233.0" width="64.6" height="12" rx="6" fill="#4261c7"/>
+<text x="926" y="245" font-size="17" fill="#4261c7" font-weight="700" text-anchor="end">49.26 s</text>
+<text x="32" y="297" font-size="19" fill="#102a43" font-weight="600" text-anchor="start">Send</text>
+<rect x="175.0" y="274.0" width="91.6" height="12" rx="6" fill="#007e73"/>
+<text x="926" y="286" font-size="17" fill="#007e73" font-weight="700" text-anchor="end">69.90 s</text>
+<rect x="175.0" y="297.0" width="80.4" height="12" rx="6" fill="#4261c7"/>
+<text x="926" y="309" font-size="17" fill="#4261c7" font-weight="700" text-anchor="end">61.33 s</text>
+<text x="32" y="361" font-size="19" fill="#102a43" font-weight="600" text-anchor="start">Wormhole</text>
+<rect x="175.0" y="338.0" width="166.0" height="12" rx="6" fill="#007e73"/>
+<text x="926" y="350" font-size="17" fill="#007e73" font-weight="700" text-anchor="end">126.68 s</text>
+<rect x="175.0" y="361.0" width="413.1" height="12" rx="6" fill="#4261c7"/>
+<text x="926" y="373" font-size="17" fill="#4261c7" font-weight="700" text-anchor="end">315.20 s</text>
+</svg>

@@ -8,7 +8,7 @@ On any fresh Ubuntu 22.04+ / 24.04+ / 26.04+ or Debian 12+ server with ports **8
 curl -fsSL https://raw.githubusercontent.com/pwn-all/iced.cloud/main/scripts/install.sh | sudo bash
 ```
 
-Or pass all parameters non-interactively:
+See [installation options](INSTALL.md) for native binaries, source builds, resource profiles and the complete flag list. For unattended installation, run the following commands on the server.
 
 ```bash
 git clone https://github.com/pwn-all/iced.cloud.git /opt/iced-cloud

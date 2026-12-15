@@ -147,3 +147,17 @@ Although deployed as a modular Rust monolith (`iced-api`), every domain crate co
 - **Privacy-Preserving Observability:** Lock-free Prometheus `/metrics` (`crates/api/src/metrics.rs`) exports HTTP status-class counts, latency histogram buckets, active/cumulative WS hosts & peers, local vs cross-replica/mailbox/undelivered signaling relays, room freezes/rotations/closures, cluster bus reconnect/resync counts, PoW sync version/counts, and cleanup leader outcomes — with **zero** PII, IP addresses, URLs, or room/link IDs in any label. Protected by optional `ICED_METRICS_TOKEN` Bearer auth (or restricted to loopback/private CIDRs in production when unset).
 - **High-Availability Deployment (Zero SPOF):** See [docs/deployment/HIGH_AVAILABILITY.md](../deployment/HIGH_AVAILABILITY.md) for the multi-replica production topology using Patroni + pgBouncer (PostgreSQL HA) and Valkey Sentinel/Cluster HA.
 - **Atomic Link Concurrency:** One-time / N-time link open counters are incremented via a single PostgreSQL atomic conditional `UPDATE ... WHERE status = 'active' AND expires_at > NOW() AND (max_opens IS NULL OR successful_opens < max_opens) RETURNING ...` inside a transaction, eliminating TOCTOU race conditions.
+
+## Workspace crates
+
+| Crate | Purpose |
+| :--- | :--- |
+| `crates/api` | Axum HTTP/WebSocket server, middleware, security headers, Passkey/WebAuthn auth |
+| `crates/links` | Link shortener service, Layer 0 URL validator, DNS-pinned redirect guard, tracking sanitizer |
+| `crates/reputation` | Multi-layer threat engine: `1.1.1.3`/`94.140.14.15` DNS, heuristics, `ArcSwap` feeds, VT v3, GSB v4, RDAP |
+| `crates/crypto` | SPAKE2 + Hybrid X25519/ML-KEM-768 + HKDF-SHA-384 + XChaCha20-Poly1305 session engine |
+| `crates/crypto-wasm` | WebAssembly bindings for in-browser E2E encryption |
+| `crates/security` | Envelope encryption (AEAD), Mini PoW, constant-time HMAC verifiers, UA/Client-Hints analysis |
+| `crates/geoip` | Local MaxMind MMDB & Tor exit node intelligence (zero visitor IP leakage) |
+| `crates/storage` | PostgreSQL repositories (`links`, `accounts`, `domain_reputation_cache`) & Valkey ephemeral store |
+| `crates/rooms` & `crates/signaling` | Ephemeral P2P room lifecycle, 3-strike freeze, host approval & WebRTC signaling relay |

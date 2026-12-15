@@ -1,0 +1,4 @@
+run,handshakeMs,handshakesPerSecond,sealMiBs,openMiBs,combinedMiBs,laneUs,rekeyUs,endRssMiB,peakRssMiB
+1,0.56,1774.5,552.1,1022.7,584.1,10.75,13.22,2.64,258.82
+2,0.51,1975.1,521.5,1075.6,572.7,10.97,13.10,2.64,258.89
+3,0.51,1942.0,543.5,1083.9,593.3,13.22,14.85,2.55,258.80
