@@ -41,10 +41,7 @@ jobs:
       - name: Build Rust/WASM Post-Quantum Crypto module
         run: |
           cargo install wasm-bindgen-cli --version 0.2.130 --locked
-          cargo build --locked --release --target wasm32-unknown-unknown -p iced-crypto-wasm
-          mkdir -p apps/web/static/wasm
-          wasm-bindgen --target web --out-dir apps/web/static/wasm \
-            target/wasm32-unknown-unknown/release/iced_crypto_wasm.wasm
+          sh scripts/build-web-crypto.sh
 
       - name: Build standalone static SPA for GitHub Pages
         working-directory: apps/web
@@ -59,7 +56,11 @@ jobs:
           touch build-static/.nojekyll
           test -f build-static/index.html
           test -f build-static/404.html
-          test -f build-static/wasm/iced_crypto_wasm_bg.wasm
+          test -s build-static/f.html
+          for variant in wasm wasm/simd; do
+            test -s "build-static/$variant/iced_crypto_wasm.js"
+            test -s "build-static/$variant/iced_crypto_wasm_bg.wasm"
+          done
 
       - name: Upload downloadable standalone frontend artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

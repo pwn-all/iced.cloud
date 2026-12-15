@@ -81,6 +81,20 @@ describe('AdaptiveLaneController', () => {
 		).toEqual({ minLanes: 1, initialLanes: 2, hardMaxLanes: 8 });
 	});
 
+	it('prewarms one extra lane only on short direct desktop paths for large transfers', () => {
+		const profile = {
+			connectionType: 'Direct P2P' as const, isIos: false, isAndroid: false,
+			totalBytes: 128 * 1024 * 1024, initialRttMs: 10
+		};
+		expect(computeAdaptiveLaneLimits(profile)).toEqual({ minLanes: 1, initialLanes: 3, hardMaxLanes: 8 });
+		for (const change of [
+			{ isIos: true }, { isAndroid: true }, { initialRttMs: null }, { initialRttMs: 0 },
+			{ initialRttMs: 11 }, { totalBytes: profile.totalBytes - 1 }, { connectionType: 'Secure Relay' as const }
+		]) {
+			expect(computeAdaptiveLaneLimits({ ...profile, ...change }).initialLanes).toBe(2);
+		}
+	});
+
 	it('scales evaluation window dynamically with measured RTT', () => {
 		expect(computeEvalIntervalMs(20)).toBe(1800);
 		expect(computeEvalIntervalMs(200)).toBe(2400);

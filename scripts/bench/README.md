@@ -42,3 +42,19 @@ node --max-old-space-size=4096 scripts/bench/wan_soak_and_storm.mjs
 ```
 
 > **Tip:** Run against an isolated staging PostgreSQL database and Valkey DB index with `ICED_ROOM_ADMIT_GLOBAL_PER_MIN` raised above your target burst rate, and monitor true physical `PSS` (`/proc/<pid>/smaps_rollup`) across Nginx/Caddy, `iced-api`, `iced-web`, Valkey, and PostgreSQL to avoid double-counting PostgreSQL `shared_buffers` in summed `VmRSS`.
+
+## One browser transfer over TURN TCP
+
+Use `turn_file.mjs` to compare a root-path static build with a second build on the same test deployment. Each invocation transfers one file. The test deployment must support authenticated TURN over TCP and allow the test origin for the API and signaling. Use a generated file on a machine that has Chromium installed for the Playwright version in `apps/web`. Keep each run separate from builds and other tests.
+
+```sh
+sh scripts/build-web-crypto.sh
+(cd apps/web && pnpm run build:static)
+work=$(mktemp -d)
+dd if=/dev/urandom of="$work/input.bin" bs=1048576 count=500
+node scripts/bench/turn_file.mjs "$TEST_ORIGIN" apps/web/build-static "$work/input.bin" > "$work/result.json"
+```
+
+Set `TEST_ORIGIN` to the HTTPS origin you operate without a trailing slash. The script intercepts client assets locally, uses two isolated Chromium contexts, emulates Pixel 7 on the receiver, filters ICE servers to plain TURN TCP, and requires relay candidates. It checks the first selected pair observed on each reporting connection, matches SAS, waits for a completed browser download and compares SHA-256. A failed route check, digest mismatch or missing bulk timing exits nonzero. It never deploys the build. Clear the temporary directory after retaining any results you need.
+
+Times are in milliseconds. `total` starts at file selection, `fromApproval` at the sender approval action. Both end when the downloaded file is available. `toFirst` ends at the first receiver message larger than 10,000 bytes. `bulk` runs between the first and last such messages. `tail` covers the remaining time until download completion. The independent hash check follows those timers. The `logs` array samples the host diagnostics every 1.2 seconds. Pixel emulation leaves the host CPU, network and storage unchanged. Compare matched runs and keep failures.

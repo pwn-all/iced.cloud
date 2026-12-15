@@ -803,10 +803,7 @@ build_native_binaries() {
   (
     cd "${INSTALL_DIR}"
     cargo build --release --locked --bin iced-api
-    cargo build --release --locked --target wasm32-unknown-unknown -p iced-crypto-wasm
-    mkdir -p apps/web/static/wasm
-    wasm-bindgen --target web --out-dir apps/web/static/wasm \
-      target/wasm32-unknown-unknown/release/iced_crypto_wasm.wasm
+    sh scripts/build-web-crypto.sh
     (cd apps/web && pnpm install --frozen-lockfile && pnpm run build)
   )
 

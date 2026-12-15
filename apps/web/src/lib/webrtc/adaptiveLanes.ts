@@ -4,6 +4,7 @@ export interface AdaptiveLaneProfile {
 	connectionType: ConnectionTypeLabel;
 	isIos: boolean;
 	isAndroid: boolean;
+	initialRttMs?: number | null;
 	totalBytes: number;
 }
 
@@ -107,7 +108,12 @@ export function computeAdaptiveLaneLimits(profile: AdaptiveLaneProfile): Adaptiv
 		return { minLanes: 1, initialLanes: 2, hardMaxLanes: 6 };
 	}
 	// Desktop <-> Desktop: 1 control PC + up to 8 bulk PCs (`L1..L8`, max 9 PCs total)
-	return { minLanes: 1, initialLanes: 2, hardMaxLanes: MAX_SECONDARY_LANE_ID };
+	// Only prewarm a third association on confirmed nearby desktop routes.
+	// Subsequent additions still need demand and a measured goodput gain.
+	const near = profile.connectionType === 'Direct P2P' &&
+		profile.totalBytes >= 128 * 1024 * 1024 &&
+		typeof profile.initialRttMs === 'number' && profile.initialRttMs > 0 && profile.initialRttMs <= 10;
+	return { minLanes: 1, initialLanes: near ? 3 : 2, hardMaxLanes: MAX_SECONDARY_LANE_ID };
 }
 
 /**

@@ -67,14 +67,35 @@ test.describe('iced.cloud UI & Legal E2E flows', () => {
 		});
 	}
 
-	test('Sender preflight validates the manifest before opening a room', async ({ page }) => {
+	test('Portable WASM still validates files when SIMD assets are unavailable', async ({ page, context }) => {
+		const loaded = new Set<string>();
+		context.on('response', response => {
+			if (response.ok()) loaded.add(new URL(response.url()).pathname);
+		});
+		await context.route('**/wasm/simd/*', route => route.fulfill({ status: 404, body: '' }));
+		await page.goto('/file');
+		const file = { name: 'same.txt', mimeType: 'text/plain', buffer: Buffer.from('same') };
+		await page.locator('input[type="file"]:not([webkitdirectory])').setInputFiles([file, file]);
+		await page.getByRole('button', { name: /Set PIN \/ Password/i }).click();
+		await page.getByRole('textbox', { name: 'Room PIN' }).fill('849203');
+		await page.getByRole('button', { name: /^Freeze Room$/i }).click();
+		await expect(page.getByRole('alert')).toContainText(/path collision/i);
+		expect(loaded.has('/wasm/iced_crypto_wasm_bg.wasm')).toBe(true);
+	});
+
+	test('Sender preflight validates the manifest before opening a room', async ({ page, context }) => {
+		const binaries: string[] = [];
+		context.on('response', response => {
+			const path = new URL(response.url()).pathname;
+			if (path.endsWith('/iced_crypto_wasm_bg.wasm') && response.ok()) binaries.push(path);
+		});
 		let rooms = 0;
 		await page.route('**/api/v1/rooms', (route) => {
 			rooms++;
 			return route.fulfill({ status: 400, json: {} });
 		});
-		await page.goto('/file');
 		const worker = page.waitForEvent('worker', (w) => w.url().includes('crypto.worker'));
+		await page.goto('/file');
 		const file = { name: 'duplicate.txt', mimeType: 'text/plain', buffer: Buffer.from('test') };
 		await page.locator('input[type="file"]:not([webkitdirectory])').setInputFiles([file, file]);
 		await worker;
@@ -83,6 +104,7 @@ test.describe('iced.cloud UI & Legal E2E flows', () => {
 		await page.getByRole('button', { name: /^Freeze Room$/i }).click();
 		await expect(page.getByRole('alert')).toContainText(/path collision/i);
 		expect(rooms).toBe(0);
+		expect(binaries).toEqual(['/wasm/simd/iced_crypto_wasm_bg.wasm']);
 	});
 
 	test('Cancelling the save picker never starts receiver signaling', async ({ page }) => {

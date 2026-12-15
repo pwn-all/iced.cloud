@@ -4,8 +4,8 @@
 
 import {
 	loadP2pCryptoWasm,
-	unpackOpenedFrame,
-	unpackOpenedFrameBinary,
+	openSessionFrame,
+	toExactArrayBuffer,
 	type WasmCryptoModule,
 	type WasmHostHandshakeInstance,
 	type WasmReceiverHandshakeInstance,
@@ -49,7 +49,11 @@ export interface AsyncTransferSession {
 		plaintext: Uint8Array
 	): Promise<Uint8Array>;
 	sealFrameBatch(items: SealBatchItem[]): Promise<Uint8Array[]>;
-	openFrame(wire: Uint8Array): Promise<{ header: OpenedFrameHeader; plaintext: Uint8Array }>;
+	/** Returns a retainable plaintext view. Only opt in to detaching single-use wire buffers. */
+	openFrame(
+		wire: Uint8Array,
+		options?: { transferOwnership: boolean }
+	): Promise<{ header: OpenedFrameHeader; plaintext: Uint8Array }>;
 	sealRekeyAndRatchet(): Promise<Uint8Array>;
 	free(): Promise<void>;
 }
@@ -261,13 +265,12 @@ class WorkerBackedCryptoEngine implements AsyncCryptoEngine {
 				if (res.txControlSeq !== undefined) txCtrlSeq = BigInt(res.txControlSeq);
 				return res.wireBufs.map((b) => new Uint8Array(b));
 			},
-			openFrame: async (wire) => {
-				const buf = copyToExactBuffer(wire);
-				const res = await this.call<{ header: OpenedFrameHeader; plaintextBuf: ArrayBuffer }>(
+			openFrame: (wire, options) => {
+				const buf = options?.transferOwnership ? toExactArrayBuffer(wire) : copyToExactBuffer(wire);
+				return this.call<{ header: OpenedFrameHeader; plaintext: Uint8Array }>(
 					{ op: 'session_open_frame', sessionHandle, wire: buf },
 					[buf]
 				);
-				return { header: res.header, plaintext: new Uint8Array(res.plaintextBuf) };
 			},
 			sealRekeyAndRatchet: async () => {
 				const wireBuf = await this.call<ArrayBuffer>({ op: 'session_rekey', sessionHandle });
@@ -431,10 +434,7 @@ class MainThreadCryptoEngine implements AsyncCryptoEngine {
 						item.plaintext
 					)
 				),
-			openFrame: async (wire) =>
-				sess.open_frame_binary
-					? unpackOpenedFrameBinary(sess.open_frame_binary(wire))
-					: unpackOpenedFrame(sess.open_frame(wire)),
+			openFrame: async (wire) => openSessionFrame(sess, wire),
 			sealRekeyAndRatchet: async () => sess.seal_rekey_and_ratchet(),
 			free: async () => {
 				if (!freed) {

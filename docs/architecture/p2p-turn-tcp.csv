@@ -1,0 +1,5 @@
+run,build,version,bytes,ok,relay,counts,total,fromApproval,toFirst,bulk,tail,totalMiBs,fromApprovalMiBs,bulkMiBs,samples6,rttMsMedian,bufferSharePctMedian,outstandingFramesMedian,laneHwKiBMedian,ackMsMedian,reorderKiBMedian,leadMedian,queueNonemptyMsMedian,ctrlRxMax,retryMax,rescueMax,totDiscMax
+A1,before,160.0.8195.19,524288000,True,True,16,179538,177668,3609,164352,9707,2.785,2.814,3.042,0,,,,,,,,,,,,
+B1,updated,160.0.8195.19,524288000,True,True,14,172593,170134,3774,165212,1148,2.897,2.939,3.026,121,171,45,91,64.0,435.0,159,105,89,6798,0,0,0
+A2,before,160.0.8195.19,524288000,True,True,14,164587,161736,3723,156223,1790,3.038,3.091,3.201,115,176,,85,112.0,401,207,104,141,5838,0,0,0
+B2,updated,160.0.8195.19,524288000,True,True,14,157390,155833,3630,151262,941,3.177,3.209,3.306,111,175,30,100,64.0,436.5,175,117,85.0,6976,0,0,0

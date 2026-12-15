@@ -9,7 +9,7 @@ import type {
 	WasmSha256Instance,
 	WasmTransferSessionInstance
 } from '@lib/crypto/p2pCrypto';
-import { loadP2pCryptoWasm, unpackOpenedFrame, unpackOpenedFrameBinary } from '@lib/crypto/p2pCrypto';
+import { loadP2pCryptoWasm, openSessionFrame, toExactArrayBuffer } from '@lib/crypto/p2pCrypto';
 
 let nextHandle = 1;
 
@@ -20,15 +20,6 @@ const hashers = new Map<number, WasmSha256Instance>();
 
 function allocHandle(): number {
 	return nextHandle++;
-}
-
-function toExactArrayBuffer(view: Uint8Array): ArrayBuffer {
-	if (view.byteOffset === 0 && view.byteLength === view.buffer.byteLength && view.buffer instanceof ArrayBuffer) {
-		return view.buffer;
-	}
-	const copy = new Uint8Array(view.byteLength);
-	copy.set(view);
-	return copy.buffer;
 }
 
 self.onmessage = async (ev: MessageEvent) => {
@@ -247,13 +238,9 @@ self.onmessage = async (ev: MessageEvent) => {
 				const sess = sessions.get(Number(req.sessionHandle));
 				if (!sess) throw new Error('Session handle not found.');
 				const wire = new Uint8Array(req.wire as ArrayBuffer);
-				const opened = sess.open_frame_binary
-					? unpackOpenedFrameBinary(sess.open_frame_binary(wire))
-					: unpackOpenedFrame(sess.open_frame(wire));
-				const ptBuf = toExactArrayBuffer(opened.plaintext);
-				self.postMessage({ id, ok: true, result: { header: opened.header, plaintextBuf: ptBuf } }, [
-					ptBuf
-				]);
+				const opened = openSessionFrame(sess, wire);
+				// Structured clone preserves the plaintext offset within the transferred frame.
+				self.postMessage({ id, ok: true, result: opened }, [opened.plaintext.buffer]);
 				break;
 			}
 			case 'session_rekey': {

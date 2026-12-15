@@ -351,72 +351,56 @@ export function sanitizeLocalPath(raw: string): string {
 		.join('/');
 }
 
+export interface ConnectionPath {
+	details: ConnectionDetails;
+	pairId: string | null;
+	discards: number | null;
+	remoteRelay: boolean;
+}
+
+function unknownPath(connectionType: ConnectionTypeLabel): ConnectionPath {
+	return {
+		details: { connectionType, transportDetail: null, localRelayProtocol: null, rttMs: null },
+		pairId: null, discards: null, remoteRelay: false
+	};
+}
+
+export async function detectConnectionDetails(pc: RTCPeerConnection): Promise<ConnectionDetails> {
+	return (await readConnectionPath(pc)).details;
+}
+
 /**
  * Authoritative W3C WebRTC Statistics route inspector:
  * 1) Reads `transport.selectedCandidatePairId` first (never picks an arbitrary non-selected `succeeded` pair).
  * 2) Falls back only to a single `nominated && succeeded` pair if `transport` stats are absent.
  * 3) Reads `local.relayProtocol` for TURN transport (never misclassifies TURN TCP/TLS as UDP from peer-facing `protocol`).
  */
-export async function detectConnectionDetails(
-	pc: RTCPeerConnection
-): Promise<ConnectionDetails> {
-	if (
-		pc.connectionState === 'disconnected' ||
-		pc.connectionState === 'failed' ||
-		pc.connectionState === 'closed'
-	) {
-		return {
-			connectionType: 'Disconnected',
-			transportDetail: null,
-			localRelayProtocol: null,
-			rttMs: null
-		};
+export async function readConnectionPath(pc: RTCPeerConnection): Promise<ConnectionPath> {
+	if (['disconnected', 'failed', 'closed'].includes(pc.connectionState)) {
+		return unknownPath('Disconnected');
 	}
 	if (pc.connectionState === 'new' || pc.connectionState === 'connecting') {
-		return {
-			connectionType: 'Connecting',
-			transportDetail: null,
-			localRelayProtocol: null,
-			rttMs: null
-		};
+		return unknownPath('Connecting');
 	}
 	try {
 		const stats = await pc.getStats();
-		const byId = new Map<string, Record<string, unknown>>();
+		const byId = stats as unknown as ReadonlyMap<string, Record<string, unknown>>;
 		let selectedPairId: string | null = null;
-		const nominatedPairs: Record<string, unknown>[] = [];
-
-		stats.forEach((report) => {
-			const r = report as unknown as Record<string, unknown>;
-			if (r.id) byId.set(String(r.id), r);
+		const nominated: Record<string, unknown>[] = [];
+		for (const r of byId.values()) {
 			if (r.type === 'transport' && typeof r.selectedCandidatePairId === 'string') {
 				selectedPairId = r.selectedCandidatePairId;
 			}
-			if (
-				r.type === 'candidate-pair' &&
-				r.state === 'succeeded' &&
-				(r.selected === true || r.nominated === true)
-			) {
-				nominatedPairs.push(r);
+			if (r.type === 'candidate-pair' && r.state === 'succeeded' &&
+				(r.selected === true || r.nominated === true)) {
+				nominated.push(r);
 			}
-		});
-
-		let pair: Record<string, unknown> | undefined = selectedPairId
-			? byId.get(selectedPairId)
-			: undefined;
-		if (!pair) {
-			pair =
-				nominatedPairs.find((p) => p.selected === true) ??
-				(nominatedPairs.length === 1 ? nominatedPairs[0] : undefined);
 		}
-		if (!pair) {
-			return {
-				connectionType: 'Unknown',
-				transportDetail: null,
-				localRelayProtocol: null,
-				rttMs: null
-			};
-		}
+		// Never substitute a stale nominated pair when a transport points to a missing report.
+		const selected = nominated.filter((p) => p.selected === true);
+		const pair = selectedPairId ? byId.get(selectedPairId)
+			: selected.length === 1 ? selected[0] : nominated.length === 1 ? nominated[0] : undefined;
+		if (pair?.type !== 'candidate-pair' || typeof pair.id !== 'string') return unknownPath('Unknown');
 
 		const local = byId.get(String(pair.localCandidateId));
 		const remote = byId.get(String(pair.remoteCandidateId));
@@ -434,44 +418,23 @@ export async function detectConnectionDetails(
 				? local.relayProtocol.toLowerCase()
 				: null;
 
-		if (lt === 'relay' || rt === 'relay') {
-			let transportDetail = 'TURN';
-			if (localRelayProtocol === 'tls' || localRelayProtocol === 'tcp') {
-				transportDetail = 'TURN TCP/TLS';
-			} else if (localRelayProtocol === 'udp') {
-				transportDetail = 'TURN UDP';
-			}
-			return { connectionType: 'Secure Relay', transportDetail, localRelayProtocol, rttMs };
-		}
-		if (lt === 'host' && rt === 'host') {
-			return {
-				connectionType: 'Local network',
-				transportDetail: localProto ? localProto.toUpperCase() : 'UDP',
-				localRelayProtocol: null,
-				rttMs
-			};
-		}
-		if (lt || rt) {
-			return {
-				connectionType: 'Direct P2P',
-				transportDetail: localProto ? localProto.toUpperCase() : 'UDP',
-				localRelayProtocol: null,
-				rttMs
-			};
-		}
+		const count = pair.packetsDiscardedOnSend;
+		const discards = typeof count === 'number' && Number.isSafeInteger(count) && count >= 0
+			? count : null;
+		const relay = lt === 'relay' || rt === 'relay';
+		// Missing candidate reports do not establish a direct path.
+		const connectionType = relay ? 'Secure Relay' : !lt || !rt ? 'Unknown'
+			: lt === 'host' && rt === 'host' ? 'Local network' : 'Direct P2P';
+		const transportDetail = relay
+			? localRelayProtocol === 'tls' || localRelayProtocol === 'tcp' ? 'TURN TCP/TLS'
+				: localRelayProtocol === 'udp' ? 'TURN UDP' : 'TURN'
+			: connectionType === 'Unknown' ? null : localProto.toUpperCase() || 'UDP';
 		return {
-			connectionType: 'Unknown',
-			transportDetail: null,
-			localRelayProtocol: null,
-			rttMs
+			details: { connectionType, transportDetail, localRelayProtocol, rttMs },
+			pairId: pair.id, discards, remoteRelay: rt === 'relay' || !rt
 		};
 	} catch {
-		return {
-			connectionType: 'Unknown',
-			transportDetail: null,
-			localRelayProtocol: null,
-			rttMs: null
-		};
+		return unknownPath('Unknown');
 	}
 }
 

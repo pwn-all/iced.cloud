@@ -17,10 +17,7 @@ Thank you for your interest in contributing to **iced.cloud**!
 cargo fmt --all -- --check
 cargo clippy --locked --workspace --all-targets --exclude iced-crypto-wasm -- -D warnings
 cargo test --locked --workspace --exclude iced-crypto-wasm
-cargo build --locked --release --target wasm32-unknown-unknown -p iced-crypto-wasm
-
-wasm-bindgen --target web --out-dir apps/web/static/wasm \
-  target/wasm32-unknown-unknown/release/iced_crypto_wasm.wasm
+sh scripts/build-web-crypto.sh
 
 # 2. Frontend typecheck, unit tests, and production build
 cd apps/web

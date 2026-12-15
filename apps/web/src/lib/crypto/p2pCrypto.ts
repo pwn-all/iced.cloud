@@ -230,6 +230,24 @@ export interface WasmTransferSessionInstance {
 	free(): void;
 }
 
+// Minimal Wasm function returning i8x16.splat(0). No UA sniffing or network probe.
+export function supportsWasmSimd(): boolean {
+	return typeof WebAssembly !== 'undefined' && WebAssembly.validate(Uint8Array.of(
+		0, 97, 115, 109, 1, 0, 0, 0, 1, 5, 1, 96, 0, 1, 123,
+		3, 2, 1, 0, 10, 8, 1, 6, 0, 65, 0, 253, 15, 11
+	));
+}
+
+async function loadCryptoVariant(base: string): Promise<WasmCryptoModule> {
+	const [mod, binary] = await Promise.all([
+		import(/* @vite-ignore */ `${base}.js`) as Promise<WasmCryptoModule>,
+		fetch(`${base}_bg.wasm`)
+	]);
+	if (!binary.ok) throw new Error(`WASM download failed (HTTP ${binary.status}).`);
+	await mod.default({ module_or_path: binary });
+	return mod;
+}
+
 let cachedWasm: Promise<WasmCryptoModule> | null = null;
 
 /** Lazily loads the compiled Rust/WASM ML-KEM-768 + SPAKE2 + XChaCha20-Poly1305 module on demand. */
@@ -243,16 +261,16 @@ export async function loadP2pCryptoWasm(): Promise<WasmCryptoModule> {
 					? __ICED_BASE_PATH__.replace(/\/+$/, '')
 					: '';
 			const origin = typeof globalThis.location !== 'undefined' ? globalThis.location.origin : '';
-			const base = `${origin}${basePrefix}/wasm/iced_crypto_wasm`;
-			// Fetch both assets in the same round trip. Passing a Response to
-			// wasm-bindgen preserves its streaming compilation and MIME fallback.
-			const [mod, binary] = await Promise.all([
-				import(/* @vite-ignore */ `${base}.js`) as Promise<WasmCryptoModule>,
-				fetch(`${base}_bg.wasm`)
-			]);
-			if (!binary.ok) throw new Error(`WASM download failed (HTTP ${binary.status}).`);
-			await mod.default({ module_or_path: binary });
-			return mod;
+			const root = `${origin}${basePrefix}/wasm`;
+			if (supportsWasmSimd()) {
+				try {
+					return await loadCryptoVariant(`${root}/simd/iced_crypto_wasm`);
+				} catch {
+					// A rolling update or older host may only have the portable build.
+					// Both artifacts implement the same protocol and crypto suite.
+				}
+			}
+			return loadCryptoVariant(`${root}/iced_crypto_wasm`);
 		})().catch((err) => {
 			cachedWasm = null;
 			throw new Error(
@@ -263,8 +281,29 @@ export async function loadP2pCryptoWasm(): Promise<WasmCryptoModule> {
 	return cachedWasm;
 }
 
+/** Reuse an owned allocation only when transferring it exposes exactly this view. */
+export function toExactArrayBuffer(view: Uint8Array): ArrayBuffer {
+	if (
+		view.byteOffset === 0 &&
+		view.byteLength === view.buffer.byteLength &&
+		view.buffer instanceof ArrayBuffer
+	) {
+		return view.buffer;
+	}
+	return new Uint8Array(view).buffer;
+}
+
+/** wasm-bindgen returns a fresh packed frame. Isolate partial or shared views before retaining it. */
+export function openSessionFrame(session: WasmTransferSessionInstance, wire: Uint8Array) {
+	const packed = session.open_frame_binary
+		? session.open_frame_binary(wire)
+		: session.open_frame(wire);
+	const bytes = new Uint8Array(toExactArrayBuffer(packed));
+	return session.open_frame_binary ? unpackOpenedFrameBinary(bytes) : unpackOpenedFrame(bytes);
+}
+
 /** Unpack `WasmTransferSession.open_frame_binary()` output: `[u8 type][u32 file_id][u64 seq][u64 chunk_index][u16 flags][plaintext]`. */
-export function unpackOpenedFrameBinary(buf: Uint8Array): {
+export function unpackOpenedFrameBinary<T extends ArrayBufferLike>(buf: Uint8Array<T>): {
 	header: {
 		frame_type: number;
 		file_id: number;
@@ -272,7 +311,7 @@ export function unpackOpenedFrameBinary(buf: Uint8Array): {
 		chunk_index: number;
 		flags: number;
 	};
-	plaintext: Uint8Array;
+	plaintext: Uint8Array<T>;
 } {
 	if (buf.byteLength < 23) {
 		throw new Error('Malformed binary opened frame header.');
@@ -291,7 +330,7 @@ export function unpackOpenedFrameBinary(buf: Uint8Array): {
 }
 
 /** Unpack `WasmTransferSession.open_frame()` output: `[u32_be hdrLen][hdrJson][plaintext]`. */
-export function unpackOpenedFrame(buf: Uint8Array): {
+export function unpackOpenedFrame<T extends ArrayBufferLike>(buf: Uint8Array<T>): {
 	header: {
 		frame_type: number;
 		file_id: number;
@@ -299,7 +338,7 @@ export function unpackOpenedFrame(buf: Uint8Array): {
 		chunk_index: number;
 		flags: number;
 	};
-	plaintext: Uint8Array;
+	plaintext: Uint8Array<T>;
 } {
 	const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
 	const hdrLen = view.getUint32(0, false);

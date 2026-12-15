@@ -103,17 +103,15 @@ impl WasmTransferSession {
     /// Zero-JSON fixed 23-byte binary header + plaintext:
     /// `[frame_type:u8][file_id:u32_be][seq:u64_be][chunk_index:u64_be][flags:u16_be][plaintext]`
     pub fn open_frame_binary(&mut self, wire: &[u8]) -> Result<Vec<u8>, JsValue> {
-        let (hdr, plaintext) = self
+        let (hdr, mut out) = self
             .inner
-            .open_frame(wire)
+            .open_frame_with_prefix(wire, &[0; 23])
             .map_err(|e| JsValue::from_str(&e.to_string()))?;
-        let mut out = Vec::with_capacity(23 + plaintext.len());
-        out.push(hdr.frame_type as u8);
-        out.extend_from_slice(&hdr.file_id.to_be_bytes());
-        out.extend_from_slice(&hdr.seq.to_be_bytes());
-        out.extend_from_slice(&hdr.chunk_index.to_be_bytes());
-        out.extend_from_slice(&hdr.flags.to_be_bytes());
-        out.extend_from_slice(&plaintext);
+        out[0] = hdr.frame_type as u8;
+        out[1..5].copy_from_slice(&hdr.file_id.to_be_bytes());
+        out[5..13].copy_from_slice(&hdr.seq.to_be_bytes());
+        out[13..21].copy_from_slice(&hdr.chunk_index.to_be_bytes());
+        out[21..23].copy_from_slice(&hdr.flags.to_be_bytes());
         Ok(out)
     }
 
@@ -316,4 +314,42 @@ pub fn wasm_verify_resume_proof(ticket: &str, session_id_hex: &str, candidate_he
         return false;
     }
     expected.as_bytes().ct_eq(candidate_hex.as_bytes()).into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn binary_frame_layout_and_rekey_are_preserved() {
+        let ctx = HandshakeContext {
+            room_id: "test-room".into(),
+            host_peer_id: "host".into(),
+            receiver_peer_id: "receiver".into(),
+        };
+        let (receiver, hello) = ReceiverHandshake::start(ctx.clone(), "847291");
+        let (host, response) = HostHandshake::respond(ctx, "847291", &hello).unwrap();
+        let (confirm, inner) = receiver.finish(&response).unwrap();
+        let mut host = host.finish(&confirm).unwrap();
+        let mut receiver = WasmTransferSession { inner };
+
+        let (rekey, epoch) = host.seal_rekey_and_ratchet().unwrap();
+        let opened = receiver.open_frame_binary(&rekey).unwrap();
+        assert_eq!(opened[0], FrameType::Rekey as u8);
+        assert_eq!(opened[23..], epoch.to_be_bytes());
+
+        let payload = b"post-rekey";
+        let file_id = 0x1234_5678;
+        let index = 0x0123_4567_89ab_cdef;
+        let wire = host
+            .seal_frame(FrameType::FileChunk, file_id, index, 1, payload)
+            .unwrap();
+        let opened = receiver.open_frame_binary(&wire).unwrap();
+        assert_eq!(opened[0], FrameType::FileChunk as u8);
+        assert_eq!(opened[1..5], file_id.to_be_bytes());
+        assert_eq!(opened[5..13], 1_u64.to_be_bytes());
+        assert_eq!(opened[13..21], index.to_be_bytes());
+        assert_eq!(opened[21..23], 1_u16.to_be_bytes());
+        assert_eq!(&opened[23..], payload);
+    }
 }

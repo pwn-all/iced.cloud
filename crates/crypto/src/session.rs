@@ -1,8 +1,5 @@
 use crate::handshake::{PeerRole, PROTOCOL_VERSION};
-use chacha20poly1305::{
-    aead::{Aead, KeyInit, Payload},
-    XChaCha20Poly1305, XNonce,
-};
+use chacha20poly1305::{AeadInOut, KeyInit, XChaCha20Poly1305, XNonce};
 use hkdf::Hkdf;
 use serde::{Deserialize, Serialize};
 use sha2::Sha384;
@@ -10,6 +7,7 @@ use thiserror::Error;
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
 pub const HEADER_LEN: usize = 26;
+const TAG_LEN: usize = 16;
 pub const FLAG_FINAL_CHUNK: u16 = 0x0001;
 const REKEY_SEQUENCE_THRESHOLD: u64 = 1 << 24;
 
@@ -337,24 +335,33 @@ impl TransferSession {
         let nonce_bytes = Self::build_nonce(salt, self.epoch_for_direction(dir), seq);
 
         let cipher = XChaCha20Poly1305::new(key.into());
-        let ciphertext = cipher
-            .encrypt(
+        // Seal directly in the final allocation, leaving room for the trailing Poly1305 tag.
+        let mut wire = Vec::with_capacity(HEADER_LEN + plaintext.len() + TAG_LEN);
+        wire.extend_from_slice(&header_bytes);
+        wire.extend_from_slice(plaintext);
+        let tag = cipher
+            .encrypt_inout_detached(
                 &XNonce::from(nonce_bytes),
-                Payload {
-                    msg: plaintext,
-                    aad: &aad,
-                },
+                &aad,
+                (&mut wire[HEADER_LEN..]).into(),
             )
             .map_err(|_| SessionError::EncryptFailed)?;
-
-        let mut wire = Vec::with_capacity(HEADER_LEN + ciphertext.len());
-        wire.extend_from_slice(&header_bytes);
-        wire.extend_from_slice(&ciphertext);
+        wire.extend_from_slice(&tag);
         Ok(wire)
     }
 
     /// Verify header, direction, monotonic sequence, AAD, and Poly1305 tag, returning decrypted payload.
     pub fn open_frame(&mut self, wire: &[u8]) -> Result<(FrameHeader, Vec<u8>), SessionError> {
+        self.open_frame_with_prefix(wire, &[])
+    }
+
+    /// Open a frame into a single buffer containing a caller-provided prefix followed by
+    /// the plaintext. The prefix is local output space and is never part of the wire format.
+    pub fn open_frame_with_prefix(
+        &mut self,
+        wire: &[u8],
+        prefix: &[u8],
+    ) -> Result<(FrameHeader, Vec<u8>), SessionError> {
         let header = FrameHeader::from_bytes(wire)?;
         if header.direction != self.expected_rx_direction() {
             return Err(SessionError::DirectionMismatch);
@@ -383,13 +390,18 @@ impl TransferSession {
             Self::build_nonce(salt, self.epoch_for_direction(header.direction), header.seq);
 
         let cipher = XChaCha20Poly1305::new(key.into());
-        let plaintext = cipher
-            .decrypt(
+        let (ciphertext, tag) = wire[HEADER_LEN..]
+            .split_last_chunk::<TAG_LEN>()
+            .ok_or(SessionError::AuthenticationFailed)?;
+        let mut out = Vec::with_capacity(prefix.len() + ciphertext.len());
+        out.extend_from_slice(prefix);
+        out.extend_from_slice(ciphertext);
+        cipher
+            .decrypt_inout_detached(
                 &XNonce::from(nonce_bytes),
-                Payload {
-                    msg: &wire[HEADER_LEN..],
-                    aad: &aad,
-                },
+                &aad,
+                (&mut out[prefix.len()..]).into(),
+                tag.into(),
             )
             .map_err(|_| SessionError::AuthenticationFailed)?;
 
@@ -407,7 +419,7 @@ impl TransferSession {
                 .epoch_for_direction(header.direction)
                 .checked_add(1)
                 .ok_or(SessionError::RekeyFailed)?;
-            let got_epoch = <[u8; 4]>::try_from(plaintext.as_slice())
+            let got_epoch = <[u8; 4]>::try_from(&out[prefix.len()..])
                 .map(u32::from_be_bytes)
                 .map_err(|_| SessionError::RekeyFailed)?;
             if got_epoch != expected_next {
@@ -416,7 +428,7 @@ impl TransferSession {
             self.ratchet_direction(header.direction, false)?;
         }
 
-        Ok((header, plaintext))
+        Ok((header, out))
     }
 
     /// Seal an authenticated `FrameType::Rekey` control frame under the current TX epoch
@@ -654,6 +666,47 @@ mod tests {
         assert_eq!(c_hdr.file_id, 1);
         assert_eq!(c_hdr.flags, FLAG_FINAL_CHUNK);
         assert_eq!(c_pt, b"hello frost");
+    }
+
+    #[test]
+    fn in_place_frames_match_allocating_aead_and_reject_truncated_tags() {
+        use chacha20poly1305::aead::{Aead, Payload};
+
+        let ctx = sample_ctx();
+        let (mut host, mut recv) = run_handshake("847291", "847291", ctx.clone(), ctx).unwrap();
+        for (i, len) in [0, 1, 63, 64, 65, 64 * 1024].into_iter().enumerate() {
+            let plaintext = vec![0x5a; len];
+            let wire = host
+                .seal_frame(FrameType::FileChunk, 7, i as u64, 0, &plaintext)
+                .unwrap();
+            let header = FrameHeader {
+                protocol_version: PROTOCOL_VERSION,
+                frame_type: FrameType::FileChunk,
+                direction: Direction::HostToReceiver,
+                file_id: 7,
+                seq: i as u64 + 1,
+                chunk_index: i as u64,
+                flags: 0,
+            };
+            let aad = host.build_aad(&header.to_bytes());
+            let nonce = TransferSession::build_nonce(&host.keys.salt_h2r_data, 0, header.seq);
+            let expected = XChaCha20Poly1305::new((&host.keys.k_h2r_data).into())
+                .encrypt(
+                    &XNonce::from(nonce),
+                    Payload {
+                        msg: &plaintext,
+                        aad: &aad,
+                    },
+                )
+                .unwrap();
+            assert_eq!(wire[..HEADER_LEN], header.to_bytes());
+            assert_eq!(wire[HEADER_LEN..], expected);
+            assert_eq!(
+                recv.open_frame(&wire[..HEADER_LEN + TAG_LEN - 1]),
+                Err(SessionError::AuthenticationFailed)
+            );
+            assert_eq!(recv.open_frame(&wire).unwrap(), (header, plaintext));
+        }
     }
 
     #[test]

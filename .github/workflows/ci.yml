@@ -153,10 +153,7 @@ jobs:
         run: |
           cargo install wasm-bindgen-cli --version 0.2.130 --locked
           cargo build --locked --bin iced-api
-          cargo build --locked --release --target wasm32-unknown-unknown -p iced-crypto-wasm
-          mkdir -p apps/web/static/wasm
-          wasm-bindgen --target web --out-dir apps/web/static/wasm \
-            target/wasm32-unknown-unknown/release/iced_crypto_wasm.wasm
+          sh scripts/build-web-crypto.sh
       - name: Install frontend dependencies and Playwright browsers (Chromium + Firefox)
         working-directory: apps/web
         run: |

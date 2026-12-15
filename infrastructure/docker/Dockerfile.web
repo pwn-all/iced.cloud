@@ -13,10 +13,8 @@ COPY Cargo.toml Cargo.lock ./
 COPY .cargo ./.cargo
 COPY crates ./crates
 
-RUN cargo build --locked --release --target wasm32-unknown-unknown -p iced-crypto-wasm \
-    && mkdir -p /wasm-out \
-    && wasm-bindgen --target web --out-dir /wasm-out \
-       target/wasm32-unknown-unknown/release/iced_crypto_wasm.wasm
+COPY scripts/build-web-crypto.sh scripts/build-web-crypto.sh
+RUN sh scripts/build-web-crypto.sh /wasm-out
 
 FROM node:26.15.0-trixie-slim@sha256:d1bc497dd8ceb2b022365a924f667bca16d1cfe64079911ede70f426a8346818 AS web-builder
 WORKDIR /app

@@ -1,6 +1,6 @@
 # How quickly can two browsers exchange a file?
 
-**15 December 2026** · [Run data](p2p-startup.csv) · [Transport and relay tests](BENCHMARKS.md) · [Other sharing services](TRANSFERS.md) · [README](../../README.md)
+**15 December 2026** · [Run data](p2p-startup.csv) · [500 MiB client experiments](P2P-FEEDBACK.md) · [Transport and relay tests](BENCHMARKS.md) · [Other sharing services](TRANSFERS.md) · [README](../../README.md)
 
 **WebWormhole had the shortest median for 200 KiB at matched latency.** The new iced.cloud client cut its own median by 1.35 s in a separate build comparison. The time saved came almost entirely before host approval. The tests below used direct WebRTC between browsers.
 

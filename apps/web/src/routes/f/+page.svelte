@@ -1182,18 +1182,21 @@
 		const sender = hostSenders.get(peerId);
 		if (!primarySession || !sender) return;
 
-		try {
-			// P0 cryptographic safety: strictly monotonic, non-reusable incarnation per (parentSession, laneId)
-			let incMap = hostLaneIncarnations.get(peerId);
-			if (!incMap) {
-				incMap = new Map();
-				hostLaneIncarnations.set(peerId, incMap);
-			}
-			const incarnation = (incMap.get(laneId) ?? 0) + 1;
-			incMap.set(laneId, incarnation);
+		// P0 cryptographic safety: strictly monotonic, non-reusable incarnation per (parentSession, laneId)
+		let incMap = hostLaneIncarnations.get(peerId);
+		if (!incMap) {
+			incMap = new Map();
+			hostLaneIncarnations.set(peerId, incMap);
+		}
+		const incarnation = (incMap.get(laneId) ?? 0) + 1;
+		incMap.set(laneId, incarnation);
 
+		const current = () => hostActiveAttempt.get(peerId) === primaryAttemptId &&
+			hostSenders.get(peerId) === sender && hostSessions.get(peerId) === primarySession &&
+			hostLaneIncarnations.get(peerId)?.get(laneId) === incarnation && hostPcs.has(peerId);
+		try {
 			const laneSession = await primarySession.deriveLane(laneId, incarnation);
-			if (hostActiveAttempt.get(peerId) !== primaryAttemptId) {
+			if (!current()) {
 				await laneSession.free();
 				return;
 			}
@@ -1270,7 +1273,7 @@
 
 			const offer = await lanePc.createOffer();
 			await lanePc.setLocalDescription(offer);
-			if (hostLanePcs.get(peerId)?.get(laneId) !== lanePc || hostWs.readyState !== WebSocket.OPEN) {
+			if (!current() || hostLanePcs.get(peerId)?.get(laneId) !== lanePc || hostWs.readyState !== WebSocket.OPEN) {
 				return;
 			}
 			hostWs.send(
@@ -1285,6 +1288,7 @@
 				})
 			);
 		} catch {
+			if (!current()) return;
 			// Secondary lane failure never interrupts primary transfer on lane 0
 			hostLaneControllers.get(peerId)?.notifyLaneOpenFailed(laneId, performance.now());
 			closeSingleHostLane(peerId, laneId);
@@ -1477,6 +1481,7 @@
 			hostDcs.set(peerId, dc);
 
 			const sender = new HostFileSender();
+			let firstLanePending = false;
 			hostSenders.set(peerId, sender);
 
 			const abortHostCtrl = (err: Error) => {
@@ -1529,6 +1534,7 @@
 				clearHostStageTimer(peerId);
 
 				const details = await detectConnectionDetails(pc);
+				if (hostPcs.get(peerId) !== pc || hostActiveAttempt.get(peerId) !== attemptId) return;
 				const winnerStage = mapConnTypeToStage(details.connectionType, includeTcpTurn ? 'turn' : 'p2p');
 				updatePeer(peerId, {
 					connStage: winnerStage,
@@ -1556,12 +1562,14 @@
 						connectionType: details.connectionType,
 						isIos: isHostIos || isPeerIos,
 						isAndroid: isHostAndroid || isPeerAndroid,
+						initialRttMs: details.rttMs,
 						totalBytes
 					});
 					hostLaneControllers.set(peerId, controller);
 					const limits = controller.getLimits();
 					// Prewarm initial bulk data lanes L1..L(initialLanes) in parallel with manifest exchange
 					for (let lid = 1; lid <= limits.initialLanes; lid++) {
+						if ((lid === 1 && firstLanePending) || hostLanePcs.get(peerId)?.has(lid)) continue;
 						void startHostParallelLane(peerId, lid, includeTcpTurn, attemptId);
 					}
 					if (limits.hardMaxLanes > 1) {
@@ -1669,6 +1677,15 @@
 					lane_id: 0
 				})
 			);
+
+			// Every large transfer needs L1. Queue its offer after L0 on the same
+			// signaling socket, overlapping ICE while the manifest still gates data.
+			if (!hostPeerResumeExpected.has(peerId) &&
+				hostData.files.reduce((sum, f) => sum + f.size, 0) >= ADAPTIVE_STRIPE_MIN_BYTES) {
+				firstLanePending = true;
+				void startHostParallelLane(peerId, 1, includeTcpTurn, attemptId)
+					.finally(() => { firstLanePending = false; });
+			}
 
 			updatePeer(peerId, { stageDeadlineMs: Date.now() + timeoutMs });
 			const timer = setTimeout(escalateOrFail, timeoutMs);
@@ -1854,6 +1871,18 @@
 			}, RECEIVER_RECONNECT_GRACE_MS);
 
 			scheduleReceiverReconnect(1200);
+		} catch (err) {
+			if (receiverUserCancelled || activeReceiverSaver !== saver) return;
+			clearReceiverPingTimer();
+			clearReceiverReconnectTimers();
+			receiverResumeTicket = null;
+			receiverResumeCheckpoint = null;
+			receiverWs?.close();
+			receiverWs = null;
+			closeReceiverPc();
+			receiverStage = 'enter_pin';
+			noticeMsg = '';
+			errorMsg = err instanceof Error ? err.message : 'Could not save transfer progress. Please restart.';
 		} finally {
 			receiverSuspending = false;
 		}
@@ -1938,9 +1967,8 @@
 
 		try {
 			const { ws, prepared } = await prepareReceiverSignaling(signalingUrl(), signal, async () => {
-				const crypto = await ensureCrypto();
 				signal.throwIfAborted();
-				const adm = await apiRequest<{
+				const admission = apiRequest<{
 					room_id: string;
 					admission_token: string;
 					peer_id: string;
@@ -1952,6 +1980,7 @@
 					body: { room_id: roomId },
 					signal
 				});
+				const [crypto, adm] = await Promise.all([ensureCrypto(), admission]);
 				return { crypto, adm };
 			});
 			if (signal.aborted) {
@@ -2573,6 +2602,7 @@
 				if (receiverPc !== pc) return;
 				clearReceiverStallTimer();
 				const details = await detectConnectionDetails(pc);
+				if (receiverPc !== pc || receiverActiveAttempt !== attemptId) return;
 				const winnerStage = mapConnTypeToStage(
 					details.connectionType,
 					includeTcpTurn ? 'turn' : 'p2p'
@@ -2698,6 +2728,10 @@
 		}
 	}
 </script>
+
+<svelte:head>
+	<link rel="preconnect" href={appPath('/')} />
+</svelte:head>
 
 {#if mode === 'unsupported'}
 	<section class="card exec-card">

@@ -153,7 +153,6 @@
 		}
 
 		freezing = true;
-		const started = performance.now();
 		try {
 			// Validate manifest via Rust/WASM BEFORE creating room (catches duplicate paths, reserved Windows names, etc. early!)
 			try {
@@ -198,12 +197,6 @@
 					explicit_relay_consent: backendRelayConsent
 				}
 			});
-
-			const elapsed = performance.now() - started;
-			const reduced = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-			if (!reduced && elapsed < 220) {
-				await new Promise((r) => setTimeout(r, 220 - elapsed));
-			}
 
 			// Merge custom STUN/TURN locally on Host (never leaks credentials to server)
 			const effectiveIceServers =
@@ -394,7 +387,7 @@
 			</div>
 
 			{#if files.length > 0}
-				<div class="summary-box md-card-tonal" transition:slide={{ duration: 220, easing: cubicOut }}>
+				<div class="summary-box md-card-tonal" transition:fade={{ duration: 150 }}>
 					<div class="summary-top">
 						<strong>{files.length} {files.length === 1 ? 'file' : 'files'} selected</strong>
 						<span class="badge mono-id">{formatBytes(totalBytes)}</span>
