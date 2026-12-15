@@ -236,6 +236,10 @@ flowchart TB
 
 ## Stress-Test & Performance Benchmarks
 
+**500 MiB transfers, 15 December 2026.** On three German servers, the closest pair achieved a median **28.28 MiB/s** over direct UDP. For the same B → C file, median throughput was **13.79 MiB/s** via German TURN and **4.86 MiB/s** via US TURN. The receiver used Chromium with an iPhone profile. In a separate 30-minute high-latency soak, **20/20** transfers passed SHA-256. See [per-route results, failed attempts and methodology](docs/architecture/BENCHMARKS.md#500-mib-file-transfers).
+
+### Earlier signaling and load tests
+
 Measured on a single **8 vCPU (AMD EPYC 9354P) / 31 GiB RAM** `iced.cloud` host (with all **464k** local threat-feed domains + MaxMind GeoIP loaded) driven simultaneously from **4 external WAN servers** (`84.4–116.5 ms` RTT), separating **full production TLS 1.3 WSS** (through tuned Nginx in [`infrastructure/nginx/iced.cloud.conf`](infrastructure/nginx/iced.cloud.conf)) from direct `iced-api` WS:
 
 | Stress-Test Scenario | Active P2P Rooms | Live WAN WebSockets | Success / Hold Drops | Full 5-Component Stack RAM* | `iced-api` / Nginx CPU (steady) | Valkey (steady) | Server NIC RX / TX |

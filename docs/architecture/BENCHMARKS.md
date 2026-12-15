@@ -1,6 +1,31 @@
 # iced.cloud — Performance & Memory Benchmarks
 
-All measurements below were collected on a real production-equivalent Linux host using the reproducible benchmark harness in `crates/crypto/examples/bench_protocol.rs` and live running systemd services (`iced-api` + `iced-web`).
+## 500 MiB file transfers
+
+On 15 December 2026 we ran the updated WebRTC client on three Linux servers in Germany. The closest pair reached **30.05 MiB/s** over a full file. For the same B → C payload, median throughput was **13.79 MiB/s through Germany** and **4.86 MiB/s through the US**. These are small samples with different relay configurations. They cannot isolate the effect of distance or predict a particular phone’s speed.
+
+| Path | Verified files | RTT during transfer (ms) | Median time (s) | Median rate (MiB/s) | Range (MiB/s) | Highest displayed peak (MiB/s) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| A → B, direct UDP | 3 | 1 | 17.68 | 28.28 | 20.15–30.05 | 65.7 |
+| B → C, direct UDP | 2 | 6–12 | 38.28 | 13.10 | 12.41–13.79 | 21.6 |
+| B → C, German TURN TCP | 3 | 6–10 | 36.27 | 13.79 | 13.61–14.19 | 21.3 |
+| B → C, US TURN TCP/TLS | 2 | 183–192 | 103.25 | 4.86 | 4.59–5.12 | 7.4 |
+| C → A, direct UDP | 1 | 7 | 36.86 | 13.56 | — | 19.4 |
+| A → C, direct UDP | 1 | 10 | 40.95 | 12.21 | — | 18.9 |
+
+**Method.** A and B each had eight vCPUs, C had two. Playwright loaded the test build in Chromium 160 and used live iced.cloud rooms and signaling. The receiver used an iPhone user agent and viewport with OPFS storage. Physical iPhones and Safari were outside this series. Each sender reused its own random 500 MiB file. Direct runs used automatic ICE. Relay runs restricted both browsers to a temporary TCP relay on A without TLS or to the hosted US TCP/TLS options. We added no artificial delay.
+
+The timer ran from sender approval to sender completion, polled every 0.5 s, including connection setup. We divided 500 MiB by each elapsed time and took the median of the individual rates. The peak is a short-lived UI reading. RTT shows the range of nonzero per-run medians. After timing, the receiver checked all 524,288,000 bytes by length and SHA-256.
+
+**[All 18 attempts](transfers-500MiB.csv).** Twelve files passed. Two browsers failed to launch until fonts were installed. One room creation timed out. Two transfers exhausted the receiver’s private storage quota. Subsequent runs on C used a fresh persistent profile. One C → A transfer disconnected at 62% and passed on retry. The cause is unresolved. Only verified runs contribute to the speed table.
+
+### Concurrent high-latency soak
+
+A separate test ran two overlapping Chromium pairs in isolated network namespaces on one Linux host with live TURN TCP/TLS. Each run started fresh browsers. We increased the artificial delay from 35 to 114 ms per shaped leg and back four times in the first 18 transfers. The last two used constant delay. Across the pairs we observed about **30 min 55 s** of active transfer time, counting overlaps once from sampled progress. [All 20 files](soak-500MiB.csv) passed SHA-256 (10,000 MiB). Median per-file throughput was **2.89 MiB/s** (2.10–3.37 MiB/s). This measures repeated transfers under load. It does not establish the maximum number of simultaneous rooms or endurance of a single browser session.
+
+## Earlier measurements
+
+The crypto and memory tests below used `crates/crypto/examples/bench_protocol.rs` and live systemd services (`iced-api` and `iced-web`).
 
 ## Test Environment
 
@@ -39,7 +64,7 @@ Measured directly on live `https://iced.cloud` via `ps -o pid,comm,rss,vsz` with
 | **`iced-web`** | Node.js `26.15.0` LTS (`SvelteKit 3` SSR) | **77.2 MiB** (`79,056 KiB`) | `256 MiB` |
 
 > **Why is `iced-api` RAM so low?**
-> Because iced.cloud stores **zero uploaded files** on the server — file transfers flow directly peer-to-peer over WebRTC DataChannels, and the API holds only compact in-memory threat-feed hash sets (`ArcSwap`), MaxMind MMDB pages, and lightweight async signaling handles.
+> Because iced.cloud stores **zero uploaded files** on the server — WebRTC transfers use direct or TURN-relayed paths, and the signaling API holds only compact in-memory threat-feed hash sets (`ArcSwap`), MaxMind MMDB pages, and lightweight async signaling handles.
 
 ## 3. Real Cross-WAN File Transfer Benchmarks (200 KiB & 100 MiB, Interleaved Multi-Run)
 
@@ -148,4 +173,4 @@ Simultaneous browser-to-browser encrypted file transfers (`SPAKE2 + X25519 + ML-
 > **Key engineering takeaways:**
 > 1. Compact `8 KiB` WebSocket read/write buffers (`crates/api/src/ws.rs`) reduced `iced-api` RAM per WebSocket by **~5.5–6.9×** (`136 KiB/WS` → `18.1 KiB/WS`), while tuned Nginx TLS 1.3 (`ssl_buffer_size 4k`, `proxy_buffering off`, `reuseport backlog=8192`, 4 loopback upstreams in [infrastructure/nginx/iced.cloud.conf](../../infrastructure/nginx/iced.cloud.conf) + [infrastructure/sysctl/99-iced-wss.conf](../../infrastructure/sysctl/99-iced-wss.conf)) lifts real production TLS 1.3 WSS capacity from the untuned `16,568` wall to **39,898 / 40,000 established TLS 1.3 WSS** (`~3.25 GiB` total 5-component physical RAM, `0` hold drops, `0` Nginx errors).
 > 2. **Full-stack planning rule of thumb:** Budget roughly **`~1.1–1.2 GiB` total physical RAM** for the complete 5-component production stack at **8,000–10,000 live TLS 1.3 WSS** (`4,000–5,000` concurrent P2P rooms), or **`~3.3 GiB` total physical RAM** at **40,000 live TLS 1.3 WSS** (`20,000` rooms) — roughly `~80–125 KiB/WSS` end-to-end across TLS proxy + Rust API + Valkey + PostgreSQL + SSR web.
-> 3. **Direct P2P vs Optional TURN Relay:** Because Direct P2P transfers carry **0 B/s** of file data through the server, a single 8 vCPU / 31 GiB node comfortably serves **5,000–20,000 simultaneous P2P rooms** at `<9 Mbps` signaling bandwidth. If users explicitly opt into TURN (`SecureRelay`), TURN throughput is bounded by the TURN server NIC (`~25–28` concurrent active transfers at `4 MiB/s` per `1 Gbps` NIC, or `~250+` per `10 Gbps` NIC).
+> 3. **Signaling and relay capacity.** Direct transfers send no file payload through the signaling API. Hosted web rooms allow TURN by default. Each relayed transfer consumes ingress and egress on the TURN server. Size that service separately from the WebSocket benchmarks above.
