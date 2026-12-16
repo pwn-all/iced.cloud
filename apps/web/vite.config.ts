@@ -4,24 +4,29 @@ import adapterStatic from '@sveltejs/adapter-static';
 import { sveltekit } from '@sveltejs/kit/vite';
 import { vitePreprocess } from '@sveltejs/vite-plugin-svelte';
 import { defineConfig } from 'vitest/config';
+import { preloadRootError } from './rootErrorPreload.ts';
 
 const isStaticPages = process.env.STATIC_PAGES === '1';
 const rawBase = (process.env.PUBLIC_BASE_PATH || '').replace(/\/+$/, '');
 const basePath: '' | `/${string}` = rawBase.startsWith('/') ? (rawBase as `/${string}`) : '';
 const apiProxyTarget = process.env.VITE_API_PROXY_TARGET || 'http://127.0.0.1:8080';
+const startup = preloadRootError(
+	isStaticPages
+		? adapterStatic({
+				pages: 'build-static',
+				assets: 'build-static',
+				fallback: '404.html',
+				strict: false
+			})
+		: adapterNode()
+);
 
 export default defineConfig({
 	plugins: [
+		startup.plugin,
 		sveltekit({
 			preprocess: vitePreprocess(),
-			adapter: isStaticPages
-				? adapterStatic({
-						pages: 'build-static',
-						assets: 'build-static',
-						fallback: '404.html',
-						strict: false
-					})
-				: adapterNode(),
+			adapter: startup.adapter,
 			paths: basePath ? { base: basePath } : undefined,
 			csp: {
 				mode: isStaticPages ? 'hash' : 'auto',

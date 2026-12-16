@@ -1,4 +1,4 @@
-"""Summarize individual turn_file.mjs JSON files without combining trials."""
+"""Summarize individual TURN and raw WebRTC benchmark results without combining trials."""
 
 import argparse
 import csv
@@ -29,7 +29,7 @@ def summarize(path, lanes):
     first_four = first_six = ""
     max_active = 0
     events = set()
-    for elapsed, *lines in trial["logs"]:
+    for elapsed, *lines in trial.get("logs", []):
         text = " ".join(lines)
         if "state=transferring" not in text:
             continue
@@ -81,6 +81,18 @@ def summarize(path, lanes):
     # Startup observations must include transfers that never reached six lanes.
     row.update(firstFourMs=first_four, firstSixMs=first_six, maxActive=max_active,
                observedLaneEvents=" ".join(sorted(events)))
+    for key in ("verified", "measuredBytes", "duplicateBytes"):
+        row[key] = trial.get(key, "")
+    net = path.with_suffix(".net")
+    row["netemDrops"] = ""
+    if net.is_file():
+        snapshots = re.findall(r"Sent [0-9]+ bytes [0-9]+ pkt \(dropped (\d+)", net.read_text())
+        if len(snapshots) == 2 and int(snapshots[1]) >= int(snapshots[0]):
+            row["netemDrops"] = int(snapshots[1]) - int(snapshots[0])
+    # The reference has no application counters, room or file sink.
+    if "local" in trial:
+        row[f"samples{lanes}"] = ""
+        row["maxActive"] = trial["lanes"] if trial["ok"] else ""
     return row
 
 

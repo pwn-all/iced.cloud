@@ -38,6 +38,9 @@ async function instrument(page, receiver) {
 	await page.addInitScript(({ receiver, labRelay }) => {
 		if (receiver) Object.defineProperty(window, 'showDirectoryPicker', { value: undefined, configurable: true });
 		window.pairChecks = [];
+		const chunks = new Set();
+		window.measuredBytes = 0;
+		window.duplicateBytes = 0;
 		if (!receiver) {
 			// Count messages that reach the worker, independently of scheduler
 			// diagnostics. Never retain payloads, file IDs, keys or session handles.
@@ -72,10 +75,22 @@ async function instrument(page, receiver) {
 				super({ ...config, iceServers, iceTransportPolicy: 'relay' }, ...rest);
 				if (receiver) this.addEventListener('datachannel', ({ channel }) => {
 					channel.addEventListener('message', ({ data }) => {
-						if ((data.byteLength || data.size) > 10000) {
-							window.firstData ??= Date.now();
-							window.lastData = Date.now();
+						// One file per run. Count every v1 FileChunk once across all
+						// lanes, including a short final frame arriving out of order.
+						if (!(data instanceof ArrayBuffer) || data.byteLength <= 42) return;
+						const header = new DataView(data);
+						if (header.getUint16(0) !== 1 || header.getUint8(2) !== 3) return;
+						const index = header.getBigUint64(16);
+						const payloadBytes = data.byteLength - 42;
+						if (chunks.has(index)) {
+							window.duplicateBytes += payloadBytes;
+							return;
 						}
+						const now = Date.now();
+						window.firstData ??= now;
+						window.lastData = now;
+						window.measuredBytes += payloadBytes;
+						chunks.add(index);
 					});
 				});
 				const tick = setInterval(async () => {
@@ -156,15 +171,19 @@ try {
 	const file = await download.path();
 	const done = Date.now();
 	clearInterval(ticker);
-	const [{ hostPairs, dataSeals }, { first, last, peerPairs }] = await Promise.all([
+	const [{ hostPairs, dataSeals }, { first, last, peerPairs, measuredBytes, duplicateBytes }] = await Promise.all([
 		host.evaluate(() => ({ hostPairs: window.pairChecks, dataSeals: window.dataSeals })),
-		peer.evaluate(() => ({ first: window.firstData, last: window.lastData, peerPairs: window.pairChecks }))
+		peer.evaluate(() => ({
+			first: window.firstData, last: window.lastData, peerPairs: window.pairChecks,
+			measuredBytes: window.measuredBytes, duplicateBytes: window.duplicateBytes
+		}))
 	]);
 	const relay = [hostPairs, peerPairs].every((pairs) => pairs.length > 0 && pairs.every(Boolean));
-	const ok = (await stat(file)).size === bytes && await digest(file) === expected;
+	const verified = (await stat(file)).size === bytes && await digest(file) === expected;
+	const ok = verified && measuredBytes === bytes;
 	const bulk = last - first;
 	console.log(JSON.stringify({
-		startWall: new Date(start).toISOString(), version: browser.version(), bytes, ok, relay,
+		startWall: new Date(start).toISOString(), version: browser.version(), bytes, ok, relay, verified, measuredBytes, duplicateBytes,
 		counts: hostPairs.length + peerPairs.length, total: done - start, fromApproval: done - approved,
 		toFirst: first - approved, bulk, tail: done - last, dataSeals, logs: samples
 	}));

@@ -311,3 +311,28 @@ describe('route during the primary handshake', () => {
 		}
 	);
 });
+
+describe('long TCP admission budget', () => {
+	it('bounds startup and late ACKs without changing the normal probe window', async () => {
+		const sender = new HostFileSender();
+		const lane = attach(sender, async () => report('long', 'tcp', 380, 0));
+		await vi.waitFor(() => expect(lane.pathEpoch).toBe(1));
+		const limit = () => sender['getLaneOutstandingLimit'](lane);
+		expect(limit()).toBe(2);
+		expect(sender['getLaneOutstandingLimit'](lane, true)).toBe(12);
+		lane.lastAuthBytes = 256 * 1024;
+		expect(limit()).toBeGreaterThanOrEqual(14);
+		lane.relayWindow = { limit: 16, target: 16, reason: 'hold', lastChangeAt: 100 };
+		lane.ackLatenciesMs = [790, 820, 930, 1010];
+		lane.ackP50Ms = 820;
+		lane.recentAuthRateBps = 36 * 1024;
+		expect(limit()).toBe(2);
+		sender['negotiatedPayloadBytes'] = 8192;
+		expect(limit()).toBe(3);
+		lane.ackP50Ms = 750;
+		expect(limit()).toBe(16);
+		lane.ackP50Ms = 850;
+		lane.recentAuthRateBps = 128 * 1024;
+		expect(limit()).toBe(16);
+	});
+});

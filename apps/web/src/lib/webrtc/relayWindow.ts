@@ -1,3 +1,5 @@
+import { LONG_RELAY_RTT_MS } from './relayFlow';
+
 // Evaluate the receiver once per telemetry tick. Lead includes chunks still in
 // flight. A high lead by itself is a weaker signal than a full reorder buffer.
 export type RelayPressure = 'clear' | 'hold' | 'backoff';
@@ -157,4 +159,18 @@ export function updateRelayWindow(
 		}
 	}
 	return next;
+}
+
+// Temporary admission ceiling for a long-haul lane whose authenticated ACKs
+// are consistently late. Do not teach the normal probe controller a lower
+// floor, or a short queue episode could permanently suppress its recovery.
+export function delayedRelayLimit(
+	limit: number, baseMs: number | null, medianMs: number | null,
+	samples: number, bytesPerSec: number, payloadBytes: number
+): number {
+	if (!baseMs || baseMs < LONG_RELAY_RTT_MS || !medianMs || samples < 4 || medianMs < baseMs * 2 ||
+		!(bytesPerSec > 0 && bytesPerSec < 128 * 1024)) return limit;
+	// Round up with room for coalesced ACKs and two frames for refill.
+	const budget = Math.ceil(1.75 * baseMs * bytesPerSec / (1000 * payloadBytes));
+	return Math.min(limit, Math.max(2, budget));
 }

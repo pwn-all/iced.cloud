@@ -19,6 +19,7 @@ export interface LaneHealthMetric {
 	laneId: number;
 	goodputBps: number;
 	stallAgeMs: number;
+	tcpRelay?: boolean;
 	health: 'healthy' | 'suspect' | 'quarantined';
 }
 
@@ -110,12 +111,13 @@ export function computeAdaptiveLaneLimits(profile: AdaptiveLaneProfile): Adaptiv
 	}
 	if (profile.isAndroid) {
 		// A long TCP relay setup can consume much of a mobile transfer.
-		// Keep the last two slots for measured probes and allow scale-down.
+		// Keep the initial burst bounded. Additional lanes need clean delivery.
 		const slowSetup = profile.connectionType === 'Secure Relay' &&
 			profile.initialTransport === 'TURN TCP/TLS' &&
 			Number.isFinite(profile.initialRttMs) && (profile.initialRttMs ?? 0) >= 100 &&
 			profile.totalBytes >= ANDROID_RELAY_WARMUP_BYTES;
-		return { minLanes: 1, initialLanes: slowSetup ? 4 : 2, hardMaxLanes: 6 };
+		const allowProbes = slowSetup && profile.totalBytes >= 32 * 1024 * 1024;
+		return { minLanes: 1, initialLanes: slowSetup ? 6 : 2, hardMaxLanes: allowProbes ? MAX_SECONDARY_LANE_ID : 6 };
 	}
 	// Desktop <-> Desktop: 1 control PC + up to 8 bulk PCs (`L1..L8`, max 9 PCs total)
 	// Only prewarm a third association on confirmed nearby desktop routes.
@@ -377,6 +379,8 @@ export class AdaptiveLaneController {
 		// 2) Active upward probe evaluation
 		if (this.state === 'probing_up') {
 			const extraIosProbe = this.profile.isIos && this.probeTargetLanes > 5;
+			const extraAndroidProbe = this.profile.isAndroid && !this.profile.isIos && this.probeTargetLanes > 6;
+			const extraMobileProbe = extraIosProbe || extraAndroidProbe;
 			const probedLaneActive =
 				this.probeLaneId !== null && snapshot.activeLaneIds.includes(this.probeLaneId);
 			const probedLaneQuarantined =
@@ -447,7 +451,7 @@ export class AdaptiveLaneController {
 				this.probeCleanStartAtMs = null;
 				if (nowMs - this.probeOpenedAtMs >= evalWindowMs * 2.5 + PROBE_WARMUP_MAX_MS) {
 					// Do not keep an unverified extra connection under prolonged pressure.
-					const closeId = extraIosProbe && snapshot.activeLanes > this.probeFromLanes
+					const closeId = extraMobileProbe && snapshot.activeLanes > this.probeFromLanes
 						? this.probeLaneId : null;
 					this.state = 'stable';
 					this.probeLaneId = null;
@@ -552,7 +556,7 @@ export class AdaptiveLaneController {
 			if (
 				this.profile.isAndroid && !this.profile.isIos && baselineRttMs >= 250 &&
 				snapshot.connectionType === 'Secure Relay' && snapshot.transportDetail === 'TURN TCP/TLS' &&
-				snapshot.activeLanes === this.probeTargetLanes && this.probeTargetLanes === this.limits.hardMaxLanes &&
+				snapshot.activeLanes === this.probeTargetLanes && this.probeTargetLanes === 6 &&
 				probedMetric?.health === 'healthy' && probedMetric.goodputBps >= warmupFloor &&
 				snapshot.confirmedGoodputBps >= this.probeBaselineGoodputBps * 1.05 &&
 				snapshot.confirmedGoodputBps < gainThreshold &&
@@ -584,7 +588,7 @@ export class AdaptiveLaneController {
 			this.probeCleanStartAtMs = null;
 			this.lastEvalAtMs = nowMs;
 
-			if (extraIosProbe && snapshot.activeLanes <= prevLanes) {
+			if (extraMobileProbe && snapshot.activeLanes <= prevLanes) {
 				// An incumbent disappeared during the trial. The new lane now
 				// replaces it, so rolling back would remove capacity twice.
 				this.softMaxLanes = Math.min(prevLanes, this.limits.hardMaxLanes);
@@ -592,14 +596,15 @@ export class AdaptiveLaneController {
 				return { type: 'noop' };
 			}
 			const extraProbeHealthy =
-				!extraIosProbe ||
+				!extraMobileProbe ||
 				(probedMetric &&
+					(!extraAndroidProbe || (probedMetric.tcpRelay && probedMetric.health === 'healthy')) &&
 					probedMetric.goodputBps >= warmupFloor &&
 					snapshot.totalDiscards === this.probeStartDiscards &&
 					backlogRatio < 0.4 &&
 					leadRatio < 0.85);
 			const gained = snapshot.confirmedGoodputBps >= gainThreshold && backlogRatio < 0.78;
-			if (earlySuccess || (extraProbeHealthy && gained)) {
+			if (extraProbeHealthy && (earlySuccess || gained)) {
 				// Meaningful goodput gain! Keep the lane and allow next probe after brief settle
 				this.peakStableGoodputBps = snapshot.confirmedGoodputBps;
 				this.peakUpdatedAtMs = nowMs;
@@ -624,7 +629,7 @@ export class AdaptiveLaneController {
 			this.nextProbeAllowedAtMs = nowMs + PROBE_NO_GAIN_COOLDOWN_MS;
 			this.cooldownRelaxedAtMs = this.nextProbeAllowedAtMs;
 			let preferredVictim: number | null = keptLaneId;
-			if (!extraIosProbe && keptLaneId !== null && snapshot.laneHealthMetrics && snapshot.laneHealthMetrics.length >= 2) {
+			if (!extraMobileProbe && keptLaneId !== null && snapshot.laneHealthMetrics && snapshot.laneHealthMetrics.length >= 2) {
 				const probedM = snapshot.laneHealthMetrics.find((m) => m.laneId === keptLaneId);
 				const incumbents = snapshot.laneHealthMetrics.filter(
 					(m) => m.laneId !== keptLaneId && snapshot.activeLaneIds.includes(m.laneId)
@@ -801,8 +806,20 @@ export class AdaptiveLaneController {
 			snapshot.activeLanes >= 4 && rawBufRatio >= 0.8 &&
 			typeof initial === 'number' && initial >= 100 &&
 			(snapshot.rttMs ?? 0) >= initial * 1.35;
+		// Two optional Android slots, one at a time. Never pay for them
+		// until all six existing lanes report healthy delivery and L0 is clear.
+		const extraAndroidLane = this.profile.isAndroid && !this.profile.isIos && snapshot.activeLanes >= 6;
+		const canTryAndroid = extraAndroidLane && snapshot.transportDetail === 'TURN TCP/TLS' &&
+			typeof initial === 'number' && (snapshot.rttMs ?? 0) > 0 && (snapshot.rttMs ?? 0) <= initial * 1.25 &&
+			snapshot.remainingBytes >= 8 * 1024 * 1024 && snapshot.totalDiscards === 0 &&
+			demandRatio >= 0.65 && rawBufRatio < 0.8 && leadRatio < 0.5 && backlogRatio < 0.15 &&
+			snapshot.flowCreditBytes >= snapshot.negotiatedMaxCreditBytes / 2 &&
+			snapshot.activeLaneIds.every((id) => snapshot.laneHealthMetrics?.some(
+				(m) => m.laneId === id && m.tcpRelay && m.health === 'healthy' &&
+					m.stallAgeMs <= Math.max(750, initial * 3) && m.goodputBps >= 96 * 1024
+			));
 		const canScaleUp =
-			!relayQueuing &&
+			!relayQueuing && (!extraAndroidLane || canTryAndroid) &&
 			!snapshot.openingLaneIds?.length &&
 			(!extraIosLane || canTryExtra) &&
 			!isContaminated &&
@@ -825,7 +842,12 @@ export class AdaptiveLaneController {
 				this.probeLaneId = nextLaneId;
 				this.probeFromLanes = snapshot.activeLanes;
 				this.probeTargetLanes = snapshot.activeLanes + 1;
-				this.probeBaselineGoodputBps = snapshot.confirmedGoodputBps;
+				// During startup the aggregate moving average includes time
+				// before any bulk delivery. Do not attribute that ramp to L7/L8.
+				const incumbents = extraAndroidLane ? snapshot.laneHealthMetrics?.reduce(
+					(sum, m) => snapshot.activeLaneIds.includes(m.laneId) ? sum + m.goodputBps : sum, 0
+				) : 0;
+				this.probeBaselineGoodputBps = Math.max(snapshot.confirmedGoodputBps, incumbents ?? 0);
 				this.probeRequestedAtMs = nowMs;
 				this.probeReopened = false;
 				this.probeOpenedAtMs = null;

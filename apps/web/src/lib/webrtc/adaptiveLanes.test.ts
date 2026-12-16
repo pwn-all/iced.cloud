@@ -581,8 +581,8 @@ describe('long Android relay setup', () => {
 		isIos: false, isAndroid: true, totalBytes: 8 * 1024 * 1024, initialRttMs: 385
 	};
 
-	it('prewarms four lanes only on confirmed high RTT Android TCP relays', () => {
-		expect(computeAdaptiveLaneLimits(profile)).toEqual({ minLanes: 1, initialLanes: 4, hardMaxLanes: 6 });
+	it('prewarms six lanes only on confirmed high RTT Android TCP relays', () => {
+		expect(computeAdaptiveLaneLimits(profile)).toEqual({ minLanes: 1, initialLanes: 6, hardMaxLanes: 6 });
 		for (const change of [
 			{ isIos: true }, { isAndroid: false }, { initialRttMs: null }, { initialRttMs: NaN }, { initialRttMs: 99 },
 			{ initialTransport: 'TURN UDP' }, { totalBytes: profile.totalBytes - 1 },
@@ -647,11 +647,11 @@ describe('long Android relay setup', () => {
 });
 
 describe('Android TURN TCP startup in the phone pair', () => {
-	it('also prewarms the observed Wi-Fi path but keeps two slots for probes', () => {
+	it('also prewarms the observed Wi-Fi path within the Android limit', () => {
 		const profile = { connectionType: 'Secure Relay' as const, initialTransport: 'TURN TCP/TLS',
 			initialRttMs: 117, isAndroid: true, isIos: false, totalBytes: 64 * 1024 * 1024 };
-		expect(computeAdaptiveLaneLimits(profile)).toEqual({ initialLanes: 4, minLanes: 1, hardMaxLanes: 6 });
-		expect(computeAdaptiveLaneLimits({ ...profile, initialRttMs: 100 }).initialLanes).toBe(4);
+		expect(computeAdaptiveLaneLimits(profile)).toEqual({ initialLanes: 6, minLanes: 1, hardMaxLanes: 8 });
+		expect(computeAdaptiveLaneLimits({ ...profile, initialRttMs: 100 }).initialLanes).toBe(6);
 	});
 
 	it('overlaps L2 only on fresh Android relay retries from 8 MiB', () => {
@@ -701,4 +701,80 @@ describe('long Android TURN TCP probe recheck', () => {
 		'does not prolong a trial under %j', overrides => {
 			expect(probe()(11500, overrides)).toMatchObject({ type: 'scale_down', laneId: 6 });
 		});
+});
+
+describe('Android TCP delivery beyond the six initial associations', () => {
+	const profile = {
+		connectionType: 'Secure Relay' as const, initialTransport: 'TURN TCP/TLS',
+		initialRttMs: 120, isAndroid: true, isIos: false, totalBytes: 32 * 1024 * 1024
+	};
+	const activeLaneIds = [1, 2, 3, 4, 5, 6];
+	const healthy = activeLaneIds.map(laneId => ({
+		laneId, health: 'healthy' as const, stallAgeMs: 180, goodputBps: 400 * 1024, tcpRelay: true
+	}));
+	const base = makeSnapshot({
+		activeLaneIds, activeLanes: 6, rttMs: 125, laneHealthMetrics: healthy,
+		rawBufferRatio: 0.4, demandRatio: 0.9, leadRatio: 0.2, totalDiscards: 0
+	});
+
+	it('keeps the old maximum for smaller files, unconfirmed routes and iOS', () => {
+		for (const change of [{ totalBytes: profile.totalBytes - 1 }, { initialTransport: null },
+			{ initialRttMs: 99 }, { isIos: true }, { connectionType: 'Direct P2P' as const }]) {
+			expect(computeAdaptiveLaneLimits({ ...profile, ...change }).hardMaxLanes).toBeLessThanOrEqual(6);
+		}
+	});
+
+	it.each([{ rttMs: 151 }, { rawBufferRatio: 0.8 }, { demandRatio: 0.4 }, { totalDiscards: 1 },
+		{ laneHealthMetrics: healthy.slice(1) }, { flowCreditBytes: 2 * 1024 * 1024 }, { leadRatio: 0.6 },
+		{ laneHealthMetrics: [{ ...healthy[0], tcpRelay: false }, ...healthy.slice(1)] },
+		{ laneHealthMetrics: [{ ...healthy[0], stallAgeMs: 800 }, ...healthy.slice(1)] },
+		{ laneHealthMetrics: [{ ...healthy[0], goodputBps: 45000 }, ...healthy.slice(1)] }
+	])('holds a probe until all incumbents are ready, case %#', overrides => {
+		const controller = new AdaptiveLaneController(profile);
+		controller.step(base, 0);
+		expect(controller.step({ ...base, ...overrides }, 3000).type).toBe('noop');
+		expect(controller.step(base, 4500)).toMatchObject({ type: 'scale_up', laneId: 7 });
+	});
+
+	it('opens an eighth slot only after a verified gain on the seventh', () => {
+		const controller = new AdaptiveLaneController(profile);
+		controller.step(base, 0);
+		expect(controller.step(base, 3000)).toMatchObject({ type: 'scale_up', laneId: 7 });
+		const seven = { ...base, activeLaneIds: [...activeLaneIds, 7], activeLanes: 7,
+			laneHealthMetrics: [...healthy, { ...healthy[0], laneId: 7 }],
+			confirmedGoodputBps: 2800 * 1024 };
+		expect(controller.step(seven, 4000).type).toBe('noop');
+		expect(controller.step(seven, 6000).type).toBe('noop');
+		expect(controller.getDiagSummary(6000)).toContain('keep:L7');
+		expect(controller.step(seven, 7500)).toMatchObject({ type: 'scale_up', laneId: 8 });
+		const eight = { ...seven, activeLaneIds: [...seven.activeLaneIds, 8], activeLanes: 8,
+			laneHealthMetrics: [...seven.laneHealthMetrics, { ...healthy[0], laneId: 8 }],
+			confirmedGoodputBps: 3200 * 1024 };
+		controller.step(eight, 8000);
+		controller.step(eight, 10000);
+		expect(controller.getDiagSummary(10000)).toContain('keep:L8');
+		expect(controller.step(eight, 15000).type).toBe('noop');
+	});
+
+	it('treats the seventh lane as a replacement when one incumbent disappears', () => {
+		const controller = new AdaptiveLaneController(profile);
+		controller.step(base, 0);
+		controller.step(base, 3000);
+		const replaced = { ...base, activeLaneIds: [7, ...activeLaneIds.slice(1)],
+			laneHealthMetrics: [{ ...healthy[0], laneId: 7 }, ...healthy.slice(1)] };
+		controller.step(replaced, 4000);
+		expect(controller.step(replaced, 6000).type).toBe('noop');
+		expect(controller.getDiagSummary(6000)).toContain('replacement:L7');
+	});
+
+	it('measures the extra slot against incumbents even while aggregate goodput is ramping', () => {
+		const controller = new AdaptiveLaneController(profile);
+		controller.step(base, 0);
+		expect(controller.step(base, 3000)).toMatchObject({ type: 'scale_up', laneId: 7 });
+		const seven = { ...base, activeLaneIds: [...activeLaneIds, 7], activeLanes: 7,
+			laneHealthMetrics: [...healthy, { ...healthy[0], laneId: 7 }],
+			confirmedGoodputBps: 2450 * 1024 };
+		controller.step(seven, 4000);
+		expect(controller.step(seven, 6000)).toMatchObject({ type: 'scale_down', laneId: 7 });
+	});
 });

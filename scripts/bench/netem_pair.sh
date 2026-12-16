@@ -5,6 +5,11 @@ if (( $# != 5 )); then
 	echo "Usage: $0 HTTPS_ORIGIN BUILD_A BUILD_B SAMPLE_FILE NEW_RESULTS_DIR" >&2
 	exit 2
 fi
+reference=${ICED_NETEM_REFERENCE_LANES:-}
+if [[ -n $reference && ! $reference =~ ^[1-8]$ ]]; then
+	echo 'ICED_NETEM_REFERENCE_LANES must be 1..8' >&2
+	exit 2
+fi
 origin=$1
 a=$(realpath -e "$2")
 b=$(realpath -e "$3")
@@ -73,6 +78,7 @@ shape() {
 	case "$1" in
 		long) delay=180; rate=10; up=4; limit=240 ;;
 		short) delay=50; rate=50; up=20; limit=400 ;;
+		narrow) delay=180; rate=2; up=1; limit=92 ;;
 	esac
 	ip netns exec iced-host tc qdisc replace dev probe1 root netem limit 800 delay 10ms rate 300mbit
 	ip netns exec "$lab" tc qdisc replace dev lab1 root netem limit 800 delay 10ms rate 300mbit
@@ -83,14 +89,31 @@ shape() {
 }
 status=0
 trials=(A-long-1 B-long-1 B-short-1 A-short-1 A-short-2 B-short-2 B-long-2 A-long-2)
-if [[ ${ICED_NETEM_SMOKE:-0} == 1 ]]; then trials=(A-short-1); fi
+if [[ -n $reference ]]; then
+	trials=(R-long-1 A-long-1 B-long-1 B-short-1 A-short-1 R-short-1
+		R-short-2 A-short-2 B-short-2 B-long-2 A-long-2 R-long-2)
+fi
+if [[ ${ICED_NETEM_NARROW:-0} == 1 ]]; then
+	trials=(A-narrow-1 B-narrow-1 B-narrow-2 A-narrow-2)
+	if [[ -n $reference ]]; then trials=(R-narrow-1 "${trials[@]}" R-narrow-2); fi
+fi
+if [[ ${ICED_NETEM_SMOKE:-0} == 1 ]]; then
+	trials=(A-short-1)
+	if [[ -n $reference ]]; then trials+=(R-short-1); fi
+fi
 for trial in "${trials[@]}"; do
 	IFS=- read -r version profile _ <<<"$trial"
 	build=$a
 	if [[ $version == B ]]; then build=$b; fi
 	shape "$profile" >"$out/$trial.net"
+	# Replacing netem settings can preserve the cumulative counters.
+	ip netns exec "$lab" tc -s qdisc show dev lab2 >>"$out/$trial.net"
 	echo "$trial" >&2
-	if ! node turn_file.mjs "$origin" "$build" "$file" >"$out/$trial.json" 2>"$out/$trial.err"; then
+	args=(turn_file.mjs "$origin" "$build" "$file")
+	if [[ $version == R ]]; then
+		args=(rtc_reference.mjs "$(stat -c %s -- "$file")" "$reference")
+	fi
+	if ! node "${args[@]}" >"$out/$trial.json" 2>"$out/$trial.err"; then
 		status=1
 		echo "$trial" >>"$out/failed.txt"
 	fi

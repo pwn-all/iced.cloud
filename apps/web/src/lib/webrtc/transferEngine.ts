@@ -7,7 +7,7 @@
 // - Streaming `file.stream()`, File System Access API / OPFS disk writes, and verified SHA-256 resume
 
 import type { AsyncSha256Handle, AsyncTransferSession } from '@lib/crypto/cryptoWorkerClient';
-import { relayPressure, updateRelayWindow, type RelayWindowState } from './relayWindow';
+import { delayedRelayLimit, relayPressure, updateRelayWindow, type RelayWindowState } from './relayWindow';
 import {
 	LONG_RELAY_RTT_MS, RELAY_QUEUE_ACK_SAMPLES, SLOW_RELAY_QUEUE_BYTES,
 	relayFileReader, tcpFeedbackDelay, tcpQueueCeiling
@@ -302,6 +302,7 @@ export class HostFileSender {
 	private transportLost = false;
 	private currentTotalBytes = 0;
 	private currentGoodputBps = 0;
+	private negotiatedPayloadBytes = CHUNK_PAYLOAD_BYTES;
 	private currentEtaSeconds = 0;
 	private currentHighWater = RELAY_INIT_HIGH_WATER;
 	private currentCachedConn: ConnectionDetails = {
@@ -690,12 +691,20 @@ export class HostFileSender {
 		const isDirect = ct === 'Local network' || ct === 'Direct P2P';
 		const isTcpTurn = this.laneUsesTcp(lane);
 		const hasDelivered = lane.lastAuthBytes > lane.initialAuthBytes;
+		// Multiple cold associations can fill a narrow relay before a single
+		// ACK returns. Bound the initial burst, even if ACK sampling is sparse.
+		if (!fallbackOnly && isTcpTurn && (lane.minRttMs ?? 0) >= LONG_RELAY_RTT_MS &&
+			lane.ackP50Ms === null && lane.health === 'healthy' &&
+			lane.lastAuthBytes - lane.initialAuthBytes < 8 * this.negotiatedPayloadBytes) return 2;
 		if (!hasDelivered) {
 			// Gentle cold-start unconfirmed budget until this incarnation proves real delivery (~1 RTT)
 			return isDirect ? 16 : 12;
 		}
 		if (!fallbackOnly && isTcpTurn && lane.relayWindow && lane.health === 'healthy') {
-			return lane.relayWindow.limit;
+			return delayedRelayLimit(
+				lane.relayWindow.limit, lane.minRttMs, lane.ackP50Ms,
+				lane.ackLatenciesMs.length, lane.recentAuthRateBps, this.negotiatedPayloadBytes
+			);
 		}
 		// Keep the legacy bound as a fallback until the lane has usable ACK samples.
 		const baseRttSec = Math.max(0.025, Math.min(0.6, this.baseRttMs(lane) / 1000));
@@ -983,6 +992,7 @@ export class HostFileSender {
 			laneHealthMetrics.push({
 				laneId: lane.laneId,
 				goodputBps: lane.recentAuthRateBps,
+				tcpRelay: Boolean(lane.path && this.laneUsesTcp(lane)),
 				stallAgeMs,
 				health: lane.health
 			});
@@ -2279,6 +2289,7 @@ export class HostFileSender {
 		dc.addEventListener('bufferedamountlow', onPrimaryLow);
 
 		const chunkPayloadBytes = this.computeSafeChunkPayloadBytes(pc);
+		this.negotiatedPayloadBytes = chunkPayloadBytes;
 		const manifest: FileManifest = {
 			protocol_version: 1,
 			total_files: files.length,
@@ -2753,7 +2764,8 @@ export class HostFileSender {
 							: '';
 					const pathTag = l.path ? `,path=${this.laneUsesTcp(l) ? 'tcp-turn' :
 						l.path.details.connectionType === 'Secure Relay' ? 'turn' : 'direct'}#${l.pathEpoch}` : '';
-					const windowTag = l.highWater <= SLOW_RELAY_QUEUE_BYTES && l.ackLatenciesMs.length < RELAY_QUEUE_ACK_SAMPLES
+					const windowTag = l.relayWindow && outCap < l.relayWindow.limit && l.ackLatenciesMs.length >= 4
+						? ',win=delay' : l.highWater <= SLOW_RELAY_QUEUE_BYTES && l.ackLatenciesMs.length < RELAY_QUEUE_ACK_SAMPLES
 						? ',win=seed' : l.relayWindow ? `,win=${l.relayWindow.reason}` : '';
 					const discTag = l.packetsDiscardedOnSend > 0 ? `,disc=${l.packetsDiscardedOnSend}` : '';
 					return `L${l.laneId}:${Math.round(l.dc.bufferedAmount / 1024)}K/${Math.round(l.highWater / 1024)}K(out=${outCnt}/${outCap},${tag},${rateK}K/s${paceTag}${rttTag}${ackTag}${qMs}${discTag}${windowTag}${pathTag})`;

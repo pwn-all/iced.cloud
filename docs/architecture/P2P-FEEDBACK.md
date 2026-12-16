@@ -1,5 +1,7 @@
 # WebRTC client experiments
 
+[16 December relay measurements and channel reference](#android-tcp-relay-and-channel-reference)
+
 [December comparison and Android relay experiments](#medium-files-on-a-tcp-relay-and-comparison-with-other-clients)
 
 15 December 2026 · [Follow-up observations](p2p-direct.csv) · [First series](p2p-feedback.csv) · [Earlier public-site tests](P2P.md)
@@ -231,3 +233,53 @@ The first 500 MiB E9 attempt stopped advancing at 51.7% and missed the runner de
 - The sender page was open before timing. File selection started the clock for iced.cloud and FilePizza. PairDrop and WebWormhole started with room creation and selected the file when possible. Browser automation entered the PIN and approved the peer on iced.cloud. The clock stopped when Playwright returned a downloaded file path. Size and SHA-256 were checked independently after timing. This metric includes setup and differs from the earlier 32 MiB series timed from approval.
 - The four stage columns cover share creation, harness handoff, receiver setup and remaining time to save. The last two split at the receiver action or the WebWormhole socket event for automatic downloads. Only totals are comparable across different flows. Brief transfers can finish before useful ICE counters were sampled. They retain an unknown path when that happens.
 - Sender telemetry contains sampled numeric counters for instrumented iced.cloud runs at roughly 500 ms intervals. Missing fields represent unreported values. Times are relative to the same sender action as the total. Counters such as retry queue length are snapshots. These samples cannot exclude brief intervening events. The published files omit network addresses, room links, user data and credentials.
+
+## Android TCP relay and channel reference
+
+16 December 2026 · [Individual runs](p2p-limits.csv) · [Harness](../../scripts/bench/README.md#raw-webrtc-reference)
+
+### Download and transfer time
+
+The comparison uses the same v1 frame timer on both builds. E16 is `4de39e0`. E23 starts six bulk connections on a confirmed Android TCP relay at 100 ms RTT or higher for transfers of at least 8 MiB. It bounds initial and delayed traffic on long TCP paths. Transfers of at least 32 MiB may probe a seventh and an eighth connection. The direct and iOS lane counts stay unchanged.
+
+Each row has **two runs per build**. The table gives median times in seconds. Speed change uses the ratio of median bulk times for equal file sizes. Approval includes the wait for connection setup after the sender's click and ends when Playwright has the downloaded file. All twelve downloads matched the source length and SHA-256. Hash comparison is outside both clocks.
+
+| RTT, receiver down/up | File | E16 bulk | E23 bulk | Speed change | E16 approval | E23 approval | E23 payload Mbit/s |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 120 ms, 50/20 Mbit/s | 32 MiB | 12.455 | 9.683 | +28.6% | 13.813 | 11.148 | 27.72 |
+| 380 ms, 10/4 Mbit/s | 32 MiB | 39.815 | 37.050 | +7.5% | 43.489 | 40.776 | 7.25 |
+| 380 ms, 2/1 Mbit/s | 8 MiB | 41.041 | 38.946 | +5.4% | 44.818 | 42.703 | 1.72 |
+
+The 2 Mbit/s result gives the clearest queue improvement. Sampled maximum out-of-order data fell from 893 and 1,626 KiB to 112 and 64 KiB. The two E16 receivers saw 391,680 and 179,520 bytes of duplicate payload. E23 saw zero in both runs. Median sampled control RTT fell from 606.5 to 583 ms across runs. The receiver downlink still dropped packets. On the 50 Mbit/s profile the median of peak reorder samples increased from 375 to 518 KiB. The sample is too small to estimate failure rates or tail latency.
+
+### What controls throughput
+
+On a long TCP relay each new bulk lane starts with two unconfirmed frames until the first median of four first-attempt ACKs, or eight frames of progress if samples are sparse. Below 128 KiB/s per lane, a median at least twice the minimum observed RTT can cap admission at 1.75 propagation windows of authenticated data, rounded up to whole frames with a floor of two. The cap uses the negotiated payload size. It preserves the underlying window controller so that a faster lane can recover. TCP paths with a minimum RTT below 250 ms skip both limits.
+
+The Android controller checks each active TCP path, delivery rate and age of outstanding work before adding a seventh or eighth lane. Low receiver credit, skew, busy queues, elevated RTT, recovery and socket discards can defer the attempt. The pre-probe rate uses the greater of aggregate goodput and the sum of incumbent rates. A healthy new lane needs a measured gain of at least 10% to be retained at normal evaluation. The existing faster promotion requires 15%. The implementation can use up to nine PeerConnections including L0. CPU, energy and relay allocation costs on real phones remain unmeasured.
+
+E17 started five lanes. E18 started six and allowed at least three outstanding frames when delayed. E19 started eight unconditionally on the qualifying route. E19 had the shortest single application times on the wider profiles, 8.406 and 33.772 s. At 380 ms it reached 2,996 KiB of reorder, 130,560 duplicate bytes and 81 receiver downlink drops. Both E23 runs there had zero duplicate bytes and zero downlink drops. E23 keeps the extra lanes conditional. E20 through E22 were local tuning experiments with smaller budgets and staged probes.
+
+### Relative to raw WebRTC
+
+Each reference median uses two matching-size transfers on the same shaped profile, at the maximum active lane count sampled in E23. The application can spend part of the transfer with fewer lanes. The last column is payload divided by configured downlink capacity.
+
+| Profile | Raw lanes | Reference bulk (s) | E23 bulk (s) | E23 / reference speed | E23 / nominal link |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 120 ms, 50 Mbit/s | 7 | 9.079 | 9.683 | 93.8% | 55.4% |
+| 380 ms, 10 Mbit/s | 7 | 33.921 | 37.050 | 91.6% | 72.5% |
+| 380 ms, 2 Mbit/s | 6 | 38.743 | 38.946 | 99.5% | 86.2% |
+
+### Timing and scope
+
+One German server ran Chromium 160.0.8195.19 in two isolated namespaces with Pixel 7 emulation at the receiver. A separate private coturn namespace relayed data over TCP with a 20 ms, 300 Mbit/s sender leg. The data link alone was shaped. Signaling used the existing service. Static assets were intercepted locally. The receiver-side netem limits were 400, 240 and 92 packets in table order. No random loss was injected. Results on a physical phone or a roaming network can differ.
+
+The CSV keeps two lab setup failures before Chromium launched. The early `size_threshold` clock can miss the last short message. It was excluded from all build comparisons above. In `chunk_index` rows, the receiver counts every unique v1 FileChunk index for one file. Bulk starts at the first such message and ends at the last new index. Timings are in ms. Counts are endpoint pair observations. Peak lanes, reorder and retry queue length use all transferring samples, approximately 500 ms apart. The diagnostic retry queue is a snapshot. Duplicate payload is measured independently on the receiving channels. Network drops use differences of cumulative receiver downlink counters within the same netem instance.
+
+Raw `sequence` trials use independent ordered, reliable WebRTC associations already open before the first message. They check message indices, ordering, lengths and byte totals. They use the same 16,320-byte payload and 42-byte framing allowance with up to 16 buffered frames per channel. They omit the application handshake, file reads, application encryption and file storage. Their lane count is fixed. The application's lane count evolves during each transfer. No raw result proves a physical bound. The configured bit rate includes headers, control traffic and retransmissions. Public competitors were outside this lab series.
+
+The `final` smoke row used the packaged build with the cold-start test written as an absent ACK median. The transfer engine populates that median on the fourth sample and clears it with the samples on route change. This expresses the same guard used by E23. The smoke download verified all 32 MiB and took 9.664 s for the bulk interval. It stays separate from the two E23 observations per profile. In an additional isolated local fixture, a 64 MiB download took 20.296 s of bulk time on E16 and 16.400 s on the packaged build. A separate eight-association raw control failed during transfer at the 140 s timeout in that fixture. It gives no usable speed. These local checks are excluded from the German server CSV.
+
+### Time until PIN entry
+
+The room now preloads the SvelteKit root error component's static dependencies while parsing the page. The build resolves the actual output filenames and emits nonblocking CSS preloads. A local Chromium test used a fresh context per navigation and added 90 ms to each asset response. With just the three additional hints removed, times until the PIN field appeared were 384, 341, 428, 361, 339 and 366 ms. With the hints they were 290, 264, 279, 258, 272 and 272 ms. Median readiness improved from 363.5 to 272 ms. This stop point precedes authorization and file transfer.
