@@ -54,6 +54,9 @@
 		getPendingHostRoom,
 		getSessionHostRoomMeta,
 		HostFileSender,
+		openRttChannel,
+		openRttEcho,
+		type RttEcho,
 		ReceiverFileSaver,
 		setPendingHostRoom,
 		type FileManifest,
@@ -197,6 +200,7 @@
 	let receiverWs: WebSocket | null = null;
 	let receiverPingTimer: ReturnType<typeof setInterval> | null = null;
 	let receiverPc: RTCPeerConnection | null = null;
+	let receiverRttEcho: RttEcho | null = null;
 	let receiverPrimaryDc: RTCDataChannel | null = null;
 	let receiverActiveAttempt: number | null = null;
 	const receiverPendingIceByAttempt = new Map<number, RTCIceCandidateInit[]>();
@@ -1571,6 +1575,7 @@
 			dc = pc.createDataChannel('iced-pq-transfer', { ordered: true });
 			dc.binaryType = 'arraybuffer';
 			hostDcs.set(peerId, dc);
+			const rttDc = openRttChannel(pc, false);
 
 			hostSenders.set(peerId, sender);
 
@@ -1698,6 +1703,7 @@
 							expectResumeRequest: expectResume,
 							createSha256: () => crypto.createSha256(),
 							dedicatedControlLane: useDedicatedControlPlane,
+							rttChannel: rttDc,
 							onRequestLaneReplacement: (laneId) => {
 								if (
 									laneId <= 0 || hostControlState(pc) !== 'ready' ||
@@ -2438,6 +2444,7 @@
 				}
 				acceptedLaneDc = true;
 				laneDc.binaryType = 'arraybuffer';
+				receiverRttEcho?.resetLane(laneId);
 				laneDc.onopen = () => {
 					if (myGen !== receiverSessionGen) return;
 					mySaver.setActiveLaneCount(1 + receiverLanePcs.size);
@@ -2505,6 +2512,7 @@
 					) {
 						return;
 					}
+					if (msgEv.data instanceof ArrayBuffer) receiverRttEcho?.noteLaneBytes(laneId, msgEv.data.byteLength);
 					dispatchLaneMsg(msgEv.data);
 				};
 			};
@@ -2569,6 +2577,9 @@
 		const rtcCfg = buildRtcConfiguration(allIceServers, receiverTurnAvailable, includeTcpTurn);
 		const pc = new RTCPeerConnection(rtcCfg);
 		receiverPc = pc;
+		// Echo the sender's round-trip probes and report raw lane deliveries
+		// (see openRttEcho).
+		receiverRttEcho = openRttEcho(pc);
 		pc.addEventListener('icecandidateerror', (ev) => {
 			if (receiverPc !== pc) return;
 			const errEv = ev as RTCPeerConnectionIceErrorEvent;

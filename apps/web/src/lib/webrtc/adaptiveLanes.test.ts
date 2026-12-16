@@ -2,6 +2,8 @@ import { describe, expect, it } from 'vitest';
 import {
 	AdaptiveLaneController,
 	computeAdaptiveLaneLimits,
+	DIRECT_LANES,
+	DIRECT_RATE_MAX_RTT_MS,
 	earlyBulkLaneCount,
 	computeEvalIntervalMs,
 	type LaneScalingSnapshot
@@ -83,9 +85,10 @@ describe('AdaptiveLaneController', () => {
 	});
 
 	it.each(['Local network', 'Direct P2P'] as const)('bounds parallel startup for delayed %s', connectionType => {
+		// Above DIRECT_RATE_MAX_RTT_MS the per-lane logic keeps its limits.
 		const profile = {
 			connectionType, isIos: false, isAndroid: false,
-			totalBytes: 8 * 1024 * 1024, initialRttMs: 36, initialTransport: 'UDP'
+			totalBytes: 8 * 1024 * 1024, initialRttMs: 60, initialTransport: 'UDP'
 		};
 		const local = connectionType === 'Local network';
 		for (const isAndroid of [true, false]) {
@@ -94,7 +97,7 @@ describe('AdaptiveLaneController', () => {
 			});
 		}
 		for (const change of [
-			{ isIos: true }, { totalBytes: profile.totalBytes - 1 }, { initialRttMs: 35 },
+			{ isIos: true }, { totalBytes: profile.totalBytes - 1 },
 			{ initialRttMs: Infinity }, { initialRttMs: NaN }, { initialRttMs: null },
 			{ initialTransport: null }, { initialTransport: 'TCP' }, { initialTransport: 'TURN UDP' }
 		]) {
@@ -102,17 +105,25 @@ describe('AdaptiveLaneController', () => {
 		}
 	});
 
-	it('prewarms one extra lane only on short direct desktop paths for large transfers', () => {
+	it.each(['Local network', 'Direct P2P'] as const)('keeps a fixed lane set for short %s paths under the shared controller', connectionType => {
+		for (const initialRttMs of [1, 10, 35, 50]) {
+			for (const isAndroid of [true, false]) {
+				expect(computeAdaptiveLaneLimits({
+					connectionType, isIos: false, isAndroid, totalBytes: 4 * 1024 * 1024,
+					initialRttMs, initialTransport: 'UDP'
+				})).toEqual({ minLanes: DIRECT_LANES, initialLanes: DIRECT_LANES, hardMaxLanes: DIRECT_LANES });
+			}
+		}
 		const profile = {
-			connectionType: 'Direct P2P' as const, isIos: false, isAndroid: false,
-			totalBytes: 128 * 1024 * 1024, initialRttMs: 10
+			connectionType, isIos: false, isAndroid: false, totalBytes: 128 * 1024 * 1024, initialRttMs: 10
 		};
-		expect(computeAdaptiveLaneLimits(profile)).toEqual({ minLanes: 1, initialLanes: 3, hardMaxLanes: 8 });
 		for (const change of [
-			{ isIos: true }, { isAndroid: true }, { initialRttMs: null }, { initialRttMs: 0 },
-			{ initialRttMs: 11 }, { totalBytes: profile.totalBytes - 1 }, { connectionType: 'Secure Relay' as const }
+			{ isIos: true }, { initialRttMs: null }, { initialRttMs: 0 }, { initialRttMs: DIRECT_RATE_MAX_RTT_MS + 1 },
+			{ totalBytes: 4 * 1024 * 1024 - 1 }
 		]) {
-			expect(computeAdaptiveLaneLimits({ ...profile, ...change }).initialLanes).toBe(2);
+			expect(computeAdaptiveLaneLimits({ ...profile, ...change })).not.toEqual({
+				minLanes: DIRECT_LANES, initialLanes: DIRECT_LANES, hardMaxLanes: DIRECT_LANES
+			});
 		}
 	});
 

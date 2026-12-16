@@ -1,6 +1,6 @@
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { AsyncTransferSession } from '@lib/crypto/cryptoWorkerClient';
-import { HostFileSender } from './transferEngine';
+import { HostFileSender, directRateSettings } from './transferEngine';
 import { FRAME_CONTROL, readConnectionPath, DIRECT_COLD_HIGH_WATER, DIRECT_COLD_PACING_BPS, RELAY_TCP_INIT_HIGH_WATER } from './protocolFrames';
 
 function report(id: string, local: string, rtt: number, drops: number, remote = 'host') {
@@ -21,7 +21,15 @@ function attach(sender: HostFileSender, getStats: () => Promise<unknown>, id = 1
 	return sender['lanes'].get(id)!;
 }
 
-afterEach(() => vi.useRealTimers());
+// These cases cover the per-lane direct logic that paths above
+// DIRECT_RATE_MAX_RTT_MS still use. directRate.test.ts covers the shared one.
+beforeEach(() => {
+	directRateSettings.enabled = false;
+});
+afterEach(() => {
+	vi.useRealTimers();
+	directRateSettings.enabled = true;
+});
 
 describe('bulk ICE route isolation', () => {
 	it('ignores stale nominated pairs when the selected report is missing', async () => {

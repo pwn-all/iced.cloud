@@ -25,7 +25,8 @@ if ([holdMs, secondHoldMs].some(ms => !Number.isSafeInteger(ms) || ms < 0 || ms 
 	throw new Error('Lane holds require an isolated lab and 0..15000 ms.');
 }
 const bytes = (await stat(payload)).size;
-if (bytes < 1024 * 1024) throw new Error('Use a test file of at least 1 MiB.');
+// One frame is enough to time a small transfer from approval to download.
+if (bytes < 16 * 1024) throw new Error('Use a test file of at least 16 KiB.');
 const build = resolve(directory);
 for (const page of ['404.html', 'f.html']) await stat(resolve(build, page));
 
@@ -236,8 +237,10 @@ try {
 	ticker = setInterval(async () => {
 		const diag = await host.evaluate(() => document.querySelector('pre.diag-pre')?.textContent).catch(() => '');
 		if (!diag) return;
-		const rows = diag.split('\n').filter((s) => /^(route:|blk=|lanes:|scaler:|rateKiB|bytes:)/.test(s));
+		const rows = diag.split('\n').filter((s) => /^(route:|blk=|lanes:|scaler:|rateKiB|bytes:|cc=)/.test(s));
 		if (rows.length) samples.push([Date.now() - approved, ...rows]);
+		// Stream samples to stderr so a timed-out run still leaves a trace.
+		if (rows.length && process.env.ICED_TRACE) console.error(JSON.stringify([Date.now() - approved, ...rows]));
 	}, isolated ? 500 : 1200);
 	const [download] = await Promise.all([
 		peer.waitForEvent('download', { timeout: 600000 }),

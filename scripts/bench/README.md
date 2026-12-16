@@ -148,6 +148,10 @@ For a large-frame direct reference use `node scripts/bench/rtc_reference.mjs 838
 
 An optional fourth argument sets a target aggregate payload rate in Mbit/s. For example, `node scripts/bench/rtc_reference.mjs 8388608 4 --direct 80` uses one timer across four lanes and skips full queues. It sends at most one message per tick. Timer granularity, queue pressure and SCTP ramp-up can all reduce the measured rate. Omit the argument for immediate refill. Report paced and unpaced results separately along with queue drops.
 
+## Direct UDP matrix with a corrected bottleneck queue
+
+`direct_matrix.sh HTTPS_ORIGIN BUILDS_DIR SAMPLES_DIR RESULTS_DIR KEY...` runs one direct transfer per key between the `iced-host` and `iced-recv` namespaces over a shaped veth pair. A key `E61-64-70-100-0-50-1` selects `BUILDS_DIR/E61`, `SAMPLES_DIR/64.bin`, 70 ms RTT, 100 Mbit/s each way, no random loss, a 50 ms bottleneck queue and trial 1. netem counts packets in its delay line against `limit`, so the script sizes the limit for the delay line plus the queue. A fixed `limit 1000` leaves no queue at all from about 200 ms RTT at 100 Mbit/s. The script samples the sender queue every 100 ms into `.q`, saves UDP buffer error counters for both namespaces in `.udp`, streams sender diagnostics to `.err` (`ICED_TRACE`) and keeps the usual JSON result. Summarize with `python3 -I direct_summary.py RESULTS_DIR/*.json`. See [P2P-RATE.md](../../docs/architecture/P2P-RATE.md) for results and the shared direct controller.
+
 ## Comparing verified downloads
 
 Run `python3 scripts/bench/comparison_summary.py` from the repository root to recalculate the [December comparison](../../docs/architecture/P2P-FEEDBACK.md#medium-files-on-a-tcp-relay-and-comparison-with-other-clients). Pass a CSV path to use another file with the same columns. The summary keeps attempts and successes separate by phase, profile, build and size. Join the numeric sender samples by the `run` field. Times use milliseconds unless otherwise labeled.

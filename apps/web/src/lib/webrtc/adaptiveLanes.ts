@@ -90,6 +90,10 @@ const PROBE_WARMUP_MAX_MS = 2_200;
 const POST_GAIN_SETTLE_MS = 800;
 /** Hard protocol maximum bulk lane_id (matches Rust `derive_lane` 1..=8 and signaling `MAX_PARALLEL_LANE_ID = 8`). */
 export const MAX_SECONDARY_LANE_ID = 8;
+/** Bulk lanes for direct UDP transfers paced by the shared controller. */
+export const DIRECT_LANES = 4;
+/** Initial ICE RTT up to which direct transfers use the shared rate controller. */
+export const DIRECT_RATE_MAX_RTT_MS = 50;
 
 /**
  * Compute hardware-safe BULK data lane bounds (`L1..LN`, excluding dedicated control `L0`)
@@ -103,6 +107,18 @@ export function computeAdaptiveLaneLimits(profile: AdaptiveLaneProfile): Adaptiv
 	// A host pair can also span a routed network. On long direct paths
 	// a first probe can arrive after a medium-sized file has finished.
 	const rtt = profile.initialRttMs ?? 0;
+	// Direct UDP lanes share one rate controller (directRate.ts). Extra
+	// associations add SCTP window and loss resilience, not rate, so keep a
+	// fixed set instead of probing lanes on and off.
+	if (!profile.isIos && profile.initialTransport !== 'TURN TCP/TLS' && Number.isFinite(rtt) && rtt > 0 &&
+		rtt <= DIRECT_RATE_MAX_RTT_MS &&
+		(profile.connectionType === 'Local network' || profile.connectionType === 'Direct P2P')) {
+		// Each association starts with a ten-packet window and halves its own
+		// window on loss. Long paths need more of them to ramp up and to keep
+		// one loss from cutting a large share of the rate.
+		const lanes = DIRECT_LANES;
+		return { minLanes: lanes, initialLanes: lanes, hardMaxLanes: lanes };
+	}
 	const longDirect = !profile.isIos && profile.initialTransport === 'UDP' &&
 		Number.isFinite(rtt) && rtt > SHORT_DIRECT_RTT_MS && profile.totalBytes >= 8 * 1024 * 1024 &&
 		(profile.connectionType === 'Local network' || profile.connectionType === 'Direct P2P');

@@ -230,7 +230,133 @@ export interface ResumeCheckpoint {
 	totalBytes: number;
 }
 
+/**
+ * Pre-negotiated, unordered and unreliable channel on the control
+ * connection that only echoes small round-trip probes. It carries no file
+ * data or secrets, and the browser drops its packets at an older peer that
+ * never opened it. It bypasses the crypto workers and every bulk SCTP queue,
+ * so its round trip tracks the network queue.
+ */
+export const RTT_CHANNEL_ID = 77;
+const RTT_PROBE_BYTES = 8;
+
+const RX_RECEIPT_MAGIC = 0x69637278; // 'icrx'
+const RX_RECEIPT_INTERVAL_MS = 5;
+
+/**
+ * Receiver side of the probe channel: echoes probes and reports how many
+ * wire bytes each bulk lane has delivered to the page, before decryption.
+ * The sender maps these counts onto its own per-lane send order, so its
+ * rate controller sees deliveries within one path RTT instead of after the
+ * receiver's crypto and feedback pipeline. Authenticated feedback still
+ * decides credit, retransmission and completion.
+ */
+export interface RttEcho {
+	channel: RTCDataChannel | null;
+	noteLaneBytes(laneId: number, bytes: number): void;
+	resetLane(laneId: number): void;
+}
+
+export function openRttEcho(pc: RTCPeerConnection): RttEcho {
+	const channel = openRttChannel(pc, true);
+	const totals = new Map<number, number>();
+	let timer: ReturnType<typeof setTimeout> | null = null;
+	let lastSent = -Infinity;
+	const flush = () => {
+		timer = null;
+		if (!channel || channel.readyState !== 'open' || !totals.size || channel.bufferedAmount > 4096) return;
+		const buf = new ArrayBuffer(5 + 9 * totals.size);
+		const view = new DataView(buf);
+		view.setUint32(0, RX_RECEIPT_MAGIC);
+		view.setUint8(4, totals.size);
+		let o = 5;
+		for (const [lane, total] of totals) {
+			view.setUint8(o, lane);
+			view.setFloat64(o + 1, total);
+			o += 9;
+		}
+		lastSent = performance.now();
+		try {
+			channel.send(buf);
+		} catch {
+			// Receipts are best effort.
+		}
+	};
+	return {
+		channel,
+		noteLaneBytes(laneId, bytes) {
+			if (!channel || laneId <= 0 || laneId > 255) return;
+			totals.set(laneId, (totals.get(laneId) ?? 0) + bytes);
+			if (timer) return;
+			const wait = RX_RECEIPT_INTERVAL_MS - (performance.now() - lastSent);
+			if (wait <= 0) flush();
+			else timer = setTimeout(flush, wait);
+		},
+		resetLane(laneId) {
+			totals.delete(laneId);
+		}
+	};
+}
+
+/** Parse a receiver receipt: lane id -> cumulative wire bytes delivered. */
+export function decodeRxReceipt(data: unknown): Map<number, number> | null {
+	if (!(data instanceof ArrayBuffer) || data.byteLength < 5) return null;
+	const view = new DataView(data);
+	if (view.getUint32(0) !== RX_RECEIPT_MAGIC) return null;
+	const n = view.getUint8(4);
+	if (data.byteLength !== 5 + 9 * n) return null;
+	const out = new Map<number, number>();
+	for (let i = 0, o = 5; i < n; i++, o += 9) {
+		const total = view.getFloat64(o + 1);
+		if (Number.isFinite(total) && total >= 0) out.set(view.getUint8(o), total);
+	}
+	return out;
+}
+
+export function openRttChannel(pc: RTCPeerConnection, echo: boolean): RTCDataChannel | null {
+	try {
+		const ch = pc.createDataChannel('iced-rtt', {
+			negotiated: true, id: RTT_CHANNEL_ID, ordered: false, maxRetransmits: 0
+		});
+		ch.binaryType = 'arraybuffer';
+		if (echo) {
+			let last = -Infinity;
+			ch.onmessage = (ev) => {
+				const now = performance.now();
+				// Echo only well-formed probes, at most one per 2 ms.
+				if (!(ev.data instanceof ArrayBuffer) || ev.data.byteLength !== RTT_PROBE_BYTES ||
+					now - last < 2 || ch.readyState !== 'open') return;
+				last = now;
+				try {
+					ch.send(ev.data);
+				} catch {
+					// A full or closing channel simply misses this probe.
+				}
+			};
+		}
+		return ch;
+	} catch {
+		return null;
+	}
+}
+
+export function encodeRttProbe(id: number): ArrayBuffer {
+	const buf = new ArrayBuffer(RTT_PROBE_BYTES);
+	const view = new DataView(buf);
+	view.setUint32(0, id >>> 0);
+	view.setUint32(4, 0x69636564); // 'iced'
+	return buf;
+}
+
+export function decodeRttProbe(data: unknown): number | null {
+	if (!(data instanceof ArrayBuffer) || data.byteLength !== RTT_PROBE_BYTES) return null;
+	const view = new DataView(data);
+	return view.getUint32(4) === 0x69636564 ? view.getUint32(0) : null;
+}
+
 export interface HostSendOptions {
+	/** Round-trip probe channel on the control connection (see `openRttChannel`). */
+	rttChannel?: RTCDataChannel | null;
 	/** Fresh single-use 256-bit resume ticket delivered inside the PQ-encrypted DataChannel. */
 	resumeTicket?: string;
 	/** True when Host already verified a fresh PQ session + crypto_resume_proof for this peer. */
@@ -356,12 +482,14 @@ export interface ConnectionPath {
 	pairId: string | null;
 	discards: number | null;
 	remoteRelay: boolean;
+	/** Cumulative STUN consent RTT on the selected pair, for interval averages. */
+	stun?: { totalSec: number; responses: number } | null;
 }
 
 function unknownPath(connectionType: ConnectionTypeLabel): ConnectionPath {
 	return {
 		details: { connectionType, transportDetail: null, localRelayProtocol: null, rttMs: null },
-		pairId: null, discards: null, remoteRelay: false
+		pairId: null, discards: null, remoteRelay: false, stun: null
 	};
 }
 
@@ -420,6 +548,11 @@ export async function readConnectionPath(pc: RTCPeerConnection): Promise<Connect
 				? local.relayProtocol.toLowerCase()
 				: null;
 
+		const totalRtt = pair.totalRoundTripTime;
+		const responses = pair.responsesReceived;
+		const stun = typeof totalRtt === 'number' && Number.isFinite(totalRtt) && totalRtt >= 0 &&
+			typeof responses === 'number' && Number.isSafeInteger(responses) && responses >= 0
+			? { totalSec: totalRtt, responses } : null;
 		const count = pair.packetsDiscardedOnSend;
 		const discards = typeof count === 'number' && Number.isSafeInteger(count) && count >= 0
 			? count : null;
@@ -433,7 +566,7 @@ export async function readConnectionPath(pc: RTCPeerConnection): Promise<Connect
 			: connectionType === 'Unknown' ? null : localProto.toUpperCase() || 'UDP';
 		return {
 			details: { connectionType, transportDetail, localRelayProtocol, rttMs },
-			pairId: pair.id, discards, remoteRelay: rt === 'relay' || !rt
+			pairId: pair.id, discards, remoteRelay: rt === 'relay' || !rt, stun
 		};
 	} catch {
 		return unknownPath('Unknown');
