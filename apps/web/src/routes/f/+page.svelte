@@ -224,7 +224,7 @@
 	const receiverLaneSessions = new Map<number, AsyncTransferSession>();
 	const receiverLanePendingIce = new Map<number, RTCIceCandidateInit[]>();
 	const receiverRelayLanes = new Map<number, RelayChannel>();
-	const receiverRelayIncarnations = new Map<number, number>();
+	const receiverLaneIncarnations = new Map<number, number>();
 	let activeReceiverSaver: ReceiverFileSaver | null = null;
 	let receiverSession: AsyncTransferSession | null = null;
 	let receiverDirHandle: FileSystemDirectoryHandle | null = null;
@@ -1790,8 +1790,9 @@
 				// does not answer them, or a failed pairing, falls back to WebRTC.
 				const startRelayLanes = async () => {
 					const ids = Array.from({ length: RELAY_LANES }, (_, i) => i + 1);
-					const ok = await Promise.all(ids.map((id) => startHostRelayLane(peerId, id, attemptId)));
-					relayCarriesBulk = ok.some(Boolean);
+					await Promise.all(ids.map((id) => startHostRelayLane(peerId, id, attemptId).then((up) => {
+						if (up) relayCarriesBulk = true;
+					})));
 					if (!relayCarriesBulk) startWebRtcLanes?.();
 				};
 
@@ -2476,10 +2477,10 @@
 		const laneId = offer.lane;
 		// Only the newest offer for a lane may install itself; the session
 		// rejects an incarnation it has already derived.
-		if ((receiverRelayIncarnations.get(laneId) ?? 0) >= offer.incarnation) return;
-		receiverRelayIncarnations.set(laneId, offer.incarnation);
+		if ((receiverLaneIncarnations.get(laneId) ?? 0) >= offer.incarnation) return;
+		receiverLaneIncarnations.set(laneId, offer.incarnation);
 		const stillWanted = () => myGen === receiverSessionGen && activeReceiverSaver === mySaver &&
-			receiverRelayIncarnations.get(laneId) === offer.incarnation;
+			receiverLaneIncarnations.get(laneId) === offer.incarnation;
 		let channel: RelayChannel;
 		try {
 			channel = await openRelay(relayUrl(signalingUrl()), { role: 'peer', ticket: offer.ticket }, laneId);
@@ -2526,6 +2527,9 @@
 		if (!stillWanted() || channel.readyState !== 'open') {
 			channel.close();
 			await laneSession.free();
+			if ((existingPc || previous) && myGen === receiverSessionGen) {
+				mySaver.setActiveLaneCount(1 + receiverLanePcs.size + receiverRelayLanes.size);
+			}
 			return;
 		}
 		receiverRelayLanes.set(laneId, channel);
@@ -2537,7 +2541,9 @@
 			receiverRelayLanes.delete(laneId);
 			if (myGen === receiverSessionGen) mySaver.setActiveLaneCount(laneCount());
 			void mySaver.waitForLaneDecryptIdle(laneId).then(() => {
-				if (receiverLaneSessions.get(laneId) === laneSession) receiverLaneSessions.delete(laneId);
+				// A replacement or closeReceiverLanes may have freed it meanwhile.
+				if (receiverLaneSessions.get(laneId) !== laneSession) return;
+				receiverLaneSessions.delete(laneId);
 				void laneSession.free();
 			});
 		};
@@ -2611,6 +2617,9 @@
 		crypto: AsyncCryptoEngine
 	) {
 		if (!receiverSession || !activeReceiverSaver || !receiverPc) return;
+		// Relay and WebRTC offers for a lane share one incarnation sequence.
+		if ((receiverLaneIncarnations.get(laneId) ?? 0) >= laneIncarnation) return;
+		receiverLaneIncarnations.set(laneId, laneIncarnation);
 		const myGen = receiverSessionGen;
 		const mySaver = activeReceiverSaver;
 		const myPrimarySession = receiverSession;
@@ -2830,7 +2839,7 @@
 		const isResumingTransfer = Boolean(activeReceiverSaver?.isSuspended());
 		closeReceiverPc(attemptId, isResumingTransfer);
 		receiverSessionGen += 1;
-		receiverRelayIncarnations.clear();
+		receiverLaneIncarnations.clear();
 		receiverActiveAttempt = attemptId;
 		if (!isResumingTransfer) {
 			receiverStage = 'connected';

@@ -74,7 +74,8 @@ enum Side {
     Peer,
 }
 
-type Handoff = (WebSocket, PairGuard);
+/// A paired socket travels with its own socket count and the pair slot.
+type Handoff = (WebSocket, SocketGuard, PairGuard);
 
 struct Pending {
     id: u64,
@@ -214,10 +215,7 @@ pub async fn relay_ws_handler(
         .read_buffer_size(64 * 1024)
         .write_buffer_size(64 * 1024)
         .max_write_buffer_size(RELAY_MAX_MSG_BYTES * 4)
-        .on_upgrade(move |socket| async move {
-            handle_relay_socket(socket, state, prefix, max_life).await;
-            drop(guard);
-        })
+        .on_upgrade(move |socket| handle_relay_socket(socket, guard, state, prefix, max_life))
 }
 
 async fn reject(mut socket: WebSocket, reason: &'static str) {
@@ -231,6 +229,7 @@ async fn reject(mut socket: WebSocket, reason: &'static str) {
 
 async fn handle_relay_socket(
     mut socket: WebSocket,
+    socket_guard: SocketGuard,
     state: Arc<AppState>,
     prefix: IpAddr,
     max_life: Duration,
@@ -259,11 +258,15 @@ async fn handle_relay_socket(
 
     match join(key, side, prefix, room_uid) {
         Join::Reject(reason) => reject(socket, reason).await,
-        // Second arrival: hand this socket to the waiting task. If that task
-        // is gone, the returned guard frees the slot.
-        Join::Handoff(tx, guard) => {
-            if let Err((socket, _guard)) = tx.send((socket, guard)) {
+        // Second arrival: hand this socket to the waiting task, which then
+        // owns its guards. If that task is gone, free the slot before replying.
+        Join::Handoff(tx, pair_guard) => {
+            if let Err((socket, socket_guard, pair_guard)) =
+                tx.send((socket, socket_guard, pair_guard))
+            {
+                drop(pair_guard);
                 reject(socket, "pair_expired").await;
+                drop(socket_guard);
             }
         }
         // First arrival: wait for the other side while watching this socket,
@@ -271,25 +274,38 @@ async fn handle_relay_socket(
         Join::Wait(id, mut rx) => {
             let deadline = tokio::time::sleep(RELAY_PAIR_TIMEOUT);
             tokio::pin!(deadline);
+            let mut alive = true;
             let outcome = loop {
                 tokio::select! {
                     handed = &mut rx => break handed.ok(),
                     _ = &mut deadline => break None,
                     msg = socket.next() => match msg {
                         Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
-                        _ => break None,
+                        _ => {
+                            alive = false;
+                            break None;
+                        }
                     },
                 }
             };
             forget_pending(&key, id);
-            // A handoff that raced the deadline is still in the channel.
+            // Close first so a racing handoff either landed already or fails
+            // on the sender's side, where it is rejected.
+            rx.close();
             let outcome = outcome.or_else(|| rx.try_recv().ok());
             match outcome {
-                Some((other, guard)) => {
+                Some((other, other_guard, pair_guard)) if alive => {
                     pipe(socket, other, max_life).await;
-                    drop(guard);
+                    drop(pair_guard);
+                    drop(other_guard);
                 }
-                None => reject(socket, "pair_timeout").await,
+                Some((other, other_guard, pair_guard)) => {
+                    drop(pair_guard);
+                    reject(other, "pair_expired").await;
+                    drop(other_guard);
+                }
+                None if alive => reject(socket, "pair_timeout").await,
+                None => {}
             }
         }
     }

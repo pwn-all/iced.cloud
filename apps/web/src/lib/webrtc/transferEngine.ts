@@ -153,9 +153,16 @@ export const directRateSettings = { enabled: true };
 // faster in the lab, so they keep that logic.
 /** Burst allowance for the shared direct pacer. Covers timer jitter without dumping a window. */
 // A WebSocket relay lane is an ordinary autotuned TCP connection. Keep about
-// 1 MiB in the browser queue and leave the window to credit and reorder.
+// 1 MiB in the browser queue. Its kernel and the proxies behind it accept far
+// more, so bufferedAmount says nothing about how fast a lane drains: on a
+// phone one lane ran at 0.5 MB/s next to one at 3 MB/s and queued 15 s of
+// data that held the whole file. Size each lane's window to its own rate.
 const RELAY_WS_HIGH_WATER = 1024 * 1024;
 const RELAY_WS_WINDOW_FRAMES = 1024;
+const RELAY_WS_START_FRAMES = 256;
+const RELAY_WS_MIN_FRAMES = 48;
+/** Seconds of a lane's own delivery rate it may have in flight. */
+const RELAY_WS_QUEUE_SEC = 1.5;
 // Frames a cold long TCP relay lane may have unconfirmed before its first
 // delivery. It fits a stock relay's pinned 128 KiB socket buffer.
 const RELAY_START_FRAMES = 4;
@@ -1017,7 +1024,7 @@ export class HostFileSender {
 	private steadyLaneOutstandingLimit(lane: ActiveLane, fallbackOnly: boolean, delayCap = true): number {
 		const scale = this.negotiatedPayloadBytes === DIRECT_PAYLOAD_BYTES ? DIRECT_FRAME_SCALE : 1;
 		if (lane.laneId === 0) return 256 / scale;
-		if (lane.relayWs) return RELAY_WS_WINDOW_FRAMES / scale;
+		if (lane.relayWs) return this.relayWsWindow(lane);
 		if (!fallbackOnly && this.isDirectCcLane(lane)) {
 			// One shared window across direct lanes for data that has left the
 			// browser queues. Counting queued frames would stop feeding a lane
@@ -1320,6 +1327,24 @@ export class HostFileSender {
 			if (!lane.closed && !supportsDirectFrames(lane.pc)) return false;
 		}
 		return true;
+	}
+
+	// Grows with delivery while the lane keeps up: when ACKs return in
+	// well under RELAY_WS_QUEUE_SEC the next window is several times the last.
+	private relayWsWindow(lane: ActiveLane): number {
+		if (lane.lastAuthBytes <= lane.initialAuthBytes || lane.recentAuthRateBps <= 0) return RELAY_WS_START_FRAMES;
+		const frames = Math.ceil(lane.recentAuthRateBps * RELAY_WS_QUEUE_SEC / this.negotiatedPayloadBytes);
+		return Math.max(RELAY_WS_MIN_FRAMES, Math.min(RELAY_WS_WINDOW_FRAMES, frames));
+	}
+
+	private bestRelayWsAckMs(): number {
+		let best = Infinity;
+		for (const lane of this.lanes.values()) {
+			if (lane.relayWs && !lane.closed && lane.health === 'healthy' && lane.ackP50Ms !== null) {
+				best = Math.min(best, lane.ackP50Ms);
+			}
+		}
+		return best;
 	}
 
 	private hasRelayLane(): boolean {
@@ -2273,6 +2298,7 @@ export class HostFileSender {
 		if (this.outstandingChunks.size > 0 && (anyImpaired || nearReorderPressure || atEof)) {
 			const impairedCandidates: OutstandingChunkRecord[] = [];
 			const healthyGapCandidates: OutstandingChunkRecord[] = [];
+			const relayAckBestMs = this.bestRelayWsAckMs();
 			for (const rec of this.outstandingChunks.values()) {
 				if (rec.fileId !== currentFileId) continue;
 				if (this.retryKeys.has(rec.key)) continue;
@@ -2296,8 +2322,10 @@ export class HostFileSender {
 				const rescueCooldownMs = Math.max(900, Math.min(2_500, rtt * 4));
 				const ageMs = nowMs - rec.lastSentAt;
 				// A healthy relay lane is one ordered TCP stream: its frames are
-				// queued, not lost. A copy would only add to the same queue.
-				const orderedHealthy = !ownerImpaired && owner?.relayWs === true;
+				// queued, not lost. A copy would only add to the same queue,
+				// unless that queue is far behind the fastest relay lane.
+				const orderedHealthy = !ownerImpaired && owner?.relayWs === true &&
+					ageMs < Math.max(2_000, 3 * relayAckBestMs);
 				if (ownerImpaired || (atEof && !orderedHealthy)) {
 					const cooldown = ownerImpaired
 						? rescueCooldownMs
