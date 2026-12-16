@@ -80,6 +80,26 @@ describe('direct file frame negotiation', () => {
 		}
 	);
 
+	it('bounds parallel direct windows by confirmed rate and releases the bound when lanes drain', async () => {
+		const sender = await ready(payload);
+		for (const id of [1, 2, 3]) addLane(sender, id, 65536);
+		sender['setPayloadBytes'](payload);
+		const lane = sender['lanes'].get(1)!;
+		lane.path = { details: { ...direct, rttMs: 90 }, pairId: 'path', discards: 0, remoteRelay: false };
+		lane.rttMs = lane.minRttMs = 90;
+		lane.lastAuthBytes = payload;
+		lane.ackP50Ms = 120;
+		const limit = () => sender['getLaneOutstandingLimit'](lane);
+		expect(limit()).toBe(4);
+		lane.recentAuthRateBps = 3 * 1024 * 1024;
+		expect(limit()).toBe(8);
+		lane.ackP50Ms = 300;
+		expect(limit()).toBe(6);
+		lane.ackP50Ms = 120;
+		sender['lanes'].get(3)!.draining = true;
+		expect(limit()).toBe(17);
+	});
+
 	it('waits a full baseline RTT between probes and ignores queue-inflated samples', async () => {
 		const sender = await ready(payload);
 		addLane(sender, 1, 65536);
@@ -135,25 +155,51 @@ describe('direct file frame negotiation', () => {
 		expect(lane.pacingRateBps).toBe(DIRECT_COLD_PACING_BPS * 2);
 	});
 
+	function directReceiver(rttMs: number) {
+		const saver = new ReceiverFileSaver(null);
+		const entry = { file_id: 1, relative_path: 'file', size, mime_type: null, sha256_hex: null };
+		saver['manifest'] = { protocol_version: 1, total_bytes: size, total_files: 1, entries: [entry] };
+		saver['entryById'].set(1, entry);
+		saver['cachedConn'] = { ...direct, rttMs };
+		saver['lastStatsPoll'] = performance.now();
+		const send = vi.fn();
+		const dc = { readyState: 'open', send } as unknown as RTCDataChannel;
+		const control = {
+			getTxControlSeq: () => 0n,
+			sealFrame: async (...args: unknown[]) => args[4]
+		} as unknown as AsyncTransferSession;
+		const receive = (index: number) => saver['handleOpenedFrame'](
+			{} as RTCPeerConnection, dc, control,
+			{ frame_type: FRAME_FILE_CHUNK, file_id: 1, seq: index, chunk_index: index, flags: 0 },
+			new Uint8Array(payload), async () => {}, () => {}, () => {}, 1
+		);
+		const feedback = () => send.mock.calls.map(([data]) => JSON.parse(new TextDecoder().decode(data)));
+		return { saver, send, receive, feedback };
+	}
+
+	it('SACKs two unique large frames behind a hole and grants credit only once', async () => {
+		const { saver, receive, feedback } = directReceiver(90);
+		try {
+			await receive(1);
+			await receive(1);
+			expect(feedback()).toHaveLength(0);
+			await receive(2);
+			expect(feedback()).toMatchObject([{
+				type: 'progress', bytes: 0, authenticated_total: 2 * payload, received_total: 0, sack_base: 0
+			}]);
+			await receive(0);
+			expect(feedback()).toHaveLength(2);
+			expect(feedback()[1]).toMatchObject({
+				type: 'credit', bytes: 3 * payload, contiguous_chunk_index: 3, reorder_bytes: 0
+			});
+		} finally {
+			await saver.abort();
+		}
+	});
+
 	it.each([[20, 2], [90, 1], [300, 1]])(
 		'returns startup credit after contiguous data at %i ms', async (rttMs, frames) => {
-			const saver = new ReceiverFileSaver(null);
-			const entry = { file_id: 1, relative_path: 'file', size, mime_type: null, sha256_hex: null };
-			saver['manifest'] = { protocol_version: 1, total_bytes: size, total_files: 1, entries: [entry] };
-			saver['entryById'].set(1, entry);
-			saver['cachedConn'] = { ...direct, rttMs };
-			saver['lastStatsPoll'] = performance.now();
-			const send = vi.fn();
-			const dc = { readyState: 'open', send } as unknown as RTCDataChannel;
-			const control = {
-				getTxControlSeq: () => 0n,
-				sealFrame: async (...args: unknown[]) => args[4]
-			} as unknown as AsyncTransferSession;
-			const receive = (index: number) => saver['handleOpenedFrame'](
-				{} as RTCPeerConnection, dc, control,
-				{ frame_type: FRAME_FILE_CHUNK, file_id: 1, seq: index, chunk_index: index, flags: 0 },
-				new Uint8Array(payload), async () => {}, () => {}, () => {}, 1
-			);
+			const { saver, receive, send } = directReceiver(rttMs);
 			try {
 				for (let index = 0; index < frames; index++) {
 					expect(send).not.toHaveBeenCalled();

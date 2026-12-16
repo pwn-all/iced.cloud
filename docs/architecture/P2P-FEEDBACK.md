@@ -320,3 +320,51 @@ E30 delivered the first chunk later at all three delays. In one 70 ms pair the d
 For 16 MiB at 90 ms and 100 Mbit/s the three E29 approval times were 6.605, 13.736 and 7.749 s. E30 took 6.488, 4.034 and 5.276 s. Median bulk rates were 19.34 and 31.03 Mbit/s respectively. The outlying E29 run was retained.
 
 [All 62 transfers](p2p-direct-e30.csv) passed direct route, size and SHA-256 checks. T and U indicate exploratory builds with normal and two-lane startup respectively. Their suffix gives the envelope size in multiples of 16 KiB. The main30 rows compare E29 and E30 with 8 MiB files. The 16 MiB series combines deep, deep2 and deep3. The separate resume trial simulated a primary failure at frame 100 and restarted at 93, with 196,416 duplicate bytes observed. Mixed runs used E23 as receiver (oldrx) or sender (oldtx) and both used legacy frames. Recovery, mixed versions and exploratory runs are excluded from the comparison table.
+
+## E32 · Parallel startup on delayed direct UDP
+
+This experiment tests why repeated transfers with the same nominal RTT finish at different times. E30 is `0fe9b7f`. E32 keeps its wire format and capability checks. For direct UDP with an initial RTT above 35 ms and at least 8 MiB, it starts four bulk associations, except on iOS. A host pair gets a maximum of four in that profile. The other direct routes retain their previous platform ceilings. Unknown or conflicting transport details skip this extra startup. The initial association count is selected before file geometry negotiation, so even an older peer may see additional connections.
+
+On a delayed large-frame direct path with at least three active bulk lanes, each lane targets at most 128 KiB of queued data. The outstanding budget uses a baseline RTT times the estimated delivery rate with 25% margin, rounded up to whole frames. Clean feedback permits two additional frames. The minimum is four and the existing per-lane ceiling, shared credit and lead gates still apply. The receiver reports progress after two large frames of new authenticated data during reordering. It returns credit for the contiguous prefix only. These changes let the receiver report progress while waiting for a slower association. A selective acknowledgment does not commit a file to disk.
+
+### Controlled comparison
+
+The [individual file runs](p2p-direct-e32.csv) use two Chromium 160.0.8195.19 processes on one machine in isolated Linux namespaces. The receiver emulates Pixel 7. The selected paths were host UDP across a virtual Ethernet pair, classified as Local network. Netem added half the stated RTT on each egress and applied the nominal bit rate in both directions with a 1,000-packet queue. Segmentation and receive offloads were disabled. The local signaling service handled setup. File bytes went over WebRTC directly. Neither a physical phone, a public NAT traversal path nor a carrier was involved.
+
+The table uses the compare32, wide32 and long32 series with alternating version order. Times start at sender approval and end with the browser download available. SHA-256 verification follows. Bulk speed divides payload bits by time from the first to last new chunk index at the receiver. The values are medians per build, except the single 10 Mbit/s observation. No injected loss was configured here. Each speed and completion time is summarized independently.
+
+| MiB | Added RTT ms | Mbit/s limit | Pairs | E30 bulk Mbit/s | E32 bulk Mbit/s | E30 completion ms | E32 completion ms |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| 8 | 70 | 100 | 3 | 30.55 | 54.21 | 3,081 | 1,979 |
+| 8 | 90 | 100 | 7 | 28.11 | 46.70 | 3,296 | 2,373 |
+| 8 | 110 | 100 | 3 | 24.72 | 40.26 | 3,752 | 2,745 |
+| 16 | 90 | 100 | 3 | 36.60 | 57.24 | 4,593 | 3,339 |
+| 128 | 90 | 100 | 3 | 28.54 | 56.44 | 38,775 | 20,354 |
+| 8 | 90 | 10 | 1 | 9.14 | 9.28 | 8,363 | 8,168 |
+
+In seven pairs at 8 MiB and 90 ms on the 100 Mbit/s link, E30 took 2,785–8,186 ms and E32 took 2,266–2,926 ms. One association contributed data in five E30 runs and two contributed in the other two. Four contributed in all seven E32 runs. The medians of the per-run sampled ACK p50 summaries were 145 and 147 ms respectively. Typical feedback latency changed little. Parallel delivery and the shorter slowest runs explain the observed improvement. The sample is too small to estimate rare stalls.
+
+Pair d4 illustrates the distinction. The first data took 836 ms on E30 and 916 ms on E32. Bulk lasted 7,282 and 1,952 ms respectively. E30 had a sampled ACK median of 295 ms, two gaps exceeding 250 ms and no netem drops. E32 received new data on three additional channels within 230 ms of the first. The counters distinguish packet drops in the test queue from duplicate application payload. The observations cannot identify all sources of SCTP or browser timing variance.
+
+### Other experiments
+
+- The P variants used bit 1 for a 128 KiB queue target, bit 2 for two starting associations on delayed host pairs and bit 4 for a 1.35 ramp factor. These changes alone produced inconsistent results on 16 MiB. In main31, E31 applied the delivery window even to a pair of lanes. Its 16 MiB median completion was 7,400 ms versus 4,418 ms on E30.
+- Q combined four lanes, shorter local queues and selective feedback. Two of its three 16 MiB trials dropped packets at the sender. R applied the new window only with at least three active lanes. All nine R trials had zero emulated drops. R and Q were exploratory builds. E32B in final32 and confirm32 repeats selected direct cases after adding an explicit UDP guard to E32. Its eight runs passed size and digest checks with no netem drops. At 90 ms and 100 Mbit/s, its single 8 and 128 MiB checks took 2,408 and 22,349 ms respectively. Its results are separate from the paired comparison.
+- For loss32, both egress queues independently injected 0.1% random loss. The two completion times were 6,624 and 9,115 ms for E30 and 3,810 and 3,438 ms for E32. No matching loss sequence was enforced.
+- In resume32 a primary failure at frame 100 restarted at frame 96. The receiver counted 130,944 duplicate bytes. Both directions with E23 in mix32 used a 16,362-byte maximum application message. No netem counters were recorded for resume32 or mix32. Other drop columns use deltas within each series. The ACK column takes the median of all sampled lane p50 values per run.
+
+### Transport controls
+
+The [reference runs](p2p-direct-e32-reference.csv) used four pre-opened reliable ordered associations with 65,472 bytes of synthetic payload and 42 bytes of framing, at 90 ms and 100 Mbit/s. A single timer in paced mode targeted 80 Mbit/s across all four. Both variants allow up to two queued messages per channel. These tests check indices, order and lengths and omit file work and application encryption.
+
+| Refill policy | MiB | Completed / attempted | Median bulk Mbit/s | Host drops across trials |
+|---|---:|---:|---:|---:|
+| Immediate | 8 | 3 / 3 | 3.00 | 2,592 |
+| Immediate | 16 | 3 / 3 | 6.63 | 2,294 |
+| Immediate | 128 | 1 / 1 | 40.18 | 541 |
+| 80 Mbit/s target | 8 | 3 / 3 | 61.73 | 0 |
+| 80 Mbit/s target | 16 | 3 / 3 | 66.77 | 0 |
+
+Every immediately refilled trial overflowed the emulator queue. These results are sensitive to burst size, queue model and target rate. They do not establish a browser throughput ceiling. The application runs also differ in when each channel starts delivering.
+
+The paced reference medians give E32 bulk ratios of 75.7% at 8 MiB and 85.7% at 16 MiB. These ratios describe the selected test configurations. The 80 Mbit/s target and fixed channel count are experimental controls. Device load, competing traffic, browser implementation and the actual network path can change the ordering.

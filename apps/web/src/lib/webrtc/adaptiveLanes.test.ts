@@ -82,6 +82,26 @@ describe('AdaptiveLaneController', () => {
 		).toEqual({ minLanes: 1, initialLanes: 2, hardMaxLanes: 8 });
 	});
 
+	it.each(['Local network', 'Direct P2P'] as const)('bounds parallel startup for delayed %s', connectionType => {
+		const profile = {
+			connectionType, isIos: false, isAndroid: false,
+			totalBytes: 8 * 1024 * 1024, initialRttMs: 36, initialTransport: 'UDP'
+		};
+		const local = connectionType === 'Local network';
+		for (const isAndroid of [true, false]) {
+			expect(computeAdaptiveLaneLimits({ ...profile, isAndroid })).toEqual({
+				minLanes: 1, initialLanes: 4, hardMaxLanes: local ? 4 : isAndroid ? 6 : 8
+			});
+		}
+		for (const change of [
+			{ isIos: true }, { totalBytes: profile.totalBytes - 1 }, { initialRttMs: 35 },
+			{ initialRttMs: Infinity }, { initialRttMs: NaN }, { initialRttMs: null },
+			{ initialTransport: null }, { initialTransport: 'TCP' }, { initialTransport: 'TURN UDP' }
+		]) {
+			expect(computeAdaptiveLaneLimits({ ...profile, ...change }).initialLanes).toBe(local ? 1 : 2);
+		}
+	});
+
 	it('prewarms one extra lane only on short direct desktop paths for large transfers', () => {
 		const profile = {
 			connectionType: 'Direct P2P' as const, isIos: false, isAndroid: false,

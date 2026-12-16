@@ -1,5 +1,7 @@
 import type { ConnectionTypeLabel } from './transferEngine';
 
+export const SHORT_DIRECT_RTT_MS = 35;
+
 export interface AdaptiveLaneProfile {
 	connectionType: ConnectionTypeLabel;
 	isIos: boolean;
@@ -91,16 +93,23 @@ export const MAX_SECONDARY_LANE_ID = 8;
 
 /**
  * Compute hardware-safe BULK data lane bounds (`L1..LN`, excluding dedicated control `L0`)
- * based solely on transport class and OS WebRTC limits (zero static bandwidth assumptions).
+ * from route, startup RTT, transfer size and platform limits.
  * Total PeerConnections = `1 (control PC0) + bulkLanes` (or `1` total when `< 4 MiB`).
  */
 export function computeAdaptiveLaneLimits(profile: AdaptiveLaneProfile): AdaptiveLaneLimits {
 	if (profile.totalBytes < ADAPTIVE_STRIPE_MIN_BYTES) {
 		return { minLanes: 0, initialLanes: 0, hardMaxLanes: 0 };
 	}
+	// A host pair can also span a routed network. On long direct paths
+	// a first probe can arrive after a medium-sized file has finished.
+	const rtt = profile.initialRttMs ?? 0;
+	const longDirect = !profile.isIos && profile.initialTransport === 'UDP' &&
+		Number.isFinite(rtt) && rtt > SHORT_DIRECT_RTT_MS && profile.totalBytes >= 8 * 1024 * 1024 &&
+		(profile.connectionType === 'Local network' || profile.connectionType === 'Direct P2P');
 	if (profile.connectionType === 'Local network') {
-		// 1 control PC + 1..2 bulk PCs (max 3 PCs total): LAN single SCTP usually saturates Wi-Fi/Ethernet
-		return { minLanes: 1, initialLanes: 1, hardMaxLanes: 2 };
+		return longDirect
+			? { minLanes: 1, initialLanes: 4, hardMaxLanes: 4 }
+			: { minLanes: 1, initialLanes: 1, hardMaxLanes: 2 };
 	}
 	if (profile.isIos) {
 		// Reserve one extra probe for long relay transfers. The controller
@@ -117,15 +126,15 @@ export function computeAdaptiveLaneLimits(profile: AdaptiveLaneProfile): Adaptiv
 			Number.isFinite(profile.initialRttMs) && (profile.initialRttMs ?? 0) >= 100 &&
 			profile.totalBytes >= ANDROID_RELAY_WARMUP_BYTES;
 		const allowProbes = slowSetup && profile.totalBytes >= 32 * 1024 * 1024;
-		return { minLanes: 1, initialLanes: slowSetup ? 6 : 2, hardMaxLanes: allowProbes ? MAX_SECONDARY_LANE_ID : 6 };
+		return { minLanes: 1, initialLanes: slowSetup ? 6 : longDirect ? 4 : 2, hardMaxLanes: allowProbes ? MAX_SECONDARY_LANE_ID : 6 };
 	}
 	// Desktop <-> Desktop: 1 control PC + up to 8 bulk PCs (`L1..L8`, max 9 PCs total)
-	// Only prewarm a third association on confirmed nearby desktop routes.
+	// A nearby desktop path can also benefit from a third lane on large transfers.
 	// Subsequent additions still need demand and a measured goodput gain.
 	const near = profile.connectionType === 'Direct P2P' &&
 		profile.totalBytes >= 128 * 1024 * 1024 &&
 		typeof profile.initialRttMs === 'number' && profile.initialRttMs > 0 && profile.initialRttMs <= 10;
-	return { minLanes: 1, initialLanes: near ? 3 : 2, hardMaxLanes: MAX_SECONDARY_LANE_ID };
+	return { minLanes: 1, initialLanes: near ? 3 : longDirect ? 4 : 2, hardMaxLanes: MAX_SECONDARY_LANE_ID };
 }
 
 // Before L0 opens, only a forced relay retry can guarantee that the

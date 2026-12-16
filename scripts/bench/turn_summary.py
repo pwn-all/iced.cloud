@@ -1,4 +1,4 @@
-"""Summarize individual TURN and raw WebRTC benchmark results without combining trials."""
+"""Summarize individual TURN, direct and raw WebRTC benchmark results without combining trials."""
 
 import argparse
 import csv
@@ -16,8 +16,15 @@ def summarize(path, lanes):
                 "fromApproval", "toFirst", "bulk", "tail"):
         row[key] = trial.get(key)
 
+    row["direct"] = trial.get("direct", "")
+    row["paceMbps"] = trial.get("paceMbps", "")
+    arrivals = trial.get("arrivals", {})
+    for key in ("maxGapMs", "gapsOver250ms"):
+        row[key] = arrivals.get(key, "")
+    row["contributingChannels"] = len(arrivals["laneStartsMs"]) if "laneStartsMs" in arrivals else ""
+
     def rate(milliseconds):
-        if not (row["ok"] and row["relay"] and milliseconds and milliseconds > 0):
+        if not (row["ok"] and (row["relay"] or row["direct"]) and milliseconds and milliseconds > 0):
             return ""
         return round(row["bytes"] * 1000 / (1024 ** 2 * milliseconds), 3)
 
@@ -52,7 +59,7 @@ def summarize(path, lanes):
         return [int(value) for value in re.findall(pattern, text)]
 
     for name, pattern in {
-        "rttMs": r"TCP/TLS · (\d+) ms",
+        "rttMs": r"(?:TCP/TLS|UDP) · (\d+) ms",
         "cap": r"out=\d+/(\d+)",
         "ackMs": r"ack=\d+/(\d+)",
         "qMs": r",q=(\d+)ms",

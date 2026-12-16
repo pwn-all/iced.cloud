@@ -12,7 +12,7 @@ import {
 	LONG_RELAY_RTT_MS, RELAY_QUEUE_ACK_SAMPLES, SLOW_RELAY_QUEUE_BYTES,
 	relayFileReader, tcpFeedbackDelay, tcpQueueCeiling
 } from './relayFlow';
-import type { LaneHealthMetric, LaneScalingSnapshot } from './adaptiveLanes';
+import { SHORT_DIRECT_RTT_MS, type LaneHealthMetric, type LaneScalingSnapshot } from './adaptiveLanes';
 import {
 	isTimerWorkerActive,
 	unthrottledClearInterval,
@@ -126,7 +126,6 @@ const TCP_SACK_THRESHOLD = 128 * 1024;
 // File data only. Control, manifests and legacy transfers retain v1 framing.
 const DIRECT_FRAME_SCALE = 4;
 const DIRECT_MESSAGE_BYTES = DIRECT_FRAME_SCALE * (CHUNK_PAYLOAD_BYTES + FRAME_CRYPTO_OVERHEAD_BYTES);
-const SHORT_DIRECT_RTT_MS = 35;
 const DIRECT_PAYLOAD_BYTES = DIRECT_MESSAGE_BYTES - FRAME_CRYPTO_OVERHEAD_BYTES;
 
 function supportsDirectFrames(pc: RTCPeerConnection): boolean {
@@ -744,6 +743,12 @@ export class HostFileSender {
 				lane.ackP50Ms !== null && lane.ackP50Ms <= 2 * baseMs + 35 &&
 				!this.recoveryActive && !this.retryChunks.length;
 			const extra = clean ? Math.min(12, Math.floor((baseMs - SHORT_DIRECT_RTT_MS) / 8)) : 0;
+			if (this.lanes.size >= 3 && this.getActiveBulkLaneCount() >= 3) {
+				// Keep the fixed part of the feedback allowance from multiplying
+				// with every warm lane. Expand only with confirmed delivery.
+				const frames = Math.ceil(estRate * baseMs * 1.25 / (1000 * this.negotiatedPayloadBytes));
+				return Math.max(4, Math.min(12 + extra, target, frames + (clean ? 2 : 0)));
+			}
 			return Math.max(6, Math.min(12 + extra, target));
 		}
 		if (isDirect) return Math.max(20, Math.min(96, target));
@@ -2697,6 +2702,12 @@ export class HostFileSender {
 							(32 * 1024);
 						queueBoundHw = Math.max(minQueueHw, Math.min(maxAllowedHw, rawQHw));
 					}
+					// Two queued large messages per busy association leave room for
+					// other lanes to make progress on the same path.
+					if (activeDataCount >= 3 && isDirectConn && this.negotiatedPayloadBytes === DIRECT_PAYLOAD_BYTES &&
+						(lane.minRttMs ?? 0) > SHORT_DIRECT_RTT_MS) {
+						queueBoundHw = Math.min(queueBoundHw, DIRECT_COLD_HIGH_WATER);
+					}
 					const laneTarget = Math.min(rawTarget, maxAllowedHw, queueBoundHw);
 					const stepUp = tcpTurn ? 16 * 1024 : isDirectConn ? 128 * 1024 : 64 * 1024;
 					const stepDown = isDirectConn ? 96 * 1024 : 32 * 1024;
@@ -4366,7 +4377,7 @@ export class ReceiverFileSaver {
 			}
 
 			const now = performance.now();
-			// A gap can stall contiguous credit while other TCP lanes keep
+			// A gap can stall contiguous credit while other lanes keep
 			// delivering. Report unique SACK progress without granting those
 			// buffered bytes as credit. Merge consecutive tiny gap closures
 			// within 8 ms. A large grant or the end of a file always wins.
@@ -4376,14 +4387,16 @@ export class ReceiverFileSaver {
 			const grantThreshold = plaintext.byteLength === DIRECT_PAYLOAD_BYTES
 				? DIRECT_PAYLOAD_BYTES * (this.currentFileBytes < 2 * 1024 * 1024 ? earlyFrames : earlyFrames * 2)
 				: FLOW_CREDIT_GRANT_THRESHOLD;
+			const sackThreshold = plaintext.byteLength === DIRECT_PAYLOAD_BYTES
+				? 2 * DIRECT_PAYLOAD_BYTES : this.tcpFeedback() ? TCP_SACK_THRESHOLD : Infinity;
 			const gapClosed = drainedGapChunks > 0 && this.creditAccumBytes > 0;
 			const gapWait = this.lastFeedbackAt + TCP_GAP_COALESCE_MS - now;
 			const mergeGap = gapClosed && gapWait > 0 && this.tcpFeedback() &&
 				this.creditAccumBytes < TCP_SACK_THRESHOLD && this.currentFileBytes < entry.size;
 			if (
 				this.creditAccumBytes >= grantThreshold ||
-				(receivedNewAuthChunk && this.reorderBytes > 0 && this.tcpFeedback() &&
-					this.authenticatedBytes - this.lastFeedbackAuthBytes >= TCP_SACK_THRESHOLD) ||
+				(receivedNewAuthChunk && this.reorderBytes > 0 &&
+					this.authenticatedBytes - this.lastFeedbackAuthBytes >= sackThreshold) ||
 				(gapClosed && !mergeGap)
 			) {
 				this.clearControlFeedbackTimer();

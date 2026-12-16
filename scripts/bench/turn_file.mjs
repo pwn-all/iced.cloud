@@ -45,6 +45,11 @@ async function instrument(page, receiver) {
 		const chunks = new Set();
 		window.measuredBytes = 0;
 		window.duplicateBytes = 0;
+		// Use a monotonic clock for gaps. Bins include idle periods, and each
+		// new file index is counted once even when a lane is replaced.
+		const arrivals = { maxGapMs: 0, gapsOver250ms: 0, bytesPer250ms: [], laneStartsMs: [] };
+		window.arrivals = arrivals;
+		let firstArrival, lastArrival;
 		if (!receiver) {
 			// Count messages that reach the worker, independently of scheduler
 			// diagnostics. Never retain payloads, file IDs, keys or session handles.
@@ -78,6 +83,7 @@ async function instrument(page, receiver) {
 				})).filter((server) => server.urls.length);
 				super({ ...config, iceServers, iceTransportPolicy: direct ? 'all' : 'relay' }, ...rest);
 				if (receiver) this.addEventListener('datachannel', ({ channel }) => {
+					let started = false;
 					channel.addEventListener('message', ({ data }) => {
 						// One file per run. Count every v1 FileChunk once across all
 						// lanes, including a short final frame arriving out of order.
@@ -92,6 +98,19 @@ async function instrument(page, receiver) {
 							return;
 						}
 						const now = Date.now();
+						const arrival = performance.now();
+						firstArrival ??= arrival;
+						if (!started) {
+							arrivals.laneStartsMs.push(Math.round(arrival - firstArrival));
+							started = true;
+						}
+						const gap = arrival - (lastArrival ?? arrival);
+						arrivals.maxGapMs = Math.max(arrivals.maxGapMs, Math.round(gap));
+						if (gap > 250) arrivals.gapsOver250ms++;
+						lastArrival = arrival;
+						const bin = Math.floor((arrival - firstArrival) / 250);
+						while (arrivals.bytesPer250ms.length <= bin) arrivals.bytesPer250ms.push(0);
+						arrivals.bytesPer250ms[bin] += payloadBytes;
 						window.firstData ??= now;
 						window.lastData = now;
 						window.measuredBytes += payloadBytes;
@@ -181,11 +200,11 @@ try {
 	const file = await download.path();
 	const done = Date.now();
 	clearInterval(ticker);
-	const [{ hostPairs, dataSeals }, { maxWire, first, last, peerPairs, measuredBytes, duplicateBytes }] = await Promise.all([
+	const [{ hostPairs, dataSeals }, { maxWire, first, last, peerPairs, measuredBytes, duplicateBytes, arrivals }] = await Promise.all([
 		host.evaluate(() => ({ hostPairs: window.pairChecks, dataSeals: window.dataSeals })),
 		peer.evaluate(() => ({
 			maxWire: window.maxWire, first: window.firstData, last: window.lastData, peerPairs: window.pairChecks,
-			measuredBytes: window.measuredBytes, duplicateBytes: window.duplicateBytes
+			measuredBytes: window.measuredBytes, duplicateBytes: window.duplicateBytes, arrivals: window.arrivals
 		}))
 	]);
 	const routeMatched = [hostPairs, peerPairs].every((pairs) => pairs.length > 0 && pairs.every(Boolean));
@@ -196,7 +215,7 @@ try {
 		startWall: new Date(start).toISOString(), version: browser.version(), bytes, ok, maxWire,
 		...(direct ? { direct: routeMatched } : { relay: routeMatched }), verified, measuredBytes, duplicateBytes,
 		counts: hostPairs.length + peerPairs.length, total: done - start, fromApproval: done - approved,
-		toFirst: first - approved, bulk, tail: done - last, dataSeals, logs: samples
+		toFirst: first - approved, bulk, tail: done - last, dataSeals, arrivals, logs: samples
 	}));
 	if (!ok || !routeMatched || !(bulk > 0)) process.exitCode = 1;
 } finally {
