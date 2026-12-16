@@ -4,6 +4,8 @@
 
 The [cross-service study](TRANSFERS.md) times file selection through download. The tests below start at sender approval and measure the transport. Keep these clocks separate.
 
+These 500 MiB tests predate the 16 December release. For rate control on direct paths, the WebSocket relay on TCP-only paths and the before/after runs against iced.cloud, see [P2P-RATE](P2P-RATE.md).
+
 ## 500 MiB file transfers
 
 On 15 December 2026 we ran the updated WebRTC client on three Linux servers in Germany. The closest pair reached **30.05 MiB/s** over a full file. For the same B → C payload, median throughput was **13.79 MiB/s through Germany** and **4.86 MiB/s through the US**. These are small samples with different relay configurations. They cannot isolate the effect of distance or predict a particular phone’s speed.

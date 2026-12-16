@@ -2,6 +2,8 @@
 
 **15 December 2026** · [Run data](p2p-startup.csv) · [500 MiB client experiments](P2P-FEEDBACK.md) · [Transport and relay tests](BENCHMARKS.md) · [Other sharing services](TRANSFERS.md) · [README](../../README.md)
 
+These runs predate the 16 December release, which changed lane counts on long direct paths and added the WebSocket relay. Updated Germany–Brazil results are in [TRANSFERS](TRANSFERS.md); the transport changes are in [P2P-RATE](P2P-RATE.md).
+
 **WebWormhole had the shortest median for 200 KiB at matched latency.** The new iced.cloud client cut its own median by 1.35 s in a separate build comparison. The time saved came almost entirely before host approval. The tests below used direct WebRTC between browsers.
 
 ## Public sites · 200 KiB

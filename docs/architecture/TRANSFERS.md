@@ -1,6 +1,23 @@
 # How long does a file take to arrive?
 
-**15 December 2026**　·　[Direct P2P comparison](P2P.md)　·　[Measurements by run](transfers-public.csv)　·　[500 MiB transport tests](BENCHMARKS.md)　·　[Back to README](../../README.md)
+**16 December 2026**　·　[Direct P2P comparison](P2P.md)　·　[16 December runs](transfers-public-dec16.csv)　·　[15 December runs](transfers-public.csv)　·　[500 MiB transport tests](BENCHMARKS.md)　·　[Back to README](../../README.md)
+
+## 16 December: Germany and Brazil after the relay release
+
+We repeated the real-network series with the same worker and the same two eight-vCPU machines, a German host and a Brazilian host with a mean ping of 211 ms between them. iced.cloud served the release from this branch (`app.B3NcYlvF.js` with the WebSocket relay API). FilePizza, Send and Wormhole were measured as served that evening. The clock started at file selection on the open sender page and stopped when Chromium saved the receiver's download. Every transfer passed the length and SHA-256 check. The runs started between 21:00 and 21:27 UTC. We did not repeat the controlled-latency series or the endpoint pings.
+
+| Direction | Size | iced.cloud | FilePizza | Send | Wormhole |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Germany → Brazil | 200 KiB, median of 5 | **4.97 s** | 5.41 s | 6.02 s | 6.12 s |
+| Brazil → Germany | 200 KiB, median of 5 | 4.87 s | 5.09 s | **2.94 s** | 8.95 s |
+| Germany → Brazil | 100 MiB, one run | 73.15 s | 497.71 s | 76.85 s | **36.14 s** |
+| Brazil → Germany | 100 MiB, one run | 41.13 s | 350.47 s | **33.12 s** | 46.26 s |
+
+iced.cloud and FilePizza used direct WebRTC in every run, with selected-pair RTTs of 192–209 ms. On 15 December the same iced.cloud transfers of 100 MiB took 114.55 s and 49.26 s. The release starts long direct paths with six lanes instead of four (see [P2P-RATE](P2P-RATE.md#long-direct-p2p-paths)). Send's totals include its upload: 55.5 s of the 76.85 s from Germany and 30.9 s of the 33.12 s from Brazil passed before the link existed. Wormhole can download while it uploads. Single large runs cannot establish a ranking; the 200 KiB medians come from five rounds with rotated service order.
+
+The sections below are the 15 December study.
+
+## 15 December study
 
 We sent one random file per sender and size through [FilePizza](https://file.pizza/), [iced.cloud](https://iced.cloud/file), [Send](https://send.vis.ee/) and [Wormhole](https://wormhole.app/). The clock started at file selection on the open sender page and stopped when Chromium saved the receiver’s download. We checked file length and SHA-256 afterwards.
 
