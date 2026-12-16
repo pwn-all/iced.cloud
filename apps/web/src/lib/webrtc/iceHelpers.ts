@@ -38,12 +38,14 @@ export const EMPTY_REMOTE_ICE_GRACE_MS = 4_500;
 export const ANDROID_ICE_CHECK_MS = 1_200;
 
 // A healthy local STUN and TURN response distinguishes asymmetric
-// gathering from a slow or incomplete setup at both ends.
+// gathering from a slow or incomplete setup at both ends. One reflexive
+// and one relayed candidate prove that. Another STUN server timing out
+// (701, often an unreachable IPv6 or a blocked public server) neither
+// disproves it nor should hold the retry until gathering completes.
 export function canShortenIceGrace(
-	pc: Pick<RTCPeerConnection, 'iceGatheringState'>, diag: IceDiagSummary
+	_pc: Pick<RTCPeerConnection, 'iceGatheringState'>, diag: IceDiagSummary
 ): boolean {
-	return pc.iceGatheringState === 'complete' && diag.localSrflx > 0 &&
-		diag.localRelay > 0 && diag.iceErrors === 0;
+	return diag.localSrflx > 0 && diag.localRelay > 0;
 }
 
 export function noRemoteIcePath(

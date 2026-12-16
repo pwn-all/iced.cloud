@@ -153,7 +153,9 @@ async function instrument(page, receiver) {
 				const firstStage = fallback && labRelay && !tcpStage;
 				const iceServers = direct || firstStage ? [] : labRelay ? [labRelay] : (config.iceServers ?? []).map((server) => ({
 					...server,
-					urls: [server.urls].flat().filter((url) => url.startsWith('turn:') && url.endsWith('transport=tcp'))
+					// TCP or TLS TURN only (turns: is TLS over TCP).
+					urls: [server.urls].flat().filter((url) => url.startsWith('turns:') ||
+						(url.startsWith('turn:') && url.endsWith('transport=tcp')))
 				})).filter((server) => server.urls.length);
 				const iceTransportPolicy = direct || (firstStage && !receiver) ? 'all' : 'relay';
 				super(wan ? config : { ...config, iceServers, iceTransportPolicy }, ...rest);
@@ -205,7 +207,7 @@ async function instrument(page, receiver) {
 							? local.protocol === 'udp' && local.candidateType === 'host' &&
 								['host', 'prflx'].includes(remote.candidateType)
 							: local.candidateType === 'relay' &&
-								local.relayProtocol === 'tcp' && remote.candidateType === 'relay');
+								['tcp', 'tls'].includes(local.relayProtocol) && remote.candidateType === 'relay');
 						clearInterval(tick);
 					}
 				}, 50);

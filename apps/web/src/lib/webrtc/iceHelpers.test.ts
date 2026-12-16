@@ -154,12 +154,13 @@ describe('asymmetric ICE gathering', () => {
 	});
 });
 
-it('reserves the shorter grace for completed local STUN and relay discovery without errors', () => {
+it('reserves the shorter grace for local STUN and relay discovery', () => {
 	const diag = { ...createEmptyIceDiag('idle', true), localSrflx: 2, localRelay: 1 };
 	const pc = { iceGatheringState: 'complete' as const };
 	expect(canShortenIceGrace(pc, diag)).toBe(true);
-	expect(canShortenIceGrace({ iceGatheringState: 'gathering' }, diag)).toBe(false);
-	for (const change of [{ localSrflx: 0 }, { localRelay: 0 }, { iceErrors: 1 }]) {
+	// Another STUN server still timing out does not hold the retry.
+	expect(canShortenIceGrace({ iceGatheringState: 'gathering' }, { ...diag, iceErrors: 2, lastErrorCode: 701 })).toBe(true);
+	for (const change of [{ localSrflx: 0 }, { localRelay: 0 }]) {
 		expect(canShortenIceGrace(pc, { ...diag, ...change })).toBe(false);
 	}
 });

@@ -1437,7 +1437,6 @@
 		const iosPair = /ios|iphone|ipad|ipod/i.test(peerOs) || /iphone|ipad|ipod/i.test(navigator.userAgent) ||
 			(navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
 		const androidPair = !iosPair && (/android/i.test(peerOs) || /android/i.test(navigator.userAgent));
-		const androidReceiver = androidPair && /android/i.test(peerOs);
 		const canFallbackTcpTurn =
 			!includeTcpTurn &&
 			hostData.fallbackEnabled &&
@@ -1514,8 +1513,9 @@
 						}
 						if (noRemoteIcePath(pc, diag)) escalateOrFail();
 					};
-					emptyRemoteTimers.set(peerId, setTimeout(() => check(androidReceiver),
-						androidReceiver ? ANDROID_ICE_CHECK_MS : EMPTY_REMOTE_ICE_GRACE_MS));
+					// Any receiver signals its host candidates right behind the
+					// answer, so the early check applies to every platform.
+					emptyRemoteTimers.set(peerId, setTimeout(() => check(true), ANDROID_ICE_CHECK_MS));
 				});
 			}
 
