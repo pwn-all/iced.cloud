@@ -1633,7 +1633,8 @@
 				checkedIcePair = true;
 				const path = await detectConnectionDetails(pc);
 				if (opened || escalated || hostPcs.get(peerId) !== pc || hostActiveAttempt.get(peerId) !== attemptId ||
-					hostControlState(pc) !== 'ready' || path.transportDetail !== 'TURN TCP/TLS' || relayUsable()) return;
+					hostControlState(pc) !== 'ready' || path.transportDetail !== 'TURN TCP/TLS' ||
+					(relayUsable() && hostData?.hostedRelay !== false)) return;
 				// Overlap the connection setup already budgeted for this route
 				// with the L0 handshake. Data still waits for manifest_ready.
 				prewarm(computeAdaptiveLaneLimits({
@@ -1735,7 +1736,9 @@
 				const lastLaneReplacedAt = new Map<number, number>();
 				// A browser pins WebRTC TCP relay sockets at 128 KiB. On a TCP-only
 				// path, carry bulk data over the server's WebSocket relay instead.
-				const relayPlanned = useDedicatedControlPlane && relayUsable() &&
+				// A host that chose its own TURN or direct-only never sends data
+				// through iced.cloud; the server enforces the same consent.
+				const relayPlanned = useDedicatedControlPlane && relayUsable() && hostData?.hostedRelay !== false &&
 					(includeTcpTurn || details.transportDetail === 'TURN TCP/TLS');
 				let startWebRtcLanes: (() => void) | null = null;
 				let relayCarriesBulk = false;
@@ -1895,7 +1898,7 @@
 
 			// L0 must be offered first. The manifest still gates all file data.
 			// On a forced TCP retry the relay replaces WebRTC bulk lanes.
-			if (!(relayUsable() && includeTcpTurn && totalBytes >= ADAPTIVE_STRIPE_MIN_BYTES)) {
+			if (!(relayUsable() && hostData?.hostedRelay !== false && includeTcpTurn && totalBytes >= ADAPTIVE_STRIPE_MIN_BYTES)) {
 				prewarm(earlyBulkLaneCount(totalBytes, hostPeerResumeExpected.has(peerId), includeTcpTurn, androidPair));
 			}
 

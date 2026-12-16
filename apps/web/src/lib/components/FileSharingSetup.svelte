@@ -218,6 +218,7 @@
 				pinOrPassword: credential,
 				connectionMode: displayMode,
 				fallbackEnabled,
+				hostedRelay: backendRelayConsent,
 				iceServers: effectiveIceServers,
 				files
 			});

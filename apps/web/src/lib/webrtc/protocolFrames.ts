@@ -590,6 +590,8 @@ export interface PendingHostRoomHandoff {
 	pinOrPassword: string;
 	connectionMode: string;
 	fallbackEnabled: boolean;
+	/** The host chose iced.cloud's relays. Only then may bulk data use the API's WebSocket relay. */
+	hostedRelay?: boolean;
 	iceServers: RTCIceServer[];
 	files: SelectedFileItem[];
 }
@@ -602,6 +604,7 @@ export interface SessionHostRoomMeta {
 	shareUrl: string;
 	connectionMode: string;
 	fallbackEnabled: boolean;
+	hostedRelay?: boolean;
 	iceServers: RTCIceServer[];
 }
 
@@ -629,6 +632,7 @@ export function setPendingHostRoom(data: PendingHostRoomHandoff): void {
 				shareUrl: data.shareUrl,
 				connectionMode: data.connectionMode,
 				fallbackEnabled: data.fallbackEnabled,
+				hostedRelay: data.hostedRelay,
 				iceServers: stripIceCredentials(data.iceServers)
 			};
 			window.sessionStorage.setItem(sessionMetaKey(data.roomId), JSON.stringify(meta));

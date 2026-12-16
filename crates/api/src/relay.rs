@@ -7,7 +7,8 @@
 //!
 //! The relay never sees plaintext. Every message is a frame that is already
 //! sealed with the lane key the two browsers derived from their end-to-end
-//! session. The host proves room ownership with its host token. Both sides
+//! session. The host proves room ownership with its host token, and the
+//! room must have accepted the hosted relays. Both sides
 //! present the same random 256-bit ticket, which the host sends to the
 //! receiver over the encrypted control lane. Sockets pair on that ticket.
 
@@ -247,7 +248,9 @@ async fn handle_relay_socket(
             host_token,
             ticket,
         } => match state.rooms.verify_host(&room_id, &host_token).await {
-            Ok(room) => (Side::Host, ticket, Some(room.room_uid)),
+            // Only rooms that accepted the hosted relays may carry data here.
+            Ok(room) if room.explicit_relay_consent => (Side::Host, ticket, Some(room.room_uid)),
+            Ok(_) => return reject(socket, "relay_not_allowed").await,
             Err(_) => return reject(socket, "unauthorized").await,
         },
         RelayHello::Peer { ticket } => (Side::Peer, ticket, None),
