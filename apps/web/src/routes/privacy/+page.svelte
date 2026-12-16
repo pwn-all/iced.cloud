@@ -40,7 +40,7 @@
 			<li>Registered shortened destination URLs: deleted within at most 1 calendar month.</li>
 			<li>Aggregated link analytics: contain zero visitor IP addresses or individual profiles and are deleted after the original maximum link lifetime (or immediately on manual deletion).</li>
 			<li>Issued 7-character IDs: retained strictly as bare identifiers without content to prevent old links from ever pointing to new destinations.</li>
-			<li>New file rooms allow hosted STUN and TURN by default. These services can see your IP address during connection setup. When the route shows Secure Relay, TURN forwards encrypted packets and can observe transfer timing and volume.</li>
+			<li>New file rooms allow hosted STUN and TURN by default. These services can see your IP address during connection setup. When the route shows Secure Relay, TURN, or on networks without UDP the iced.cloud WebSocket relay, forwards encrypted data and can observe transfer timing and volume. Neither stores it.</li>
 			<li>File sharing contents, filenames, and folder structures: never stored on iced.cloud servers.</li>
 			<li>Rate-limit IP hashes: processed via rotating keyed HMACs in volatile memory (Valkey without disk persistence) and expired automatically.</li>
 		</ul>

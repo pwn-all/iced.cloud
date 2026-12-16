@@ -23,7 +23,8 @@
 			</div>
 			<p>
 				Both browsers must stay online. WebRTC prefers a direct LAN or Internet connection.
-				A TURN relay can forward encrypted packets when needed. The signaling API has no file
+				A TURN relay can forward encrypted packets when needed. On networks without UDP, the API's
+				WebSocket relay forwards the same encrypted frames without storing them. There is no file
 				upload endpoint. File contents, filenames, folder structure and keys stay private to the peers.
 			</p>
 		</article>
@@ -95,9 +96,10 @@
 			</li>
 			<li>
 				<strong>STUN and TURN</strong> are enabled by default on iced.cloud. Both services can see
-				your IP address during connection setup. A selected TURN relay also sees traffic timing
-				and volume. To prevent relay use, turn off <strong>Fallback to TURN / STUN</strong> in
-				File Sharing Settings before creating a room. STUN can still help establish a direct connection.
+				your IP address during connection setup. A selected TURN relay, or the WebSocket relay used
+				on networks without UDP, also sees traffic timing and volume. To prevent relay use, turn off
+				<strong>Fallback to TURN / STUN</strong> in File Sharing Settings before creating a room, or
+				choose your own TURN server. STUN can still help establish a direct connection.
 			</li>
 			<li>
 				<strong>No Malware Scanning of Encrypted Files:</strong> Because transfers are end-to-end
