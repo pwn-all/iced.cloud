@@ -78,6 +78,7 @@
 		RELAY_LANES,
 		newRelayTicket,
 		openRelay,
+		preconnectRelay,
 		relayUrl,
 		type RelayChannel,
 		type RelayOffer
@@ -1765,8 +1766,9 @@
 					};
 					if (!relayPlanned) startWebRtcLanes();
 				}
-				// Relay lanes start once the receiver confirms support. Any failure
-				// falls back to WebRTC lanes.
+				// Both clients come from the same deployment, so offer relay lanes
+				// with the manifest instead of a round trip later. A receiver that
+				// does not answer them, or a failed pairing, falls back to WebRTC.
 				const startRelayLanes = async () => {
 					const ids = Array.from({ length: RELAY_LANES }, (_, i) => i + 1);
 					const ok = await Promise.all(ids.map((id) => startHostRelayLane(peerId, id, attemptId)));
@@ -1785,6 +1787,8 @@
 				hostResumeTickets.set(ticket, ticketEntry);
 				try {
 					const crypto = await ensureCrypto();
+					// sendFiles binds the control lane before its first await.
+					if (relayPlanned) queueMicrotask(() => void startRelayLanes());
 					await sender.sendFiles(
 						pc,
 						dc,
@@ -1804,9 +1808,7 @@
 							dedicatedControlLane: useDedicatedControlPlane,
 							rttChannel: rttDc,
 							onPeerReady: (peer) => {
-								if (!relayPlanned) return;
-								if (peer.relayWs) void startRelayLanes();
-								else startWebRtcLanes?.();
+								if (relayPlanned && !peer.relayWs) startWebRtcLanes?.();
 							},
 							onRequestLaneReplacement: (laneId) => {
 								if (
@@ -2797,6 +2799,9 @@
 		receiverConnectedStage = null;
 		receiverStageDeadlineMs = Date.now() + stageTimeoutMs;
 		receiverConnError = '';
+		// A TCP retry means no UDP path: the host will offer relay lanes as soon
+		// as the control lane opens. Overlap their handshakes with its setup.
+		if (includeTcpTurn) preconnectRelay(relayUrl(signalingUrl()));
 		receiverFailedStages = includeTcpTurn ? ['lan', 'p2p'] : [];
 
 		const diag = createEmptyIceDiag();

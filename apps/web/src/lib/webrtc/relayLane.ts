@@ -16,6 +16,62 @@ export const RELAY_LANES = 2;
 /** Give up on the relay and use WebRTC lanes after this long. */
 export const RELAY_PAIR_TIMEOUT_MS = 8_000;
 const LOW_POLL_MS = 4;
+// The server closes a socket that sends no hello within 10 s.
+const PRECONNECT_MAX_AGE_MS = 8_000;
+
+const preconnected: Array<{ url: string; ws: WebSocket; at: number }> = [];
+
+/**
+ * Open relay sockets before the offer arrives. On a phone the TCP, TLS and
+ * WebSocket handshakes take several round trips, while the encrypted control
+ * lane that carries the ticket is still being set up.
+ */
+export function preconnectRelay(url: string, count = RELAY_LANES): void {
+	dropStale();
+	const have = preconnected.filter((p) => p.url === url).length;
+	for (let i = have; i < count; i++) {
+		let ws: WebSocket;
+		try {
+			ws = new WebSocket(url);
+		} catch {
+			return;
+		}
+		ws.binaryType = 'arraybuffer';
+		const entry = { url, ws, at: performance.now() };
+		preconnected.push(entry);
+		const forget = () => {
+			const i = preconnected.indexOf(entry);
+			if (i >= 0) preconnected.splice(i, 1);
+		};
+		ws.addEventListener('close', forget);
+		ws.addEventListener('error', forget);
+		setTimeout(() => {
+			if (preconnected.includes(entry)) {
+				forget();
+				ws.close();
+			}
+		}, PRECONNECT_MAX_AGE_MS);
+	}
+}
+
+function dropStale(): void {
+	const now = performance.now();
+	for (let i = preconnected.length - 1; i >= 0; i--) {
+		const p = preconnected[i];
+		if (now - p.at > PRECONNECT_MAX_AGE_MS || p.ws.readyState > WebSocket.OPEN) {
+			preconnected.splice(i, 1);
+			p.ws.close();
+		}
+	}
+}
+
+function takePreconnected(url: string): WebSocket | null {
+	dropStale();
+	const i = preconnected.findIndex((p) => p.url === url);
+	if (i < 0) return null;
+	const [p] = preconnected.splice(i, 1);
+	return p.ws;
+}
 
 export type RelayHello =
 	| { role: 'host'; room_id: string; host_token: string; ticket: string }
@@ -126,7 +182,7 @@ export function openRelay(url: string, hello: RelayHello, laneId: number,
 	return new Promise((resolve, reject) => {
 		let ws: WebSocket;
 		try {
-			ws = new WebSocket(url);
+			ws = takePreconnected(url) ?? new WebSocket(url);
 		} catch (err) {
 			reject(err);
 			return;
@@ -160,7 +216,8 @@ export function openRelay(url: string, hello: RelayHello, laneId: number,
 			finish(msg.paired === true ? null : new Error(`Relay refused: ${msg.error ?? 'unknown'}`));
 		};
 		const timer = setTimeout(() => finish(new Error('Relay pairing timed out.')), timeoutMs);
-		ws.addEventListener('open', () => ws.send(JSON.stringify(hello)));
+		if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(hello));
+		else ws.addEventListener('open', () => ws.send(JSON.stringify(hello)));
 		ws.addEventListener('message', onMessage);
 		ws.addEventListener('close', () => finish(new Error('Relay closed before pairing.')));
 		ws.addEventListener('error', () => finish(new Error('Relay connection failed.')));

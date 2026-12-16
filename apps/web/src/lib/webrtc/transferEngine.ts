@@ -366,6 +366,7 @@ export class HostFileSender {
 	private onRequestLaneReplacement?: (laneId: number, reason: string) => boolean | void;
 	private onPeerReady?: (peer: { relayWs: boolean }) => void;
 	private peerSupportsRelayWs = false;
+	private pendingRelayLimits: { credit: unknown; reorder: unknown } | null = null;
 	private controlDc: RTCDataChannel | null = null;
 	private controlSession: AsyncTransferSession | null = null;
 	private negotiatedMaxCreditBytes = INITIAL_FLOW_CREDIT_BYTES;
@@ -1161,6 +1162,7 @@ export class HostFileSender {
 			lane.discardCeilingHw = RELAY_WS_HIGH_WATER;
 		}
 		this.lanes.set(laneId, lane);
+		if (relayWs) this.applyRelayLimits();
 		if (this.isDirectCcLane(lane)) this.syncDirectLanes();
 		void this.refreshLanePath(lane);
 		this.hasEverOpenedBulkLane = true;
@@ -1175,7 +1177,7 @@ export class HostFileSender {
 	async sendRelayOffer(offer: { lane: number; incarnation: number; ticket: string }): Promise<boolean> {
 		const dc = this.controlDc;
 		const session = this.controlSession;
-		if (!dc || !session || dc.readyState !== 'open' || this.cancelled || !this.peerSupportsRelayWs) return false;
+		if (!dc || !session || dc.readyState !== 'open' || this.cancelled) return false;
 		const payload = new TextEncoder().encode(JSON.stringify({ type: 'relay_offer', ...offer }));
 		const wire = await session.sealFrame(FRAME_CONTROL, 0, 0n, 0, payload);
 		if (dc.readyState !== 'open' || this.cancelled) return false;
@@ -1318,7 +1320,24 @@ export class HostFileSender {
 		return true;
 	}
 
-	private applyNegotiatedReceiverLimits(initialCreditBytes: unknown, maxReorderBytes: unknown, relay = false): void {
+	private hasRelayLane(): boolean {
+		for (const lane of this.lanes.values()) if (lane.relayWs && !lane.closed) return true;
+		return false;
+	}
+
+	private applyRelayLimits(): void {
+		const pending = this.pendingRelayLimits;
+		if (!pending || !this.hasRelayLane()) return;
+		this.pendingRelayLimits = null;
+		const credit = typeof pending.credit === 'number' && pending.credit > this.negotiatedMaxCreditBytes
+			? pending.credit : undefined;
+		const reorder = typeof pending.reorder === 'number' && pending.reorder > this.negotiatedMaxReorderBytes
+			? pending.reorder : undefined;
+		this.applyNegotiatedReceiverLimits(credit, reorder, true);
+		this.wakeAll();
+	}
+
+	private applyNegotiatedReceiverLimits(initialCreditBytes: unknown, maxReorderBytes: unknown, relay = this.hasRelayLane()): void {
 		if (typeof maxReorderBytes === 'number' && maxReorderBytes >= 512 * 1024) {
 			const clampedReorderBytes = Math.min(relay ? RELAY_MAX_REORDER_BYTES : DESKTOP_MAX_REORDER_BYTES,
 				Math.floor(maxReorderBytes));
@@ -1578,15 +1597,10 @@ export class HostFileSender {
 			this.onPeerReady?.({ relayWs: this.peerSupportsRelayWs });
 			this.wakeAll();
 		} else if (msg.type === 'relay_limits') {
-			// Only raise limits while relay lanes carry the data.
-			if (this.peerSupportsRelayWs && Array.from(this.lanes.values()).some((l) => l.relayWs && !l.closed)) {
-				const credit = typeof msg.initial_credit_bytes === 'number' &&
-					msg.initial_credit_bytes > this.negotiatedMaxCreditBytes ? msg.initial_credit_bytes : undefined;
-				const reorder = typeof msg.max_reorder_bytes === 'number' &&
-					msg.max_reorder_bytes > this.negotiatedMaxReorderBytes ? msg.max_reorder_bytes : undefined;
-				this.applyNegotiatedReceiverLimits(credit, reorder, true);
-				this.wakeAll();
-			}
+			// The receiver raised its limits for relay lanes. Apply them once one
+			// is attached here; it can pair on the receiver first.
+			this.pendingRelayLimits = { credit: msg.initial_credit_bytes, reorder: msg.max_reorder_bytes };
+			this.applyRelayLimits();
 		} else if (msg.type === 'credit' || msg.type === 'progress') {
 			this.ctrlFramesReceived += 1;
 			if (msg.type === 'credit' && typeof msg.bytes === 'number' && msg.bytes > 0) {
@@ -2272,14 +2286,17 @@ export class HostFileSender {
 				const rtt = Math.max(controlRtt, owner?.minRttMs ?? 0);
 				const rescueCooldownMs = Math.max(900, Math.min(2_500, rtt * 4));
 				const ageMs = nowMs - rec.lastSentAt;
-				if (ownerImpaired || atEof) {
+				// A healthy relay lane is one ordered TCP stream: its frames are
+				// queued, not lost. A copy would only add to the same queue.
+				const orderedHealthy = !ownerImpaired && owner?.relayWs === true;
+				if (ownerImpaired || (atEof && !orderedHealthy)) {
 					const cooldown = ownerImpaired
 						? rescueCooldownMs
 						: Math.max(1_000, Math.min(3_500, rtt * 4 + ownerDrainMs * 0.8));
 					if (ageMs >= cooldown) {
 						impairedCandidates.push(rec);
 					}
-				} else if (nearReorderPressure && rec.chunkIndex < this.receiverContiguousChunkIndex + 4) {
+				} else if (!orderedHealthy && nearReorderPressure && rec.chunkIndex < this.receiverContiguousChunkIndex + 4) {
 					const healthyCooldown = Math.max(1_800, Math.min(6_000, rtt * 5 + ownerDrainMs * 1.15));
 					if (ageMs >= healthyCooldown) {
 						healthyGapCandidates.push(rec);
