@@ -123,9 +123,18 @@ const FLOW_CREDIT_GRANT_THRESHOLD = 256 * 1024; // Credit refresh every 256 KiB 
 const CONTROL_FEEDBACK_DELAY_MS = 150;
 const TCP_GAP_COALESCE_MS = 8;
 const TCP_SACK_THRESHOLD = 128 * 1024;
+// File data only. Control, manifests and legacy transfers retain v1 framing.
+const DIRECT_MESSAGE_BYTES = 64 * 1024;
+const DIRECT_PAYLOAD_BYTES = DIRECT_MESSAGE_BYTES - FRAME_CRYPTO_OVERHEAD_BYTES;
+
+function supportsDirectFrames(pc: RTCPeerConnection): boolean {
+	const limit = pc.sctp?.maxMessageSize;
+	return limit === 0 || (typeof limit === 'number' && limit >= DIRECT_MESSAGE_BYTES);
+}
+
 const STRIPE_BLOCK_CHUNKS = 8; // ~128 KiB dynamic work-pull block per lane
 const CRYPTO_BATCH_CHUNKS = 4;
-const FAST_DIRECT_BATCH_CHUNKS = 8; // Up to 128 KiB per worker call, still 16 KiB per SCTP message.
+const FAST_DIRECT_BATCH_CHUNKS = 8;
 const FAST_DIRECT_RATE = 16 * 1024 * 1024;
 const MOBILE_MAX_REORDER_BYTES = 4 * 1024 * 1024; // 4 MiB hard cap on mobile out-of-order buffer
 const DESKTOP_MAX_REORDER_BYTES = 8 * 1024 * 1024; // 8 MiB hard cap on desktop out-of-order buffer
@@ -141,6 +150,7 @@ const STATS_POLL_INTERVAL_MS = 2000;
 const RESUME_HANDSHAKE_TIMEOUT_MS = 5_000;
 
 interface ResumeRequestPayload {
+	chunk_payload_bytes?: number;
 	completed_file_ids: number[];
 	current_file_id: number;
 	byte_offset: number;
@@ -291,6 +301,7 @@ export class HostFileSender {
 	private lastContiguousAt = 0;
 	private lastControlAt = 0;
 	private manifestReady = false;
+	private peerSupportsDirectFrames = false;
 	private dedicatedControlLane = false;
 	private hasEverOpenedBulkLane = false;
 	private zeroBulkLanesSince = 0;
@@ -540,8 +551,10 @@ export class HostFileSender {
 		lane.probeAuthAt = now;
 		lane.probeAuthBytes = lane.lastAuthBytes;
 		const route = lane.path?.details;
+		const large = this.negotiatedPayloadBytes === DIRECT_PAYLOAD_BYTES;
+		const ackBudget = large ? Math.max(50, 2 * (lane.minRttMs ?? 0) + 35) : 50;
 		if (!route || (route.connectionType !== 'Local network' && route.connectionType !== 'Direct P2P') ||
-			!lane.rttMs || lane.rttMs > 15 || lane.ackP50Ms === null || lane.ackP50Ms > 50 ||
+			!lane.rttMs || lane.rttMs > (large ? 35 : 15) || lane.ackP50Ms === null || lane.ackP50Ms > ackBudget ||
 			lane.health !== 'healthy' || lane.draining || lane.packetsDiscardedOnSend > 0 ||
 			this.paused || this.recoveryActive || this.fileTransitionActive ||
 			this.receiverReorderBytes > this.negotiatedMaxReorderBytes / 4 ||
@@ -686,7 +699,8 @@ export class HostFileSender {
 	}
 
 	private getLaneOutstandingLimit(lane: ActiveLane, fallbackOnly = false): number {
-		if (lane.laneId === 0) return 256;
+		const scale = this.negotiatedPayloadBytes === DIRECT_PAYLOAD_BYTES ? 4 : 1;
+		if (lane.laneId === 0) return 256 / scale;
 		const ct = this.laneRoute(lane).connectionType;
 		const isDirect = ct === 'Local network' || ct === 'Direct P2P';
 		const isTcpTurn = this.laneUsesTcp(lane);
@@ -698,9 +712,9 @@ export class HostFileSender {
 			lane.lastAuthBytes - lane.initialAuthBytes < 8 * this.negotiatedPayloadBytes) return 2;
 		if (!hasDelivered) {
 			// Gentle cold-start unconfirmed budget until this incarnation proves real delivery (~1 RTT)
-			return isDirect ? 16 : 12;
+			return (isDirect ? 16 : 12) / scale;
 		}
-		if (!fallbackOnly && isTcpTurn && lane.relayWindow && lane.health === 'healthy') {
+		if (scale === 1 && !fallbackOnly && isTcpTurn && lane.relayWindow && lane.health === 'healthy') {
 			return delayedRelayLimit(
 				lane.relayWindow.limit, lane.minRttMs, lane.ackP50Ms,
 				lane.ackLatenciesMs.length, lane.recentAuthRateBps, this.negotiatedPayloadBytes
@@ -714,10 +728,10 @@ export class HostFileSender {
 			lane.cleanPeakRateBps * 0.75,
 			isTcpTurn ? 384 * 1024 : 512 * 1024
 		);
-		const target = Math.ceil((estRate * baseFeedbackSec * 1.25) / CHUNK_PAYLOAD_BYTES);
-		if (isTcpTurn) return Math.max(14, Math.min(36, target));
-		if (isDirect) return Math.max(20, Math.min(96, target));
-		return Math.max(12, Math.min(48, target));
+		const target = Math.ceil((estRate * baseFeedbackSec * 1.25) / this.negotiatedPayloadBytes);
+		if (isTcpTurn) return Math.max(Math.ceil(14 / scale), Math.min(36 / scale, target));
+		if (isDirect) return Math.max(Math.ceil(20 / scale), Math.min(96 / scale, target));
+		return Math.max(Math.ceil(12 / scale), Math.min(48 / scale, target));
 	}
 
 	private queueRetryChunk(item: {
@@ -749,6 +763,8 @@ export class HostFileSender {
 		session: AsyncTransferSession
 	): void {
 		if (this.cancelled || laneId === 0 || dc.readyState !== 'open') return;
+		// A late or replacement association cannot change the file's chunk indices.
+		if (this.negotiatedPayloadBytes === DIRECT_PAYLOAD_BYTES && !supportsDirectFrames(pc)) return;
 		const existing = this.lanes.get(laneId);
 		if (existing && !existing.closed) {
 			this.detachLane(laneId);
@@ -923,14 +939,23 @@ export class HostFileSender {
 		return performance.now() - this.zeroBulkLanesSince < 4_000;
 	}
 
+	private setPayloadBytes(bytes: number): void {
+		this.negotiatedPayloadBytes = bytes;
+		this.negotiatedMaxReorderChunks = Math.floor(this.negotiatedMaxReorderBytes / bytes);
+	}
+
+	private canUseDirectFrames(): boolean {
+		for (const lane of this.lanes.values()) {
+			if (!lane.closed && !supportsDirectFrames(lane.pc)) return false;
+		}
+		return true;
+	}
+
 	private applyNegotiatedReceiverLimits(initialCreditBytes: unknown, maxReorderBytes: unknown): void {
 		if (typeof maxReorderBytes === 'number' && maxReorderBytes >= 512 * 1024) {
 			const clampedReorderBytes = Math.min(DESKTOP_MAX_REORDER_BYTES, Math.floor(maxReorderBytes));
 			this.negotiatedMaxReorderBytes = clampedReorderBytes;
-			this.negotiatedMaxReorderChunks = Math.max(
-				64,
-				Math.floor(clampedReorderBytes / CHUNK_PAYLOAD_BYTES)
-			);
+			this.setPayloadBytes(this.negotiatedPayloadBytes);
 		}
 		if (typeof initialCreditBytes === 'number' && initialCreditBytes >= 1024 * 1024) {
 			const negotiatedCredit = Math.min(
@@ -1142,6 +1167,8 @@ export class HostFileSender {
 		if (opened.header.frame_type !== FRAME_CONTROL) return;
 		const msg = JSON.parse(new TextDecoder().decode(opened.plaintext)) as {
 			type?: string;
+			max_chunk_payload_bytes?: number;
+			chunk_payload_bytes?: number;
 			bytes?: number;
 			files?: number;
 			file_id?: number;
@@ -1169,6 +1196,7 @@ export class HostFileSender {
 
 		if (msg.type === 'manifest_ready') {
 			if (this.manifestReady) return;
+			this.peerSupportsDirectFrames = msg.max_chunk_payload_bytes === DIRECT_PAYLOAD_BYTES;
 			this.manifestReady = true;
 			this.lastUniqueAuthAt = now;
 			this.lastContiguousAt = now;
@@ -1317,6 +1345,7 @@ export class HostFileSender {
 			this.applyNegotiatedReceiverLimits(msg.initial_credit_bytes, msg.max_reorder_bytes);
 			this.lastObservedLaneAuthBytes.clear();
 			const req: ResumeRequestPayload = {
+				chunk_payload_bytes: msg.chunk_payload_bytes,
 				completed_file_ids: msg.completed_file_ids.filter(
 					(id): id is number => typeof id === 'number' && Number.isInteger(id)
 				),
@@ -1417,7 +1446,7 @@ export class HostFileSender {
 
 			// Never judge or quarantine a freshly opened bulk lane during its startup grace window!
 			const pastStartupGrace = laneAgeMs >= quarantineThresholdMs;
-			const singleFrameWire = CHUNK_PAYLOAD_BYTES + FRAME_WIRE_OVERHEAD_BYTES;
+			const singleFrameWire = this.negotiatedPayloadBytes + FRAME_WIRE_OVERHEAD_BYTES;
 			// Exact admission-consistent pressure check (closes blind spot when bufferedAmount sits just below highWater!)
 			const pressureBlocked =
 				lane.dc.bufferedAmount + lane.reservedWireBytes + singleFrameWire > lane.highWater;
@@ -1571,7 +1600,7 @@ export class HostFileSender {
 					owner.health === 'quarantined' ||
 					owner.health === 'suspect';
 				const ownerOutBytes =
-					owner && !owner.closed ? this.outstandingChunks.count(owner.laneId) * CHUNK_PAYLOAD_BYTES : 0;
+					owner && !owner.closed ? this.outstandingChunks.count(owner.laneId) * this.negotiatedPayloadBytes : 0;
 				const ownerInFlightBytes =
 					owner && !owner.closed ? Math.max(owner.dc.bufferedAmount, ownerOutBytes) : 0;
 				const ownerRate =
@@ -1760,7 +1789,7 @@ export class HostFileSender {
 					retryHw,
 					Math.floor(retryHw / 2),
 					true,
-					CHUNK_PAYLOAD_BYTES + FRAME_WIRE_OVERHEAD_BYTES
+					this.negotiatedPayloadBytes + FRAME_WIRE_OVERHEAD_BYTES
 				);
 				if (retryLane) {
 					await this.drainRetriesOnLane(retryLane, retryHw, Math.floor(retryHw / 2));
@@ -2033,7 +2062,7 @@ export class HostFileSender {
 			return { score: arrival + jitter, baseRttSec: base };
 		}
 		return {
-			score: Math.max(buffered, outCount * CHUNK_PAYLOAD_BYTES) / rate + base / 2 + jitter,
+			score: Math.max(buffered, outCount * this.negotiatedPayloadBytes) / rate + base / 2 + jitter,
 			baseRttSec: base
 		};
 	}
@@ -2047,7 +2076,7 @@ export class HostFileSender {
 		highWater: number,
 		_lowWater: number,
 		allowSecondary = true,
-		wireBytes = CHUNK_PAYLOAD_BYTES + FRAME_WIRE_OVERHEAD_BYTES,
+		wireBytes = this.negotiatedPayloadBytes + FRAME_WIRE_OVERHEAD_BYTES,
 		_enforcePacing = true,
 		ignoreOutCap = false,
 		relayPeers?: ActiveLane[]
@@ -2140,7 +2169,7 @@ export class HostFileSender {
 					return null;
 				}
 			}
-			if (relayPeers && healthyCandidates.length > 1 && dedicatedCtrl && leadRatio < 0.7 &&
+			if (this.negotiatedPayloadBytes <= CHUNK_PAYLOAD_BYTES && relayPeers && healthyCandidates.length > 1 && dedicatedCtrl && leadRatio < 0.7 &&
 				!this.recoveryActive && !this.retryChunks.length &&
 				this.receiverReorderBytes < this.negotiatedMaxReorderBytes / 4 &&
 				best.lane.lastAuthBytes > best.lane.initialAuthBytes && this.laneUsesTcp(best.lane)) {
@@ -2288,7 +2317,7 @@ export class HostFileSender {
 		this.lanes.set(0, primaryLane);
 		dc.addEventListener('bufferedamountlow', onPrimaryLow);
 
-		const chunkPayloadBytes = this.computeSafeChunkPayloadBytes(pc);
+		let chunkPayloadBytes = this.computeSafeChunkPayloadBytes(pc);
 		this.negotiatedPayloadBytes = chunkPayloadBytes;
 		const manifest: FileManifest = {
 			protocol_version: 1,
@@ -2325,7 +2354,9 @@ export class HostFileSender {
 		if (options?.expectResumeRequest) {
 			const req = await this.waitForResumeRequest(dc);
 			if (this.cancelled) return;
-			if (req) {
+			if (req && (req.chunk_payload_bytes === undefined ||
+				(req.chunk_payload_bytes === DIRECT_PAYLOAD_BYTES && this.canUseDirectFrames()))) {
+				if (req.chunk_payload_bytes) chunkPayloadBytes = req.chunk_payload_bytes;
 				resumePlan = await this.validateResumeRequest(
 					req,
 					files,
@@ -2334,7 +2365,10 @@ export class HostFileSender {
 				);
 			}
 			if (this.cancelled) return;
+			// A smaller association may have arrived while the prefix was hashed.
+			if (chunkPayloadBytes === DIRECT_PAYLOAD_BYTES && !this.canUseDirectFrames()) resumePlan = null;
 			if (resumePlan && dc.readyState === 'open') {
+				this.setPayloadBytes(chunkPayloadBytes);
 				this.manifestReady = true;
 				for (const cid of resumePlan.completedSet) this.completedFileAckSet.add(cid);
 				const okPayload = new TextEncoder().encode(
@@ -2358,6 +2392,7 @@ export class HostFileSender {
 
 		// Send manifest on fresh transfers
 		if (!resumePlan) {
+			chunkPayloadBytes = this.computeSafeChunkPayloadBytes(pc);
 			const manifestBytes = new TextEncoder().encode(JSON.stringify(manifest));
 			if (manifestBytes.byteLength > MAX_MANIFEST_BYTES) {
 				throw new Error('Manifest exceeds maximum supported size (4 MiB).');
@@ -2392,6 +2427,15 @@ export class HostFileSender {
 			await this.waitForFirstBulkLane(dc, 8_000);
 			if (this.cancelled) return;
 		}
+
+		// Fix geometry only after the authenticated readiness barrier. Keep the
+		// old frame size on unknown paths and for peers without the capability.
+		if (!resumePlan && this.peerSupportsDirectFrames && totalBytes >= 8 * 1024 * 1024 &&
+			(cachedConn.connectionType === 'Local network' || cachedConn.connectionType === 'Direct P2P') &&
+			this.canUseDirectFrames()) {
+			chunkPayloadBytes = DIRECT_PAYLOAD_BYTES;
+		}
+		this.setPayloadBytes(chunkPayloadBytes);
 
 		const startedAt = performance.now();
 		this.progressBaselineAt = startedAt;
@@ -2788,7 +2832,7 @@ export class HostFileSender {
 			const vis = typeof document !== 'undefined' ? document.visibilityState : 'na';
 			const hostDiag =
 				`blk=${this.currentBlockedBy}(${this.lastWaitSummary}%) · bufWait=${this.lastBufferShare}% · credit=${Math.round(this.flowCreditBytes / 1024)}K/${Math.round(this.negotiatedMaxCreditBytes / 1024)}K · hw=${Math.round(watermarks.high / 1024)}K · lead=${reorderLead}/${this.negotiatedMaxReorderChunks} · reorder=${Math.round(this.receiverReorderBytes / 1024)}K/${Math.round(this.negotiatedMaxReorderBytes / 1024)}K · disk=${Math.round(this.receiverDiskPendingBytes / 1024)}K · out=${this.outstandingChunks.size}${oldestMissingTag} · retry=${this.retryChunks.length} · rescue=${this.holRescueCount} · totDisc=${this.cumulativeDiscards} · ctrlRx=${this.ctrlFramesReceived} · grouped=${groupedFrames}/${relayGroups}\n` +
-				`bytes: queued=${(queuedBytes / 1048576).toFixed(2)}M · auth=${(this.receiverAuthenticatedBytes / 1048576).toFixed(2)}M · contig=${(this.receiverConfirmedBytes / 1048576).toFixed(2)}M · sctpMax=${sctpMax} · timer=${timerMode} · vis=${vis}\n` +
+				`bytes: queued=${(queuedBytes / 1048576).toFixed(2)}M · auth=${(this.receiverAuthenticatedBytes / 1048576).toFixed(2)}M · contig=${(this.receiverConfirmedBytes / 1048576).toFixed(2)}M · sctpMax=${sctpMax} · chunk=${chunkPayloadBytes} · timer=${timerMode} · vis=${vis}\n` +
 				`rateKiB/s: max=${Math.round(maxConfirmedRate / 1024)} · ctrlFloor=${Math.round(this.controlRttFloorMs)}ms · samples(~5s)=[${recentRates.join(',')}]\n` +
 				`lanes: [${laneBufs}]`;
 			emit({
@@ -3194,7 +3238,8 @@ export class HostFileSender {
 							const relay = route.connectionType === 'Secure Relay';
 							const highRttDirect = route.connectionType === 'Direct P2P' && (route.rttMs ?? 0) >= 40;
 							if (blockRemaining <= 0 || chosen !== currentBlockLane || relay) {
-								blockRemaining = relay ? 1 : highRttDirect ? 4 : STRIPE_BLOCK_CHUNKS;
+								const stripe = highRttDirect ? 4 : STRIPE_BLOCK_CHUNKS;
+								blockRemaining = relay ? 1 : chunkPayloadBytes === DIRECT_PAYLOAD_BYTES ? stripe / 4 : stripe;
 							}
 							// Strict wire-size admission: NEVER overshoot the chosen lane's own highWater!
 							const laneHw = chosen.laneId > 0 ? chosen.highWater : watermarks.high;
@@ -3224,7 +3269,7 @@ export class HostFileSender {
 							const creditChunks = Math.max(1, Math.floor(this.flowCreditBytes / chunkPayloadBytes));
 							const availChunks = Math.floor((pendingBuf.byteLength - pendingOffset) / chunkPayloadBytes);
 							// On Secure Relay (TURN TCP/TLS & TURN UDP) OR any cold bulk lane (before first confirmed delivery),
-							// emit 1 frame (16.36 KiB) per send step; on warmed WAN Direct P2P (>=40ms RTT) cap at 2 frames.
+							// emit 1 frame per send step; on warmed WAN Direct P2P (>=40ms RTT) cap at 2 frames.
 							const isChosenCold = chosen.laneId > 0 && chosen.lastAuthBytes <= chosen.initialAuthBytes;
 							const outRoomChunks =
 								chosen.laneId > 0
@@ -3348,7 +3393,7 @@ export class HostFileSender {
 							retryHw,
 							Math.floor(retryHw / 2),
 							true,
-							CHUNK_PAYLOAD_BYTES + FRAME_WIRE_OVERHEAD_BYTES,
+							this.negotiatedPayloadBytes + FRAME_WIRE_OVERHEAD_BYTES,
 							cachedConn.connectionType === 'Secure Relay',
 							true
 						);
@@ -3644,6 +3689,10 @@ export class ReceiverFileSaver {
 		const payload = new TextEncoder().encode(
 			JSON.stringify({
 				type: 'resume_request',
+				// A partial prefix contains only full frames. A final short frame
+				// needs large geometry only if its index differs from legacy v1.
+				chunk_payload_bytes: cp.byteOffset > cp.expectedChunkIndex * CHUNK_PAYLOAD_BYTES
+					? DIRECT_PAYLOAD_BYTES : undefined,
 				completed_file_ids: cp.completedFileIds,
 				current_file_id: cp.currentFileId,
 				byte_offset: cp.byteOffset,
@@ -4205,6 +4254,7 @@ export class ReceiverFileSaver {
 			// Authenticated readiness barrier: unlocks secondary parallel lanes + negotiates byte budgets
 			await this.sendPrimaryControlJson(primaryDc, primarySession, {
 				type: 'manifest_ready',
+				max_chunk_payload_bytes: DIRECT_PAYLOAD_BYTES,
 				max_reorder_bytes: this.maxReorderBytes,
 				initial_credit_bytes: this.initialCreditBytes
 			});
@@ -4296,12 +4346,17 @@ export class ReceiverFileSaver {
 			// delivering. Report unique SACK progress without granting those
 			// buffered bytes as credit. Merge consecutive tiny gap closures
 			// within 8 ms. A large grant or the end of a file always wins.
+			// Four 64 KiB envelopes carry 256 bytes less than the legacy credit
+			// threshold. Return credit before a cold four-frame lane must idle.
+			const grantThreshold = plaintext.byteLength === DIRECT_PAYLOAD_BYTES
+				? DIRECT_PAYLOAD_BYTES * (this.currentFileBytes < 2 * 1024 * 1024 ? 2 : 4)
+				: FLOW_CREDIT_GRANT_THRESHOLD;
 			const gapClosed = drainedGapChunks > 0 && this.creditAccumBytes > 0;
 			const gapWait = this.lastFeedbackAt + TCP_GAP_COALESCE_MS - now;
 			const mergeGap = gapClosed && gapWait > 0 && this.tcpFeedback() &&
 				this.creditAccumBytes < TCP_SACK_THRESHOLD && this.currentFileBytes < entry.size;
 			if (
-				this.creditAccumBytes >= FLOW_CREDIT_GRANT_THRESHOLD ||
+				this.creditAccumBytes >= grantThreshold ||
 				(receivedNewAuthChunk && this.reorderBytes > 0 && this.tcpFeedback() &&
 					this.authenticatedBytes - this.lastFeedbackAuthBytes >= TCP_SACK_THRESHOLD) ||
 				(gapClosed && !mergeGap)

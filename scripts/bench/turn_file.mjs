@@ -1,4 +1,4 @@
-// One end-to-end TURN TCP transfer. Run against your own test deployment.
+// One end-to-end TURN TCP or direct-only browser transfer. Run against your own test deployment.
 // Browser contexts share one machine. The receiver emulates Pixel 7 UI and UA.
 import { createRequire } from 'node:module';
 import { createHash, randomInt } from 'node:crypto';
@@ -8,8 +8,11 @@ import { resolve } from 'node:path';
 
 const require = createRequire(new URL('../../apps/web/package.json', import.meta.url));
 const { chromium, devices } = require('@playwright/test');
-const [origin, directory, payload] = process.argv.slice(2);
-if (!payload || !directory || !origin || new URL(origin).origin !== origin || !origin.startsWith('https://')) {
+const [origin, directory, payload, mode] = process.argv.slice(2);
+const direct = mode === '--direct';
+if (mode && !direct) throw new Error('Expected --direct or no mode.');
+const loopback = direct && origin === 'http://localhost:4173';
+if (!payload || !directory || !origin || new URL(origin).origin !== origin || !(loopback || origin.startsWith('https://'))) {
 	throw new Error('Expected HTTPS origin without trailing slash, static build directory and test data file.');
 }
 // Only the optional isolated Linux harness supplies a local relay and
@@ -27,7 +30,8 @@ async function digest(file) {
 }
 
 async function instrument(page, receiver) {
-	// Keep the real API, WebSocket and TURN service. Override only the client build.
+	// Keep the real API and signaling. The local fixture serves assets via interception.
+	if (loopback) await page.context().grantPermissions(['local-network-access'], { origin });
 	await page.route(origin + '/**', (route) => {
 		const path = new URL(route.request().url()).pathname;
 		if (path === '/file') return route.fulfill({ path: build + '/404.html' });
@@ -35,7 +39,7 @@ async function instrument(page, receiver) {
 		if (/^\/(wasm|_app)\//.test(path)) return route.fulfill({ path: build + path });
 		return route.continue();
 	});
-	await page.addInitScript(({ receiver, labRelay }) => {
+	await page.addInitScript(({ receiver, labRelay, direct }) => {
 		if (receiver) Object.defineProperty(window, 'showDirectoryPicker', { value: undefined, configurable: true });
 		window.pairChecks = [];
 		const chunks = new Set();
@@ -68,11 +72,11 @@ async function instrument(page, receiver) {
 		}
 		window.RTCPeerConnection = class extends window.RTCPeerConnection {
 			constructor(config, ...rest) {
-				const iceServers = labRelay ? [labRelay] : (config.iceServers ?? []).map((server) => ({
+				const iceServers = direct ? [] : labRelay ? [labRelay] : (config.iceServers ?? []).map((server) => ({
 					...server,
 					urls: [server.urls].flat().filter((url) => url.startsWith('turn:') && url.endsWith('transport=tcp'))
 				})).filter((server) => server.urls.length);
-				super({ ...config, iceServers, iceTransportPolicy: 'relay' }, ...rest);
+				super({ ...config, iceServers, iceTransportPolicy: direct ? 'all' : 'relay' }, ...rest);
 				if (receiver) this.addEventListener('datachannel', ({ channel }) => {
 					channel.addEventListener('message', ({ data }) => {
 						// One file per run. Count every v1 FileChunk once across all
@@ -80,6 +84,7 @@ async function instrument(page, receiver) {
 						if (!(data instanceof ArrayBuffer) || data.byteLength <= 42) return;
 						const header = new DataView(data);
 						if (header.getUint16(0) !== 1 || header.getUint8(2) !== 3) return;
+						window.maxWire = Math.max(window.maxWire ?? 0, data.byteLength);
 						const index = header.getBigUint64(16);
 						const payloadBytes = data.byteLength - 42;
 						if (chunks.has(index)) {
@@ -104,16 +109,20 @@ async function instrument(page, receiver) {
 						const local = stats.get(pair?.localCandidateId);
 						const remote = stats.get(pair?.remoteCandidateId);
 						if (!local || !remote) continue;
-						window.pairChecks.push(local.candidateType === 'relay' &&
-							local.relayProtocol === 'tcp' && remote.candidateType === 'relay');
+						// With no ICE servers a remote host may initially appear as peer-reflexive.
+						window.pairChecks.push(direct
+							? local.protocol === 'udp' && local.candidateType === 'host' &&
+								['host', 'prflx'].includes(remote.candidateType)
+							: local.candidateType === 'relay' &&
+								local.relayProtocol === 'tcp' && remote.candidateType === 'relay');
 						clearInterval(tick);
 					}
 				}, 50);
 			}
 		};
 	}, {
-		receiver,
-		labRelay: isolated ? {
+		receiver, direct,
+		labRelay: isolated && !direct ? {
 			urls: [`turn:10.237.4${receiver ? 2 : 1}.1:3478?transport=tcp`],
 			username: 'lab', credential: process.env.ICED_NETEM_PASSWORD
 		} : null
@@ -127,6 +136,7 @@ const launch = (side) => chromium.launch({
 		env: { ...process.env, ICED_LAB_SIDE: side, ICED_NETEM_PASSWORD: '' }
 	} : {}),
 	args: [
+		...(loopback ? ['--host-resolver-rules=MAP localhost 127.0.0.1'] : []),
 		'--disable-features=WebRtcHideLocalIpsWithMdns',
 		'--force-webrtc-ip-handling-policy=default_public_and_private_interfaces'
 	]
@@ -136,7 +146,7 @@ let second;
 let ticker;
 try {
 	const host = await browser.newPage();
-	if (isolated) second = await launch('iced-recv');
+	if (isolated || direct) second = await launch('iced-recv');
 	const peer = await (second ?? browser).newPage({ ...devices['Pixel 7'], acceptDownloads: true });
 	await instrument(host, false);
 	await instrument(peer, true);
@@ -171,23 +181,24 @@ try {
 	const file = await download.path();
 	const done = Date.now();
 	clearInterval(ticker);
-	const [{ hostPairs, dataSeals }, { first, last, peerPairs, measuredBytes, duplicateBytes }] = await Promise.all([
+	const [{ hostPairs, dataSeals }, { maxWire, first, last, peerPairs, measuredBytes, duplicateBytes }] = await Promise.all([
 		host.evaluate(() => ({ hostPairs: window.pairChecks, dataSeals: window.dataSeals })),
 		peer.evaluate(() => ({
-			first: window.firstData, last: window.lastData, peerPairs: window.pairChecks,
+			maxWire: window.maxWire, first: window.firstData, last: window.lastData, peerPairs: window.pairChecks,
 			measuredBytes: window.measuredBytes, duplicateBytes: window.duplicateBytes
 		}))
 	]);
-	const relay = [hostPairs, peerPairs].every((pairs) => pairs.length > 0 && pairs.every(Boolean));
+	const routeMatched = [hostPairs, peerPairs].every((pairs) => pairs.length > 0 && pairs.every(Boolean));
 	const verified = (await stat(file)).size === bytes && await digest(file) === expected;
 	const ok = verified && measuredBytes === bytes;
 	const bulk = last - first;
 	console.log(JSON.stringify({
-		startWall: new Date(start).toISOString(), version: browser.version(), bytes, ok, relay, verified, measuredBytes, duplicateBytes,
+		startWall: new Date(start).toISOString(), version: browser.version(), bytes, ok, maxWire,
+		...(direct ? { direct: routeMatched } : { relay: routeMatched }), verified, measuredBytes, duplicateBytes,
 		counts: hostPairs.length + peerPairs.length, total: done - start, fromApproval: done - approved,
 		toFirst: first - approved, bulk, tail: done - last, dataSeals, logs: samples
 	}));
-	if (!ok || !relay || !(bulk > 0)) process.exitCode = 1;
+	if (!ok || !routeMatched || !(bulk > 0)) process.exitCode = 1;
 } finally {
 	clearInterval(ticker);
 	await Promise.all([browser.close(), second?.close()]);
