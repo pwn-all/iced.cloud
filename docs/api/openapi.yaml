@@ -162,3 +162,11 @@ paths:
       summary: WebSocket signaling upgrade (strictly gated on auth + host approval)
       responses:
         "101": { description: WebSocket Switching Protocols }
+  /relay:
+    get:
+      summary: WebSocket byte relay for end-to-end encrypted bulk lanes (host token + ticket pairing)
+      responses:
+        "101": { description: WebSocket Switching Protocols }
+        "403": { description: Origin not allowed }
+        "404": { description: Relay disabled }
+        "429": { description: Too many relay sockets from this address }

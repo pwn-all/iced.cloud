@@ -43,7 +43,7 @@
 
 **🧊 File rooms** send files and folders over WebRTC. Share the room link and PIN separately, compare the verification codes, then approve the receiver. Both browsers stay online. The service stores no file copies.
 
-Direct connections are preferred. Hosted STUN/TURN fallback is **on by default**. A TURN relay can forward encrypted traffic. Turn fallback off in File Sharing Settings to exclude TURN. STUN may still see your public IP. [Connection modes](docs/architecture/BROWSER_COMPATIBILITY.md)
+Direct connections are preferred. Hosted STUN/TURN fallback is **on by default**. A TURN relay can forward encrypted traffic. On networks without UDP, such as many mobile and roaming networks, bulk data then moves over the API's WebSocket relay, which forwards the same end-to-end encrypted frames several times faster than TURN over TCP. Turn fallback off in File Sharing Settings, or choose your own TURN server, to exclude both. STUN may still see your public IP. [Connection modes](docs/architecture/BROWSER_COMPATIBILITY.md)
 
 The browser combines SPAKE2, X25519 and ML-KEM-768 for the handshake and uses XChaCha20-Poly1305 for file encryption. The project has not undergone an independent cryptographic audit. [Protocol](docs/crypto-protocol/CRYPTO_PROTOCOL.md) · [Threat model](docs/threat-model/THREAT_MODEL.md) · [Security policy](SECURITY.md)
 
@@ -56,7 +56,7 @@ curl -fsSLo install.sh https://raw.githubusercontent.com/pwn-all/iced.cloud/main
 sudo bash install.sh --mode docker
 ```
 
-The installer sets up the API, web client, PostgreSQL, Valkey and automatic HTTPS. Configure a TURN service separately if you need relayed transfers.
+The installer sets up the API, web client, PostgreSQL, Valkey and automatic HTTPS. The API includes the WebSocket relay for networks without UDP. Configure a TURN service separately for relayed WebRTC connections.
 
 [Native binaries and installer flags](docs/deployment/INSTALL.md) · [Operations](docs/deployment/DEPLOYMENT.md) · [High availability](docs/deployment/HIGH_AVAILABILITY.md)
 
@@ -67,6 +67,8 @@ For a standalone client, open [GitHub Pages](https://pwn-all.github.io/iced.clou
 [![500 MiB on the updated test build between two German hosts, timed from approval. Median throughput was 13.10 MiB/s direct, 13.79 via German TURN and 4.86 via US TURN.](docs/architecture/charts/routes.svg)](docs/architecture/BENCHMARKS.md)
 
 All **20 transfers of 500 MiB** passed SHA-256 in a separate high-latency test with two concurrent pairs. The [test report](docs/architecture/BENCHMARKS.md) also covers six unsuccessful attempts in the German route study.
+
+On a phone in 5G roaming without UDP, a 64 MiB file took **77 s** at the start of the 16 December work, **31.5 s** with TURN fixes and eight WebRTC lanes and **20.5 s** over the WebSocket relay. Against iced.cloud from a second server with 300 ms and no UDP, 150 MiB took 28.9 s instead of 103 s. [Rate control and relay study](docs/architecture/P2P-RATE.md)
 
 [Direct P2P comparison](docs/architecture/P2P.md) · [Sharing services](docs/architecture/TRANSFERS.md) · [Signaling capacity](docs/architecture/CAPACITY.md) · [Feature comparison](docs/COMPARISON.md)
 

@@ -33,6 +33,8 @@ The web app enables hosted STUN/TURN fallback for new rooms. The provider uses t
 
 - With coturn, install the files in [`infrastructure/turn`](../../infrastructure/turn): the sysctls, the `LD_PRELOAD` shim and its systemd drop-in. coturn otherwise fixes every socket buffer at 64 KiB, which turns off TCP autotuning. A phone on a 300 ms roaming path then receives at most about 80 KB per round trip on each TCP/TLS connection. In a test with six relay lanes and no packet loss this capped a 64 MiB transfer at about 1 MiB/s, and the shim raised it to 2.8 MiB/s. Confirm with `ss -tm '( sport = :3478 )'`: `tb` and `rb` must exceed 131072 on loaded connections.
 
+- The API's WebSocket relay (`/api/v1/relay`) carries bulk data on TCP-only paths in rooms that accepted the hosted relays. Caddy forwards it under `/api/*`. With Nginx add the `location = /api/v1/relay` block from [`infrastructure/nginx`](../../infrastructure/nginx/iced.cloud.conf). Relay pairs live in one API process, so several API instances need sticky routing for this path. Set `ICED_RELAY_DISABLED=1` to turn it off; clients then fall back to WebRTC lanes.
+
 Check the route badge during a transfer. **Secure Relay** means the relay forwards encrypted traffic. A direct connection can still have gathered relay candidates. Plan for relay bandwidth separately from the signaling API. [Measured transfer rates](../architecture/BENCHMARKS.md#500-mib-file-transfers)
 
 ### Automatic HTTPS (Let's Encrypt)

@@ -18,7 +18,7 @@ These tables are a December 2026 snapshot of project descriptions. For measured 
 
 | Feature | **iced.cloud** | **WeTransfer** | **Wormhole.app** | **PairDrop** | **Send (`timvisee/send`)** |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| **Transfer & Storage** | WebRTC over direct LAN, Internet P2P or encrypted TURN · **zero server file storage** & no upload API | Server-hosted object storage | Hybrid WebRTC P2P + temporary server ciphertext storage (`≤5 GB / 24h`) | WebRTC P2P (LAN-first; optional WebSocket fallback) | Temporary encrypted ciphertext upload to host disk/S3 |
+| **Transfer & Storage** | WebRTC over direct LAN, Internet P2P or encrypted TURN, plus an end-to-end encrypted WebSocket relay in the API for networks without UDP · **zero server file storage** & no upload API | Server-hosted object storage | Hybrid WebRTC P2P + temporary server ciphertext storage (`≤5 GB / 24h`) | WebRTC P2P (LAN-first; optional WebSocket fallback) | Temporary encrypted ciphertext upload to host disk/S3 |
 | **Encryption** | In-browser **Rust/WASM E2EE**: **SPAKE2 PAKE + Hybrid X25519 + ML-KEM-768 (FIPS 203)** + HKDF-SHA-384 + XChaCha20-Poly1305 | TLS + AES-256 with operator keys (E2EE is Enterprise add-on only) | Browser AES-128-GCM E2EE (`#fragment` key) + WebRTC DTLS | WebRTC DTLS only (no app-layer E2EE; signaling server must be trusted) | Browser AES-128-GCM E2EE (`#fragment` key) + HKDF-SHA-256 |
 | **Post-Quantum / PAKE** | **Yes** (`ML-KEM-768` + `SPAKE2` + SAS verification) | No | No | No | No |
 | **Both Peers Online?** | **Yes** (live room) | No | Only for `>5 GB` P2P transfers | **Yes** | No |

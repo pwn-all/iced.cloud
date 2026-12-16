@@ -54,6 +54,7 @@ For raw API requests, omitting both fields selects `automatic_direct` with `expl
 | `POST` | `/api/v1/rooms/unlock` | `host_token` | Unfreeze room after 3-strike freeze (does **not** clear attacker IP ban) |
 | `POST` | `/api/v1/rooms/rotate` | `host_token` | Issue new 7-char room invitation ID, revoking old ID for new joins while keeping active approved transfers intact |
 | `WS` | `/api/v1/signaling` | `host_token` or `admission_token` | Room-isolated WebSocket signaling with strict state gating (PAKE/PQ messages allowed during auth; SDP/ICE strictly gated on Host approval) |
+| `WS` | `/api/v1/relay` | `host_token` plus a 256-bit ticket (host); the same ticket (receiver) | Byte relay for bulk lanes on TCP-only paths. The first text message is `{"role":"host","room_id","host_token","ticket"}` or `{"role":"peer","ticket"}`. The room must have `explicit_relay_consent`. After `{"paired":true}` both sockets carry binary frames of at most 256 KiB, sealed end to end. Limits: 32 sockets per IPv4 address or IPv6 /64, 8 pairs per room, 60 s idle, room lifetime. `ICED_RELAY_DISABLED=1` returns 404. |
 
 ### Accounts (Passkeys / WebAuthn) & Abuse
 | Method | Path | Auth | Purpose |

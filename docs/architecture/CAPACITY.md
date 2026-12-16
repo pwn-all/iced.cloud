@@ -72,4 +72,4 @@ The 8 KiB read and write buffers in `crates/api/src/ws.rs` reduced measured API 
 
 The five components used roughly 1.1–1.2 GiB of physical RAM at 8,000–10,000 TLS connections and about 3.3 GiB at the 40,000-connection target. That run established 39,898 connections and peaked at 37,401 simultaneous connections.
 
-Direct transfers send no file payload through the signaling API. Hosted web rooms allow TURN by default. Each relayed transfer consumes ingress and egress on the TURN server. Size that service separately.
+Direct transfers send no file payload through the signaling API. Hosted web rooms allow TURN by default. Each relayed transfer consumes ingress and egress on the TURN server. On TCP-only paths the bulk data instead passes through the API's WebSocket relay, with the same ingress and egress on the API host. Size both separately from signaling. These load tests predate the relay.
