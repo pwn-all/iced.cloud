@@ -1349,8 +1349,36 @@ export class HostFileSender {
 			lane.relayMinAckMs = Math.min(ack, (lane.relayMinAckMs ?? ack) * (1 + 0.02 * dt));
 		}
 		const minAckSec = Math.max(0.25, (lane.relayMinAckMs ?? 1000) / 1000);
-		const frames = Math.ceil(RELAY_WS_WINDOW_GAIN * lane.relayPeakBps * minAckSec / this.negotiatedPayloadBytes);
+		let frames = Math.ceil(RELAY_WS_WINDOW_GAIN * lane.relayPeakBps * minAckSec / this.negotiatedPayloadBytes);
+		// Through proxies and tunnels a lane's throughput kept rising with
+		// in-flight data well past that product: on the phone two lanes
+		// moved 5.8 MB/s with 16 MiB in flight and 4.4 MB/s with the BBR
+		// window. The risk of a deep window is one lane falling behind its
+		// siblings, so a lane that keeps up may use an even share of credit.
+		if (this.relayLaneKeepsUp(lane)) {
+			frames = Math.max(frames, Math.floor(this.negotiatedMaxCreditBytes / this.relayWsLaneCount() / this.negotiatedPayloadBytes));
+		}
 		return Math.max(RELAY_WS_MIN_FRAMES, Math.min(RELAY_WS_WINDOW_FRAMES, frames));
+	}
+
+	private relayWsLaneCount(): number {
+		let n = 0;
+		for (const l of this.lanes.values()) if (l.relayWs && !l.closed && l.health === 'healthy') n++;
+		return Math.max(1, n);
+	}
+
+	// Within 60% of the fastest relay lane's rate and with ACKs at most
+	// 1.5 times (plus 300 ms) those of the quickest one.
+	private relayLaneKeepsUp(lane: ActiveLane): boolean {
+		if (lane.health !== 'healthy' || lane.ackP50Ms === null) return false;
+		let bestRate = 0;
+		let bestAck = Infinity;
+		for (const l of this.lanes.values()) {
+			if (!l.relayWs || l.closed || l.health !== 'healthy') continue;
+			bestRate = Math.max(bestRate, l.recentAuthRateBps);
+			if (l.ackP50Ms !== null) bestAck = Math.min(bestAck, l.ackP50Ms);
+		}
+		return lane.recentAuthRateBps >= 0.6 * bestRate && lane.ackP50Ms <= 1.5 * bestAck + 300;
 	}
 
 	private bestRelayWsAckMs(): number {

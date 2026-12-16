@@ -413,20 +413,38 @@ describe('WebSocket relay lane window', () => {
 
 	it('starts at 4 MiB, then keeps twice the rate-delay product of the lane', () => {
 		const { sender, lane } = relayLane();
+		// A small credit keeps the even-share floor below the product here.
+		sender['negotiatedMaxCreditBytes'] = 1024 * 1024;
 		const limit = () => sender['getLaneOutstandingLimit'](lane);
 		expect(lane.relayWs).toBe(true);
 		expect(limit()).toBe(256);
 		Object.assign(lane, { lastAuthBytes: 1024 * 1024, recentAuthRateBps: 3 * 1024 * 1024, ackP25Ms: 1100, ackP50Ms: 1200 });
 		// 2 x 3 MiB/s x 1.1 s / 16,320 B
 		expect(limit()).toBe(Math.ceil(2 * 3 * 1024 * 1024 * 1.1 / CHUNK_PAYLOAD_BYTES));
-		// A lane that delivers 0.5 MB/s keeps about two ACK cycles of it.
-		const slow = relayLane();
-		Object.assign(slow.lane, { lastAuthBytes: 1024 * 1024, recentAuthRateBps: 500_000, ackP25Ms: 900, ackP50Ms: 10_000 });
-		expect(slow.sender['getLaneOutstandingLimit'](slow.lane)).toBe(Math.max(48, Math.ceil(2 * 500_000 * 0.9 / CHUNK_PAYLOAD_BYTES)));
+	});
+
+	it('gives lanes that keep up an even share of credit and bounds one that falls behind', () => {
+		const sender = new HostFileSender();
+		const lanes = [1, 2].map((id) => {
+			const dc = Object.assign(new EventTarget(), { readyState: 'open', bufferedAmount: 0 });
+			sender.attachLane(id, {} as RTCPeerConnection, dc as RTCDataChannel, {} as AsyncTransferSession, true);
+			return sender['lanes'].get(id)!;
+		});
+		sender['negotiatedMaxCreditBytes'] = 16 * 1024 * 1024;
+		const limit = (i: number) => sender['getLaneOutstandingLimit'](lanes[i]);
+		for (const lane of lanes) {
+			Object.assign(lane, { lastAuthBytes: 1024 * 1024, recentAuthRateBps: 3_000_000, ackP25Ms: 500, ackP50Ms: 900 });
+		}
+		expect(limit(0)).toBe(Math.floor(8 * 1024 * 1024 / CHUNK_PAYLOAD_BYTES));
+		// One lane now delivers 0.5 MB/s with 10 s ACKs: about two ACK cycles of it.
+		Object.assign(lanes[1], { recentAuthRateBps: 500_000, relayPeakBps: 500_000, ackP50Ms: 10_000 });
+		expect(limit(1)).toBe(Math.max(48, Math.ceil(2 * 500_000 * 0.5 / CHUNK_PAYLOAD_BYTES)));
+		expect(limit(0)).toBe(Math.floor(8 * 1024 * 1024 / CHUNK_PAYLOAD_BYTES));
 	});
 
 	it('remembers the lowest ACK delay and the peak rate', () => {
 		const { sender, lane } = relayLane();
+		sender['negotiatedMaxCreditBytes'] = 1024 * 1024;
 		const limit = () => sender['getLaneOutstandingLimit'](lane);
 		Object.assign(lane, { lastAuthBytes: 1024 * 1024, recentAuthRateBps: 2 * 1024 * 1024, ackP25Ms: 500, ackP50Ms: 600 });
 		const first = limit();
