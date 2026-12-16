@@ -64,7 +64,12 @@ export ICED_NETEM_DIR=$tmp
 ICED_NETEM_PASSWORD=$(openssl rand -hex 20)
 export ICED_NETEM_PASSWORD
 printf 'user=lab:%s\n' "$ICED_NETEM_PASSWORD" >"$tmp/turn.conf"
-ip netns exec "$lab" turnserver -c "$tmp/turn.conf" --no-cli --no-tls --no-dtls --no-udp \
+# Without infrastructure/turn/coturn_keep_kernel_bufs.c coturn pins TCP buffers
+# at 64 KiB, unlike the production relay. Point ICED_TURN_PRELOAD at the
+# built shim to measure the production behavior.
+preload=()
+if [[ -n ${ICED_TURN_PRELOAD:-} ]]; then preload=(env LD_PRELOAD="$(realpath -e "$ICED_TURN_PRELOAD")"); fi
+ip netns exec "$lab" "${preload[@]}" turnserver -c "$tmp/turn.conf" --no-cli --no-tls --no-dtls --no-udp \
 	--no-tcp-relay --lt-cred-mech --no-multicast-peers -r iced-lab.invalid \
 	-L 10.237.41.1 -L 10.237.42.1 -E 10.237.41.1 --pidfile="$tmp/turn.pid" \
 	--log-file=stdout >"$tmp/turn.log" 2>&1 &

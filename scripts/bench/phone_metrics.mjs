@@ -206,7 +206,7 @@ export function installPhoneMetrics() {
 		const r = run;
 		const ms = round(time() - r.start);
 		const diag = r.row.querySelector('pre.diag-pre')?.textContent ?? '';
-		const lines = diag.split('\n').filter(s => /^(route:|blk=|lanes:|scaler:|rateKiB|bytes:|ice:|stop=)/.test(s));
+		const lines = diag.split('\n').filter(s => /^(route:|blk=|lanes:|scaler:|rateKiB|bytes:|ice:|stop=|cc=)/.test(s));
 		const stage = r.row.querySelector('.badge')?.textContent.trim();
 		const status = ['approved', 'disconnected', 'rejected'].includes(stage) ? stage : 'other';
 		const connections = await Promise.all(r.connections.map(c => stats(c, r)));

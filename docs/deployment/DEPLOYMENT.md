@@ -31,6 +31,8 @@ The web app enables hosted STUN/TURN fallback for new rooms. The provider uses t
 - Set `ICED_TURN_SERVER_URL` to the comma-separated URLs served by your TURN deployment. Include a UDP endpoint for the first attempt and a TCP or TLS endpoint for restrictive networks.
 - Set `ICED_TURN_SHARED_SECRET` on the API to match the TURN service when using shared-secret authentication. The API then issues credentials valid for one hour.
 
+- With coturn, install the files in [`infrastructure/turn`](../../infrastructure/turn): the sysctls, the `LD_PRELOAD` shim and its systemd drop-in. coturn otherwise fixes every socket buffer at 64 KiB, which turns off TCP autotuning. A phone on a 300 ms roaming path then receives at most about 80 KB per round trip on each TCP/TLS connection. In a test with six relay lanes and no packet loss this capped a 64 MiB transfer at about 1 MiB/s, and the shim raised it to 2.8 MiB/s. Confirm with `ss -tm '( sport = :3478 )'`: `tb` and `rb` must exceed 131072 on loaded connections.
+
 Check the route badge during a transfer. **Secure Relay** means the relay forwards encrypted traffic. A direct connection can still have gathered relay candidates. Plan for relay bandwidth separately from the signaling API. [Measured transfer rates](../architecture/BENCHMARKS.md#500-mib-file-transfers)
 
 ### Automatic HTTPS (Let's Encrypt)
