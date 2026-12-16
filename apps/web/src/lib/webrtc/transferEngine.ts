@@ -1014,9 +1014,12 @@ export class HostFileSender {
 		}
 		if (scale === 1 && !fallbackOnly && isTcpTurn && lane.relayWindow && lane.health === 'healthy') {
 			if (!delayCap) return lane.relayWindow.limit;
+			// With many lanes one lane can be slow while the path is not. Treat
+			// the lane as narrow only if the best sibling is slow as well.
+			const pathRate = this.bestRelayLaneRate();
 			return delayedRelayLimit(
 				lane.relayWindow.limit, lane.minRttMs, lane.ackP50Ms,
-				lane.ackLatenciesMs.length, lane.recentAuthRateBps, this.negotiatedPayloadBytes
+				lane.ackLatenciesMs.length, Math.max(lane.recentAuthRateBps, pathRate / 2), this.negotiatedPayloadBytes
 			);
 		}
 		// Keep the legacy bound as a fallback until the lane has usable ACK samples.
@@ -1516,6 +1519,7 @@ export class HostFileSender {
 			expected_chunk_index?: unknown;
 			prefix_sha256_hex?: unknown;
 			finalize_ms?: unknown;
+			finalize_steps?: unknown;
 			disk_flush_max_ms?: unknown;
 		};
 
@@ -1711,7 +1715,9 @@ export class HostFileSender {
 				? Math.max(0, Math.round(msg.finalize_ms)) : null;
 			const flushMs = typeof msg.disk_flush_max_ms === 'number' && Number.isFinite(msg.disk_flush_max_ms)
 				? Math.max(0, Math.round(msg.disk_flush_max_ms)) : null;
-			this.receiverDoneDiag = `done: rxFinalize=${finalizeMs ?? '?'}ms · rxFlushMax=${flushMs ?? '?'}ms · ` +
+			const steps = typeof msg.finalize_steps === 'string' && /^[\d/]{1,40}$/.test(msg.finalize_steps)
+				? msg.finalize_steps : '?';
+			this.receiverDoneDiag = `done: rxFinalize=${finalizeMs ?? '?'}ms (flush/verify/close/export=${steps}) · rxFlushMax=${flushMs ?? '?'}ms · ` +
 				`lastAuthToAck=${this.lastAuthAdvanceAt > 0 ? Math.round(now - this.lastAuthAdvanceAt) : '?'}ms`;
 			this.receiverConfirmedBytes = Math.max(this.receiverConfirmedBytes, msg.bytes);
 			this.receiverAuthenticatedBytes = Math.max(this.receiverAuthenticatedBytes, msg.bytes);
@@ -1796,6 +1802,73 @@ export class HostFileSender {
 			if (accepted !== false) lane.replacementRequested = true;
 			this.lastRecycleAt = now;
 			this.directRecycles++;
+			return;
+		}
+	}
+
+	private bestRelayLaneRate(): number {
+		let best = 0;
+		for (const lane of this.lanes.values()) {
+			if (lane.laneId === 0 || lane.closed || lane.draining || lane.health !== 'healthy' ||
+				!this.laneUsesTcp(lane)) continue;
+			best = Math.max(best, lane.recentAuthRateBps);
+		}
+		return best;
+	}
+
+	// TCP relays rarely lose data, but a late TCP retransmission or a radio
+	// stall can delay a lane past its SCTP retransmission timeout. SCTP then
+	// restarts from one packet, sets ssthresh to half its window and creeps
+	// one MTU per round trip above it. On a 400 ms relay that lane stays at
+	// half its siblings' rate for tens of seconds, while a new association
+	// is back in slow start within a few round trips.
+	private lastRelayRecycleAt = 0;
+	private relayRecycles = 0;
+	private recycleCrippledRelayLanes(now: number): void {
+		if (this.paused || this.cancelled || this.fileTransitionActive || this.bulkDeliveryComplete()) return;
+		const wire = this.negotiatedPayloadBytes + FRAME_WIRE_OVERHEAD_BYTES;
+		let best = 0;
+		let base = 0;
+		for (const lane of this.lanes.values()) {
+			if (lane.laneId === 0 || lane.closed || lane.draining || lane.health !== 'healthy' ||
+				!this.laneUsesTcp(lane)) continue;
+			// Count the browser queue as full when it cannot take one more frame.
+			const full = lane.dc.bufferedAmount + wire > lane.highWater ? 1 : 0;
+			lane.backlogEwma = (lane.backlogEwma ?? 0) * 0.92 + full * 0.08;
+			if (lane.relayStartDone) best = Math.max(best, lane.recentAuthRateBps);
+			base = Math.max(base, lane.minRttMs ?? 0);
+		}
+		if (!(base > 0) || best <= 0) return;
+		const holdMs = Math.max(4_000, 10 * base);
+		const remaining = this.currentTotalBytes - this.receiverConfirmedBytes;
+		const rate = Math.max(this.currentGoodputBps, 1);
+		// New TURN allocation, ICE, DTLS, SCTP and slow start on this path.
+		const costMs = 12 * base + 4_000;
+		for (const lane of this.lanes.values()) {
+			if (lane.laneId === 0 || lane.closed || lane.draining || lane.health !== 'healthy' ||
+				lane.replacementRequested || lane.dc.readyState !== 'open' || !this.laneUsesTcp(lane)) continue;
+			const crippled = lane.relayStartDone === true && lane.packetsDiscardedOnSend === 0 &&
+				(lane.backlogEwma ?? 0) >= 0.8 && lane.recentAuthRateBps < 0.5 * best &&
+				now - lane.pathStartedAt > holdMs;
+			if (!crippled) {
+				lane.crippledSince = undefined;
+				continue;
+			}
+			lane.crippledSince ??= now;
+			if (now - lane.crippledSince < holdMs || now - this.lastRelayRecycleAt < Math.max(3_000, 8 * base) ||
+				remaining / rate < (2 * costMs) / 1000) continue;
+			lane.health = 'quarantined';
+			lane.quarantinedAt = now;
+			const evac: OutstandingChunkRecord[] = [];
+			for (const rec of this.outstandingChunks.values()) {
+				if (rec.lastLaneId === lane.laneId) evac.push(rec);
+			}
+			evac.sort((a, b) => a.fileId - b.fileId || a.chunkIndex - b.chunkIndex);
+			for (const rec of evac) this.queueRetryChunk(rec);
+			const accepted = this.onRequestLaneReplacement?.(lane.laneId, 'relay_recycle');
+			if (accepted !== false) lane.replacementRequested = true;
+			this.lastRelayRecycleAt = now;
+			this.relayRecycles++;
 			return;
 		}
 	}
@@ -2108,6 +2181,7 @@ export class HostFileSender {
 		if (!anyImpaired && !atEof) this.probeStalledFrontier(nowMs, currentFileId, controlRtt);
 		if (!atEof) this.rescueDirectFrontier(nowMs, currentFileId);
 		this.replaceStalledDirectLanes(nowMs);
+		this.recycleCrippledRelayLanes(nowMs);
 
 		// Proactive missing-chunk rescue:
 		// - Immediate evacuation (up to 32 chunks) for genuinely impaired/closed lanes & EOF.
@@ -3397,7 +3471,7 @@ export class HostFileSender {
 			const timerMode = isTimerWorkerActive() ? 'worker' : 'main';
 			const vis = typeof document !== 'undefined' ? document.visibilityState : 'na';
 			const hostDiag =
-				`blk=${this.currentBlockedBy}(${this.lastWaitSummary}%) · bufWait=${this.lastBufferShare}% · credit=${Math.round(this.flowCreditBytes / 1024)}K/${Math.round(this.negotiatedMaxCreditBytes / 1024)}K · hw=${Math.round(watermarks.high / 1024)}K · lead=${reorderLead}/${this.negotiatedMaxReorderChunks} · reorder=${Math.round(this.receiverReorderBytes / 1024)}K/${Math.round(this.negotiatedMaxReorderBytes / 1024)}K · disk=${Math.round(this.receiverDiskPendingBytes / 1024)}K · out=${this.outstandingChunks.size}${oldestMissingTag} · retry=${this.retryChunks.length} · rescue=${this.holRescueCount} · frontier=${this.frontierRetries} · totDisc=${this.cumulativeDiscards} · ctrlRx=${this.ctrlFramesReceived} · grouped=${groupedFrames}/${relayGroups}\n` +
+				`blk=${this.currentBlockedBy}(${this.lastWaitSummary}%) · bufWait=${this.lastBufferShare}% · credit=${Math.round(this.flowCreditBytes / 1024)}K/${Math.round(this.negotiatedMaxCreditBytes / 1024)}K · hw=${Math.round(watermarks.high / 1024)}K · lead=${reorderLead}/${this.negotiatedMaxReorderChunks} · reorder=${Math.round(this.receiverReorderBytes / 1024)}K/${Math.round(this.negotiatedMaxReorderBytes / 1024)}K · disk=${Math.round(this.receiverDiskPendingBytes / 1024)}K · out=${this.outstandingChunks.size}${oldestMissingTag} · retry=${this.retryChunks.length} · rescue=${this.holRescueCount} · frontier=${this.frontierRetries} · totDisc=${this.cumulativeDiscards} · ctrlRx=${this.ctrlFramesReceived} · grouped=${groupedFrames}/${relayGroups} · relayRecycled=${this.relayRecycles}\n` +
 				`bytes: queued=${(queuedBytes / 1048576).toFixed(2)}M · auth=${(this.receiverAuthenticatedBytes / 1048576).toFixed(2)}M · contig=${(this.receiverConfirmedBytes / 1048576).toFixed(2)}M · sctpMax=${sctpMax} · chunk=${chunkPayloadBytes} · timer=${timerMode} · vis=${vis}\n` +
 				`${this.directCcSummary()}\n` +
 				`rateKiB/s: max=${Math.round(maxConfirmedRate / 1024)} · ctrlFloor=${Math.round(this.controlRttFloorMs)}ms · samples(~5s)=[${recentRates.join(',')}]\n` +
@@ -4108,6 +4182,8 @@ export class ReceiverFileSaver {
 	private activeLaneCount = 1;
 	private lastDiskFlushMs = 0;
 	private maxDiskFlushMs = 0;
+	/** Diagnostics: flush/verify/close/export milliseconds of the last closed file. */
+	private finalizeSteps = '';
 	private duplicateChunkCount = 0;
 	private maxReceivedChunkIdx = 0;
 	private creditFramesSent = 0;
@@ -4679,6 +4755,7 @@ export class ReceiverFileSaver {
 					bytes: this.transferredBytes,
 					// Diagnostics only: time to flush, verify and export the last file.
 					finalize_ms: finalizeMs,
+					finalize_steps: this.finalizeSteps,
 					disk_flush_max_ms: this.maxDiskFlushMs
 				});
 			} else if (this.creditAccumBytes > 0) {
@@ -5078,11 +5155,13 @@ export class ReceiverFileSaver {
 	}
 
 	private async closeSink(entry: FileManifestEntry): Promise<void> {
+		const t0 = performance.now();
 		// 1. Flush any trailing coalesced disk batch FIRST while `fileHasher` is still alive
 		//    so the final bytes are included in the incremental SHA-256 digest!
 		if (this.currentWriter) {
 			await this.flushDiskBatch();
 		}
+		const t1 = performance.now();
 
 		// 2. If the manifest declares an optional `sha256_hex`, verify it BEFORE committing or downloading!
 		if (entry.sha256_hex !== null && entry.sha256_hex !== undefined && entry.sha256_hex !== '') {
@@ -5111,11 +5190,14 @@ export class ReceiverFileSaver {
 		}
 
 		// 4. Commit and present file to user
+		const t2 = performance.now();
+		let t3 = t2;
 		if (this.currentWriter && this.currentOpfsName && this.opfsRoot) {
 			const tmpName = this.currentOpfsName;
 			const root = this.opfsRoot;
 			await this.currentWriter.close();
 			this.currentWriter = null;
+			t3 = performance.now();
 
 			const fh = await root.getFileHandle(tmpName, { create: false });
 			const diskFile = await fh.getFile();
@@ -5155,6 +5237,8 @@ export class ReceiverFileSaver {
 			a.remove();
 			setTimeout(() => URL.revokeObjectURL(url), 5000);
 		}
+		const t4 = performance.now();
+		this.finalizeSteps = [t1 - t0, t2 - t1, t3 - t2, t4 - t3].map(Math.round).join('/');
 	}
 }
 

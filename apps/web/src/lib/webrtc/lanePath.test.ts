@@ -347,3 +347,58 @@ describe('long TCP admission budget', () => {
 		expect(limit()).toBe(16);
 	});
 });
+
+describe('long TCP relay lanes after an SCTP timeout', () => {
+	async function relayLanes() {
+		const sender = new HostFileSender();
+		const lanes = [1, 2, 3].map((id) => attach(sender, async () => report('long' + id, 'tcp', 380, 0), id));
+		await vi.waitFor(() => expect(lanes.every((l) => l.pathEpoch === 1)).toBe(true));
+		const replaced: Array<[number, string]> = [];
+		sender['onRequestLaneReplacement'] = (laneId: number, reason: string) => {
+			replaced.push([laneId, reason]);
+			return true;
+		};
+		sender['currentTotalBytes'] = 64 * 1024 * 1024;
+		sender['currentGoodputBps'] = 2 * 1024 * 1024;
+		for (const lane of lanes) {
+			Object.assign(lane, { relayStartDone: true, pathStartedAt: 0, minRttMs: 380, highWater: 32 * 1024,
+				recentAuthRateBps: 420 * 1024 });
+		}
+		return { sender, lanes, replaced };
+	}
+
+	it('replaces a lane stuck below half its siblings with a full browser queue', async () => {
+		const { sender, lanes, replaced } = await relayLanes();
+		Object.assign(lanes[1], { recentAuthRateBps: 150 * 1024 });
+		lanes[1].dc = Object.assign(lanes[1].dc, { bufferedAmount: 32 * 1024 });
+		let now = 10_000;
+		for (; now < 30_000 && !replaced.length; now += 250) sender['recycleCrippledRelayLanes'](now);
+		expect(replaced).toEqual([[2, 'relay_recycle']]);
+		// The EWMA needs about five seconds of full queue, then the hold time.
+		expect(now).toBeGreaterThan(18_000);
+		expect(lanes[1].health).toBe('quarantined');
+		expect(lanes[0].health).toBe('healthy');
+	});
+
+	it('keeps a slow lane whose queue drains, and stops near the end of the file', async () => {
+		const { sender, lanes, replaced } = await relayLanes();
+		Object.assign(lanes[1], { recentAuthRateBps: 150 * 1024 });
+		for (let now = 10_000; now < 40_000; now += 250) sender['recycleCrippledRelayLanes'](now);
+		expect(replaced).toEqual([]);
+		lanes[1].dc = Object.assign(lanes[1].dc, { bufferedAmount: 32 * 1024 });
+		sender['receiverConfirmedBytes'] = 60 * 1024 * 1024;
+		for (let now = 40_000; now < 70_000; now += 250) sender['recycleCrippledRelayLanes'](now);
+		expect(replaced).toEqual([]);
+	});
+
+	it('caps a late lane only when the whole relay is narrow', async () => {
+		const { sender, lanes } = await relayLanes();
+		const lane = lanes[1];
+		Object.assign(lane, { relayWindow: { limit: 20, target: 20, reason: 'hold', lastChangeAt: 0 },
+			ackLatenciesMs: [900, 950, 1000, 1100], ackP50Ms: 1000, recentAuthRateBps: 60 * 1024,
+			lastAuthBytes: 1024 * 1024 });
+		expect(sender['getLaneOutstandingLimit'](lane)).toBe(20);
+		for (const l of lanes) l.recentAuthRateBps = 60 * 1024;
+		expect(sender['getLaneOutstandingLimit'](lane)).toBeLessThan(5);
+	});
+});
