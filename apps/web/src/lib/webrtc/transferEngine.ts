@@ -125,6 +125,7 @@ const REKEY_TRIGGER_SEQ = 16_000_000n; // Trigger synchronized Rekey before Rust
 const LANE_DISCARD_POLL_INTERVAL_MS = 500; // Fast 500ms closed-loop polling of packetsDiscardedOnSend & per-lane RTT
 
 const DISK_WRITE_COALESCE_BYTES = 1024 * 1024; // 1 MiB write batching for File System Access / OPFS
+const MEMORY_BLOB_PART_BYTES = 8 * 1024 * 1024; // in-memory receive Blob part when OPFS is unavailable
 const INITIAL_FLOW_CREDIT_BYTES = 8 * 1024 * 1024; // 8 MiB baseline receiver flow-control window
 const MOBILE_FLOW_CREDIT_BYTES = 6 * 1024 * 1024; // 6 MiB conservative mobile RAM budget
 const DESKTOP_FLOW_CREDIT_BYTES = 12 * 1024 * 1024; // 12 MiB desktop high-BDP window
@@ -1520,6 +1521,7 @@ export class HostFileSender {
 			prefix_sha256_hex?: unknown;
 			finalize_ms?: unknown;
 			finalize_steps?: unknown;
+			sink?: unknown;
 			disk_flush_max_ms?: unknown;
 		};
 
@@ -1717,7 +1719,8 @@ export class HostFileSender {
 				? Math.max(0, Math.round(msg.disk_flush_max_ms)) : null;
 			const steps = typeof msg.finalize_steps === 'string' && /^[\d/]{1,40}$/.test(msg.finalize_steps)
 				? msg.finalize_steps : '?';
-			this.receiverDoneDiag = `done: rxFinalize=${finalizeMs ?? '?'}ms (flush/verify/close/export=${steps}) · rxFlushMax=${flushMs ?? '?'}ms · ` +
+			const sink = msg.sink === 'fsa' || msg.sink === 'opfs' || msg.sink === 'mem' ? msg.sink : '?';
+			this.receiverDoneDiag = `done: rxSink=${sink} · rxFinalize=${finalizeMs ?? '?'}ms (flush/verify/close/export=${steps}) · rxFlushMax=${flushMs ?? '?'}ms · ` +
 				`lastAuthToAck=${this.lastAuthAdvanceAt > 0 ? Math.round(now - this.lastAuthAdvanceAt) : '?'}ms`;
 			this.receiverConfirmedBytes = Math.max(this.receiverConfirmedBytes, msg.bytes);
 			this.receiverAuthenticatedBytes = Math.max(this.receiverAuthenticatedBytes, msg.bytes);
@@ -4145,6 +4148,11 @@ export class ReceiverFileSaver {
 	private diskBatch: Uint8Array[] = [];
 	private diskBatchBytes = 0;
 	private memoryChunks: BlobPart[] = [];
+	// Without OPFS the received file is a Blob. Building it from thousands of
+	// 16 KiB parts at the end took 2.2 s on a phone, so seal the chunks into
+	// 8 MiB Blobs while data arrives and join only those references at EOF.
+	private memoryParts: Blob[] = [];
+	private memoryChunkBytes = 0;
 	private currentFileId = 0;
 	private currentFileBytes = 0;
 	private expectedChunkIndex = 0;
@@ -4626,6 +4634,8 @@ export class ReceiverFileSaver {
 		this.diskBatch = [];
 		this.diskBatchBytes = 0;
 		this.memoryChunks = [];
+		this.memoryParts = [];
+		this.memoryChunkBytes = 0;
 	}
 
 	private sendPrimaryControlJson(
@@ -4712,6 +4722,12 @@ export class ReceiverFileSaver {
 				await this.fileHasher.update(chunk);
 			}
 			this.memoryChunks.push(chunk as unknown as BlobPart);
+			this.memoryChunkBytes += chunk.byteLength;
+			if (this.memoryChunkBytes >= MEMORY_BLOB_PART_BYTES) {
+				this.memoryParts.push(new Blob(this.memoryChunks));
+				this.memoryChunks = [];
+				this.memoryChunkBytes = 0;
+			}
 		}
 		this.currentFileBytes += chunk.byteLength;
 		this.transferredBytes += chunk.byteLength;
@@ -4756,6 +4772,7 @@ export class ReceiverFileSaver {
 					// Diagnostics only: time to flush, verify and export the last file.
 					finalize_ms: finalizeMs,
 					finalize_steps: this.finalizeSteps,
+					sink: this.dirHandle ? 'fsa' : this.opfsRoot ? 'opfs' : 'mem',
 					disk_flush_max_ms: this.maxDiskFlushMs
 				});
 			} else if (this.creditAccumBytes > 0) {
@@ -5151,6 +5168,8 @@ export class ReceiverFileSaver {
 			this.currentWriter = await fh.createWritable();
 		} else {
 			this.memoryChunks = [];
+			this.memoryParts = [];
+			this.memoryChunkBytes = 0;
 		}
 	}
 
@@ -5224,10 +5243,12 @@ export class ReceiverFileSaver {
 			await this.currentWriter.close();
 			this.currentWriter = null;
 		} else {
-			const blob = new Blob(this.memoryChunks, {
+			const blob = new Blob([...this.memoryParts, ...this.memoryChunks], {
 				type: entry.mime_type || 'application/octet-stream'
 			});
 			this.memoryChunks = [];
+			this.memoryParts = [];
+			this.memoryChunkBytes = 0;
 			const url = URL.createObjectURL(blob);
 			const a = document.createElement('a');
 			a.href = url;

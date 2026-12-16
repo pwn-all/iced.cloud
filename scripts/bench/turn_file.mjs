@@ -46,8 +46,10 @@ async function instrument(page, receiver) {
 		if (/^\/(wasm|_app)\//.test(path)) return route.fulfill({ path: build + path });
 		return route.continue();
 	});
-	await page.addInitScript(({ receiver, labRelay, direct, holdMs, secondHoldMs, fallback }) => {
+	await page.addInitScript(({ receiver, labRelay, direct, holdMs, secondHoldMs, fallback, noOpfs }) => {
 		if (receiver) Object.defineProperty(window, 'showDirectoryPicker', { value: undefined, configurable: true });
+		// ICED_LAB_NO_OPFS: receive into memory, like a browser without OPFS.
+		if (receiver && noOpfs) Object.defineProperty(StorageManager.prototype, 'getDirectory', { value: undefined, configurable: true });
 		window.pairChecks = [];
 		const chunks = new Set();
 		window.measuredBytes = 0;
@@ -194,6 +196,7 @@ async function instrument(page, receiver) {
 		};
 	}, {
 		receiver, direct, holdMs, secondHoldMs, fallback: process.env.ICED_LAB_FALLBACK === '1',
+		noOpfs: process.env.ICED_LAB_NO_OPFS === '1',
 		labRelay: isolated && !direct ? {
 			urls: [`turn:10.237.4${receiver ? 2 : 1}.1:3478?transport=tcp`],
 			username: 'lab', credential: process.env.ICED_NETEM_PASSWORD
