@@ -367,6 +367,7 @@ export class HostFileSender {
 	private onPeerReady?: (peer: { relayWs: boolean }) => void;
 	private peerSupportsRelayWs = false;
 	private pendingRelayLimits: { credit: unknown; reorder: unknown } | null = null;
+	private relayLimitsApplied = false;
 	private controlDc: RTCDataChannel | null = null;
 	private controlSession: AsyncTransferSession | null = null;
 	private negotiatedMaxCreditBytes = INITIAL_FLOW_CREDIT_BYTES;
@@ -1101,10 +1102,10 @@ export class HostFileSender {
 		dc: RTCDataChannel,
 		session: AsyncTransferSession,
 		relayWs = false
-	): void {
-		if (this.cancelled || laneId === 0 || dc.readyState !== 'open') return;
+	): boolean {
+		if (this.cancelled || laneId === 0 || dc.readyState !== 'open') return false;
 		// A late or replacement association cannot change the file's chunk indices.
-		if (this.negotiatedPayloadBytes === DIRECT_PAYLOAD_BYTES && (relayWs || !supportsDirectFrames(pc))) return;
+		if (this.negotiatedPayloadBytes === DIRECT_PAYLOAD_BYTES && (relayWs || !supportsDirectFrames(pc))) return false;
 		const existing = this.lanes.get(laneId);
 		if (existing && !existing.closed) {
 			this.detachLane(laneId);
@@ -1171,6 +1172,7 @@ export class HostFileSender {
 		dc.addEventListener('close', onDrop);
 		dc.addEventListener('error', onDrop);
 		this.wakeAll();
+		return true;
 	}
 
 	/** Tell the receiver over the encrypted control lane how to join a relay lane. */
@@ -1329,6 +1331,7 @@ export class HostFileSender {
 		const pending = this.pendingRelayLimits;
 		if (!pending || !this.hasRelayLane()) return;
 		this.pendingRelayLimits = null;
+		this.relayLimitsApplied = true;
 		const credit = typeof pending.credit === 'number' && pending.credit > this.negotiatedMaxCreditBytes
 			? pending.credit : undefined;
 		const reorder = typeof pending.reorder === 'number' && pending.reorder > this.negotiatedMaxReorderBytes
@@ -1338,6 +1341,12 @@ export class HostFileSender {
 	}
 
 	private applyNegotiatedReceiverLimits(initialCreditBytes: unknown, maxReorderBytes: unknown, relay = this.hasRelayLane()): void {
+		// manifest_ready can arrive after relay_limits. Never lower them again.
+		if (this.relayLimitsApplied) {
+			if (typeof maxReorderBytes === 'number' && maxReorderBytes <= this.negotiatedMaxReorderBytes) maxReorderBytes = undefined;
+			if (typeof initialCreditBytes === 'number' && initialCreditBytes <= this.negotiatedMaxCreditBytes) initialCreditBytes = undefined;
+			relay = true;
+		}
 		if (typeof maxReorderBytes === 'number' && maxReorderBytes >= 512 * 1024) {
 			const clampedReorderBytes = Math.min(relay ? RELAY_MAX_REORDER_BYTES : DESKTOP_MAX_REORDER_BYTES,
 				Math.floor(maxReorderBytes));
@@ -4720,11 +4729,17 @@ export class ReceiverFileSaver {
 		this.relayLimits = true;
 		this.maxReorderBytes = Math.max(this.maxReorderBytes, RELAY_MAX_REORDER_BYTES);
 		this.initialCreditBytes = Math.max(this.initialCreditBytes, RELAY_FLOW_CREDIT_BYTES);
-		await this.sendPrimaryControlJson(primaryDc, primarySession, {
-			type: 'relay_limits',
-			initial_credit_bytes: this.initialCreditBytes,
-			max_reorder_bytes: this.maxReorderBytes
-		});
+		try {
+			await this.sendPrimaryControlJson(primaryDc, primarySession, {
+				type: 'relay_limits',
+				initial_credit_bytes: this.initialCreditBytes,
+				max_reorder_bytes: this.maxReorderBytes
+			});
+		} catch (err) {
+			// Let the next relay lane announce them again.
+			this.relayLimits = false;
+			throw err;
+		}
 	}
 
 	private sendPrimaryControlJson(

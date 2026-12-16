@@ -99,12 +99,18 @@ export function isRelayOffer(msg: unknown): msg is RelayOffer {
 		typeof m.ticket === 'string' && /^[0-9a-f]{64}$/.test(m.ticket);
 }
 
+// Frames may arrive before the receiver has derived the lane key and set
+// its handler. A relay lane has no retransmission, so hold them meanwhile.
+const MAX_EARLY_BYTES = 32 * 1024 * 1024;
+
 export class RelayChannel extends EventTarget {
 	readonly label: string;
 	binaryType: BinaryType = 'arraybuffer';
 	bufferedAmountLowThreshold = 0;
-	onmessage: ((ev: MessageEvent) => void) | null = null;
 	onclose: ((ev: Event) => void) | null = null;
+	private handler: ((ev: MessageEvent) => void) | null = null;
+	private early: ArrayBuffer[] = [];
+	private earlyBytes = 0;
 	private lowTimer: ReturnType<typeof unthrottledSetInterval> | null = null;
 	private closedFired = false;
 
@@ -114,9 +120,13 @@ export class RelayChannel extends EventTarget {
 		ws.binaryType = 'arraybuffer';
 		ws.addEventListener('message', (ev) => {
 			if (!(ev.data instanceof ArrayBuffer)) return;
-			const out = new MessageEvent('message', { data: ev.data });
-			this.onmessage?.(out);
-			this.dispatchEvent(out);
+			if (!this.handler) {
+				this.early.push(ev.data);
+				this.earlyBytes += ev.data.byteLength;
+				if (this.earlyBytes > MAX_EARLY_BYTES) this.close();
+				return;
+			}
+			this.deliver(ev.data);
 		});
 		const closed = () => {
 			if (this.closedFired) return;
@@ -128,6 +138,26 @@ export class RelayChannel extends EventTarget {
 		};
 		ws.addEventListener('close', closed);
 		ws.addEventListener('error', closed);
+	}
+
+	get onmessage(): ((ev: MessageEvent) => void) | null {
+		return this.handler;
+	}
+
+	/** Setting a handler first delivers, in order, frames that arrived before it. */
+	set onmessage(fn: ((ev: MessageEvent) => void) | null) {
+		this.handler = fn;
+		if (!fn) return;
+		const early = this.early;
+		this.early = [];
+		this.earlyBytes = 0;
+		for (const data of early) this.deliver(data);
+	}
+
+	private deliver(data: ArrayBuffer): void {
+		const out = new MessageEvent('message', { data });
+		this.handler?.(out);
+		this.dispatchEvent(out);
 	}
 
 	get readyState(): RTCDataChannelState {
