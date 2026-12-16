@@ -1,4 +1,6 @@
-# WebRTC client experiments with 500 MiB files
+# WebRTC client experiments
+
+[December comparison and Android relay experiments](#medium-files-on-a-tcp-relay-and-comparison-with-other-clients)
 
 15 December 2026 · [Follow-up observations](p2p-direct.csv) · [First series](p2p-feedback.csv) · [Earlier public-site tests](P2P.md)
 
@@ -176,3 +178,56 @@ Changes across the series
 - In series 3 an E8 lane drained and received additional authenticated data during quarantine. E9 allows that connection to recover before replacement starts when unique authenticated bytes advance after quarantine, the queue has drained and no pending or reserved data remains on the lane. The three-second grace period does not restart.
 
 The experiment is descriptive. Two observations per build and profile are sensitive to isolated stalls. Compare versions within each series. The CSV preserves all timings even for transfers that never reached six active lanes. The diagnostic medians and maxima use six-lane samples. Worker counts, firstFourMs, firstSixMs and maxActive cover all lane counts. Sampling every 500 ms limits precision for lane transitions.
+
+## Medium files on a TCP relay and comparison with other clients
+
+15–16 December 2026 UTC · [All attempts](p2p-dec15.csv) · [Sender samples](p2p-dec15-telemetry.csv) · [Recalculate](../../scripts/bench/comparison_summary.py)
+
+The clearest gain was on the simulated Android receiver with an 8 MiB file. On the long profile, E9 first reported four active bulk lanes about 20 s after the initial action. E10 reached four in about 6.6 s. The sender could use more of the available transfer time with four lanes already delivering.
+
+| Controlled change | Profile | A times (s) | B times (s) | Change in median time |
+| --- | --- | --- | --- | ---: |
+| E9 → E10, earlier Android TCP startup | TURN 120 ms | 9.520, 9.791 | 7.208, 7.395 | −24.4% |
+| E9 → E10, earlier Android TCP startup | TURN 380 ms | 25.209, 25.320 | 18.337, 18.672 | −26.8% |
+| E9 → E11, bounded aligned reads and read watchdog | Direct 500 MiB | 10.888, 11.394, 11.959 | 12.181, 11.513, 15.648 | +6.9% |
+| E9 → E12, pipelined signaling | 200 KiB | 2.584, 2.033, 2.038 | 2.037, 2.038, 2.049 | 0.0% |
+
+E9 is commit `1b9c9c5`. E10 moves the Android relay setup threshold from 32 to 8 MiB. A fresh TCP-only retry can start two bulk connections alongside L0. The selected relay still needs TCP and an initial RTT of at least 100 ms to start four. Devices with iOS retain their separate limits. E11 tried the aligned read path on direct connections. E12 also queued the first handshake message behind peer registration. Both experiments passed integrity checks but neither improved the target median. Both changes were dropped.
+
+E13 retains the E10 threshold and adds two safeguards. A first RTT arriving after ICE selection can cap a cold long-RTT TCP lane at 32 KiB. The existing 250 ms telemetry tick also checks delivery progress while source reads are pending. Cancellation releases the waiting sender even if the storage backend never settles. Once a read has timed out the sender ignores late data. The backing operation for a Blob slice may still finish. The tests cover cancellation, user pause, timeout and late completion.
+
+### Six initial lanes for a limited size range
+
+On the 8 MiB profile E14 opened six bulk channels on the selected Android TCP path instead of four. The short runs took 6.326 and 6.286 s, the long runs 15.676 and 15.753 s. An additional E13 reference took 7.026 and 18.111 s respectively. The existing six-lane limit stays in force. Two extra early connections cost CPU and TURN resources. In particular, the long r21 sample reached 861 KiB of reordering, compared with 335 KiB in r24.
+
+E15 restricted the six-channel start to 8–32 MiB (exclusive upper bound), with one verification at each regular delay. Results were 6.935 and 15.720 s. On direct paths the corresponding checks took 12.045 s for 500 MiB and 2.050 s for 200 KiB.
+
+We also reduced the 380 ms receiver link to 2/1 Mbit/s with a 92-packet netem limit. On that link E13 took 47.272 s and E14 took 47.635 s. In the sender samples the maximum reorder buffer rose from 877 to 1,307 KiB and the maximum rescue counter from 4 to 16. The median sampled control RTT rose from 613 to 700 ms. This is one paired observation. We dropped the six-channel start because the sender cannot distinguish these two bandwidth profiles from their initial RTT.
+
+E16 uses the E13 starting count. If four or more Android bulk lanes already run on TCP TURN, the controller defers a new probe while local buffer occupancy reaches 80% and RTT reaches 135% of the initial measurement of at least 100 ms. These thresholds are heuristics. It checks again on the next evaluation. It does not reduce the lane cap or prevent replacement. No changes were made to direct paths after E13.
+
+E16 completed the narrow transfer in 46.703 s, reaching five lanes, 685 KiB of sampled reorder, 20 retry frames queued and a rescue counter of two. Its median control RTT was 685 ms. The other E16 checks took 7.804 s on the short route and 19.287 s on the long route. These are slower than E13's two-run medians on the wider links. The E16 auth-to-approval intervals were 896 and 987 ms respectively. This sample cannot separate scheduling effects from startup variance. E16 prioritizes keeping queues bounded on a busy link over the best single time.
+
+### Time from the first sharing action through download
+
+| Test | iced.cloud E13 | FilePizza | PairDrop | WebWormhole |
+| --- | ---: | ---: | ---: | ---: |
+| 500 MiB, German server pair | 12.764 s (3/3) | 17.224 s (3/3) | 17.007 s (3/3) | Not run |
+| 200 KiB, German server pair | 2.143 s (3/3) | 2.252 s (3/3) | 2.128 s (3/3) | 0.645 s (3/3) |
+| 8 MiB, TURN 120 ms | 7.284 s (2/2) | 19.032 s (1/1) | 20.528 s (1/1) | 16.606 s (1/1) |
+| 8 MiB, TURN 380 ms | 18.566 s (2/2) | 57.566 s (1/1) | 61.254 s (1/1) | Incomplete (0/1) |
+
+Each cell shows the median of verified downloads and the number verified over attempted. The comparison phase interleaved E9 with public sites. E13 ran separately in validation. A single observation and small median differences cannot establish a ranking. E13 took about 25% less time on the large file than either FilePizza or PairDrop in these samples. WebWormhole took about 30% of E13's time on the small file. E13 did not improve on E9's direct median.
+
+The 380 ms WebWormhole attempt did not yield a verified download within the 95 s harness window. No completed ICE report was returned for it. It contributes no timing.
+
+The first 500 MiB E9 attempt stopped advancing at 51.7% and missed the runner deadline of 110 s. Its successful comparison runs took 9.557 and 14.229 s. The first attempt lacks detailed lane traces. We could not determine the cause. Unit tests reproduced a stall with a deliberately unresponsive source. There is no evidence that the same fault caused the observed timeout.
+
+### Scope and measurements
+
+- Two fresh Chromium 160.0.8195.19 processes per attempt. The server-pair tests ran between two German hosts with variable background load. The TURN runs used separate network namespaces on one host with a desktop sender and Pixel 7 browser emulation. This does not capture a real phone, battery, roaming carrier, changing signal or radio handover.
+- For all TURN clients the harness set relay-only ICE and a private TCP TURN server on the test browsers. The host leg used 20 ms RTT at 300 Mbit/s. The receiver leg used 100 ms at 50/20 Mbit/s or 360 ms at 10/4 Mbit/s. The shaper applied to relay traffic only, without injected loss. A verified relay result requires both endpoints to report relay candidates and TCP. RTT in the CSV is derived from active ICE reports and can exceed the configured delay.
+- The iced.cloud frontend used a local static build and the live signaling service. The harness added 86/92 ms to frontend asset responses on the server pair and 90 ms in the TURN lab. Other clients fetched live assets. This approximates page latency and omits the cost of transferring the local assets. Signaling geography, handshakes and save behavior vary by service.
+- The sender page was open before timing. File selection started the clock for iced.cloud and FilePizza. PairDrop and WebWormhole started with room creation and selected the file when possible. Browser automation entered the PIN and approved the peer on iced.cloud. The clock stopped when Playwright returned a downloaded file path. Size and SHA-256 were checked independently after timing. This metric includes setup and differs from the earlier 32 MiB series timed from approval.
+- The four stage columns cover share creation, harness handoff, receiver setup and remaining time to save. The last two split at the receiver action or the WebWormhole socket event for automatic downloads. Only totals are comparable across different flows. Brief transfers can finish before useful ICE counters were sampled. They retain an unknown path when that happens.
+- Sender telemetry contains sampled numeric counters for instrumented iced.cloud runs at roughly 500 ms intervals. Missing fields represent unreported values. Times are relative to the same sender action as the total. Counters such as retry queue length are snapshots. These samples cannot exclude brief intervening events. The published files omit network addresses, room links, user data and credentials.

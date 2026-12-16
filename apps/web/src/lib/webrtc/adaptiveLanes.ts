@@ -67,6 +67,8 @@ export type AdaptiveLaneAction =
 
 /** Minimum file size before dedicated control + parallel bulk striping is worthwhile (4 MiB). */
 export const ADAPTIVE_STRIPE_MIN_BYTES = 4 * 1024 * 1024;
+/** Below this size the extra relay handshakes can outlast the payload. */
+export const ANDROID_RELAY_WARMUP_BYTES = 8 * 1024 * 1024;
 /** Minimum remaining payload before opening a brand-new WebRTC bulk lane (4 MiB). */
 const MIN_REMAINING_BYTES_TO_SCALE_UP = 4 * 1024 * 1024;
 /** Minimum remaining ETA (seconds) before paying ICE/DTLS setup cost for a new lane. */
@@ -112,7 +114,7 @@ export function computeAdaptiveLaneLimits(profile: AdaptiveLaneProfile): Adaptiv
 		const slowSetup = profile.connectionType === 'Secure Relay' &&
 			profile.initialTransport === 'TURN TCP/TLS' &&
 			Number.isFinite(profile.initialRttMs) && (profile.initialRttMs ?? 0) >= 100 &&
-			profile.totalBytes >= 32 * 1024 * 1024;
+			profile.totalBytes >= ANDROID_RELAY_WARMUP_BYTES;
 		return { minLanes: 1, initialLanes: slowSetup ? 4 : 2, hardMaxLanes: 6 };
 	}
 	// Desktop <-> Desktop: 1 control PC + up to 8 bulk PCs (`L1..L8`, max 9 PCs total)
@@ -130,7 +132,7 @@ export function earlyBulkLaneCount(
 	totalBytes: number, resume: boolean, tcpOnly: boolean, androidPair: boolean
 ): number {
 	if (resume || totalBytes < ADAPTIVE_STRIPE_MIN_BYTES) return 0;
-	return tcpOnly && androidPair && totalBytes >= 32 * 1024 * 1024 ? 2 : 1;
+	return tcpOnly && androidPair && totalBytes >= ANDROID_RELAY_WARMUP_BYTES ? 2 : 1;
 }
 
 /**
@@ -789,7 +791,18 @@ export class AdaptiveLaneController {
 					(m) => m.laneId === id && m.health === 'healthy' && m.goodputBps >= 128 * 1024
 				)
 			);
+		// Busy sender buffers alone can mean useful demand. When the
+		// control path is also queuing, defer extra Android relay probes
+		// for this tick. Do not lower the cap or block lane recovery.
+		const initial = this.profile.initialRttMs;
+		const relayQueuing = this.profile.isAndroid && !this.profile.isIos &&
+			this.profile.initialTransport === 'TURN TCP/TLS' &&
+			snapshot.transportDetail === 'TURN TCP/TLS' &&
+			snapshot.activeLanes >= 4 && rawBufRatio >= 0.8 &&
+			typeof initial === 'number' && initial >= 100 &&
+			(snapshot.rttMs ?? 0) >= initial * 1.35;
 		const canScaleUp =
+			!relayQueuing &&
 			!snapshot.openingLaneIds?.length &&
 			(!extraIosLane || canTryExtra) &&
 			!isContaminated &&

@@ -238,6 +238,17 @@ describe('aligned relay file reads', () => {
 		await expect(reader.read()).rejects.toThrow('read failed');
 	});
 
+	it('does not prefetch again if the source resumes after cancellation', async () => {
+		const buffer = new ArrayBuffer(4096);
+		const slice = vi.fn(() => ({ arrayBuffer: async () => buffer }));
+		const reader = relayFileReader({ size: 8192, slice } as unknown as Blob, 256);
+		const late = reader.read();
+		await reader.cancel();
+		expect((await late).done).toBe(true);
+		expect((await reader.read()).done).toBe(true);
+		expect(slice).toHaveBeenCalledOnce();
+	});
+
 	it('rejects truncated snapshots before sending a partial block', async () => {
 		const blob = { size: 4096, slice: () => ({ arrayBuffer: async () => new ArrayBuffer(31) }) };
 		await expect(relayFileReader(blob as unknown as Blob, 256).read()).rejects.toThrow('Incomplete');

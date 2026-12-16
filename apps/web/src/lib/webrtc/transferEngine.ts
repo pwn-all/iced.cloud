@@ -257,6 +257,7 @@ interface ActiveLane {
  */
 export class HostFileSender {
 	private paused = false;
+	private interruptRead?: (error?: Error) => void;
 	private cancelled = false;
 	private resumeResolvers: Array<() => void> = [];
 	private wakeResolvers: Array<() => void> = [];
@@ -467,17 +468,14 @@ export class HostFileSender {
 					lane.ackP25Ms = lane.ackP50Ms = null;
 				}
 			}
-			if (changed || lane.tcpTurn !== tcp) {
+			const resetQueue = changed || lane.tcpTurn !== tcp;
+			if (resetQueue) {
 				lane.tcpTurn = tcp;
 				lane.relayWindow = undefined;
 				lane.discardPending = false;
 				lane.fullBufStrikes = 0;
 				lane.discardCeilingHw = changed ? cap : Math.min(cap, lane.discardCeilingHw);
-				// Bound the initial queue on the selected high-delay relay
-				// before the first ACKs arrive, including the very first lane.
-				const tcpStart = (path.details.rttMs ?? 0) >= LONG_RELAY_RTT_MS
-					? SLOW_RELAY_QUEUE_BYTES : RELAY_TCP_INIT_HIGH_WATER;
-				lane.highWater = Math.min(lane.discardCeilingHw, tcp ? tcpStart
+				lane.highWater = Math.min(lane.discardCeilingHw, tcp ? RELAY_TCP_INIT_HIGH_WATER
 					: direct ? DIRECT_COLD_HIGH_WATER : RELAY_INIT_HIGH_WATER);
 				lane.pacingRateBps = tcp ? RELAY_TCP_INIT_PACING_BPS
 					: direct ? DIRECT_COLD_PACING_BPS : RELAY_UDP_INIT_PACING_BPS;
@@ -485,6 +483,12 @@ export class HostFileSender {
 			}
 			const rtt = path.details.rttMs;
 			if (rtt !== null) {
+				// The selected pair can appear before its first RTT sample.
+				// A delayed measurement must not reset a proven queue.
+				const coldSample = lane.minRttMs === null && lane.lastAuthBytes === lane.initialAuthBytes;
+				if (tcp && rtt >= LONG_RELAY_RTT_MS && (resetQueue || coldSample)) {
+					lane.highWater = Math.min(lane.highWater, SLOW_RELAY_QUEUE_BYTES);
+				}
 				lane.rttMs = rtt;
 				lane.minRttMs = Math.min(lane.minRttMs ?? rtt, rtt);
 			}
@@ -1080,6 +1084,7 @@ export class HostFileSender {
 		// closing the receiver tab / signaling socket must NEVER overwrite a completed transfer to 'cancelled'!
 		if (this.cancelled || this.receivedAck || this.lastTelemetry?.state === 'completed') return;
 		this.cancelled = true;
+		this.interruptRead?.();
 		if (this.lastTelemetry && this.progressCb) {
 			const last = this.lastTelemetry;
 			this.lastTelemetry = {
@@ -1957,6 +1962,22 @@ export class HostFileSender {
 		};
 	}
 
+	private async readSourceBlock<T>(reader: { read(): Promise<T>; cancel(): Promise<void> }): Promise<T | null> {
+		try {
+			return await new Promise<T | null>((resolve, reject) => {
+				this.interruptRead = (error) => {
+					if (error) reject(error);
+					else resolve(null);
+					// A slow source must not also block cancellation.
+					void reader.cancel().catch(() => {});
+				};
+				reader.read().then(resolve, reject);
+			});
+		} finally {
+			this.interruptRead = undefined;
+		}
+	}
+
 	private async waitIfPaused(): Promise<void> {
 		while (this.paused && !this.cancelled) {
 			await new Promise<void>((resolve) => this.resumeResolvers.push(resolve));
@@ -2802,7 +2823,14 @@ export class HostFileSender {
 			postQuantumActive: true
 		});
 
-		const telemetryTimer = unthrottledSetInterval(emitLiveTelemetry, TELEMETRY_INTERVAL_MS);
+		// A pending read cannot reach the scheduler's delivery watchdog. Use
+		// the existing tick, with one interrupt per read and no per-frame timers.
+		const telemetryTimer = unthrottledSetInterval(() => {
+			if (this.interruptRead && this.receiverProgressTimedOut(performance.now())) {
+				this.interruptRead(new Error('File read stalled (no progress for 45s).'));
+			}
+			emitLiveTelemetry();
+		}, TELEMETRY_INTERVAL_MS);
 		let transferCompleted = false;
 		try {
 			const relayPeers: ActiveLane[] = [];
@@ -3117,7 +3145,9 @@ export class HostFileSender {
 						await this.waitIfPaused();
 						if (this.cancelled) break;
 
-						const { done, value } = await reader.read();
+						const block = await this.readSourceBlock(reader);
+						if (!block || this.cancelled) break;
+						const { done, value } = block;
 						if (value && value.byteLength > 0) {
 							const rem = pendingBuf.byteLength - pendingOffset;
 							if (rem === 0) {

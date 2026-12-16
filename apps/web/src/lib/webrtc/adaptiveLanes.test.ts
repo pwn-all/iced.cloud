@@ -578,13 +578,13 @@ describe('large iOS TURN transfers', () => {
 describe('long Android relay setup', () => {
 	const profile = {
 		connectionType: 'Secure Relay' as const, initialTransport: 'TURN TCP/TLS',
-		isIos: false, isAndroid: true, totalBytes: 32 * 1024 * 1024, initialRttMs: 385
+		isIos: false, isAndroid: true, totalBytes: 8 * 1024 * 1024, initialRttMs: 385
 	};
 
 	it('prewarms four lanes only on confirmed high RTT Android TCP relays', () => {
 		expect(computeAdaptiveLaneLimits(profile)).toEqual({ minLanes: 1, initialLanes: 4, hardMaxLanes: 6 });
 		for (const change of [
-			{ isIos: true }, { isAndroid: false }, { initialRttMs: null }, { initialRttMs: 99 },
+			{ isIos: true }, { isAndroid: false }, { initialRttMs: null }, { initialRttMs: NaN }, { initialRttMs: 99 },
 			{ initialTransport: 'TURN UDP' }, { totalBytes: profile.totalBytes - 1 },
 			{ connectionType: 'Direct P2P' as const }
 		]) expect(computeAdaptiveLaneLimits({ ...profile, ...change }).initialLanes).toBe(2);
@@ -593,6 +593,18 @@ describe('long Android relay setup', () => {
 	const four = makeSnapshot({ activeLaneIds: [1, 2, 3, 4], activeLanes: 4 });
 	const five = makeSnapshot({ activeLaneIds: [1, 2, 3, 4, 5], activeLanes: 5 });
 	const replacing = { ...four, openingLaneIds: [5] };
+	it('defers extra TCP probes only while RTT and local queues are both elevated', () => {
+		const busy = { ...four, rawBufferRatio: 0.95, rttMs: 650 };
+		for (const recovered of [{ rawBufferRatio: 0.4 }, { rttMs: 395 }]) {
+			const controller = new AdaptiveLaneController(profile);
+			controller.step(busy, 0);
+			expect(controller.step(busy, 4000).type).toBe('noop');
+			expect(controller.step({ ...busy, ...recovered }, 5200)).toMatchObject({
+				type: 'scale_up', laneId: 5
+			});
+		}
+	});
+
 	function probeFifth() {
 		const controller = new AdaptiveLaneController(profile);
 		controller.step(four, 0);
@@ -642,8 +654,8 @@ describe('Android TURN TCP startup in the phone pair', () => {
 		expect(computeAdaptiveLaneLimits({ ...profile, initialRttMs: 100 }).initialLanes).toBe(4);
 	});
 
-	it('overlaps L2 only on large, fresh Android relay retries', () => {
-		const size = 32 * 1024 * 1024;
+	it('overlaps L2 only on fresh Android relay retries from 8 MiB', () => {
+		const size = 8 * 1024 * 1024;
 		expect(earlyBulkLaneCount(size, false, true, true)).toBe(2);
 		expect(earlyBulkLaneCount(size - 1, false, true, true)).toBe(1);
 		expect(earlyBulkLaneCount(size, true, true, true)).toBe(0);

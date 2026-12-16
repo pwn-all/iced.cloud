@@ -156,6 +156,22 @@ describe('bulk ICE route isolation', () => {
 		expect(limit()).toBe(4);
 	});
 
+	it.each(['cold', 'delivering', 'later spike', 'udp'])('handles late ICE timing on a %s lane', async (mode) => {
+		const sender = new HostFileSender();
+		const protocol = mode === 'udp' ? 'udp' : 'tcp';
+		let rtt = mode === 'later spike' ? 45 : 0;
+		const lane = attach(sender, async () => report('a', protocol, rtt, 0));
+		await vi.waitFor(() => expect(lane.pathEpoch).toBe(1));
+		const initial = lane.highWater;
+		if (mode === 'delivering') lane.lastAuthBytes += 16320;
+		lane.pacingRateBps = 500000;
+		rtt = 380;
+		await sender['refreshLanePath'](lane);
+		expect(lane.highWater).toBe(mode === 'cold' ? 32 * 1024 : initial);
+		expect(lane.pacingRateBps).toBe(500000);
+		expect(lane.pathEpoch).toBe(1);
+	});
+
 	it('never expands a two-frame queue after a local discard', async () => {
 		const sender = new HostFileSender();
 		let drops = 0;

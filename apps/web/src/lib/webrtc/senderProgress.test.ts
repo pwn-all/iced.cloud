@@ -33,6 +33,35 @@ describe('sender delivery watchdog', () => {
 	beforeEach(() => { vi.useFakeTimers(); });
 	afterEach(() => { vi.useRealTimers(); });
 
+	it.each(['timeout', 'cancel', 'pause'])('interrupts a pending file read on %s', async (mode) => {
+		const sender = new HostFileSender();
+		const dc = channel();
+		await feedback(sender, { type: 'manifest_ready' });
+		const cancel = vi.fn();
+		const file = {
+			stream: () => new ReadableStream<Uint8Array>({ cancel })
+		} as File;
+		const transfer = sender.sendFiles(pc, dc as unknown as RTCDataChannel, session,
+			[{ fileId: 1, relativePath: 'test', file, size: 1, mimeType: '' }], () => {});
+		const check = mode === 'cancel'
+			? expect(transfer).resolves.toBeUndefined()
+			: expect(transfer).rejects.toThrow(/file read stalled/i);
+		await vi.advanceTimersByTimeAsync(1000);
+		if (mode === 'cancel') sender.cancel();
+		else {
+			if (mode === 'pause') {
+				sender.pause();
+				await vi.advanceTimersByTimeAsync(60_000);
+				expect(cancel).not.toHaveBeenCalled();
+				sender.resume();
+			}
+			await vi.advanceTimersByTimeAsync(45_250);
+		}
+		await check;
+		expect(cancel).toHaveBeenCalledOnce();
+		expect(vi.getTimerCount()).toBe(0);
+	});
+
 	it.each(['scheduler', 'EOF flush'])('bounds the %s when retries never reach the receiver', async (phase) => {
 		const sender = new HostFileSender();
 		const dc = channel();

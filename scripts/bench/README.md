@@ -73,7 +73,7 @@ The host waits up to 40 minutes for the planned starts, including any retry. Eac
 
 Append `--smoke` to check the harness with two fresh Chromium receiver contexts and 4 MiB transfers. The cellular pass simulates missing remote UDP candidates. The Wi-Fi pass uses normal ICE. Both require matching SAS and downloaded SHA-256. These are functional checks only.
 
-Use `--smoke-large` for the 32 MiB boundary, exercising early L2 setup on forced TCP. For each local connection, `firstBulkMs` and `lastBulkMs` mark dispatch of messages larger than 10,000 bytes on bulk channels. The per-channel receive counters and timestamps describe data received by the sender. `statsDurationMs` measures the duration of the sender's stats polling round. Channel error events include a numeric SCTP cause code when available.
+Use `--smoke-large` for a 32 MiB transfer, exercising early L2 setup on forced Android TCP retries. For each local connection, `firstBulkMs` and `lastBulkMs` mark dispatch of messages larger than 10,000 bytes on bulk channels. The per-channel receive counters and timestamps describe data received by the sender. `statsDurationMs` measures the duration of the sender's stats polling round. Channel error events include a numeric SCTP cause code when available.
 
 The test sender samples each open bulk channel every 100 ms after its first send. The cumulative `queue` fields count samples with bytes pending and samples above the current low-water threshold (`blocked`). These are sampled observations. They cannot establish whether the scheduler was waiting. `flatMs` and `longestFlatMs` track unchanged nonempty buffers without new sends. A sampling gap above 250 ms resets the interval. `queueFlat` marks one second of unchanged backlog and `queueChanged` marks the next change or sampling gap. Use receiver progress and transport counters to interpret these events.
 
@@ -95,3 +95,7 @@ The runner starts a disposable TCP-only TURN listener in a third namespace with 
 The long profile runs A B B A and the short profile runs B A A B. Use `ICED_NETEM_SMOKE=1` for one short A transfer. The script records ping, queue statistics, JSON results and stderr separately, continues after a failed transfer and returns nonzero if any trial failed. Check failed.txt before summarizing and retain failed trials separately. Queue counters can span runs. The harness removes its private relay, configuration and veth interfaces on exit. Keep logs private.
 
 In isolated mode the two browsers run separately. Diagnostics sample every 500 ms. The firstFourMs and firstSixMs fields mark the first transferring sample with at least that many active bulk lanes. maxActive and observedLaneEvents also cover all transferring samples. Missing events can fall between samples.
+
+## Comparing verified downloads
+
+Run `python3 scripts/bench/comparison_summary.py` from the repository root to recalculate the [December comparison](../../docs/architecture/P2P-FEEDBACK.md#medium-files-on-a-tcp-relay-and-comparison-with-other-clients). Pass a CSV path to use another file with the same columns. The summary keeps attempts and successes separate by phase, profile, build and size. Join the numeric sender samples by the `run` field. Times use milliseconds unless otherwise labeled.

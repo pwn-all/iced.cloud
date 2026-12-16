@@ -43,6 +43,7 @@ export function tcpFeedbackDelay(rttMs: number | null): number {
 export function relayFileReader(blob: Blob, payloadBytes: number) {
 	const size = 16 * payloadBytes;
 	let offset = 0;
+	let cancelled = false;
 	const next = async () => {
 		const start = offset;
 		offset = Math.min(start + size, blob.size);
@@ -57,9 +58,14 @@ export function relayFileReader(blob: Blob, payloadBytes: number) {
 	};
 	let pending: ReturnType<typeof next> | undefined;
 	return {
+		async cancel() {
+			cancelled = true;
+			pending = undefined;
+		},
 		async read() {
-			if (!pending && offset === blob.size) return { done: true, value: undefined };
+			if (cancelled || (!pending && offset === blob.size)) return { done: true, value: undefined };
 			const block = await (pending ?? next());
+			if (cancelled) return { done: true, value: undefined };
 			if ('error' in block) throw block.error;
 			pending = offset < blob.size ? next() : undefined;
 			return { done: false, value: block.value };

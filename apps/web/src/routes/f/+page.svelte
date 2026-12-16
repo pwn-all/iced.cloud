@@ -68,6 +68,7 @@
 		computeAdaptiveLaneLimits,
 		LANE_OPEN_TIMEOUT_MS,
 		earlyBulkLaneCount,
+		ANDROID_RELAY_WARMUP_BYTES,
 		ADAPTIVE_STRIPE_MIN_BYTES
 	} from '@lib/webrtc/adaptiveLanes';
 	import {
@@ -1522,7 +1523,7 @@
 			};
 			let checkedIcePair = false;
 			const warmSelectedRelay = async () => {
-				if (checkedIcePair || !androidPair || totalBytes < 32 * 1024 * 1024 ||
+				if (checkedIcePair || !androidPair || totalBytes < ANDROID_RELAY_WARMUP_BYTES ||
 					hostPeerResumeExpected.has(peerId)) return;
 				checkedIcePair = true;
 				const path = await detectConnectionDetails(pc);
