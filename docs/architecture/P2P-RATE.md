@@ -109,6 +109,10 @@ Eight lanes still cap a long TCP relay at eight receive windows per round trip. 
 | Lab, 390 ms, 200 Mbit/s | 30.9 s | 11.5–13.7 s |
 | Second server over the internet, 300 ms, 100 Mbit/s, 150 MiB | 45.9 s | 19.6 s |
 | Android phone, 5G roaming (no UDP), test deployment behind a Cloudflare quick tunnel | 31.5 s | 20.5 s |
+| iced.cloud from the second server, 300 ms, 50 Mbit/s, no UDP (TLS TURN for L0) | 62.3 s | 22.6 s |
+| iced.cloud from the second server, 300 ms, 100 Mbit/s, no UDP, 150 MiB | 103.0 s | 26.6 s |
+
+The iced.cloud rows ran on 16 December after the release, with the previous client build (`R4`, WebRTC lanes) and the new one against the same API, coturn and nginx. First data arrived after 6.9 s with the new client, 10.6 s with the old.
 
 The same phone took 77 s before the coturn buffer fix and 38 s after it. On the phone the receiver spent 2.2–2.5 s closing the file when the user had picked a save folder: Chrome checks files written through the File System Access API on close. Without a folder the in-memory export took 15 ms.
 
