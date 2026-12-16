@@ -161,8 +161,8 @@ const RELAY_WS_HIGH_WATER = 1024 * 1024;
 const RELAY_WS_WINDOW_FRAMES = 1024;
 const RELAY_WS_START_FRAMES = 256;
 const RELAY_WS_MIN_FRAMES = 48;
-/** Seconds of a lane's own delivery rate it may have in flight. */
-const RELAY_WS_QUEUE_SEC = 1.5;
+/** In-flight data per relay lane, in multiples of its delivery-rate x ACK-delay product. */
+const RELAY_WS_WINDOW_GAIN = 2;
 // Frames a cold long TCP relay lane may have unconfirmed before its first
 // delivery. It fits a stock relay's pinned 128 KiB socket buffer.
 const RELAY_START_FRAMES = 4;
@@ -315,6 +315,9 @@ interface ActiveLane {
 	relayStartDone?: boolean;
 	/** Bulk lane over the server's WebSocket relay (relayLane.ts). TCP paces it. */
 	relayWs?: boolean;
+	relayPeakBps?: number;
+	relayMinAckMs?: number;
+	relayFilterAt?: number;
 }
 
 /**
@@ -1329,11 +1332,24 @@ export class HostFileSender {
 		return true;
 	}
 
-	// Grows with delivery while the lane keeps up: when ACKs return in
-	// well under RELAY_WS_QUEUE_SEC the next window is several times the last.
+	// Like BBR: twice the lane's peak delivery rate times its lowest ACK
+	// delay. A lane that can go faster then doubles its rate every ACK cycle,
+	// at capacity it queues about one such product, and a slow lane holds
+	// only twice what it delivers per cycle. On a phone behind a tunnel the
+	// lowest ACK delay was 1.1-1.5 s, so no fixed time target fits.
 	private relayWsWindow(lane: ActiveLane): number {
 		if (lane.lastAuthBytes <= lane.initialAuthBytes || lane.recentAuthRateBps <= 0) return RELAY_WS_START_FRAMES;
-		const frames = Math.ceil(lane.recentAuthRateBps * RELAY_WS_QUEUE_SEC / this.negotiatedPayloadBytes);
+		const now = performance.now();
+		const dt = Math.max(0, (now - (lane.relayFilterAt ?? now)) / 1000);
+		lane.relayFilterAt = now;
+		// Peak decays 10% per second; the ACK floor may rise 2% per second.
+		lane.relayPeakBps = Math.max(lane.recentAuthRateBps, (lane.relayPeakBps ?? 0) * Math.pow(0.9, dt));
+		const ack = lane.ackP25Ms ?? lane.ackP50Ms;
+		if (ack !== null && ack > 0) {
+			lane.relayMinAckMs = Math.min(ack, (lane.relayMinAckMs ?? ack) * (1 + 0.02 * dt));
+		}
+		const minAckSec = Math.max(0.25, (lane.relayMinAckMs ?? 1000) / 1000);
+		const frames = Math.ceil(RELAY_WS_WINDOW_GAIN * lane.relayPeakBps * minAckSec / this.negotiatedPayloadBytes);
 		return Math.max(RELAY_WS_MIN_FRAMES, Math.min(RELAY_WS_WINDOW_FRAMES, frames));
 	}
 

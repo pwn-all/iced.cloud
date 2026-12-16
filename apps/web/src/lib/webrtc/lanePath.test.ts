@@ -402,3 +402,36 @@ describe('long TCP relay lanes after an SCTP timeout', () => {
 		expect(sender['getLaneOutstandingLimit'](lane)).toBeLessThan(5);
 	});
 });
+
+describe('WebSocket relay lane window', () => {
+	function relayLane() {
+		const sender = new HostFileSender();
+		const dc = Object.assign(new EventTarget(), { readyState: 'open', bufferedAmount: 0 });
+		expect(sender.attachLane(1, {} as RTCPeerConnection, dc as RTCDataChannel, {} as AsyncTransferSession, true)).toBe(true);
+		return { sender, lane: sender['lanes'].get(1)! };
+	}
+
+	it('starts at 4 MiB, then keeps twice the rate-delay product of the lane', () => {
+		const { sender, lane } = relayLane();
+		const limit = () => sender['getLaneOutstandingLimit'](lane);
+		expect(lane.relayWs).toBe(true);
+		expect(limit()).toBe(256);
+		Object.assign(lane, { lastAuthBytes: 1024 * 1024, recentAuthRateBps: 3 * 1024 * 1024, ackP25Ms: 1100, ackP50Ms: 1200 });
+		// 2 x 3 MiB/s x 1.1 s / 16,320 B
+		expect(limit()).toBe(Math.ceil(2 * 3 * 1024 * 1024 * 1.1 / CHUNK_PAYLOAD_BYTES));
+		// A lane that delivers 0.5 MB/s keeps about two ACK cycles of it.
+		const slow = relayLane();
+		Object.assign(slow.lane, { lastAuthBytes: 1024 * 1024, recentAuthRateBps: 500_000, ackP25Ms: 900, ackP50Ms: 10_000 });
+		expect(slow.sender['getLaneOutstandingLimit'](slow.lane)).toBe(Math.max(48, Math.ceil(2 * 500_000 * 0.9 / CHUNK_PAYLOAD_BYTES)));
+	});
+
+	it('remembers the lowest ACK delay and the peak rate', () => {
+		const { sender, lane } = relayLane();
+		const limit = () => sender['getLaneOutstandingLimit'](lane);
+		Object.assign(lane, { lastAuthBytes: 1024 * 1024, recentAuthRateBps: 2 * 1024 * 1024, ackP25Ms: 500, ackP50Ms: 600 });
+		const first = limit();
+		// A queue now inflates the ACKs and the rate sample dips.
+		Object.assign(lane, { recentAuthRateBps: 1024 * 1024, ackP25Ms: 2000, ackP50Ms: 2100 });
+		expect(limit()).toBe(first);
+	});
+});
