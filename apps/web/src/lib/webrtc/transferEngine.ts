@@ -8,6 +8,7 @@
 
 import type { AsyncSha256Handle, AsyncTransferSession } from '@lib/crypto/cryptoWorkerClient';
 import { delayedRelayLimit, relayPressure, updateRelayWindow, type RelayWindowState } from './relayWindow';
+import { isRelayOffer, type RelayOffer } from './relayLane';
 import {
 	LONG_RELAY_RTT_MS, RELAY_QUEUE_ACK_SAMPLES, SLOW_RELAY_QUEUE_BYTES,
 	relayFileReader, tcpFeedbackDelay, tcpQueueCeiling
@@ -151,6 +152,10 @@ export const directRateSettings = { enabled: true };
 // controller. Above it, the per-lane windows still ramp SCTP associations
 // faster in the lab, so they keep that logic.
 /** Burst allowance for the shared direct pacer. Covers timer jitter without dumping a window. */
+// A WebSocket relay lane is an ordinary autotuned TCP connection. Keep about
+// 1 MiB in the browser queue and leave the window to credit and reorder.
+const RELAY_WS_HIGH_WATER = 1024 * 1024;
+const RELAY_WS_WINDOW_FRAMES = 1024;
 // Frames a cold long TCP relay lane may have unconfirmed before its first
 // delivery. It fits a stock relay's pinned 128 KiB socket buffer.
 const RELAY_START_FRAMES = 4;
@@ -163,6 +168,11 @@ const FAST_DIRECT_BATCH_CHUNKS = 8;
 const FAST_DIRECT_RATE = 16 * 1024 * 1024;
 const MOBILE_MAX_REORDER_BYTES = 4 * 1024 * 1024; // 4 MiB hard cap on mobile out-of-order buffer
 const DESKTOP_MAX_REORDER_BYTES = 8 * 1024 * 1024; // 8 MiB hard cap on desktop out-of-order buffer
+// Relay lanes are autotuned TCP connections. At 300-400 ms the credit and
+// reorder windows, not the path, bound them: 4 MiB in flight is ~6 MB/s.
+// A receiver raises both once its first relay lane pairs.
+const RELAY_MAX_REORDER_BYTES = 16 * 1024 * 1024;
+const RELAY_FLOW_CREDIT_BYTES = 16 * 1024 * 1024;
 const MAX_WIRE_FRAME_BYTES = 256 * 1024; // Hard receiver cap per incoming wire frame (anti-OOM)
 const MAX_QUEUED_RECEIVER_FRAMES = 4096; // Hard receiver cap on total queued encrypted/pending frames
 const QUEUED_WIRE_HEADROOM_BYTES = 512 * 1024; // Extra headroom over credit window + manifest cap
@@ -296,6 +306,8 @@ interface ActiveLane {
 	stunSamples?: number;
 	/** A long TCP relay lane has reached its feedback window after slow start on this path. */
 	relayStartDone?: boolean;
+	/** Bulk lane over the server's WebSocket relay (relayLane.ts). TCP paces it. */
+	relayWs?: boolean;
 }
 
 /**
@@ -352,6 +364,10 @@ export class HostFileSender {
 	private zeroBulkLanesSince = 0;
 	private lastZeroBulkReplaceReqAt = 0;
 	private onRequestLaneReplacement?: (laneId: number, reason: string) => boolean | void;
+	private onPeerReady?: (peer: { relayWs: boolean }) => void;
+	private peerSupportsRelayWs = false;
+	private controlDc: RTCDataChannel | null = null;
+	private controlSession: AsyncTransferSession | null = null;
 	private negotiatedMaxCreditBytes = INITIAL_FLOW_CREDIT_BYTES;
 	private negotiatedMaxReorderBytes = MOBILE_MAX_REORDER_BYTES;
 	private negotiatedMaxReorderChunks = MAX_REORDER_WINDOW_CHUNKS;
@@ -672,13 +688,14 @@ export class HostFileSender {
 	}
 
 	private laneUsesTcp(lane: ActiveLane): boolean {
+		if (lane.relayWs) return false;
 		// v1 only signals the receiver's L0 TURN transport. Use it as a hint
 		// when the selected bulk pair actually has a remote relay leg.
 		return this.isTcpTurnRoute(this.laneRoute(lane), lane.path?.remoteRelay ?? true);
 	}
 
 	private async refreshLanePath(lane: ActiveLane): Promise<void> {
-		if (lane.polling || lane.closed) return;
+		if (lane.polling || lane.closed || lane.relayWs) return;
 		lane.polling = true;
 		try {
 			const path = await readConnectionPath(lane.pc);
@@ -998,6 +1015,7 @@ export class HostFileSender {
 	private steadyLaneOutstandingLimit(lane: ActiveLane, fallbackOnly: boolean, delayCap = true): number {
 		const scale = this.negotiatedPayloadBytes === DIRECT_PAYLOAD_BYTES ? DIRECT_FRAME_SCALE : 1;
 		if (lane.laneId === 0) return 256 / scale;
+		if (lane.relayWs) return RELAY_WS_WINDOW_FRAMES / scale;
 		if (!fallbackOnly && this.isDirectCcLane(lane)) {
 			// One shared window across direct lanes for data that has left the
 			// browser queues. Counting queued frames would stop feeding a lane
@@ -1080,11 +1098,12 @@ export class HostFileSender {
 		laneId: number,
 		pc: RTCPeerConnection,
 		dc: RTCDataChannel,
-		session: AsyncTransferSession
+		session: AsyncTransferSession,
+		relayWs = false
 	): void {
 		if (this.cancelled || laneId === 0 || dc.readyState !== 'open') return;
 		// A late or replacement association cannot change the file's chunk indices.
-		if (this.negotiatedPayloadBytes === DIRECT_PAYLOAD_BYTES && !supportsDirectFrames(pc)) return;
+		if (this.negotiatedPayloadBytes === DIRECT_PAYLOAD_BYTES && (relayWs || !supportsDirectFrames(pc))) return;
 		const existing = this.lanes.get(laneId);
 		if (existing && !existing.closed) {
 			this.detachLane(laneId);
@@ -1135,6 +1154,12 @@ export class HostFileSender {
 				dc.removeEventListener('error', onDrop);
 			}
 		};
+		if (relayWs) {
+			lane.relayWs = true;
+			lane.highWater = RELAY_WS_HIGH_WATER;
+			lane.pacingRateBps = 0;
+			lane.discardCeilingHw = RELAY_WS_HIGH_WATER;
+		}
 		this.lanes.set(laneId, lane);
 		if (this.isDirectCcLane(lane)) this.syncDirectLanes();
 		void this.refreshLanePath(lane);
@@ -1144,6 +1169,18 @@ export class HostFileSender {
 		dc.addEventListener('close', onDrop);
 		dc.addEventListener('error', onDrop);
 		this.wakeAll();
+	}
+
+	/** Tell the receiver over the encrypted control lane how to join a relay lane. */
+	async sendRelayOffer(offer: { lane: number; incarnation: number; ticket: string }): Promise<boolean> {
+		const dc = this.controlDc;
+		const session = this.controlSession;
+		if (!dc || !session || dc.readyState !== 'open' || this.cancelled || !this.peerSupportsRelayWs) return false;
+		const payload = new TextEncoder().encode(JSON.stringify({ type: 'relay_offer', ...offer }));
+		const wire = await session.sealFrame(FRAME_CONTROL, 0, 0n, 0, payload);
+		if (dc.readyState !== 'open' || this.cancelled) return false;
+		dc.send(wire as unknown as ArrayBufferView<ArrayBuffer>);
+		return true;
 	}
 
 	// The receiver may close its data channels before the final control ACK.
@@ -1281,15 +1318,16 @@ export class HostFileSender {
 		return true;
 	}
 
-	private applyNegotiatedReceiverLimits(initialCreditBytes: unknown, maxReorderBytes: unknown): void {
+	private applyNegotiatedReceiverLimits(initialCreditBytes: unknown, maxReorderBytes: unknown, relay = false): void {
 		if (typeof maxReorderBytes === 'number' && maxReorderBytes >= 512 * 1024) {
-			const clampedReorderBytes = Math.min(DESKTOP_MAX_REORDER_BYTES, Math.floor(maxReorderBytes));
+			const clampedReorderBytes = Math.min(relay ? RELAY_MAX_REORDER_BYTES : DESKTOP_MAX_REORDER_BYTES,
+				Math.floor(maxReorderBytes));
 			this.negotiatedMaxReorderBytes = clampedReorderBytes;
 			this.setPayloadBytes(this.negotiatedPayloadBytes);
 		}
 		if (typeof initialCreditBytes === 'number' && initialCreditBytes >= 1024 * 1024) {
 			const negotiatedCredit = Math.min(
-				DESKTOP_FLOW_CREDIT_BYTES,
+				relay ? RELAY_FLOW_CREDIT_BYTES : DESKTOP_FLOW_CREDIT_BYTES,
 				Math.floor(initialCreditBytes)
 			);
 			const delta = negotiatedCredit - this.negotiatedMaxCreditBytes;
@@ -1521,6 +1559,7 @@ export class HostFileSender {
 			prefix_sha256_hex?: unknown;
 			finalize_ms?: unknown;
 			finalize_steps?: unknown;
+			relay_ws?: unknown;
 			sink?: unknown;
 			disk_flush_max_ms?: unknown;
 		};
@@ -1535,7 +1574,19 @@ export class HostFileSender {
 			this.lastUniqueAuthAt = now;
 			this.lastContiguousAt = now;
 			this.applyNegotiatedReceiverLimits(msg.initial_credit_bytes, msg.max_reorder_bytes);
+			this.peerSupportsRelayWs = msg.relay_ws === 1;
+			this.onPeerReady?.({ relayWs: this.peerSupportsRelayWs });
 			this.wakeAll();
+		} else if (msg.type === 'relay_limits') {
+			// Only raise limits while relay lanes carry the data.
+			if (this.peerSupportsRelayWs && Array.from(this.lanes.values()).some((l) => l.relayWs && !l.closed)) {
+				const credit = typeof msg.initial_credit_bytes === 'number' &&
+					msg.initial_credit_bytes > this.negotiatedMaxCreditBytes ? msg.initial_credit_bytes : undefined;
+				const reorder = typeof msg.max_reorder_bytes === 'number' &&
+					msg.max_reorder_bytes > this.negotiatedMaxReorderBytes ? msg.max_reorder_bytes : undefined;
+				this.applyNegotiatedReceiverLimits(credit, reorder, true);
+				this.wakeAll();
+			}
 		} else if (msg.type === 'credit' || msg.type === 'progress') {
 			this.ctrlFramesReceived += 1;
 			if (msg.type === 'credit' && typeof msg.bytes === 'number' && msg.bytes > 0) {
@@ -2887,6 +2938,9 @@ export class HostFileSender {
 		};
 		this.dedicatedControlLane = Boolean(options?.dedicatedControlLane);
 		this.onRequestLaneReplacement = options?.onRequestLaneReplacement;
+		this.onPeerReady = options?.onPeerReady;
+		this.controlDc = dc;
+		this.controlSession = session;
 		this.directCc = new DirectRateController();
 		this.directNextSendAt = 0;
 		this.directCcEnabled = false;
@@ -3242,7 +3296,7 @@ export class HostFileSender {
 				this.syncDirectLanes();
 				for (const lane of this.lanes.values()) {
 					if (lane.laneId === 0 || lane.closed || lane.draining || lane.health !== 'healthy') continue;
-					if (this.isDirectCcLane(lane)) continue;
+					if (this.isDirectCcLane(lane) || lane.relayWs) continue;
 					const route = this.laneRoute(lane);
 					const tcpTurn = this.laneUsesTcp(lane);
 					const isDirectConn = route.connectionType === 'Local network' || route.connectionType === 'Direct P2P';
@@ -3447,7 +3501,7 @@ export class HostFileSender {
 							? `,q=${Math.round((l.dc.bufferedAmount / l.recentAuthRateBps) * 1000)}ms`
 							: '';
 					const stunTag = l.stunAvgMs !== undefined ? `,stun=${Math.round(l.stunAvgMs)}ms#${l.stunSamples ?? 0}` : '';
-					const pathTag = stunTag + (l.path ? `,path=${this.laneUsesTcp(l) ? 'tcp-turn' :
+					const pathTag = l.relayWs ? ',path=ws-relay' : stunTag + (l.path ? `,path=${this.laneUsesTcp(l) ? 'tcp-turn' :
 						l.path.details.connectionType === 'Secure Relay' ? 'turn' : 'direct'}#${l.pathEpoch}` : '');
 					const startWin = this.relayStartWindow(l);
 					const windowTag = startWin !== null && outCap === startWin ? ',win=start'
@@ -4209,6 +4263,8 @@ export class ReceiverFileSaver {
 	private createSha256?: () => Promise<AsyncSha256Handle>;
 	private onResumeTicket?: (ticket: string) => void;
 	private onResumeState?: (accepted: boolean, checkpoint: ResumeCheckpoint | null) => void;
+	private onRelayOffer?: (offer: RelayOffer) => void;
+	private relayLimits = false;
 
 	constructor(
 		dirHandle: FileSystemDirectoryHandle | null,
@@ -4216,12 +4272,15 @@ export class ReceiverFileSaver {
 			createSha256?: () => Promise<AsyncSha256Handle>;
 			onResumeTicket?: (ticket: string) => void;
 			onResumeState?: (accepted: boolean, checkpoint: ResumeCheckpoint | null) => void;
+			/** Join a bulk lane over the server's WebSocket relay (relayLane.ts). */
+			onRelayOffer?: (offer: RelayOffer) => void;
 		}
 	) {
 		this.dirHandle = dirHandle;
 		this.createSha256 = opts?.createSha256;
 		this.onResumeTicket = opts?.onResumeTicket;
 		this.onResumeState = opts?.onResumeState;
+		this.onRelayOffer = opts?.onRelayOffer;
 		const isMobile =
 			typeof navigator !== 'undefined' && /android|iphone|ipad/i.test(navigator.userAgent);
 		this.maxReorderBytes = isMobile ? MOBILE_MAX_REORDER_BYTES : DESKTOP_MAX_REORDER_BYTES;
@@ -4638,6 +4697,19 @@ export class ReceiverFileSaver {
 		this.memoryChunkBytes = 0;
 	}
 
+	/** Raise the in-flight limits once a relay lane carries data (see RELAY_MAX_REORDER_BYTES). */
+	async enableRelayLimits(primaryDc: RTCDataChannel, primarySession: AsyncTransferSession): Promise<void> {
+		if (this.relayLimits || this.aborted) return;
+		this.relayLimits = true;
+		this.maxReorderBytes = Math.max(this.maxReorderBytes, RELAY_MAX_REORDER_BYTES);
+		this.initialCreditBytes = Math.max(this.initialCreditBytes, RELAY_FLOW_CREDIT_BYTES);
+		await this.sendPrimaryControlJson(primaryDc, primarySession, {
+			type: 'relay_limits',
+			initial_credit_bytes: this.initialCreditBytes,
+			max_reorder_bytes: this.maxReorderBytes
+		});
+	}
+
 	private sendPrimaryControlJson(
 		primaryDc: RTCDataChannel,
 		primarySession: AsyncTransferSession,
@@ -4855,6 +4927,8 @@ export class ReceiverFileSaver {
 			};
 			if (msg.type === 'resume_ticket' && typeof msg.ticket === 'string' && msg.ticket.length >= 32) {
 				this.onResumeTicket?.(msg.ticket);
+			} else if (msg.type === 'relay_offer') {
+				if (isRelayOffer(msg)) this.onRelayOffer?.({ lane: msg.lane, incarnation: msg.incarnation, ticket: msg.ticket });
 			} else if (msg.type === 'resume_accepted') {
 				const current = this.entryById.get(this.currentFileId);
 				if (current) await this.checkOpfsSpace(current.size - this.currentFileBytes);
@@ -4934,6 +5008,7 @@ export class ReceiverFileSaver {
 			// Authenticated readiness barrier: unlocks secondary parallel lanes + negotiates byte budgets
 			await this.sendPrimaryControlJson(primaryDc, primarySession, {
 				type: 'manifest_ready',
+				...(this.onRelayOffer ? { relay_ws: 1 } : {}),
 				max_chunk_payload_bytes: DIRECT_PAYLOAD_BYTES,
 				max_reorder_bytes: this.maxReorderBytes,
 				initial_credit_bytes: this.initialCreditBytes

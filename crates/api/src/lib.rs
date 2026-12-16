@@ -2,6 +2,7 @@ pub mod accounts;
 pub mod admin;
 pub mod metrics;
 pub mod middleware;
+pub mod relay;
 pub mod routes;
 pub mod ws;
 

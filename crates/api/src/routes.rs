@@ -5,6 +5,7 @@ use crate::admin::{
     AdminAbuseListQuery, AdminLoginRequest, AdminSetupRequest, ModerateResourceRequest,
     ResourceReportsQuery, UpdateAbuseReportRequest, ADMIN_PANEL_SESSION_TTL_SECS,
 };
+use crate::relay::relay_ws_handler;
 use crate::ws::signaling_ws_handler;
 use crate::AppState;
 use axum::{
@@ -69,6 +70,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/rooms/rotate", post(room_rotate_handler))
         .route("/rooms/ice", post(room_ice_refresh_handler))
         .route("/signaling", get(signaling_ws_handler))
+        .route("/relay", get(relay_ws_handler))
         // Abuse reporting (PoW-protected, anti-flood, zero existence oracle)
         .route("/abuse/challenge", post(abuse_challenge_handler))
         .route("/abuse/report", post(report_abuse_handler))

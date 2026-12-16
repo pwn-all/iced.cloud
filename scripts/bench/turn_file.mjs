@@ -87,6 +87,59 @@ async function instrument(page, receiver) {
 				return sent;
 			};
 		}
+		// Count every v1 FileChunk once across all lanes, WebRTC or relay.
+		const arrivalListener = () => {
+			let started = false;
+			return ({ data }) => {
+				// One file per run. Count every v1 FileChunk once across all
+				// lanes, including a short final frame arriving out of order.
+				if (!(data instanceof ArrayBuffer) || data.byteLength <= 42) return;
+				const header = new DataView(data);
+				if (header.getUint16(0) !== 1 || header.getUint8(2) !== 3) return;
+				window.maxWire = Math.max(window.maxWire ?? 0, data.byteLength);
+				const index = header.getBigUint64(16);
+				const payloadBytes = data.byteLength - 42;
+				if (chunks.has(index)) {
+					window.duplicateBytes += payloadBytes;
+					return;
+				}
+				const now = Date.now();
+				const arrival = performance.now();
+				firstArrival ??= arrival;
+				if (!started) {
+					arrivals.laneStartsMs.push(Math.round(arrival - firstArrival));
+					started = true;
+				}
+				const gap = arrival - (lastArrival ?? arrival);
+				arrivals.maxGapMs = Math.max(arrivals.maxGapMs, Math.round(gap));
+				if (gap > 250) arrivals.gapsOver250ms++;
+				lastArrival = arrival;
+				const bin = Math.floor((arrival - firstArrival) / 250);
+				while (arrivals.bytesPer250ms.length <= bin) arrivals.bytesPer250ms.push(0);
+				arrivals.bytesPer250ms[bin] += payloadBytes;
+				window.firstData ??= now;
+				window.lastData = now;
+				window.measuredBytes += payloadBytes;
+				chunks.add(index);
+				const stall = held.get(index);
+				if (stall) arrivals[stall.key].recoveredMs = Math.round(arrival - stall.at);
+				if (index === frontier) {
+					while (chunks.has(frontier)) frontier++;
+					arrivals.maxFrontierGapMs = Math.max(arrivals.maxFrontierGapMs,
+						Math.round(arrival - (lastAdvance ?? firstArrival)));
+					lastAdvance = arrival;
+				}
+			};
+		};
+		if (receiver) {
+			const NativeWebSocket = window.WebSocket;
+			window.WebSocket = class extends NativeWebSocket {
+				constructor(url, ...rest) {
+					super(url, ...rest);
+					if (String(url).endsWith('/relay')) this.addEventListener('message', arrivalListener());
+				}
+			};
+		}
 		window.RTCPeerConnection = class extends window.RTCPeerConnection {
 			constructor(config, ...rest) {
 				// ICED_LAB_FALLBACK: the receiver offers no candidate until the
@@ -130,47 +183,7 @@ async function instrument(page, receiver) {
 							backlog.push(data);
 						}, { capture: true });
 					}
-					let started = false;
-					channel.addEventListener('message', ({ data }) => {
-						// One file per run. Count every v1 FileChunk once across all
-						// lanes, including a short final frame arriving out of order.
-						if (!(data instanceof ArrayBuffer) || data.byteLength <= 42) return;
-						const header = new DataView(data);
-						if (header.getUint16(0) !== 1 || header.getUint8(2) !== 3) return;
-						window.maxWire = Math.max(window.maxWire ?? 0, data.byteLength);
-						const index = header.getBigUint64(16);
-						const payloadBytes = data.byteLength - 42;
-						if (chunks.has(index)) {
-							window.duplicateBytes += payloadBytes;
-							return;
-						}
-						const now = Date.now();
-						const arrival = performance.now();
-						firstArrival ??= arrival;
-						if (!started) {
-							arrivals.laneStartsMs.push(Math.round(arrival - firstArrival));
-							started = true;
-						}
-						const gap = arrival - (lastArrival ?? arrival);
-						arrivals.maxGapMs = Math.max(arrivals.maxGapMs, Math.round(gap));
-						if (gap > 250) arrivals.gapsOver250ms++;
-						lastArrival = arrival;
-						const bin = Math.floor((arrival - firstArrival) / 250);
-						while (arrivals.bytesPer250ms.length <= bin) arrivals.bytesPer250ms.push(0);
-						arrivals.bytesPer250ms[bin] += payloadBytes;
-						window.firstData ??= now;
-						window.lastData = now;
-						window.measuredBytes += payloadBytes;
-						chunks.add(index);
-						const stall = held.get(index);
-						if (stall) arrivals[stall.key].recoveredMs = Math.round(arrival - stall.at);
-						if (index === frontier) {
-							while (chunks.has(frontier)) frontier++;
-							arrivals.maxFrontierGapMs = Math.max(arrivals.maxFrontierGapMs,
-								Math.round(arrival - (lastAdvance ?? firstArrival)));
-							lastAdvance = arrival;
-						}
-					});
+					channel.addEventListener('message', arrivalListener());
 				});
 				const tick = setInterval(async () => {
 					if (this.connectionState === 'closed') return clearInterval(tick);
@@ -211,7 +224,10 @@ const launch = (side) => chromium.launch({
 		env: { ...process.env, ICED_LAB_SIDE: side, ICED_NETEM_PASSWORD: '' }
 	} : {}),
 	args: [
-		...(loopback ? ['--host-resolver-rules=MAP localhost 127.0.0.1'] : []),
+		// ICED_LAB_RESOLVE_HOST/RECV send one side's API traffic over a shaped
+		// route instead of the namespace's loopback forwarder.
+		...(loopback ? [`--host-resolver-rules=${(side === 'iced-recv' ? process.env.ICED_LAB_RESOLVE_RECV
+			: process.env.ICED_LAB_RESOLVE_HOST) || 'MAP localhost 127.0.0.1'}`] : []),
 		'--disable-features=WebRtcHideLocalIpsWithMdns',
 		'--force-webrtc-ip-handling-policy=default_public_and_private_interfaces'
 	]
