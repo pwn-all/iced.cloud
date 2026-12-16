@@ -150,6 +150,9 @@ export const directRateSettings = { enabled: true };
 // controller. Above it, the per-lane windows still ramp SCTP associations
 // faster in the lab, so they keep that logic.
 /** Burst allowance for the shared direct pacer. Covers timer jitter without dumping a window. */
+// Frames a cold long TCP relay lane may have unconfirmed before its first
+// delivery. It fits a stock relay's pinned 128 KiB socket buffer.
+const RELAY_START_FRAMES = 4;
 const DIRECT_PACE_BURST_MS = 4;
 const DIRECT_PACE_MAX_BURST_MS = 12;
 
@@ -290,6 +293,8 @@ interface ActiveLane {
 	crippledSince?: number;
 	stunAvgMs?: number;
 	stunSamples?: number;
+	/** A long TCP relay lane has reached its feedback window after slow start on this path. */
+	relayStartDone?: boolean;
 }
 
 /**
@@ -307,6 +312,8 @@ export class HostFileSender {
 	private wakeResolvers: Array<() => void> = [];
 	private flowCreditBytes = INITIAL_FLOW_CREDIT_BYTES;
 	private receivedAck: { files: number; bytes: number } | null = null;
+	private receiverDoneDiag: string | null = null;
+	private lastAuthAdvanceAt = 0;
 	private ackResolver: ((ack: { files: number; bytes: number }) => void) | null = null;
 	private ackRejecter: ((err: Error) => void) | null = null;
 	private completedFileAckSet = new Set<number>();
@@ -698,6 +705,7 @@ export class HostFileSender {
 			const cap = tcp ? RELAY_TCP_MAX_HIGH_WATER : direct ? DIRECT_MAX_HIGH_WATER : RELAY_MAX_HIGH_WATER;
 			if (changed) {
 				lane.pathEpoch++;
+				lane.relayStartDone = false;
 				lane.frozenQueue = undefined;
 				lane.lastDiscardCounter = null;
 				lane.packetsDiscardedOnSend = 0;
@@ -842,6 +850,18 @@ export class HostFileSender {
 		appLimitedNow: boolean,
 		reorderHealthy: boolean
 	): void {
+		const start = this.relayStartWindow(lane);
+		if (start !== null) {
+			// Delivery lags sends by a round trip while the window doubles, so
+			// a full local queue says nothing about the path yet. Pace each
+			// round over half the base RTT and let the window bound the rate.
+			const baseMs = Math.max(LONG_RELAY_RTT_MS, lane.minRttMs ?? LONG_RELAY_RTT_MS);
+			const spread = Math.round((2000 * start * this.negotiatedPayloadBytes) / baseMs);
+			lane.pacingRateBps = Math.min(RELAY_TCP_MAX_PACING_BPS, Math.max(lane.pacingRateBps, spread));
+			lane.fullBufStrikes = 0;
+			lane.lastPacingAdjustAt = now;
+			return;
+		}
 		// Probe only after fresh delivery on a clean, nearly empty lane. A
 		// sibling's peak alone cannot qualify a slow lane for faster growth.
 		const probe = !appLimitedNow && reorderHealthy && !this.retryChunks.length &&
@@ -947,6 +967,34 @@ export class HostFileSender {
 	}
 
 	private getLaneOutstandingLimit(lane: ActiveLane, fallbackOnly = false): number {
+		const start = fallbackOnly ? null : this.relayStartWindow(lane);
+		// Startup ACKs are late while each association is still growing, so
+		// the long-haul delay cap must not end slow start. Sustained late ACKs
+		// with enough samples do.
+		if (start !== null && start < this.steadyLaneOutstandingLimit(lane, false, false)) {
+			const base = Math.max(LONG_RELAY_RTT_MS, lane.minRttMs ?? LONG_RELAY_RTT_MS);
+			if (lane.ackP50Ms === null || lane.ackLatenciesMs.length < RELAY_QUEUE_ACK_SAMPLES ||
+				lane.ackP50Ms <= 2.5 * base) return start;
+		}
+		if (start !== null) lane.relayStartDone = true;
+		return this.steadyLaneOutstandingLimit(lane, fallbackOnly);
+	}
+
+	// A long TCP relay starts like TCP slow start: a few frames, then one
+	// more for every frame the receiver authenticates, which doubles the
+	// window every round trip until the feedback window takes over. Each
+	// relay socket then holds at most one round of overshoot. Returns null
+	// outside this phase.
+	private relayStartWindow(lane: ActiveLane): number | null {
+		if (lane.laneId === 0 || lane.relayStartDone || lane.health !== 'healthy' ||
+			lane.packetsDiscardedOnSend > 0 || !this.laneUsesTcp(lane) ||
+			(lane.minRttMs ?? 0) < LONG_RELAY_RTT_MS ||
+			this.negotiatedPayloadBytes === DIRECT_PAYLOAD_BYTES) return null;
+		const delivered = Math.max(0, lane.lastAuthBytes - lane.initialAuthBytes);
+		return RELAY_START_FRAMES + Math.floor(delivered / this.negotiatedPayloadBytes);
+	}
+
+	private steadyLaneOutstandingLimit(lane: ActiveLane, fallbackOnly: boolean, delayCap = true): number {
 		const scale = this.negotiatedPayloadBytes === DIRECT_PAYLOAD_BYTES ? DIRECT_FRAME_SCALE : 1;
 		if (lane.laneId === 0) return 256 / scale;
 		if (!fallbackOnly && this.isDirectCcLane(lane)) {
@@ -960,16 +1008,12 @@ export class HostFileSender {
 		const isDirect = ct === 'Local network' || ct === 'Direct P2P';
 		const isTcpTurn = this.laneUsesTcp(lane);
 		const hasDelivered = lane.lastAuthBytes > lane.initialAuthBytes;
-		// Multiple cold associations can fill a narrow relay before a single
-		// ACK returns. Bound the initial burst, even if ACK sampling is sparse.
-		if (!fallbackOnly && isTcpTurn && (lane.minRttMs ?? 0) >= LONG_RELAY_RTT_MS &&
-			lane.ackP50Ms === null && lane.health === 'healthy' &&
-			lane.lastAuthBytes - lane.initialAuthBytes < 8 * this.negotiatedPayloadBytes) return 2;
 		if (!hasDelivered) {
 			// Gentle cold-start unconfirmed budget until this incarnation proves real delivery (~1 RTT)
 			return (isDirect ? 16 : 12) / scale;
 		}
 		if (scale === 1 && !fallbackOnly && isTcpTurn && lane.relayWindow && lane.health === 'healthy') {
+			if (!delayCap) return lane.relayWindow.limit;
 			return delayedRelayLimit(
 				lane.relayWindow.limit, lane.minRttMs, lane.ackP50Ms,
 				lane.ackLatenciesMs.length, lane.recentAuthRateBps, this.negotiatedPayloadBytes
@@ -1471,6 +1515,8 @@ export class HostFileSender {
 			byte_offset?: unknown;
 			expected_chunk_index?: unknown;
 			prefix_sha256_hex?: unknown;
+			finalize_ms?: unknown;
+			disk_flush_max_ms?: unknown;
 		};
 
 		const now = performance.now();
@@ -1501,6 +1547,7 @@ export class HostFileSender {
 			if (typeof authTotal === 'number' && authTotal > this.receiverAuthenticatedBytes) {
 				this.receiverAuthenticatedBytes = authTotal;
 				this.lastUniqueAuthAt = now;
+				this.lastAuthAdvanceAt = now;
 			}
 			if (typeof msg.reorder_bytes === 'number' && msg.reorder_bytes >= 0) {
 				this.receiverReorderBytes = msg.reorder_bytes;
@@ -1660,6 +1707,12 @@ export class HostFileSender {
 		) {
 			const ack = { files: msg.files, bytes: msg.bytes };
 			this.receivedAck = ack;
+			const finalizeMs = typeof msg.finalize_ms === 'number' && Number.isFinite(msg.finalize_ms)
+				? Math.max(0, Math.round(msg.finalize_ms)) : null;
+			const flushMs = typeof msg.disk_flush_max_ms === 'number' && Number.isFinite(msg.disk_flush_max_ms)
+				? Math.max(0, Math.round(msg.disk_flush_max_ms)) : null;
+			this.receiverDoneDiag = `done: rxFinalize=${finalizeMs ?? '?'}ms · rxFlushMax=${flushMs ?? '?'}ms · ` +
+				`lastAuthToAck=${this.lastAuthAdvanceAt > 0 ? Math.round(now - this.lastAuthAdvanceAt) : '?'}ms`;
 			this.receiverConfirmedBytes = Math.max(this.receiverConfirmedBytes, msg.bytes);
 			this.receiverAuthenticatedBytes = Math.max(this.receiverAuthenticatedBytes, msg.bytes);
 			this.lastUniqueAuthAt = now;
@@ -3319,7 +3372,9 @@ export class HostFileSender {
 					const stunTag = l.stunAvgMs !== undefined ? `,stun=${Math.round(l.stunAvgMs)}ms#${l.stunSamples ?? 0}` : '';
 					const pathTag = stunTag + (l.path ? `,path=${this.laneUsesTcp(l) ? 'tcp-turn' :
 						l.path.details.connectionType === 'Secure Relay' ? 'turn' : 'direct'}#${l.pathEpoch}` : '');
-					const windowTag = l.relayWindow && outCap < l.relayWindow.limit && l.ackLatenciesMs.length >= 4
+					const startWin = this.relayStartWindow(l);
+					const windowTag = startWin !== null && outCap === startWin ? ',win=start'
+						: l.relayWindow && outCap < l.relayWindow.limit && l.ackLatenciesMs.length >= 4
 						? ',win=delay' : l.highWater <= SLOW_RELAY_QUEUE_BYTES && l.ackLatenciesMs.length < RELAY_QUEUE_ACK_SAMPLES
 						? ',win=seed' : l.relayWindow ? `,win=${l.relayWindow.reason}` : '';
 					const discTag = l.packetsDiscardedOnSend > 0 ? `,disc=${l.packetsDiscardedOnSend}` : '';
@@ -3989,7 +4044,8 @@ export class HostFileSender {
 			transportDetail: this.resolveTransportLabel(connDetails),
 			rttMs: connDetails.rttMs,
 			activeLanes: this.getActiveLaneCount(),
-			postQuantumActive: true
+			postQuantumActive: true,
+			diagDetail: this.receiverDoneDiag ?? undefined
 		});
 	}
 }
@@ -4595,7 +4651,9 @@ export class ReceiverFileSaver {
 		onProgress: (t: TransferTelemetry) => void
 	): Promise<void> {
 		if (!this.manifest) return;
+		const finalizeStart = performance.now();
 		await this.closeSink(entry);
+		const finalizeMs = Math.round(performance.now() - finalizeStart);
 		this.currentFileId = 0;
 		this.currentFileBytes = 0;
 		this.expectedChunkIndex = 0;
@@ -4618,7 +4676,10 @@ export class ReceiverFileSaver {
 				await this.sendPrimaryControlJson(primaryDc, primarySession, {
 					type: 'transfer_complete_ack',
 					files: this.completedFileIds.size,
-					bytes: this.transferredBytes
+					bytes: this.transferredBytes,
+					// Diagnostics only: time to flush, verify and export the last file.
+					finalize_ms: finalizeMs,
+					disk_flush_max_ms: this.maxDiskFlushMs
 				});
 			} else if (this.creditAccumBytes > 0) {
 				const grant = this.creditAccumBytes;

@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { AsyncTransferSession } from '@lib/crypto/cryptoWorkerClient';
 import { HostFileSender, directRateSettings } from './transferEngine';
-import { FRAME_CONTROL, readConnectionPath, DIRECT_COLD_HIGH_WATER, DIRECT_COLD_PACING_BPS, RELAY_TCP_INIT_HIGH_WATER } from './protocolFrames';
+import { CHUNK_PAYLOAD_BYTES, FRAME_CONTROL, readConnectionPath, DIRECT_COLD_HIGH_WATER, DIRECT_COLD_PACING_BPS, RELAY_TCP_INIT_HIGH_WATER } from './protocolFrames';
 
 function report(id: string, local: string, rtt: number, drops: number, remote = 'host') {
 	return new Map<string, Record<string, unknown>>([
@@ -326,8 +326,11 @@ describe('long TCP admission budget', () => {
 		const lane = attach(sender, async () => report('long', 'tcp', 380, 0));
 		await vi.waitFor(() => expect(lane.pathEpoch).toBe(1));
 		const limit = () => sender['getLaneOutstandingLimit'](lane);
-		expect(limit()).toBe(2);
+		// Slow start: four frames, then one more per authenticated frame.
+		expect(limit()).toBe(4);
 		expect(sender['getLaneOutstandingLimit'](lane, true)).toBe(12);
+		lane.lastAuthBytes = 2 * CHUNK_PAYLOAD_BYTES;
+		expect(limit()).toBe(6);
 		lane.lastAuthBytes = 256 * 1024;
 		expect(limit()).toBeGreaterThanOrEqual(14);
 		lane.relayWindow = { limit: 16, target: 16, reason: 'hold', lastChangeAt: 100 };

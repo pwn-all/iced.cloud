@@ -46,7 +46,7 @@ async function instrument(page, receiver) {
 		if (/^\/(wasm|_app)\//.test(path)) return route.fulfill({ path: build + path });
 		return route.continue();
 	});
-	await page.addInitScript(({ receiver, labRelay, direct, holdMs, secondHoldMs }) => {
+	await page.addInitScript(({ receiver, labRelay, direct, holdMs, secondHoldMs, fallback }) => {
 		if (receiver) Object.defineProperty(window, 'showDirectoryPicker', { value: undefined, configurable: true });
 		window.pairChecks = [];
 		const chunks = new Set();
@@ -87,11 +87,17 @@ async function instrument(page, receiver) {
 		}
 		window.RTCPeerConnection = class extends window.RTCPeerConnection {
 			constructor(config, ...rest) {
-				const iceServers = direct ? [] : labRelay ? [labRelay] : (config.iceServers ?? []).map((server) => ({
+				// ICED_LAB_FALLBACK: the receiver offers no candidate until the
+				// application retries over TCP TURN, like a phone without UDP.
+				const tcpStage = (config.iceServers ?? []).some((server) =>
+					[server.urls].flat().some((url) => /transport=tcp|^turns:/.test(url)));
+				const firstStage = fallback && labRelay && !tcpStage;
+				const iceServers = direct || firstStage ? [] : labRelay ? [labRelay] : (config.iceServers ?? []).map((server) => ({
 					...server,
 					urls: [server.urls].flat().filter((url) => url.startsWith('turn:') && url.endsWith('transport=tcp'))
 				})).filter((server) => server.urls.length);
-				super({ ...config, iceServers, iceTransportPolicy: direct ? 'all' : 'relay' }, ...rest);
+				const iceTransportPolicy = direct || (firstStage && !receiver) ? 'all' : 'relay';
+				super({ ...config, iceServers, iceTransportPolicy }, ...rest);
 				if (receiver) this.addEventListener('datachannel', ({ channel }) => {
 					// Stall ordered delivery on one receiver channel after warmup.
 					// Never pause L0, reorder messages or alter encrypted records.
@@ -187,7 +193,7 @@ async function instrument(page, receiver) {
 			}
 		};
 	}, {
-		receiver, direct, holdMs, secondHoldMs,
+		receiver, direct, holdMs, secondHoldMs, fallback: process.env.ICED_LAB_FALLBACK === '1',
 		labRelay: isolated && !direct ? {
 			urls: [`turn:10.237.4${receiver ? 2 : 1}.1:3478?transport=tcp`],
 			username: 'lab', credential: process.env.ICED_NETEM_PASSWORD
@@ -237,7 +243,7 @@ try {
 	ticker = setInterval(async () => {
 		const diag = await host.evaluate(() => document.querySelector('pre.diag-pre')?.textContent).catch(() => '');
 		if (!diag) return;
-		const rows = diag.split('\n').filter((s) => /^(route:|blk=|lanes:|scaler:|rateKiB|bytes:|cc=)/.test(s));
+		const rows = diag.split('\n').filter((s) => /^(route:|blk=|lanes:|scaler:|rateKiB|bytes:|cc=|done:)/.test(s));
 		if (rows.length) samples.push([Date.now() - approved, ...rows]);
 		// Stream samples to stderr so a timed-out run still leaves a trace.
 		if (rows.length && process.env.ICED_TRACE) console.error(JSON.stringify([Date.now() - approved, ...rows]));

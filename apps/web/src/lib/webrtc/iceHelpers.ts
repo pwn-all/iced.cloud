@@ -32,7 +32,10 @@ export interface IceDiagSummary {
 // Preserve the normal ICE/DTLS deadlines as soon as the remote side
 // supplies any candidate, including a candidate embedded in the answer.
 export const EMPTY_REMOTE_ICE_GRACE_MS = 4_500;
-export const ANDROID_ICE_CHECK_MS = 2_000;
+// The receiver signals its host candidates right behind the answer on the
+// same socket. A phone on cellular data with UDP disabled sends none, and
+// every second spent here delays the TCP relay retry.
+export const ANDROID_ICE_CHECK_MS = 1_200;
 
 // A healthy local STUN and TURN response distinguishes asymmetric
 // gathering from a slow or incomplete setup at both ends.

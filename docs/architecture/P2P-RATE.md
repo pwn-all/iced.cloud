@@ -64,6 +64,33 @@ Earlier runs set `netem limit 1000`. netem counts packets in its delay line agai
 
 `directRateSim.ts` models NewReno lanes, a tail-drop bottleneck, ordered delivery and receiver confirmation delays. Use it to compare controller variants in seconds (`ICED_SIM2=30,70,110 npx vitest run src/lib/webrtc/sim/sweep2`), then confirm in browsers. It does not model timer jitter, browser IPC or receiver CPU.
 
+## TCP relay to a phone without UDP
+
+A phone on mobile data in roaming offered no ICE candidates at all. Every transfer to it ran over TURN TCP/TLS at 300–390 ms RTT, so the direct controller never applies there.
+
+Two limits sat outside the network:
+
+- Stock coturn pins its TCP socket buffers at 64 KiB, which disables kernel autotuning. One lane then carries about 80 KB per round trip. The LD_PRELOAD shim in `infrastructure/turn` restores autotuning. Production already used it, but the phone test stand did not: 64 MiB took 77 s before the shim and 38 s after.
+- Chromium pins its own relay TCP sockets at 128 KiB (`skmem rb262144`). The receiver advertises a window of about 127 KB on Android and 153 KB on Linux, and never more. One lane therefore cannot exceed that window per round trip: about 0.33–0.4 MB/s at 390 ms, whatever the path. TURN-side `ss -ti` shows the bulk connections `rwnd_limited` with a standing queue in the relay's send buffer. That queue is why ACKs took 870 ms on a 390 ms path. The 2.8 MiB/s plateau seen on the phone was seven lanes times this window, not the cellular capacity.
+
+On the client side:
+
+- Throughput on a long relay scales with the number of lanes. Large Android transfers on a relay of at least 250 ms now start all eight bulk lanes instead of six (`computeAdaptiveLaneLimits`). A forced TCP retry for at least 32 MiB opens them together with L0 instead of a round trip after it (`earlyBulkLaneCount`).
+- A long TCP lane no longer waits at two frames until eight are confirmed. It starts at four frames and gains one per authenticated frame, so the window doubles each round trip until the feedback window takes over (`relayStartWindow`). The long-haul delay cap and pacing cuts do not apply during that phase, because ACKs lag sends by a round trip while the window grows. Sustained ACKs above 2.5 times the base RTT end it.
+- The host retries over TCP 1.2 s after an Android receiver's answer arrives without candidates, instead of after 2 s.
+- The receiver reports how long it took to flush, verify and export the last file (`done: rxFinalize=…`). On the phone the transfer completed 2.2 s after the last authenticated byte.
+
+`ICED_LAB_FALLBACK=1` makes the `turn_file.mjs` receiver offer no candidate until the TCP retry, as the phone did. Medians of 64 MiB transfers from approval, with production coturn settings (shim, BBR, 16 MiB buffers) unless noted. The receiver leg had a 500 ms queue. Single runs unless two values are given:
+
+| Receiver leg | main of this branch (`050ab65`) | Eight lanes and slow start |
+|---|---:|---:|
+| 390 ms, 25 Mbit/s | 38.1 / 36.1 s | 32.7 / 32.2 s |
+| 390 ms, 50 Mbit/s | 35.2 s | 30.5 s |
+| 120 ms, 50 Mbit/s, 200 ms queue | 16.9 s | 16.1 s |
+| 390 ms, 25 Mbit/s, stock coturn | 76.7 / 68.3 s | 58.6 / 58.4 s |
+
+At 390 ms and 50 Mbit/s six lanes stayed near 2.2 MiB/s and eight near 3.0 MiB/s. Both match lanes times window over RTT. More than eight lanes needs a protocol change: `derive_lane` and the signaling server accept lane IDs 1–8.
+
 ## Limitations and next steps
 
 - The shared controller is limited to paths up to 50 ms. In browsers it still ramps slower than E34 above that.

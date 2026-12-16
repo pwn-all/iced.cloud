@@ -685,6 +685,14 @@ describe('Android TURN TCP startup in the phone pair', () => {
 		expect(computeAdaptiveLaneLimits({ ...profile, initialRttMs: 100 }).initialLanes).toBe(6);
 	});
 
+	it('starts every bulk lane on a long Android relay', () => {
+		const profile = { connectionType: 'Secure Relay' as const, initialTransport: 'TURN TCP/TLS',
+			initialRttMs: 390, isAndroid: true, isIos: false, totalBytes: 64 * 1024 * 1024 };
+		expect(computeAdaptiveLaneLimits(profile)).toEqual({ initialLanes: 8, minLanes: 1, hardMaxLanes: 8 });
+		expect(computeAdaptiveLaneLimits({ ...profile, initialRttMs: 249 }).initialLanes).toBe(6);
+		expect(computeAdaptiveLaneLimits({ ...profile, totalBytes: 32 * 1024 * 1024 - 1 }).initialLanes).toBe(6);
+	});
+
 	it('overlaps L2 only on fresh Android relay retries from 8 MiB', () => {
 		const size = 8 * 1024 * 1024;
 		expect(earlyBulkLaneCount(size, false, true, true)).toBe(2);
@@ -693,6 +701,15 @@ describe('Android TURN TCP startup in the phone pair', () => {
 		expect(earlyBulkLaneCount(size, false, false, true)).toBe(1);
 		expect(earlyBulkLaneCount(size, false, true, false)).toBe(1);
 		expect(earlyBulkLaneCount(123, false, true, true)).toBe(0);
+	});
+
+	it('opens the long relay lane set with L0 on large Android relay retries', () => {
+		const size = 32 * 1024 * 1024;
+		expect(earlyBulkLaneCount(size, false, true, true)).toBe(8);
+		expect(earlyBulkLaneCount(size - 1, false, true, true)).toBe(2);
+		expect(earlyBulkLaneCount(size, false, false, true)).toBe(1);
+		expect(earlyBulkLaneCount(size, false, true, false)).toBe(1);
+		expect(earlyBulkLaneCount(size, true, true, true)).toBe(0);
 	});
 });
 

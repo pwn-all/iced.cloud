@@ -1144,7 +1144,8 @@ describe('TURN propagation delay changes on a dedicated control connection', () 
 		const poll = (rttMs: number | null) => sender['sampleControlRtt']({ ...route, rttMs });
 		Object.assign(lane, {
 			minRttMs: 315, rttMs: 1400, ackP25Ms: 1050, ackP50Ms: 1150,
-			recentAuthRateBps: 350 * 1024, lastAuthBytes: CHUNK_PAYLOAD_BYTES
+			recentAuthRateBps: 350 * 1024, lastAuthBytes: CHUNK_PAYLOAD_BYTES,
+			relayStartDone: true
 		});
 		expect(cap()).toBe(18);
 		poll(315);

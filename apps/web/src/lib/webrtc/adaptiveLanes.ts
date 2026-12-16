@@ -142,7 +142,12 @@ export function computeAdaptiveLaneLimits(profile: AdaptiveLaneProfile): Adaptiv
 			Number.isFinite(profile.initialRttMs) && (profile.initialRttMs ?? 0) >= 100 &&
 			profile.totalBytes >= ANDROID_RELAY_WARMUP_BYTES;
 		const allowProbes = slowSetup && profile.totalBytes >= 32 * 1024 * 1024;
-		return { minLanes: 1, initialLanes: slowSetup ? 6 : longDirect ? 4 : 2, hardMaxLanes: allowProbes ? MAX_SECONDARY_LANE_ID : 6 };
+		const longSetup = allowProbes && (profile.initialRttMs ?? 0) >= LONG_RELAY_SETUP_RTT_MS;
+		return {
+			minLanes: 1,
+			initialLanes: longSetup ? ANDROID_LONG_RELAY_LANES : slowSetup ? ANDROID_RELAY_LANES : longDirect ? 4 : 2,
+			hardMaxLanes: allowProbes ? MAX_SECONDARY_LANE_ID : 6
+		};
 	}
 	// Desktop <-> Desktop: 1 control PC + up to 8 bulk PCs (`L1..L8`, max 9 PCs total)
 	// A nearby desktop path can also benefit from a third lane on large transfers.
@@ -153,13 +158,31 @@ export function computeAdaptiveLaneLimits(profile: AdaptiveLaneProfile): Adaptiv
 	return { minLanes: 1, initialLanes: near ? 3 : longDirect ? 4 : 2, hardMaxLanes: MAX_SECONDARY_LANE_ID };
 }
 
+/** From this size a forced TCP relay to a phone opens the long relay lane set with L0. */
+export const ANDROID_RELAY_EARLY_BYTES = 32 * 1024 * 1024;
+/** Initial bulk lanes for an Android TCP relay from 100 ms (see computeAdaptiveLaneLimits). */
+const ANDROID_RELAY_LANES = 6;
+/**
+ * Bulk lanes for a long Android TCP relay. Chromium pins each relay TCP
+ * socket at a 128 KiB buffer, so the receiver advertises a window of about
+ * 130-150 KB and one lane cannot exceed that per round trip, whatever the
+ * path. At 400 ms six lanes stop near 2.2 MiB/s.
+ */
+const ANDROID_LONG_RELAY_LANES = MAX_SECONDARY_LANE_ID;
+const LONG_RELAY_SETUP_RTT_MS = 250;
+
 // Before L0 opens, only a forced relay retry can guarantee that the
-// route is not LAN. Start at most two data lanes alongside it.
+// route is not LAN. A phone reaches that retry when it offered no UDP
+// path, which in practice means a cellular network and a long relay.
+// Every TCP relay lane then costs several round trips of TURN, ICE,
+// DTLS and SCTP setup, so open the long relay set alongside L0 instead
+// of waiting for L0 to measure the route first.
 export function earlyBulkLaneCount(
 	totalBytes: number, resume: boolean, tcpOnly: boolean, androidPair: boolean
 ): number {
 	if (resume || totalBytes < ADAPTIVE_STRIPE_MIN_BYTES) return 0;
-	return tcpOnly && androidPair && totalBytes >= ANDROID_RELAY_WARMUP_BYTES ? 2 : 1;
+	if (!tcpOnly || !androidPair || totalBytes < ANDROID_RELAY_WARMUP_BYTES) return 1;
+	return totalBytes >= ANDROID_RELAY_EARLY_BYTES ? ANDROID_LONG_RELAY_LANES : 2;
 }
 
 /**
