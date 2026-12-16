@@ -82,7 +82,7 @@ On the client side:
 
 `ICED_LAB_FALLBACK=1` makes the `turn_file.mjs` receiver offer no candidate until the TCP retry, as the phone did. Medians of 64 MiB transfers from approval, with production coturn settings (shim, BBR, 16 MiB buffers) unless noted. The receiver leg had a 500 ms queue. Single runs unless two values are given:
 
-| Receiver leg | main of this branch (`050ab65`) | Eight lanes and slow start |
+| Receiver leg | Before (`050ab65`) | Eight lanes and slow start |
 |---|---:|---:|
 | 390 ms, 25 Mbit/s | 38.1 / 36.1 s | 32.7 / 32.2 s |
 | 390 ms, 50 Mbit/s | 35.2 s | 30.5 s |
@@ -91,8 +91,36 @@ On the client side:
 
 At 390 ms and 50 Mbit/s six lanes stayed near 2.2 MiB/s and eight near 3.0 MiB/s. Both match lanes times window over RTT. More than eight lanes needs a protocol change: `derive_lane` and the signaling server accept lane IDs 1–8.
 
+## WebSocket relay for TCP-only paths
+
+Eight lanes still cap a long TCP relay at eight receive windows per round trip. A browser WebSocket is an ordinary connection whose buffers the kernel autotunes: in the lab one fetch reached 79 Mbit/s and four reached 131 Mbit/s over 390 ms, where eight TURN TCP lanes stayed near 25 Mbit/s.
+
+`/api/v1/relay` (`crates/api/src/relay.rs`) pairs two WebSockets and forwards binary messages between them:
+
+- The host authenticates with its host token. Both sides present a random 256-bit ticket that the host sends to the receiver over the encrypted control lane. Each frame stays sealed with the lane key from `derive_lane`, so the relay sees only ciphertext, as TURN does.
+- Sockets are counted from upgrade to close, globally and per IPv4 address or IPv6 /64, including those still waiting for their hello. Unauthenticated waiting peers cannot fill the pending table. Pair slots are RAII guards that travel with the handed-off socket. Pairs end when idle for 60 s, after the room lifetime, or when a reader stops consuming for 30 s. `ICED_RELAY_DISABLED=1` turns the endpoint off. The nginx site needs the `/api/v1/relay` WebSocket location in `infrastructure/nginx`.
+- When L0 runs over TCP TURN, the host offers two relay lanes with the manifest. A receiver on a TCP retry opens the sockets while L0 is still being set up. If none pairs, or the receiver does not advertise `relay_ws`, the host opens WebRTC lanes. A failed connection pauses relay plans for a minute.
+- TCP paces relay lanes. Each lane may keep twice its peak rate times its lowest ACK delay in flight. A lane that keeps up with the fastest one may also hold an even share of the receiver's credit, which the receiver raises to 16 MiB once a relay lane carries data. A lane that falls behind keeps the smaller window, and HOL rescue copies its head frame once it is three times slower than the fastest relay lane. On the phone one lane once ran at 0.5 MB/s next to 3 MB/s and queued 15 s of data before these limits existed.
+
+`scripts/bench/wan` runs the receiver on a second server behind a shaped, optionally UDP-blocked namespace with NAT, against a public test deployment. `ICED_LAB_RECV_IP_POLICY=disable_non_proxied_udp` reproduces a phone that offers no candidates.
+
+| 64 MiB from approval | WebRTC, TURN TCP | Relay |
+|---|---:|---:|
+| Lab, 390 ms, 200 Mbit/s | 30.9 s | 11.5–13.7 s |
+| Second server over the internet, 300 ms, 100 Mbit/s, 150 MiB | 45.9 s | 19.6 s |
+| Android phone, 5G roaming (no UDP), test deployment behind a Cloudflare quick tunnel | 31.5 s | 20.5 s |
+
+The same phone took 77 s before the coturn buffer fix and 38 s after it. On the phone the receiver spent 2.2–2.5 s closing the file when the user had picked a save folder: Chrome checks files written through the File System Access API on close. Without a folder the in-memory export took 15 ms.
+
+## Long Direct P2P paths
+
+Above 50 ms the per-lane logic still runs. One SCTP association settles near 1.22 MSS / (RTT √p) after random loss, about 5 Mbit/s at 100 ms and 0.05%, so long Direct P2P paths now start with six lanes (iPhones with four of their five). Over the internet from the second server at 100 ms, 50 Mbit/s and 0.05% loss this cut 64 MiB from 20–28 s to 15–21 s. On an iPhone over Wi-Fi at 110 ms a 64 MiB transfer took 20.5 s instead of 25.0 s.
+
 ## Limitations and next steps
 
 - The shared controller is limited to paths up to 50 ms. In browsers it still ramps slower than E34 above that.
+- On a TCP-only path L0 still needs TURN TCP: the first relay data arrives 4–7 s after approval. Carrying L0 over the relay would save the TURN, ICE, DTLS and SCTP setup.
+- The relay pairs sockets inside one API process. Several API instances need sticky routing for `/api/v1/relay`.
+- Relay traffic passes through the API host twice, like TURN traffic.
 - No physical phones or cellular paths were tested in this series. Receive-buffer drops on hosts with default UDP buffers cut every build's throughput.
 - Most cells are medians of a few transfers on shared virtual machines. The local host showed bimodal results for the same build (E34 at 70 ms: 42–84 Mbit/s).
