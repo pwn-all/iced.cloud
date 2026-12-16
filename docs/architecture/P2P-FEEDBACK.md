@@ -283,3 +283,20 @@ The `final` smoke row used the packaged build with the cold-start test written a
 ### Time until PIN entry
 
 The room now preloads the SvelteKit root error component's static dependencies while parsing the page. The build resolves the actual output filenames and emits nonblocking CSS preloads. A local Chromium test used a fresh context per navigation and added 90 ms to each asset response. With just the three additional hints removed, times until the PIN field appeared were 384, 341, 428, 361, 339 and 366 ms. With the hints they were 290, 264, 279, 258, 272 and 272 ms. Median readiness improved from 363.5 to 272 ms. This stop point precedes authorization and file transfer.
+
+## E24–E29 direct-only frame and pacing trials
+
+The baseline was E23 (`aab784a`). Two Chromium 160.0.8195.19 processes ran in separate Linux network namespaces on the same machine. The receiving browser emulated a Pixel 7. The test used local signaling and no ICE servers. Each endpoint used its own side of a direct veth pair, with segmentation and receive offload disabled. The main profile applied netem with 10 ms delay, 100 Mbit/s and a 1,000-packet queue in each direction. Each run used a fresh pair of browsers, the same random 16 MiB file, the normal crypto worker and a browser download. The direct harness checked ICE candidates on both sides, unique payload bytes, downloaded size and SHA-256. The digest check followed the download timer.
+
+E24 used 65,472-byte payloads instead of 16,320. At zero added delay the 128 MiB bulk median fell from 239.2 to 178.6 Mbit/s (three per build). On the main profile the first three bulk medians in seconds were 5.327 for E23, 5.098 for E24 and 2.897 for E25. E25 returned credit after two large frames during startup and four thereafter. It also allowed bounded rate probes at up to 35 ms of measured RTT with fresh delivery, spare credit and low local buffering. Four large payloads miss the prior 256 KiB grant threshold by 256 bytes. E26 tested the pacing change alone at 16 KiB (3.456 s). E27 added earlier startup credit at 16 KiB (4.202 s, including an 8.693 s run). These small trials guided selection.
+
+E28 restricted large messages to transfers of at least 8 MiB on a direct primary route with measured RTT above 15 and at most 35 ms. Both sides must support the extension and the active associations must support 64 KiB messages. The transfer keeps its chunk geometry during a file. The receiver reports large-frame partial progress on authenticated resume. An incompatible replacement path can require a fresh transfer. The trial does not disable the application's existing relay fallback. Only the direct test runner removes ICE servers.
+
+In a separate five-pair series E28 reached a 2.364 s median but one transfer took 8.089 s. During that run the first lane had 24 unconfirmed frames and a multi-second ACK gap. E29 caps a warmed direct bulk lane at 12 large frames. The five E23 controls from the E28 series and five subsequent E29 runs were followed by two additional E23/E29 comparisons with reversed order. Timing drift and the small sample limit generalization. This is a local software test with simulated latency. Physical phones, roaming, packet loss and non-Chromium browsers remain untested here.
+
+| Build | Bulk times in ms | Median Mbit/s | Median approval to download in ms | Median worker calls |
+| --- | --- | ---: | ---: | ---: |
+| E23 | 6458, 5295, 5997, 5827, 6397, 5298, 5532 | 23.03 | 6149 | 278 |
+| E29 | 2929, 2787, 2337, 1965, 2950, 2346, 2378 | 56.44 | 2749 | 160 |
+
+The 8 MiB, 10 Mbit/s, 20 ms check took 7.310 s on E23 and 7.217 s on E29 (one run each). Both mixed-version directions used 16,362-byte wire frames. A simulated primary failure at chunk 100 resumed at chunk 96 on E29 and completed with the original digest. The resume and mixed-version checks are excluded from the timing table.

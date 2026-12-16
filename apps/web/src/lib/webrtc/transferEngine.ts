@@ -124,7 +124,9 @@ const CONTROL_FEEDBACK_DELAY_MS = 150;
 const TCP_GAP_COALESCE_MS = 8;
 const TCP_SACK_THRESHOLD = 128 * 1024;
 // File data only. Control, manifests and legacy transfers retain v1 framing.
-const DIRECT_MESSAGE_BYTES = 64 * 1024;
+const DIRECT_FRAME_SCALE = 4;
+const DIRECT_MESSAGE_BYTES = DIRECT_FRAME_SCALE * (CHUNK_PAYLOAD_BYTES + FRAME_CRYPTO_OVERHEAD_BYTES);
+const DIRECT_PROBE_MAX_RTT_MS = 35;
 const DIRECT_PAYLOAD_BYTES = DIRECT_MESSAGE_BYTES - FRAME_CRYPTO_OVERHEAD_BYTES;
 
 function supportsDirectFrames(pc: RTCPeerConnection): boolean {
@@ -552,9 +554,10 @@ export class HostFileSender {
 		lane.probeAuthBytes = lane.lastAuthBytes;
 		const route = lane.path?.details;
 		const large = this.negotiatedPayloadBytes === DIRECT_PAYLOAD_BYTES;
+		// Account for data plus feedback latency, anchored to the path minimum.
 		const ackBudget = large ? Math.max(50, 2 * (lane.minRttMs ?? 0) + 35) : 50;
 		if (!route || (route.connectionType !== 'Local network' && route.connectionType !== 'Direct P2P') ||
-			!lane.rttMs || lane.rttMs > (large ? 35 : 15) || lane.ackP50Ms === null || lane.ackP50Ms > ackBudget ||
+			!lane.rttMs || lane.rttMs > (large ? DIRECT_PROBE_MAX_RTT_MS : 15) || lane.ackP50Ms === null || lane.ackP50Ms > ackBudget ||
 			lane.health !== 'healthy' || lane.draining || lane.packetsDiscardedOnSend > 0 ||
 			this.paused || this.recoveryActive || this.fileTransitionActive ||
 			this.receiverReorderBytes > this.negotiatedMaxReorderBytes / 4 ||
@@ -699,7 +702,7 @@ export class HostFileSender {
 	}
 
 	private getLaneOutstandingLimit(lane: ActiveLane, fallbackOnly = false): number {
-		const scale = this.negotiatedPayloadBytes === DIRECT_PAYLOAD_BYTES ? 4 : 1;
+		const scale = this.negotiatedPayloadBytes === DIRECT_PAYLOAD_BYTES ? DIRECT_FRAME_SCALE : 1;
 		if (lane.laneId === 0) return 256 / scale;
 		const ct = this.laneRoute(lane).connectionType;
 		const isDirect = ct === 'Local network' || ct === 'Direct P2P';
@@ -730,7 +733,10 @@ export class HostFileSender {
 		);
 		const target = Math.ceil((estRate * baseFeedbackSec * 1.25) / this.negotiatedPayloadBytes);
 		if (isTcpTurn) return Math.max(Math.ceil(14 / scale), Math.min(36 / scale, target));
-		if (isDirect) return Math.max(Math.ceil(20 / scale), Math.min(96 / scale, target));
+		// On the medium-RTT large-frame path avoid feeding a second
+		// 768 KiB into SCTP before the first window produces useful ACKs.
+		if (isDirect && scale > 1) return Math.max(5, Math.min(12, target));
+		if (isDirect) return Math.max(20, Math.min(96, target));
 		return Math.max(Math.ceil(12 / scale), Math.min(48 / scale, target));
 	}
 
@@ -941,7 +947,16 @@ export class HostFileSender {
 
 	private setPayloadBytes(bytes: number): void {
 		this.negotiatedPayloadBytes = bytes;
-		this.negotiatedMaxReorderChunks = Math.floor(this.negotiatedMaxReorderBytes / bytes);
+		this.negotiatedMaxReorderChunks = Math.floor(this.negotiatedMaxReorderBytes / Math.max(bytes, CHUNK_PAYLOAD_BYTES));
+	}
+
+	private shouldUseDirectFrames(route: ConnectionDetails, totalBytes: number): boolean {
+		// Retain the short-RTT fast start and avoid larger SCTP fragments on
+		// long or unmeasured paths. This is an experimental operating range.
+		return this.peerSupportsDirectFrames && totalBytes >= 8 * 1024 * 1024 &&
+			(route.connectionType === 'Local network' || route.connectionType === 'Direct P2P') &&
+			route.rttMs !== null && route.rttMs > 15 && route.rttMs <= DIRECT_PROBE_MAX_RTT_MS &&
+			this.canUseDirectFrames();
 	}
 
 	private canUseDirectFrames(): boolean {
@@ -2169,7 +2184,8 @@ export class HostFileSender {
 					return null;
 				}
 			}
-			if (this.negotiatedPayloadBytes <= CHUNK_PAYLOAD_BYTES && relayPeers && healthyCandidates.length > 1 && dedicatedCtrl && leadRatio < 0.7 &&
+			if (this.negotiatedPayloadBytes <= CHUNK_PAYLOAD_BYTES && relayPeers &&
+				healthyCandidates.length > 1 && dedicatedCtrl && leadRatio < 0.7 &&
 				!this.recoveryActive && !this.retryChunks.length &&
 				this.receiverReorderBytes < this.negotiatedMaxReorderBytes / 4 &&
 				best.lane.lastAuthBytes > best.lane.initialAuthBytes && this.laneUsesTcp(best.lane)) {
@@ -2430,9 +2446,7 @@ export class HostFileSender {
 
 		// Fix geometry only after the authenticated readiness barrier. Keep the
 		// old frame size on unknown paths and for peers without the capability.
-		if (!resumePlan && this.peerSupportsDirectFrames && totalBytes >= 8 * 1024 * 1024 &&
-			(cachedConn.connectionType === 'Local network' || cachedConn.connectionType === 'Direct P2P') &&
-			this.canUseDirectFrames()) {
+		if (!resumePlan && this.shouldUseDirectFrames(cachedConn, totalBytes)) {
 			chunkPayloadBytes = DIRECT_PAYLOAD_BYTES;
 		}
 		this.setPayloadBytes(chunkPayloadBytes);
@@ -3239,7 +3253,7 @@ export class HostFileSender {
 							const highRttDirect = route.connectionType === 'Direct P2P' && (route.rttMs ?? 0) >= 40;
 							if (blockRemaining <= 0 || chosen !== currentBlockLane || relay) {
 								const stripe = highRttDirect ? 4 : STRIPE_BLOCK_CHUNKS;
-								blockRemaining = relay ? 1 : chunkPayloadBytes === DIRECT_PAYLOAD_BYTES ? stripe / 4 : stripe;
+								blockRemaining = relay ? 1 : chunkPayloadBytes === DIRECT_PAYLOAD_BYTES ? stripe / DIRECT_FRAME_SCALE : stripe;
 							}
 							// Strict wire-size admission: NEVER overshoot the chosen lane's own highWater!
 							const laneHw = chosen.laneId > 0 ? chosen.highWater : watermarks.high;

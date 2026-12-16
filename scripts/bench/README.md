@@ -65,6 +65,16 @@ Run the same harness against both builds, one transfer at a time. In the sender 
 
 To reproduce the CSV columns from individual JSON files, run `python3 scripts/bench/turn_summary.py A1.json B1.json C1.json A2.json D1.json > summary.csv`. Each row uses the filename stem as the run label. By default the diagnostic medians and maxima use samples with six active bulk lanes. Change that filter with `--lanes`. Timing and worker counts cover the full transfer. Missing counters stay blank. Failed integrity or route checks leave the speed columns blank.
 
+## Direct-only browser comparison
+
+Append `--direct` to the single-file command above to start separate Chromium processes, remove ICE servers and require host UDP on each sampled connection. The remote candidate may be host or peer-reflexive. Use a test network where the peers can reach one another directly. The signaling origin still handles room setup. A local fixture can use `http://localhost:4173` with API and WebSocket forwarding in each namespace. No relay process is needed.
+
+```sh
+node scripts/bench/turn_file.mjs "$TEST_ORIGIN" apps/web/build-static "$work/input.bin" --direct > "$work/direct.json"
+```
+
+Require a successful exit and check `direct`, `verified` and `ok`. The largest observed encrypted data message is `maxWire` in bytes. The normal v1 envelope reaches 16,362 bytes and the large envelope reaches 65,514. Compare the median of `bytes * 8 / (bulk * 1000)` in decimal Mbit/s and the median of `fromApproval` in milliseconds. Keep the per-run times and sample size alongside the medians. For isolated launches `ICED_NETEM_DIR/launch` must run Chromium in the namespace indicated by `ICED_LAB_SIDE` (iced-host or iced-recv).
+
 ## Two phone passes on a temporary test room
 
 Run `node scripts/bench/phone_pair.mjs "$TEST_ORIGIN" apps/web/build-static /path/to/new-private-directory` from the repository root. Only use a test origin you operate. The host serves the local build to its own browser, leaving the public receiver unchanged. Keep the printed invitation, PIN and QR private. The sender automatically approves two sequential authenticated requests for the same randomly generated 64 MiB file. If a pass disconnects or fails, it allows one extra attempt for the interrupted pass. That attempt uses a separate `-retry` log. The overall limit is three approvals. No local user file is selected. Join on cellular first, wait for the download, close that tab, switch to Wi-Fi, and open the invitation in a new tab. Each download uses additional transport traffic. Append `--wifi-first` to reverse the planned order. Each JSON summary records `passNumber` and `plannedOrder`. Confirm the actual order with the tester before comparing networks. Browser stats cannot verify the phone's carrier.
