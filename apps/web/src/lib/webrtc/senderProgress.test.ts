@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { AsyncTransferSession } from '@lib/crypto/cryptoWorkerClient';
+import { encodeReceivedBitmap } from './protocolFrames';
 import { FRAME_CONTROL, FRAME_FILE_CHUNK, HostFileSender } from './transferEngine';
 
 const pc = { connectionState: 'connected', getStats: async () => new Map() } as unknown as RTCPeerConnection;
@@ -211,4 +212,144 @@ describe('sender delivery watchdog', () => {
 		await feedback(sender, { type: 'progress', lane_auth_bytes: { 1: 16384 } });
 		expect(lane.health).toBe('healthy');
 	});
+});
+
+describe('TURN TCP frontier recovery', () => {
+	beforeEach(() => { vi.useFakeTimers(); });
+	afterEach(() => { vi.useRealTimers(); });
+
+	async function stalled() {
+		const sender = new HostFileSender();
+		for (const id of [1, 2]) sender.attachLane(id, pc, channel() as unknown as RTCDataChannel, session);
+		await feedback(sender, { type: 'manifest_ready' });
+		await vi.advanceTimersByTimeAsync(100);
+		const owner = sender['lanes'].get(1)!;
+		const sibling = sender['lanes'].get(2)!;
+		owner.path = {
+			pairId: 'test', discards: 0, remoteRelay: false,
+			details: { connectionType: 'Secure Relay', localRelayProtocol: 'tcp', rttMs: 380, transportDetail: 'TURN TCP/TLS' }
+		};
+		owner.minRttMs = 380;
+		owner.ackP50Ms = 560;
+		for (const i of [0, 5, 8]) {
+			const key = '1:' + i;
+			sender['outstandingChunks'].set(key, { ...missingChunk(1), key, chunkIndex: i, isFinal: false });
+		}
+		const msg = { type: 'progress', current_file_id: 1, contiguous_chunk_index: 0 };
+		await feedback(sender, { ...msg, lane_auth_bytes: { 1: 16320 } });
+		await vi.advanceTimersByTimeAsync(930);
+		await feedback(sender, { ...msg, lane_auth_bytes: { 2: 400000 }, authenticated_total: 416320, reorder_bytes: 400000 });
+		const evaluate = () => sender['evaluateLaneHealthAndRecovery'](performance.now(), 1, 27, false);
+		evaluate();
+		expect(sender['retryChunks']).toHaveLength(0);
+		await vi.advanceTimersByTimeAsync(100);
+		return { sender, owner, sibling, evaluate, msg };
+	}
+
+	it('moves two missing chunks off the silent lane, preserving credit and sequencing', async () => {
+		const { sender, owner, sibling, evaluate, msg } = await stalled();
+		evaluate();
+		expect(sender['retryChunks'].map(r => r.chunkIndex)).toEqual([0, 5]);
+		expect(owner.health).toBe('healthy');
+		expect(sender['selectReadyLane'](65536, 0, true, 43, true, true)).toBe(sibling);
+		const credit = sender['flowCreditBytes'];
+		for (let i = 0; i < 2; i++) {
+			await sender['drainRetriesOnLane'](sibling, 65536, 0);
+			await vi.advanceTimersByTimeAsync(20);
+		}
+		expect(sender['flowCreditBytes']).toBe(credit);
+		expect(sender['outstandingChunks'].count(2)).toBe(2);
+		evaluate();
+		expect(sender['retryChunks']).toHaveLength(0);
+		await feedback(sender, { ...msg, contiguous_chunk_index: 8, received_total: 130560 });
+		evaluate();
+		expect(sender['retryChunks'].map(r => r.chunkIndex)).toEqual([8]);
+		await feedback(sender, { ...msg, lane_auth_bytes: { 1: 32640 } });
+		expect(sender['deferFrontierOwner'](owner, performance.now())).toBe(false);
+	});
+
+	it('avoids both silent owners when the next missing index is on a second stalled TCP lane', async () => {
+		const { sender, owner, sibling, evaluate } = await stalled();
+		sender.attachLane(3, pc, channel() as unknown as RTCDataChannel, session);
+		const other = sender['lanes'].get(3)!;
+		await Promise.resolve();
+		Object.assign(other, {
+			path: owner.path, minRttMs: 380, openedAt: 0, pathStartedAt: 0,
+			lastAuthProgressAt: owner.lastAuthProgressAt, lastAuthBytes: owner.lastAuthBytes
+		});
+		sender['outstandingChunks'].move(sender['outstandingChunks'].get('1:5')!, 3);
+		evaluate();
+		expect(sender['retryChunks'].map(r => r.chunkIndex)).toEqual([0, 5]);
+		expect(sender['deferFrontierOwner'](other, performance.now())).toBe(true);
+		expect(sender['selectReadyLane'](65536, 0, true, 43, true, true)).toBe(sibling);
+		sibling.closed = true;
+		expect(sender['deferFrontierOwner'](other, performance.now())).toBe(false);
+		expect(sender['deferFrontierOwner'](owner, performance.now())).toBe(false);
+	});
+
+	it('skips a queued copy if its SACK races the scheduler', async () => {
+		const { sender, sibling, evaluate, msg } = await stalled();
+		evaluate();
+		const sack = encodeReceivedBitmap(0, new Map([[5, true]]))!;
+		await feedback(sender, { ...msg, sack_bitmap: sack.bitmapB64, sack_base: sack.base });
+		await sender['drainRetriesOnLane'](sibling, 65536, 0);
+		await vi.advanceTimersByTimeAsync(20);
+		await sender['drainRetriesOnLane'](sibling, 65536, 0);
+		expect(sibling.dc.send).toHaveBeenCalledOnce();
+		expect(sender['outstandingChunks'].has('1:5')).toBe(false);
+	});
+
+	it('refills only the free slots when the first retry advances the frontier', async () => {
+		const { sender, sibling, evaluate, msg } = await stalled();
+		const base = sender['outstandingChunks'].get('1:0')!;
+		for (let i = 1; i <= 12; i++) {
+			const key = '1:' + i;
+			sender['outstandingChunks'].set(key, { ...base, key, chunkIndex: i });
+		}
+		evaluate();
+		expect(sender['retryChunks']).toHaveLength(2);
+		for (let i = 0; i < 2; i++) {
+			await sender['drainRetriesOnLane'](sibling, 65536, 0);
+			await vi.advanceTimersByTimeAsync(20);
+		}
+		await feedback(sender, { ...msg, contiguous_chunk_index: 1 });
+		evaluate();
+		expect(sender['retryChunks']).toHaveLength(0);
+		await feedback(sender, { ...msg, contiguous_chunk_index: 2 });
+		evaluate();
+		expect(sender['retryChunks'].map(r => r.chunkIndex)).toEqual([2, 3, 4, 5, 6, 7]);
+		expect(sender['frontierPending']).toHaveLength(6);
+	});
+
+	it.each(['epoch', 'sibling lost', 'file', 'resume'])('releases the deferred owner on %s', async mode => {
+		const { sender, owner, sibling, evaluate } = await stalled();
+		evaluate();
+		expect(sender['deferFrontierOwner'](owner, performance.now())).toBe(true);
+		if (mode === 'epoch') owner.pathEpoch++;
+		if (mode === 'sibling lost') sibling.closed = true;
+		if (mode === 'file') sender['receiverContiguousFileId']++;
+		if (mode === 'resume') {
+			sender.pause();
+			await vi.advanceTimersByTimeAsync(1);
+			sender.resume();
+		}
+		expect(sender['deferFrontierOwner'](owner, performance.now())).toBe(false);
+	});
+
+	it.each(['slow', 'solo', 'path change', 'global stall', 'direct', 'duplicate', 'pause', 'disk only'])(
+		'skips speculative recovery for %s', async mode => {
+			const { sender, owner, sibling, evaluate, msg } = await stalled();
+			if (mode === 'slow') await feedback(sender, { ...msg, lane_auth_bytes: { 1: 32640 } });
+			if (mode === 'solo') sibling.closed = true;
+			if (mode === 'path change') owner.pathStartedAt = performance.now();
+			if (mode === 'global stall') sibling.lastAuthProgressAt = 100;
+			if (mode === 'direct') owner.path!.details.connectionType = 'Direct P2P';
+			if (mode === 'duplicate') sender['outstandingChunks'].get('1:0')!.attempts = 2;
+			if (mode === 'pause') sender.pause();
+			if (mode === 'disk only') sender['receiverReorderBytes'] = 0;
+			evaluate();
+			expect(sender['retryChunks']).toHaveLength(0);
+			expect(sender['deferFrontierOwner'](owner, performance.now())).toBe(false);
+		}
+	);
 });

@@ -19,8 +19,11 @@ def summarize(path, lanes):
     row["direct"] = trial.get("direct", "")
     row["paceMbps"] = trial.get("paceMbps", "")
     arrivals = trial.get("arrivals", {})
-    for key in ("maxGapMs", "gapsOver250ms"):
+    for key in ("maxGapMs", "gapsOver250ms", "maxFrontierGapMs"):
         row[key] = arrivals.get(key, "")
+    for hold in ("hold", "secondHold"):
+        for field in ("durationMs", "recoveredMs"):
+            row[f"{hold}_{field}"] = arrivals.get(hold, {}).get(field, "")
     row["contributingChannels"] = len(arrivals["laneStartsMs"]) if "laneStartsMs" in arrivals else ""
 
     def rate(milliseconds):
@@ -72,7 +75,7 @@ def summarize(path, lanes):
         row[name + "Median"] = median(data) if data else ""
 
     for name, pattern in {
-        "drops": r"totDisc=(\d+)", "retry": r"retry=(\d+)", "rescue": r"rescue=(\d+)",
+        "frontier": r"frontier=(\d+)", "drops": r"totDisc=(\d+)", "retry": r"retry=(\d+)", "rescue": r"rescue=(\d+)",
         "feedback": r"ctrlRx=(\d+)", "groupedFrames": r"grouped=(\d+)",
         "groups": r"grouped=\d+/(\d+)",
     }.items():

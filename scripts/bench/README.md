@@ -108,6 +108,34 @@ The long profile runs A B B A and the short profile runs B A A B. Use `ICED_NETE
 
 In isolated mode the two browsers run separately. Diagnostics sample every 500 ms. The firstFourMs and firstSixMs fields mark the first transferring sample with at least that many active bulk lanes. maxActive and observedLaneEvents also cover all transferring samples. Missing events can fall between samples.
 
+### Receiver stalls and throttling
+
+Use the isolated TURN setup above. An 8 MiB random payload gives the fourth lane time to open. A run fails if a requested stall never happens or its first affected chunk never arrives. To delay ordered application delivery on L4 for 6.9 s and L3 for 2.6 s, run
+
+```bash
+ICED_LAB_HOLD_MS=6900 ICED_LAB_SECOND_HOLD_MS=2600 \
+  bash scripts/bench/netem_pair.sh "$TEST_ORIGIN" build-A build-B sample.bin two-stalls
+python3 scripts/bench/turn_summary.py two-stalls/*.json > two-stalls.csv
+```
+
+Omit the second variable for L4 alone. Each stall starts at that lane's next file chunk after 1 MiB of unique payload has arrived. The harness queues subsequent events on that channel in order for up to 15 seconds. L0, the transport and other channels keep running. A retry on another channel may deliver the delayed index first. This models a receiver delivery pause. It leaves the SCTP and TCP acknowledgment mechanisms running.
+
+- `hold_recoveredMs` and `secondHold_recoveredMs` measure time from intercepting the first affected index to its first delivery on any channel.
+- `maxFrontierGapMs` measures the longest pause between advances of the contiguous file prefix at the browser's incoming data events. It excludes local decryption, storage and export.
+- `frontierMax` counts early copies queued as observed at the selected lane count. A racing ACK can cancel one before encryption. The `frames` column measures actual worker encryptions. Late copies arriving after the download can be absent from `duplicateBytes`.
+- `fromApproval` ends when the download is available. The runner separately compares the downloaded size and SHA-256 with the input.
+
+For a longer A B B A sweep, use
+
+```bash
+ICED_NETEM_SWEEP=1 bash scripts/bench/netem_pair.sh "$TEST_ORIGIN" build-A build-B sample.bin sweep
+python3 scripts/bench/turn_summary.py sweep/*.json > sweep.csv
+```
+
+The seven profiles cover 8/120/200/380/600 ms at 100/50/20/10/8 Mbit/s down, plus 380 ms at 10 Mbit/s with 0.1% random downlink loss and 380 ms at 2 Mbit/s. Uplink is half the downlink rounded down plus 1 Mbit/s. The downlink queue holds 60 packets plus the configured rate in Mbit/s times receiver one-way delay in ms divided by 12, rounded down. Sweep mode supersedes the narrow series and requires two application builds. Smoke mode selects a single short run. Keep builds and other benchmarks off the measurement host during timing comparisons.
+
+Use `ICED_NETEM_SWEEP=frontier` for the E34 comparison of 8 MiB files, three trials per build at each of 120 and 380 ms. Use `ICED_NETEM_SWEEP=tail` for 30 consecutive trials of build B at 380 ms. Both presets default to a 6,900 ms L4 hold. Override with `ICED_LAB_HOLD_MS=0` for a control. The tail preset still takes both build paths. Use a new results directory for each preset.
+
 ### Raw WebRTC reference
 
 Set `ICED_NETEM_REFERENCE_LANES=6` (1 through 8) to bracket A and B with two R runs on each profile. With `ICED_NETEM_SMOKE=1` this runs one short A and one short R. Set `ICED_NETEM_NARROW=1` for a separate 380 ms series at 2/1 Mbit/s with a 92-packet queue. Use a fresh results directory for each series. Smoke mode takes precedence. The file must be at least 1 MiB.

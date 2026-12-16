@@ -255,6 +255,7 @@ interface ActiveLane {
 	lastHwDownAt: number;
 	quarantinedAt: number;
 	frozenQueue?: { since: number; bytes: number };
+	frontierProbe?: { fileId: number; started: number; epoch: number };
 	replacementRequested: boolean;
 	detachListeners?: () => void;
 }
@@ -293,6 +294,9 @@ export class HostFileSender {
 	private currentSendingChunkIndex = 0;
 	private currentBlockedBy: 'none' | 'paused' | 'credit' | 'reorder' | 'pace' | 'buffer' | 'outstanding' = 'none';
 	private holRescueCount = 0;
+	private frontierRetries = 0;
+	// Shared across lanes. Entries disappear on SACK, contiguous ACK or retirement.
+	private frontierPending: string[] = [];
 	private cumulativeDiscards = 0;
 	private ctrlFramesReceived = 0;
 	private remoteRelayProtocol: string | null = null;
@@ -1278,6 +1282,7 @@ export class HostFileSender {
 					if (rawBytes > lane.lastAuthBytes) {
 						lane.lastAuthBytes = rawBytes;
 						lane.lastAuthProgressAt = now;
+						lane.frontierProbe = undefined;
 						if (lane.health === 'suspect') {
 							lane.health = 'healthy';
 						}
@@ -1409,6 +1414,76 @@ export class HostFileSender {
 		}
 	}
 
+	private hasDeliveringSibling(owner: ActiveLane, since: number): boolean {
+		for (const other of this.lanes.values()) {
+			if (other !== owner && !other.frontierProbe && other.laneId > 0 && !other.closed && !other.draining &&
+				other.health === 'healthy' && other.dc.readyState === 'open' &&
+				other.lastAuthBytes > other.initialAuthBytes &&
+				other.lastAuthProgressAt > Math.max(since, other.pathStartedAt)) return true;
+		}
+		return false;
+	}
+
+	private deferFrontierOwner(lane: ActiveLane, now: number): boolean {
+		const probe = lane.frontierProbe;
+		return !!probe && probe.fileId === this.receiverContiguousFileId &&
+			probe.epoch === lane.pathEpoch && lane.lastAuthProgressAt < probe.started &&
+			this.progressBaselineAt <= probe.started && now - probe.started < 8000 &&
+			this.hasDeliveringSibling(lane, now - 2500);
+	}
+
+	private silentRelayOwner(rec: OutstandingChunkRecord, now: number, controlRtt: number): ActiveLane | undefined {
+		if (rec.attempts !== 1 || rec.lastLaneId <= 0) return;
+		const lane = this.lanes.get(rec.lastLaneId);
+		if (!lane || lane.closed || lane.draining || lane.health !== 'healthy' ||
+			lane.dc.readyState !== 'open' || !lane.path || !this.laneUsesTcp(lane) ||
+			rec.lastSentAt < Math.max(this.progressBaselineAt, lane.pathStartedAt) ||
+			lane.lastAuthProgressAt <= lane.pathStartedAt || lane.lastAuthBytes <= lane.initialAuthBytes) return;
+
+		const rtt = Math.max(controlRtt, lane.minRttMs ?? 0);
+		const wait = Math.max(900, 2.5 * rtt, 1.75 * (lane.ackP50Ms ?? rtt));
+		if (now - Math.max(rec.lastSentAt, lane.lastAuthProgressAt) < wait) return;
+		if (!lane.frontierProbe && now - this.lastContiguousAt < wait) return;
+		if (!this.hasDeliveringSibling(lane, Math.max(now - wait, lane.lastAuthProgressAt,
+			lane.frontierProbe ? 0 : this.lastContiguousAt))) return;
+		return lane;
+	}
+
+	private probeStalledFrontier(now: number, fileId: number, controlRtt: number): void {
+		if (this.paused || this.cancelled || this.fileTransitionActive || this.retryChunks.length ||
+			fileId !== this.receiverContiguousFileId || this.receiverReorderBytes < 16 * this.negotiatedPayloadBytes) return;
+		const head = this.outstandingChunks.get(`${fileId}:${this.receiverContiguousChunkIndex}`);
+		if (!head) return;
+		const owner = this.silentRelayOwner(head, now, controlRtt);
+		if (!owner) return;
+
+		// Start with two frames. Once the frontier has advanced, refill on
+		// individual ACKs, with a strict global cap even for simultaneous gaps.
+		this.frontierPending = this.frontierPending.filter(key => this.outstandingChunks.has(key));
+		const slots = (owner.frontierProbe ? 6 : 2) - this.frontierPending.length;
+		if (slots <= 0) return;
+		owner.frontierProbe ??= { fileId, epoch: owner.pathEpoch, started: now };
+		const candidates = [head];
+		for (const rec of this.outstandingChunks.values()) {
+			if (rec.fileId !== fileId || rec.chunkIndex <= head.chunkIndex) continue;
+			// A second stalled lane near the same gap is a poor retry target.
+			// Require independent evidence for it and share the same slots.
+			if (rec.lastLaneId !== owner.laneId && rec.chunkIndex - head.chunkIndex >= 8) continue;
+			const silent = this.silentRelayOwner(rec, now, controlRtt);
+			if (!silent) continue;
+			silent.frontierProbe ??= { fileId, epoch: silent.pathEpoch, started: now };
+			candidates.push(rec);
+		}
+		candidates.sort((a, b) => a.chunkIndex - b.chunkIndex);
+		candidates.length = Math.min(candidates.length, slots);
+		for (const rec of candidates) {
+			this.frontierPending.push(rec.key);
+			this.queueRetryChunk(rec);
+		}
+		this.frontierRetries += candidates.length;
+		this.holRescueCount++;
+	}
+
 	/**
 	 * Evaluate per-lane health, quarantine stalled bulk lanes, request clean replacement with fresh incarnation,
 	 * and proactively queue ONLY genuinely missing (non-SACKed) chunks for full-speed recovery on healthy lanes.
@@ -1458,6 +1533,8 @@ export class HostFileSender {
 			if (lane.laneId === 0 || lane.closed || lane.draining || lane.dc.readyState !== 'open') {
 				continue;
 			}
+			if (lane.frontierProbe && (lane.frontierProbe.fileId !== currentFileId ||
+				!this.deferFrontierOwner(lane, nowMs))) lane.frontierProbe = undefined;
 			// The data and feedback legs may use different routes. Give the slower
 			// baseline time to deliver even when the other PC is on a LAN.
 			const rtt = Math.max(controlRtt, lane.minRttMs ?? 0);
@@ -1606,6 +1683,8 @@ export class HostFileSender {
 		} else if (this.getActiveBulkLaneCount() > 0) {
 			this.zeroBulkLanesSince = 0;
 		}
+
+		if (!anyImpaired && !atEof) this.probeStalledFrontier(nowMs, currentFileId, controlRtt);
 
 		// Proactive missing-chunk rescue:
 		// - Immediate evacuation (up to 32 chunks) for genuinely impaired/closed lanes & EOF.
@@ -2131,6 +2210,7 @@ export class HostFileSender {
 				continue;
 			}
 			if (lane.laneId === 0 && dedicatedCtrl) continue;
+			if (this.deferFrontierOwner(lane, now)) continue;
 			if (lane.laneId > 0 && (!allowSecondary || !this.manifestReady)) continue;
 
 			// Allow only a warmed TCP sibling to prepare a frame slightly early.
@@ -2866,7 +2946,7 @@ export class HostFileSender {
 			const timerMode = isTimerWorkerActive() ? 'worker' : 'main';
 			const vis = typeof document !== 'undefined' ? document.visibilityState : 'na';
 			const hostDiag =
-				`blk=${this.currentBlockedBy}(${this.lastWaitSummary}%) · bufWait=${this.lastBufferShare}% · credit=${Math.round(this.flowCreditBytes / 1024)}K/${Math.round(this.negotiatedMaxCreditBytes / 1024)}K · hw=${Math.round(watermarks.high / 1024)}K · lead=${reorderLead}/${this.negotiatedMaxReorderChunks} · reorder=${Math.round(this.receiverReorderBytes / 1024)}K/${Math.round(this.negotiatedMaxReorderBytes / 1024)}K · disk=${Math.round(this.receiverDiskPendingBytes / 1024)}K · out=${this.outstandingChunks.size}${oldestMissingTag} · retry=${this.retryChunks.length} · rescue=${this.holRescueCount} · totDisc=${this.cumulativeDiscards} · ctrlRx=${this.ctrlFramesReceived} · grouped=${groupedFrames}/${relayGroups}\n` +
+				`blk=${this.currentBlockedBy}(${this.lastWaitSummary}%) · bufWait=${this.lastBufferShare}% · credit=${Math.round(this.flowCreditBytes / 1024)}K/${Math.round(this.negotiatedMaxCreditBytes / 1024)}K · hw=${Math.round(watermarks.high / 1024)}K · lead=${reorderLead}/${this.negotiatedMaxReorderChunks} · reorder=${Math.round(this.receiverReorderBytes / 1024)}K/${Math.round(this.negotiatedMaxReorderBytes / 1024)}K · disk=${Math.round(this.receiverDiskPendingBytes / 1024)}K · out=${this.outstandingChunks.size}${oldestMissingTag} · retry=${this.retryChunks.length} · rescue=${this.holRescueCount} · frontier=${this.frontierRetries} · totDisc=${this.cumulativeDiscards} · ctrlRx=${this.ctrlFramesReceived} · grouped=${groupedFrames}/${relayGroups}\n` +
 				`bytes: queued=${(queuedBytes / 1048576).toFixed(2)}M · auth=${(this.receiverAuthenticatedBytes / 1048576).toFixed(2)}M · contig=${(this.receiverConfirmedBytes / 1048576).toFixed(2)}M · sctpMax=${sctpMax} · chunk=${chunkPayloadBytes} · timer=${timerMode} · vis=${vis}\n` +
 				`rateKiB/s: max=${Math.round(maxConfirmedRate / 1024)} · ctrlFloor=${Math.round(this.controlRttFloorMs)}ms · samples(~5s)=[${recentRates.join(',')}]\n` +
 				`lanes: [${laneBufs}]`;
@@ -3003,6 +3083,7 @@ export class HostFileSender {
 						!preferredLane.closed &&
 						!preferredLane.draining &&
 						preferredLane.health === 'healthy' &&
+						!this.deferFrontierOwner(preferredLane, nowMs) &&
 						preferredLane.dc.readyState === 'open' &&
 						!(preferredLane.laneId === 0 && dedicatedCtrl) &&
 						(preferredLane.laneId === 0 || (allowSecondary && this.manifestReady)) &&

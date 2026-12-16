@@ -11,13 +11,19 @@ const { chromium, devices } = require('@playwright/test');
 const [origin, directory, payload, mode] = process.argv.slice(2);
 const direct = mode === '--direct';
 if (mode && !direct) throw new Error('Expected --direct or no mode.');
-const loopback = direct && origin === 'http://localhost:4173';
+const isolated = process.env.ICED_NETEM_DIR;
+const loopback = (direct || !!isolated) && origin === 'http://localhost:4173';
 if (!payload || !directory || !origin || new URL(origin).origin !== origin || !(loopback || origin.startsWith('https://'))) {
 	throw new Error('Expected HTTPS origin without trailing slash, static build directory and test data file.');
 }
 // Only the optional isolated Linux harness supplies a local relay and
 // launches separate browsers. The ordinary test keeps deployment TURN.
-const isolated = process.env.ICED_NETEM_DIR;
+const holdMs = Number(process.env.ICED_LAB_HOLD_MS ?? 0);
+const secondHoldMs = Number(process.env.ICED_LAB_SECOND_HOLD_MS ?? 0);
+if ([holdMs, secondHoldMs].some(ms => !Number.isSafeInteger(ms) || ms < 0 || ms > 15000) ||
+	(secondHoldMs && !holdMs) || (holdMs && (!isolated || direct))) {
+	throw new Error('Lane holds require an isolated lab and 0..15000 ms.');
+}
 const bytes = (await stat(payload)).size;
 if (bytes < 1024 * 1024) throw new Error('Use a test file of at least 1 MiB.');
 const build = resolve(directory);
@@ -39,7 +45,7 @@ async function instrument(page, receiver) {
 		if (/^\/(wasm|_app)\//.test(path)) return route.fulfill({ path: build + path });
 		return route.continue();
 	});
-	await page.addInitScript(({ receiver, labRelay, direct }) => {
+	await page.addInitScript(({ receiver, labRelay, direct, holdMs, secondHoldMs }) => {
 		if (receiver) Object.defineProperty(window, 'showDirectoryPicker', { value: undefined, configurable: true });
 		window.pairChecks = [];
 		const chunks = new Set();
@@ -50,6 +56,9 @@ async function instrument(page, receiver) {
 		const arrivals = { maxGapMs: 0, gapsOver250ms: 0, bytesPer250ms: [], laneStartsMs: [] };
 		window.arrivals = arrivals;
 		let firstArrival, lastArrival;
+		const held = new Map();
+		let frontier = 0n, lastAdvance;
+		arrivals.maxFrontierGapMs = 0;
 		if (!receiver) {
 			// Count messages that reach the worker, independently of scheduler
 			// diagnostics. Never retain payloads, file IDs, keys or session handles.
@@ -83,6 +92,35 @@ async function instrument(page, receiver) {
 				})).filter((server) => server.urls.length);
 				super({ ...config, iceServers, iceTransportPolicy: direct ? 'all' : 'relay' }, ...rest);
 				if (receiver) this.addEventListener('datachannel', ({ channel }) => {
+					// Stall ordered delivery on one receiver channel after warmup.
+					// Never pause L0, reorder messages or alter encrypted records.
+					const key = channel.label === 'iced-pq-lane-4' ? 'hold' : 'secondHold';
+					const durationMs = key === 'hold' ? holdMs : channel.label === 'iced-pq-lane-3' ? secondHoldMs : 0;
+					if (durationMs) {
+						const backlog = [];
+						let holding = false;
+						channel.addEventListener('message', event => {
+							const data = event.data;
+							if (!holding) {
+								if (arrivals[key] || window.measuredBytes < 1024 ** 2 ||
+									!(data instanceof ArrayBuffer) || data.byteLength <= 42) return;
+								const h = new DataView(data);
+								if (h.getUint16(0) !== 1 || h.getUint8(2) !== 3) return;
+								const heldIndex = h.getBigUint64(16);
+								held.set(heldIndex, { key, at: performance.now() });
+								holding = true;
+								arrivals[key] = { durationMs, index: Number(heldIndex) };
+								setTimeout(() => {
+									holding = false;
+									arrivals[key].released = backlog.length;
+									for (const data of backlog) channel.dispatchEvent(new MessageEvent('message', { data }));
+									backlog.length = 0;
+								}, durationMs);
+							}
+							event.stopImmediatePropagation();
+							backlog.push(data);
+						}, { capture: true });
+					}
 					let started = false;
 					channel.addEventListener('message', ({ data }) => {
 						// One file per run. Count every v1 FileChunk once across all
@@ -115,6 +153,14 @@ async function instrument(page, receiver) {
 						window.lastData = now;
 						window.measuredBytes += payloadBytes;
 						chunks.add(index);
+						const stall = held.get(index);
+						if (stall) arrivals[stall.key].recoveredMs = Math.round(arrival - stall.at);
+						if (index === frontier) {
+							while (chunks.has(frontier)) frontier++;
+							arrivals.maxFrontierGapMs = Math.max(arrivals.maxFrontierGapMs,
+								Math.round(arrival - (lastAdvance ?? firstArrival)));
+							lastAdvance = arrival;
+						}
 					});
 				});
 				const tick = setInterval(async () => {
@@ -140,7 +186,7 @@ async function instrument(page, receiver) {
 			}
 		};
 	}, {
-		receiver, direct,
+		receiver, direct, holdMs, secondHoldMs,
 		labRelay: isolated && !direct ? {
 			urls: [`turn:10.237.4${receiver ? 2 : 1}.1:3478?transport=tcp`],
 			username: 'lab', credential: process.env.ICED_NETEM_PASSWORD
@@ -209,7 +255,9 @@ try {
 	]);
 	const routeMatched = [hostPairs, peerPairs].every((pairs) => pairs.length > 0 && pairs.every(Boolean));
 	const verified = (await stat(file)).size === bytes && await digest(file) === expected;
-	const ok = verified && measuredBytes === bytes;
+	const ok = verified && measuredBytes === bytes &&
+		(!holdMs || arrivals.hold?.recoveredMs !== undefined) &&
+		(!secondHoldMs || arrivals.secondHold?.recoveredMs !== undefined);
 	const bulk = last - first;
 	console.log(JSON.stringify({
 		startWall: new Date(start).toISOString(), version: browser.version(), bytes, ok, maxWire,

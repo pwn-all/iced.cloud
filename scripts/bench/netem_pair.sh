@@ -10,6 +10,15 @@ if [[ -n $reference && ! $reference =~ ^[1-8]$ ]]; then
 	echo 'ICED_NETEM_REFERENCE_LANES must be 1..8' >&2
 	exit 2
 fi
+sweep=${ICED_NETEM_SWEEP:-0}
+case "$sweep" in
+	0|1|frontier|tail) ;;
+	*) echo 'Expected ICED_NETEM_SWEEP=0, 1, frontier or tail' >&2; exit 2 ;;
+esac
+if [[ $sweep != 0 && -n $reference ]]; then
+	echo 'Sweep mode compares two application builds only.' >&2
+	exit 2
+fi
 origin=$1
 a=$(realpath -e "$2")
 b=$(realpath -e "$3")
@@ -74,16 +83,24 @@ exec ip netns exec "$ICED_LAB_SIDE" "$ICED_LAB_CHROME" "$@"
 WRAPPER
 chmod 700 "$tmp/launch"
 shape() {
-	local delay rate up limit
+	local delay rate up limit host=10 loss=0
+	local rtt
 	case "$1" in
+		sweep*)
+			IFS=_ read -r _ rtt rate loss <<<"$1"
+			if (( rtt <= 20 )); then host=$((rtt / 4)); fi
+			delay=$((rtt / 2 - host))
+			up=$((rate / 2 + 1))
+			limit=$((60 + rate * delay / 12))
+			;;
 		long) delay=180; rate=10; up=4; limit=240 ;;
 		short) delay=50; rate=50; up=20; limit=400 ;;
 		narrow) delay=180; rate=2; up=1; limit=92 ;;
 	esac
-	ip netns exec iced-host tc qdisc replace dev probe1 root netem limit 800 delay 10ms rate 300mbit
-	ip netns exec "$lab" tc qdisc replace dev lab1 root netem limit 800 delay 10ms rate 300mbit
+	ip netns exec iced-host tc qdisc replace dev probe1 root netem limit 800 delay "${host}ms" rate 300mbit
+	ip netns exec "$lab" tc qdisc replace dev lab1 root netem limit 800 delay "${host}ms" rate 300mbit
 	ip netns exec iced-recv tc qdisc replace dev probe2 root netem limit "$limit" delay "${delay}ms" rate "${up}mbit"
-	ip netns exec "$lab" tc qdisc replace dev lab2 root netem limit "$limit" delay "${delay}ms" rate "${rate}mbit"
+	ip netns exec "$lab" tc qdisc replace dev lab2 root netem limit "$limit" delay "${delay}ms" rate "${rate}mbit" loss random "${loss}%"
 	ip netns exec iced-host ping -q -c 2 -i 0.5 -W 2 10.237.41.1
 	ip netns exec iced-recv ping -q -c 2 -i 0.5 -W 2 10.237.42.1
 }
@@ -96,6 +113,25 @@ fi
 if [[ ${ICED_NETEM_NARROW:-0} == 1 ]]; then
 	trials=(A-narrow-1 B-narrow-1 B-narrow-2 A-narrow-2)
 	if [[ -n $reference ]]; then trials=(R-narrow-1 "${trials[@]}" R-narrow-2); fi
+fi
+if [[ $sweep == 1 ]]; then
+	trials=()
+	for profile in sweep_8_100_0 sweep_120_50_0 sweep_200_20_0 sweep_380_10_0 sweep_600_8_0 sweep_380_10_0.1 sweep_380_2_0; do
+		trials+=("A-$profile-1" "B-$profile-1" "B-$profile-2" "A-$profile-2")
+	done
+fi
+if [[ $sweep == frontier || $sweep == tail ]]; then
+	export ICED_LAB_HOLD_MS=${ICED_LAB_HOLD_MS:-6900}
+	long=sweep_380_10_0
+	short=sweep_120_50_0
+	if [[ $sweep == tail ]]; then
+		trials=()
+		for ((n=1; n<=30; n++)); do trials+=("B-$long-$n"); done
+	else
+		trials=("A-$long-1" "B-$long-1" "B-$short-1" "A-$short-1"
+			"A-$short-2" "B-$short-2" "B-$long-2" "A-$long-2"
+			"B-$long-3" "A-$long-3" "A-$short-3" "B-$short-3")
+	fi
 fi
 if [[ ${ICED_NETEM_SMOKE:-0} == 1 ]]; then
 	trials=(A-short-1)
