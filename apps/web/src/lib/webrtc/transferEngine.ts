@@ -126,7 +126,7 @@ const TCP_SACK_THRESHOLD = 128 * 1024;
 // File data only. Control, manifests and legacy transfers retain v1 framing.
 const DIRECT_FRAME_SCALE = 4;
 const DIRECT_MESSAGE_BYTES = DIRECT_FRAME_SCALE * (CHUNK_PAYLOAD_BYTES + FRAME_CRYPTO_OVERHEAD_BYTES);
-const DIRECT_PROBE_MAX_RTT_MS = 35;
+const SHORT_DIRECT_RTT_MS = 35;
 const DIRECT_PAYLOAD_BYTES = DIRECT_MESSAGE_BYTES - FRAME_CRYPTO_OVERHEAD_BYTES;
 
 function supportsDirectFrames(pc: RTCPeerConnection): boolean {
@@ -543,27 +543,29 @@ export class HostFileSender {
 		}
 	}
 
-	// A 1.8 s moving average substantially lags a fast-starting path. On short
-	// direct routes only, try a higher pacer after a fresh interval of useful
-	// delivery. Never enlarge the wire, credit, outstanding or buffer limits.
+	// Sample at least one baseline RTT on long direct routes so ACK clusters
+	// from a single flight cannot trigger several successive increases.
 	private probeDirectRate(lane: ActiveLane, now: number): void {
 		const dt = now - lane.probeAuthAt;
-		if (dt < 80 || lane.laneId === 0) return;
+		const large = this.negotiatedPayloadBytes === DIRECT_PAYLOAD_BYTES;
+		const baseMs = lane.minRttMs ?? lane.rttMs ?? 0;
+		const interval = large ? Math.max(80, baseMs) : 80;
+		if (dt < interval || lane.laneId === 0) return;
 		const delivered = lane.lastAuthBytes - lane.probeAuthBytes;
 		lane.probeAuthAt = now;
 		lane.probeAuthBytes = lane.lastAuthBytes;
 		const route = lane.path?.details;
-		const large = this.negotiatedPayloadBytes === DIRECT_PAYLOAD_BYTES;
-		// Account for data plus feedback latency, anchored to the path minimum.
-		const ackBudget = large ? Math.max(50, 2 * (lane.minRttMs ?? 0) + 35) : 50;
+		const longPath = large && baseMs > SHORT_DIRECT_RTT_MS;
+		const ackBudget = large ? Math.max(50, 2 * baseMs + 35) : 50;
+		const rttBudget = longPath ? 1.5 * baseMs : large ? SHORT_DIRECT_RTT_MS : 15;
 		if (!route || (route.connectionType !== 'Local network' && route.connectionType !== 'Direct P2P') ||
-			!lane.rttMs || lane.rttMs > (large ? DIRECT_PROBE_MAX_RTT_MS : 15) || lane.ackP50Ms === null || lane.ackP50Ms > ackBudget ||
+			!lane.rttMs || lane.rttMs > rttBudget || lane.ackP50Ms === null || lane.ackP50Ms > ackBudget ||
 			lane.health !== 'healthy' || lane.draining || lane.packetsDiscardedOnSend > 0 ||
 			this.paused || this.recoveryActive || this.fileTransitionActive ||
 			this.receiverReorderBytes > this.negotiatedMaxReorderBytes / 4 ||
 			this.flowCreditBytes < this.negotiatedMaxCreditBytes / 2 ||
 			this.effectiveLaneBuffered(lane) > lane.highWater / 3 ||
-			dt > 500 || now - lane.lastPacingAdjustAt < 80 || delivered < 96 * 1024) return;
+			dt > Math.max(500, 2 * interval) || now - lane.lastPacingAdjustAt < interval || delivered < 96 * 1024) return;
 		const confirmed = 1000 * delivered / dt;
 		// Only during initial delivery on an almost empty, short direct path.
 		// The high-water and outstanding gates still apply to every batch.
@@ -571,7 +573,7 @@ export class HostFileSender {
 			lane.rttMs <= 5 && lane.pacingRateBps < FAST_DIRECT_RATE &&
 			this.effectiveLaneBuffered(lane) <= 16 * 1024 && !this.retryChunks.length;
 		if (confirmed < lane.pacingRateBps * (fastStart ? 0.5 : 0.7)) return;
-		const gain = fastStart ? 6 : 2;
+		const gain = fastStart ? 6 : longPath ? 1.65 : 2;
 		const next = Math.min(DIRECT_MAX_PACING_BPS, lane.pacingRateBps * gain, Math.floor(confirmed * gain));
 		if (next > lane.pacingRateBps) {
 			lane.pacingRateBps = next;
@@ -733,9 +735,17 @@ export class HostFileSender {
 		);
 		const target = Math.ceil((estRate * baseFeedbackSec * 1.25) / this.negotiatedPayloadBytes);
 		if (isTcpTurn) return Math.max(Math.ceil(14 / scale), Math.min(36 / scale, target));
-		// On the medium-RTT large-frame path avoid feeding a second
-		// 768 KiB into SCTP before the first window produces useful ACKs.
-		if (isDirect && scale > 1) return Math.max(5, Math.min(12, target));
+		if (isDirect && scale > 1) {
+			// Give a proven path up to one extra frame per 8 ms of baseline
+			// delay, bounded by 1.5 MiB per lane and the shared credit and lead.
+			const baseMs = lane.minRttMs ?? 0;
+			if (baseMs <= SHORT_DIRECT_RTT_MS) return Math.max(5, Math.min(12, target));
+			const clean = lane.health === 'healthy' && !lane.packetsDiscardedOnSend &&
+				lane.ackP50Ms !== null && lane.ackP50Ms <= 2 * baseMs + 35 &&
+				!this.recoveryActive && !this.retryChunks.length;
+			const extra = clean ? Math.min(12, Math.floor((baseMs - SHORT_DIRECT_RTT_MS) / 8)) : 0;
+			return Math.max(6, Math.min(12 + extra, target));
+		}
 		if (isDirect) return Math.max(20, Math.min(96, target));
 		return Math.max(Math.ceil(12 / scale), Math.min(48 / scale, target));
 	}
@@ -951,11 +961,11 @@ export class HostFileSender {
 	}
 
 	private shouldUseDirectFrames(route: ConnectionDetails, totalBytes: number): boolean {
-		// Retain the short-RTT fast start and avoid larger SCTP fragments on
-		// long or unmeasured paths. This is an experimental operating range.
+		// Keep the short-RTT fast start. Above it, adapt pacing and the
+		// outstanding window while keeping file offsets stable across lanes.
 		return this.peerSupportsDirectFrames && totalBytes >= 8 * 1024 * 1024 &&
 			(route.connectionType === 'Local network' || route.connectionType === 'Direct P2P') &&
-			route.rttMs !== null && route.rttMs > 15 && route.rttMs <= DIRECT_PROBE_MAX_RTT_MS &&
+			Number.isFinite(route.rttMs) && route.rttMs !== null && route.rttMs > 15 &&
 			this.canUseDirectFrames();
 	}
 
@@ -4362,8 +4372,9 @@ export class ReceiverFileSaver {
 			// within 8 ms. A large grant or the end of a file always wins.
 			// Four 64 KiB envelopes carry 256 bytes less than the legacy credit
 			// threshold. Return credit before a cold four-frame lane must idle.
+			const earlyFrames = (this.cachedConn.rttMs ?? 0) > SHORT_DIRECT_RTT_MS ? 1 : 2;
 			const grantThreshold = plaintext.byteLength === DIRECT_PAYLOAD_BYTES
-				? DIRECT_PAYLOAD_BYTES * (this.currentFileBytes < 2 * 1024 * 1024 ? 2 : 4)
+				? DIRECT_PAYLOAD_BYTES * (this.currentFileBytes < 2 * 1024 * 1024 ? earlyFrames : earlyFrames * 2)
 				: FLOW_CREDIT_GRANT_THRESHOLD;
 			const gapClosed = drainedGapChunks > 0 && this.creditAccumBytes > 0;
 			const gapWait = this.lastFeedbackAt + TCP_GAP_COALESCE_MS - now;

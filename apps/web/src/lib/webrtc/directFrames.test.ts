@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import type { AsyncTransferSession } from '@lib/crypto/cryptoWorkerClient';
 import { HostFileSender, ReceiverFileSaver } from './transferEngine';
-import { CHUNK_PAYLOAD_BYTES, FRAME_CONTROL, DIRECT_COLD_PACING_BPS, type ConnectionDetails } from './protocolFrames';
+import { CHUNK_PAYLOAD_BYTES, FRAME_CONTROL, FRAME_FILE_CHUNK, DIRECT_COLD_PACING_BPS, type ConnectionDetails } from './protocolFrames';
 
 const payload = 65_472;
 const size = 8 * 1024 * 1024;
@@ -34,15 +34,71 @@ describe('direct file frame negotiation', () => {
 		expect(sender['shouldUseDirectFrames'](direct, size)).toBe(false);
 	});
 
-	it('keeps small, fast, long, unmeasured and relayed transfers on legacy framing', async () => {
+	it('keeps small, fast, unmeasured and relayed transfers on legacy framing', async () => {
 		const sender = await ready(payload);
 		addLane(sender, 1, 65536);
 		const choose = (route: ConnectionDetails, bytes = size) => sender['shouldUseDirectFrames'](route, bytes);
 		expect(choose(direct)).toBe(true);
 		expect(choose(direct, size - 1)).toBe(false);
-		for (const rttMs of [null, 1, 15, 36, 120]) expect(choose({ ...direct, rttMs })).toBe(false);
+		for (const rttMs of [null, NaN, Infinity, 1, 15]) expect(choose({ ...direct, rttMs })).toBe(false);
 		expect(choose({ ...direct, connectionType: 'Secure Relay' })).toBe(false);
 		expect(choose({ ...direct, connectionType: 'Unknown' })).toBe(false);
+	});
+
+	it.each([16, 35, 36, 70, 90, 110, 200, 300, 380])('uses negotiated frames at %i ms', async rttMs => {
+		const sender = await ready(payload);
+		addLane(sender, 1, 65536);
+		for (const connectionType of ['Direct P2P', 'Local network'] as const) {
+			expect(sender['shouldUseDirectFrames']({ ...direct, connectionType, rttMs }, size)).toBe(true);
+		}
+	});
+
+	it.each([[35, 12], [70, 16], [90, 18], [110, 21], [300, 24]])(
+		'bounds in-flight data at %i ms and withdraws extra room on slow feedback', async (rttMs, limit) => {
+			const sender = await ready(payload);
+			addLane(sender, 1, 65536);
+			sender['setPayloadBytes'](payload);
+			const lane = sender['lanes'].get(1)!;
+			lane.path = { details: { ...direct, rttMs }, pairId: 'path', discards: 0, remoteRelay: false };
+			lane.rttMs = lane.minRttMs = rttMs;
+			lane.recentAuthRateBps = 100 * 1024 * 1024;
+			const window = () => sender['getLaneOutstandingLimit'](lane);
+			expect(window()).toBe(4);
+			lane.lastAuthBytes = payload;
+			expect(window()).toBe(12);
+			lane.ackP50Ms = rttMs + 30;
+			expect(window()).toBe(limit);
+			lane.ackP50Ms = 2 * rttMs + 36;
+			expect(window()).toBe(12);
+			lane.ackP50Ms = rttMs;
+			lane.packetsDiscardedOnSend = 1;
+			expect(window()).toBe(12);
+			lane.packetsDiscardedOnSend = 0;
+			sender['recoveryActive'] = true;
+			expect(window()).toBe(12);
+			expect(sender['negotiatedMaxReorderChunks']).toBe(64);
+		}
+	);
+
+	it('waits a full baseline RTT between probes and ignores queue-inflated samples', async () => {
+		const sender = await ready(payload);
+		addLane(sender, 1, 65536);
+		sender['setPayloadBytes'](payload);
+		const lane = sender['lanes'].get(1)!;
+		lane.path = { details: { ...direct, rttMs: 110 }, pairId: 'path', discards: 0, remoteRelay: false };
+		lane.rttMs = lane.minRttMs = 110;
+		lane.ackP50Ms = 145;
+		lane.pacingRateBps = DIRECT_COLD_PACING_BPS;
+		const start = lane.probeAuthAt;
+		lane.lastAuthBytes = payload * 5;
+		sender['probeDirectRate'](lane, start + 109);
+		expect(lane.pacingRateBps).toBe(DIRECT_COLD_PACING_BPS);
+		sender['probeDirectRate'](lane, start + 110);
+		expect(lane.pacingRateBps).toBe(DIRECT_COLD_PACING_BPS * 1.65);
+		lane.lastAuthBytes += payload * 8;
+		lane.rttMs = 180;
+		sender['probeDirectRate'](lane, start + 220);
+		expect(lane.pacingRateBps).toBe(DIRECT_COLD_PACING_BPS * 1.65);
 	});
 
 	it.each([undefined, 16384, 65535])('checks every association including late lanes with max %s', async limit => {
@@ -78,6 +134,41 @@ describe('direct file frame negotiation', () => {
 		probe(55);
 		expect(lane.pacingRateBps).toBe(DIRECT_COLD_PACING_BPS * 2);
 	});
+
+	it.each([[20, 2], [90, 1], [300, 1]])(
+		'returns startup credit after contiguous data at %i ms', async (rttMs, frames) => {
+			const saver = new ReceiverFileSaver(null);
+			const entry = { file_id: 1, relative_path: 'file', size, mime_type: null, sha256_hex: null };
+			saver['manifest'] = { protocol_version: 1, total_bytes: size, total_files: 1, entries: [entry] };
+			saver['entryById'].set(1, entry);
+			saver['cachedConn'] = { ...direct, rttMs };
+			saver['lastStatsPoll'] = performance.now();
+			const send = vi.fn();
+			const dc = { readyState: 'open', send } as unknown as RTCDataChannel;
+			const control = {
+				getTxControlSeq: () => 0n,
+				sealFrame: async (...args: unknown[]) => args[4]
+			} as unknown as AsyncTransferSession;
+			const receive = (index: number) => saver['handleOpenedFrame'](
+				{} as RTCPeerConnection, dc, control,
+				{ frame_type: FRAME_FILE_CHUNK, file_id: 1, seq: index, chunk_index: index, flags: 0 },
+				new Uint8Array(payload), async () => {}, () => {}, () => {}, 1
+			);
+			try {
+				for (let index = 0; index < frames; index++) {
+					expect(send).not.toHaveBeenCalled();
+					await receive(index);
+				}
+				expect(send).toHaveBeenCalledOnce();
+				const grant = JSON.parse(new TextDecoder().decode(send.mock.calls[0][0]));
+				expect(grant).toMatchObject({ type: 'credit', bytes: frames * payload });
+				await receive(0);
+				expect(send).toHaveBeenCalledOnce();
+			} finally {
+				await saver.abort();
+			}
+		}
+	);
 
 	it.each([CHUNK_PAYLOAD_BYTES, payload])('reports the partial file geometry on resume at %i bytes', async bytes => {
 		const saver = new ReceiverFileSaver(null);

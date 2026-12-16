@@ -300,3 +300,23 @@ In a separate five-pair series E28 reached a 2.364 s median but one transfer too
 | E29 | 2929, 2787, 2337, 1965, 2950, 2346, 2378 | 56.44 | 2749 | 160 |
 
 The 8 MiB, 10 Mbit/s, 20 ms check took 7.310 s on E23 and 7.217 s on E29 (one run each). Both mixed-version directions used 16,362-byte wire frames. A simulated primary failure at chunk 100 resumed at chunk 96 on E29 and completed with the original digest. The resume and mixed-version checks are excluded from the timing table.
+
+## E30 direct transfers above 35 ms
+
+E30 retains E29's authenticated capability, SCTP size checks and 8 MiB minimum. A measured direct RTT above 15 ms now qualifies with no upper cutoff. The size stays fixed during a file. The sender probes at most once per baseline RTT or 80 ms, whichever is longer. Above 35 ms it limits each increase to 1.65 times both the measured rate and previous pacing rate. A high ACK median, inflated RTT or insufficient queue headroom holds the probe. The receiver returns contiguous credit every large frame during the first 2 MiB on these paths, then every two. The per-lane outstanding ceiling can grow from 12 to 24 frames on clean feedback. Actual admission also requires available credit, lead, pacing and queue space.
+
+Two exploratory sweeps compared 16, 32 and 64 KiB envelopes with normal lane startup and with two initial lanes on high-delay host pairs. No size won every profile. At 90 ms with normal startup, the respective 8 MiB bulk rates were 32.62, 16.53 and 37.72 Mbit/s. With two initial lanes they were 38.48, 23.63 and 34.72 Mbit/s. These are single observations with experimental settings. E30 retains the existing lane controller and uses the already negotiated 64 KiB format. The unshipped 32 KiB variant has no new wire capability in E30.
+
+The comparison below used the direct-only Chromium fixture described above. Each direction had half the stated delay and a 100 Mbit/s rate. The numbers are medians of three separate transfers per version and delay, interleaving E29 and E30. Bulk measures the first through last distinct chunk. Approval time includes startup and download completion. File size was 8 MiB.
+
+| Added RTT | E29 Mbit/s | E30 Mbit/s | E29 approval ms | E30 approval ms | E29 first chunk ms | E30 first chunk ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 70 ms | 18.25 | 23.16 | 4307 | 3619 | 543 | 693 |
+| 90 ms | 16.63 | 22.79 | 4713 | 3867 | 660 | 855 |
+| 110 ms | 15.85 | 23.96 | 5077 | 3843 | 784 | 1005 |
+
+E30 delivered the first chunk later at all three delays. In one 70 ms pair the download also finished 160 ms later. Single 8 MiB checks at 200 and 300 ms reduced approval times from 6.923 to 5.878 s and from 9.816 to 8.429 s respectively. A single 90 ms comparison capped at 10 Mbit/s took 8.243 vs 8.239 s. The small sample and emulated network do not establish mobile carrier performance or tail latency.
+
+For 16 MiB at 90 ms and 100 Mbit/s the three E29 approval times were 6.605, 13.736 and 7.749 s. E30 took 6.488, 4.034 and 5.276 s. Median bulk rates were 19.34 and 31.03 Mbit/s respectively. The outlying E29 run was retained.
+
+[All 62 transfers](p2p-direct-e30.csv) passed direct route, size and SHA-256 checks. T and U indicate exploratory builds with normal and two-lane startup respectively. Their suffix gives the envelope size in multiples of 16 KiB. The main30 rows compare E29 and E30 with 8 MiB files. The 16 MiB series combines deep, deep2 and deep3. The separate resume trial simulated a primary failure at frame 100 and restarted at 93, with 196,416 duplicate bytes observed. Mixed runs used E23 as receiver (oldrx) or sender (oldtx) and both used legacy frames. Recovery, mixed versions and exploratory runs are excluded from the comparison table.
