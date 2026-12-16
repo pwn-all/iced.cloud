@@ -23,7 +23,7 @@ set -euo pipefail
 #   curl -fsSL https://raw.githubusercontent.com/pwn-all/iced.cloud/main/scripts/install.sh | sudo bash -s -- --mode docker --build
 #
 #   # 1-Click Native Binary (use official SHA-256-verified release binaries):
-#   curl -fsSL https://raw.githubusercontent.com/pwn-all/iced.cloud/main/scripts/install.sh | sudo bash -s -- --mode binary --version 1.0.5
+#   curl -fsSL https://raw.githubusercontent.com/pwn-all/iced.cloud/main/scripts/install.sh | sudo bash -s -- --mode binary --version 1.1.0
 #
 #   # 1-Click Native Binary (compile Rust + WASM + Web locally from source):
 #   curl -fsSL https://raw.githubusercontent.com/pwn-all/iced.cloud/main/scripts/install.sh | sudo bash -s -- --mode binary --build
@@ -32,7 +32,7 @@ set -euo pipefail
 REPO_SLUG="${ICED_REPO_SLUG:-pwn-all/iced.cloud}"
 REPO_URL="${ICED_REPO_URL:-https://github.com/${REPO_SLUG}.git}"
 INSTALL_DIR="${ICED_INSTALL_DIR:-/opt/iced-cloud}"
-ICED_VERSION="${ICED_VERSION:-1.0.5}"
+ICED_VERSION="${ICED_VERSION:-1.1.0}"
 DEPLOY_MODE="${ICED_DEPLOY_MODE:-docker}" # docker | binary
 FORCE_BUILD=0
 RESOURCE_PROFILE="${ICED_RESOURCE_PROFILE:-auto}" # auto | small | medium | large | xl
@@ -74,7 +74,7 @@ Deployment & Build Modes:
                                      binary = Native systemd services + Caddy HTTPS (PG + Valkey + Node 26)
   --prebuilt                       Use official signed prebuilt GHCR images or GitHub Release binaries (default)
   --build                          Compile locally from source instead of pulling prebuilt images/binaries
-  --version <VER>                  Release version tag (default: 1.0.5; accepts 1.0.5, v1.0.5, or latest)
+  --version <VER>                  Release version tag (default: 1.1.0; accepts 1.1.0, v1.1.0, or latest)
 
 Adaptive Resource Auto-Tuning:
   --profile <auto|small|medium|large|xl>
