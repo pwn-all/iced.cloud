@@ -1549,6 +1549,9 @@
 			pc.addEventListener('icecandidateerror', (ev) => {
 				if (hostPcs.get(peerId) !== pc) return;
 				const errEv = ev as RTCPeerConnectionIceErrorEvent;
+				// 401 and 438 are TURN's normal authentication and nonce
+				// challenges, not a failure of the server or the path.
+				if (errEv.errorCode === 401 || errEv.errorCode === 438) return;
 				diag.iceErrors += 1;
 				diag.lastErrorCode = typeof errEv.errorCode === 'number' ? errEv.errorCode : diag.lastErrorCode;
 				updatePeer(peerId, { iceDiag: { ...diag } });

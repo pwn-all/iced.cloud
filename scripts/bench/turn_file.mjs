@@ -12,6 +12,10 @@ const [origin, directory, payload, mode] = process.argv.slice(2);
 const direct = mode === '--direct';
 if (mode && !direct) throw new Error('Expected --direct or no mode.');
 const isolated = process.env.ICED_NETEM_DIR;
+// ICED_LAB_WAN=1: the launch wrapper puts the receiver behind a shaped,
+// UDP-blocked link to the real internet. Keep the deployment's ICE servers
+// and stages instead of a lab relay.
+const wan = process.env.ICED_LAB_WAN === '1';
 const loopback = (direct || !!isolated) && origin === 'http://localhost:4173';
 if (!payload || !directory || !origin || new URL(origin).origin !== origin || !(loopback || origin.startsWith('https://'))) {
 	throw new Error('Expected HTTPS origin without trailing slash, static build directory and test data file.');
@@ -46,7 +50,7 @@ async function instrument(page, receiver) {
 		if (/^\/(wasm|_app)\//.test(path)) return route.fulfill({ path: build + path });
 		return route.continue();
 	});
-	await page.addInitScript(({ receiver, labRelay, direct, holdMs, secondHoldMs, fallback, noOpfs }) => {
+	await page.addInitScript(({ receiver, labRelay, direct, holdMs, secondHoldMs, fallback, noOpfs, wan }) => {
 		if (receiver) Object.defineProperty(window, 'showDirectoryPicker', { value: undefined, configurable: true });
 		// ICED_LAB_NO_OPFS: receive into memory, like a browser without OPFS.
 		if (receiver && noOpfs) Object.defineProperty(StorageManager.prototype, 'getDirectory', { value: undefined, configurable: true });
@@ -152,7 +156,7 @@ async function instrument(page, receiver) {
 					urls: [server.urls].flat().filter((url) => url.startsWith('turn:') && url.endsWith('transport=tcp'))
 				})).filter((server) => server.urls.length);
 				const iceTransportPolicy = direct || (firstStage && !receiver) ? 'all' : 'relay';
-				super({ ...config, iceServers, iceTransportPolicy }, ...rest);
+				super(wan ? config : { ...config, iceServers, iceTransportPolicy }, ...rest);
 				if (receiver) this.addEventListener('datachannel', ({ channel }) => {
 					// Stall ordered delivery on one receiver channel after warmup.
 					// Never pause L0, reorder messages or alter encrypted records.
@@ -209,8 +213,8 @@ async function instrument(page, receiver) {
 		};
 	}, {
 		receiver, direct, holdMs, secondHoldMs, fallback: process.env.ICED_LAB_FALLBACK === '1',
-		noOpfs: process.env.ICED_LAB_NO_OPFS === '1',
-		labRelay: isolated && !direct ? {
+		noOpfs: process.env.ICED_LAB_NO_OPFS === '1', wan,
+		labRelay: isolated && !direct && !wan ? {
 			urls: [`turn:10.237.4${receiver ? 2 : 1}.1:3478?transport=tcp`],
 			username: 'lab', credential: process.env.ICED_NETEM_PASSWORD
 		} : null
@@ -229,9 +233,11 @@ const launch = (side) => chromium.launch({
 		...(loopback ? [`--host-resolver-rules=${(side === 'iced-recv' ? process.env.ICED_LAB_RESOLVE_RECV
 			: process.env.ICED_LAB_RESOLVE_HOST) || 'MAP localhost 127.0.0.1'}`] : []),
 		'--disable-features=WebRtcHideLocalIpsWithMdns',
-		'--force-webrtc-ip-handling-policy=default_public_and_private_interfaces'
+		`--force-webrtc-ip-handling-policy=${(side === 'iced-recv' && process.env.ICED_LAB_RECV_IP_POLICY) ||
+			'default_public_and_private_interfaces'}`
 	]
 });
+const note = (m) => { if (process.env.ICED_TRACE) console.error('# ' + m); };
 const browser = await launch('iced-host');
 let second;
 let ticker;
@@ -251,6 +257,7 @@ try {
 	await host.getByRole('textbox', { name: 'Room PIN' }).fill(pin);
 	await host.getByRole('button', { name: /^Freeze Room$/i }).click();
 	await host.waitForURL(/\/f#[1-9A-HJ-NP-Za-km-z]{7}$/);
+	note('room ' + (Date.now() - start) + ' ms');
 	await peer.goto(host.url());
 	await peer.getByPlaceholder('Enter PIN or password').fill(pin);
 	await peer.getByRole('button', { name: /Authenticate & Request Access/i }).click();
@@ -258,11 +265,25 @@ try {
 	const sas = (await badge.innerText()).replace(/^Session SAS:\s*/, '').trim();
 	await host.getByText(sas).waitFor();
 	const approved = Date.now();
+	note('approved ' + (approved - start) + ' ms');
 	const samples = [];
 	ticker = setInterval(async () => {
 		const diag = await host.evaluate(() => document.querySelector('pre.diag-pre')?.textContent).catch(() => '');
-		if (!diag) return;
+		if (!diag) {
+			if (process.env.ICED_TRACE && (Date.now() - approved) % 5000 < 600) {
+				const text = await host.evaluate(() => document.body.innerText.slice(0, 400)).catch(() => '');
+				note('no diag yet: ' + text.replace(/\s+/g, ' '));
+			}
+			return;
+		}
 		const rows = diag.split('\n').filter((s) => /^(route:|blk=|lanes:|scaler:|rateKiB|bytes:|cc=|done:)/.test(s));
+		if (!rows.length && process.env.ICED_TRACE && (Date.now() - approved) % 5000 < 600) {
+			note('diag: ' + diag.replace(/\s+/g, ' ').slice(0, 300));
+			const ui = await host.evaluate(() => document.body.innerText).catch(() => '');
+			const pui = await peer.evaluate(() => document.body.innerText).catch(() => '');
+			note('host ui: ' + ui.replace(/\s+/g, ' ').slice(0, 600));
+			note('peer ui: ' + pui.replace(/\s+/g, ' ').slice(0, 600));
+		}
 		if (rows.length) samples.push([Date.now() - approved, ...rows]);
 		// Stream samples to stderr so a timed-out run still leaves a trace.
 		if (rows.length && process.env.ICED_TRACE) console.error(JSON.stringify([Date.now() - approved, ...rows]));
