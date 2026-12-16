@@ -244,7 +244,9 @@ let ticker;
 try {
 	const host = await browser.newPage();
 	if (isolated || direct) second = await launch('iced-recv');
-	const peer = await (second ?? browser).newPage({ ...devices['Pixel 7'], acceptDownloads: true });
+	// ICED_LAB_PEER_DEVICE picks another Playwright device profile (UA only;
+	// the engine stays Chromium).
+	const peer = await (second ?? browser).newPage({ ...devices[process.env.ICED_LAB_PEER_DEVICE || 'Pixel 7'], acceptDownloads: true });
 	await instrument(host, false);
 	await instrument(peer, true);
 	await host.goto(origin + '/file');

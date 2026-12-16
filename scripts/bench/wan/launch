@@ -1,0 +1,3 @@
+#!/bin/sh
+if [ "$ICED_LAB_SIDE" = iced-recv ]; then exec ip netns exec icedrx "$ICED_LAB_CHROME" "$@"; fi
+exec "$ICED_LAB_CHROME" "$@"

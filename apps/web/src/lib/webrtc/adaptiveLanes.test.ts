@@ -92,12 +92,18 @@ describe('AdaptiveLaneController', () => {
 		};
 		const local = connectionType === 'Local network';
 		for (const isAndroid of [true, false]) {
+			// Above 50 ms random loss caps each SCTP association, so a long
+			// Direct P2P path starts with six lanes and may probe to eight.
 			expect(computeAdaptiveLaneLimits({ ...profile, isAndroid })).toEqual({
-				minLanes: 1, initialLanes: 4, hardMaxLanes: local ? 4 : isAndroid ? 6 : 8
+				minLanes: 1, initialLanes: local ? 4 : 6, hardMaxLanes: local ? 4 : 8
 			});
 		}
+		// iOS keeps its five-lane ceiling but starts a long Direct P2P path with four.
+		expect(computeAdaptiveLaneLimits({ ...profile, isIos: true }).initialLanes).toBe(local ? 1 : 4);
+		expect(computeAdaptiveLaneLimits({ ...profile, isIos: true, initialRttMs: 50 }).initialLanes).toBe(local ? 1 : 2);
+		expect(computeAdaptiveLaneLimits({ ...profile, initialRttMs: 50 }).initialLanes).toBe(local ? 4 : 4);
 		for (const change of [
-			{ isIos: true }, { totalBytes: profile.totalBytes - 1 },
+			{ totalBytes: profile.totalBytes - 1 },
 			{ initialRttMs: Infinity }, { initialRttMs: NaN }, { initialRttMs: null },
 			{ initialTransport: null }, { initialTransport: 'TCP' }, { initialTransport: 'TURN UDP' }
 		]) {

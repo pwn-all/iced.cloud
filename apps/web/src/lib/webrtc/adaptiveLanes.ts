@@ -94,6 +94,14 @@ export const MAX_SECONDARY_LANE_ID = 8;
 export const DIRECT_LANES = 4;
 /** Initial ICE RTT up to which direct transfers use the shared rate controller. */
 export const DIRECT_RATE_MAX_RTT_MS = 50;
+/**
+ * Above this RTT one SCTP association on a direct path settles near
+ * 1.22 MSS / (RTT sqrt(p)) after random loss: about 5 Mbit/s at 100 ms
+ * and 0.05% loss. Throughput then grows with the number of associations,
+ * so long direct paths start with more lanes instead of probing up to them.
+ */
+const LOSSY_DIRECT_RTT_MS = 50;
+const LOSSY_DIRECT_LANES = 6;
 
 /**
  * Compute hardware-safe BULK data lane bounds (`L1..LN`, excluding dedicated control `L0`)
@@ -132,7 +140,9 @@ export function computeAdaptiveLaneLimits(profile: AdaptiveLaneProfile): Adaptiv
 		// checks feedback and remaining work before opening a sixth bulk PC.
 		const longRelay =
 			profile.connectionType === 'Secure Relay' && profile.totalBytes >= 256 * 1024 * 1024;
-		return { minLanes: 1, initialLanes: 2, hardMaxLanes: longRelay ? 6 : 5 };
+		const iosLongDirect = profile.connectionType === 'Direct P2P' && profile.initialTransport === 'UDP' &&
+			Number.isFinite(rtt) && rtt > LOSSY_DIRECT_RTT_MS && profile.totalBytes >= 8 * 1024 * 1024;
+		return { minLanes: 1, initialLanes: iosLongDirect ? 4 : 2, hardMaxLanes: longRelay ? 6 : 5 };
 	}
 	if (profile.isAndroid) {
 		// A long TCP relay setup can consume much of a mobile transfer.
@@ -145,8 +155,9 @@ export function computeAdaptiveLaneLimits(profile: AdaptiveLaneProfile): Adaptiv
 		const longSetup = allowProbes && (profile.initialRttMs ?? 0) >= LONG_RELAY_SETUP_RTT_MS;
 		return {
 			minLanes: 1,
-			initialLanes: longSetup ? ANDROID_LONG_RELAY_LANES : slowSetup ? ANDROID_RELAY_LANES : longDirect ? 4 : 2,
-			hardMaxLanes: allowProbes ? MAX_SECONDARY_LANE_ID : 6
+			initialLanes: longSetup ? ANDROID_LONG_RELAY_LANES : slowSetup ? ANDROID_RELAY_LANES :
+				longDirect ? (rtt > LOSSY_DIRECT_RTT_MS ? LOSSY_DIRECT_LANES : 4) : 2,
+			hardMaxLanes: allowProbes || (longDirect && rtt > LOSSY_DIRECT_RTT_MS) ? MAX_SECONDARY_LANE_ID : 6
 		};
 	}
 	// Desktop <-> Desktop: 1 control PC + up to 8 bulk PCs (`L1..L8`, max 9 PCs total)
@@ -155,7 +166,11 @@ export function computeAdaptiveLaneLimits(profile: AdaptiveLaneProfile): Adaptiv
 	const near = profile.connectionType === 'Direct P2P' &&
 		profile.totalBytes >= 128 * 1024 * 1024 &&
 		typeof profile.initialRttMs === 'number' && profile.initialRttMs > 0 && profile.initialRttMs <= 10;
-	return { minLanes: 1, initialLanes: near ? 3 : longDirect ? 4 : 2, hardMaxLanes: MAX_SECONDARY_LANE_ID };
+	return {
+		minLanes: 1,
+		initialLanes: near ? 3 : longDirect ? (rtt > LOSSY_DIRECT_RTT_MS ? LOSSY_DIRECT_LANES : 4) : 2,
+		hardMaxLanes: MAX_SECONDARY_LANE_ID
+	};
 }
 
 /** From this size a forced TCP relay to a phone opens the long relay lane set with L0. */
