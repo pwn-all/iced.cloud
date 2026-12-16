@@ -368,3 +368,39 @@ The [reference runs](p2p-direct-e32-reference.csv) used four pre-opened reliable
 Every immediately refilled trial overflowed the emulator queue. These results are sensitive to burst size, queue model and target rate. They do not establish a browser throughput ceiling. The application runs also differ in when each channel starts delivering.
 
 The paced reference medians give E32 bulk ratios of 75.7% at 8 MiB and 85.7% at 16 MiB. These ratios describe the selected test configurations. The 80 Mbit/s target and fixed channel count are experimental controls. Device load, competing traffic, browser implementation and the actual network path can change the ordering.
+
+## E34 · Recovery of a stalled ordered TURN TCP lane
+
+[Per-transfer results](p2p-frontier-e34.csv) · [Reproduction instructions](../../scripts/bench/README.md#receiver-stalls-and-throttling)
+
+16 December 2026. The control was E32 (`8e9d871`). E34 (`0877fb8`) keeps the existing WebRTC framing, ordered crypto sessions, credit accounting and retransmission path. This is a sender scheduling change. A peer on the existing protocol needs no negotiated extension.
+
+### What changed
+
+A delayed TCP relay channel can block assembly of the file while sibling connections keep delivering. The new check requires a healthy, previously delivering TCP relay owner, an outstanding first attempt in the same path epoch, at least 16 payloads of reorder data and recent receiver-confirmed progress on a healthy sibling. The initial delay is the maximum of 900 ms, 2.5 times the larger of control RTT and the lane's minimum RTT, and 1.75 times median feedback latency. When feedback latency is unavailable the RTT term supplies the fallback. This heuristic can trigger on a temporary delay. A low local send queue alone cannot establish arrival, since [WebRTC bufferedAmount](https://www.w3.org/TR/webrtc/#dom-rtcdatachannel-bufferedamount) excludes buffering by the OS and network hardware.
+
+The first probe queues at most two missing chunks. After the head advances, the sender can refill up to six outstanding early copies across lanes, reconsidering each record’s current owner. It checks for another silent owner within eight indices of the same hole. The normal retry path rechecks SACKs before sealing and respects pacing. No second credit is charged. Fresh progress, a path change, loss of the delivering alternative or an eight-second timeout releases the scheduling deferral. The existing EOF, suspect and quarantine paths still apply. Six is a concurrent limit on this new mechanism. The sampled `frontier` counter accumulates early enqueues over the whole file and can exceed six. Legacy recovery can enqueue additional retries.
+
+### Isolated comparison
+
+Two Chromium 160.0.8195.19 processes, Pixel 7 emulation on the receiver, a private coturn TCP relay and separate Linux network namespaces. Both clients selected TCP relay candidates. The receiver delayed ordered L4 message events for 6,900 ms after the first 1 MiB of an 8 MiB random file. SCTP and TCP were free to continue. Delay and rate limits applied on the relay interfaces. The test measured when the same file index first became available over any channel. The download time starts at approval and ends at download availability. SHA-256 and size were checked separately. Three runs per build per profile, interleaved on one otherwise idle test host. All times below are medians in milliseconds.
+
+| RTT / downlink | Build | First held index | Longest assembly pause | Approval to download | Extra frame seals |
+|---|---|---:|---:|---:|---:|
+| 120 ms / 50 Mbit/s | E32 | 3,292 | 3,262 | 8,007 | 24 |
+| 120 ms / 50 Mbit/s | E34 | 1,105 | 1,113 | 4,815 | 14 |
+| 380 ms / 10 Mbit/s | E32 | 4,584 | 4,201 | 17,181 | 27 |
+| 380 ms / 10 Mbit/s | E34 | 3,496 | 2,939 | 16,747 | 21 |
+
+At 120 ms the median completion time fell 39.9%. At 380 ms it fell 2.5%, with substantial overlap between individual trials. The 380 ms control without the L4 hold took 14,779 ms on E32 and 14,797 ms on E34, one observation each. There is no basis here for a general speedup claim on healthy connections.
+
+### High RTT repeatability
+
+An additional 30 consecutive E34 runs used 380 ms RTT, 10 Mbit/s down and a 6,900 ms L4 pause. All 30 downloads matched the expected size and SHA-256. The median time from approval to download was 16,590.5 ms and p90 was 16,978 ms. The first held index returned in 3,255 ms at the median and 3,590 ms at p90, with a maximum of 3,955 ms. The longest assembly pause per transfer had a median of 2,766 ms and p90 of 3,151 ms. Each p90 is the 27th sorted observation. These descriptive quantiles apply only to this setup.
+
+### Scope of the data
+
+- `clean` is the isolated comparison above, `idle` its no-hold control and `tail` the separate E34 repetition series. The two delayed channels in `d` had 6,900 ms and 2,600 ms holds after warmup. Under that concurrent impairment, median completion at 380 ms went from 18,031 to 18,140 ms. Earlier L4 delivery did not ensure earlier completion.
+- `p`, `d`, `direct`, `loss` and `ab` include exploratory trials under variable host load. Some overlapped other runs or build work. They are useful for correctness and diagnostics. Only `clean` is the primary paired timing comparison. E33A and E33 are intermediate prototypes. The `ab` runs used the default long and short queue profiles from the harness.
+- The complete matrix includes direct UDP from 1 to 380 ms, TCP relay from 8 to 600 ms, a 2 Mbit/s bottleneck, a shorter 800 ms hold and 0.1% random receiver downlink loss. `earlyQueuedSampleMax` is the maximum sampled sender counter across all lane counts. Samples can miss events at completion. `dupBytes` counts copies observed before measurement ends. `extraSeals` is the worker frame count less the minimum file frame count for the observed payload size.
+- A separate temporary European test deployment passed five Chromium downloads of 4 or 32 MiB, including a simulated primary failure and reconnect during a 32 MiB transfer. All five downloaded digests matched. No physical handset, mobile operator or real radio handoff was exercised in this series. Files and file contents are absent from the telemetry.
