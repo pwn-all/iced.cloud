@@ -2157,8 +2157,12 @@
 			noticeMsg = 'Invitation rotated. Old link can no longer accept new joins.';
 			return true;
 		} catch (err) {
-			errorMsg = err instanceof ApiClientError ? err.message : 'Failed to rotate invitation.';
-			return !(err instanceof ApiClientError) || err.status === 429 || err.status >= 500;
+			if (err instanceof ApiClientError && err.status < 500) {
+				errorMsg = err.message;
+				return err.status === 429;
+			}
+			errorMsg = 'The server did not answer, so the old link may no longer work. Press Rotate again to get the new one.';
+			return true;
 		}
 	}
 

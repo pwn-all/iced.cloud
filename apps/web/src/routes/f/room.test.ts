@@ -661,7 +661,7 @@ describe('rotation whose answer got lost', () => {
 		const ws = await openHost();
 		fetchMock.mockRejectedValueOnce(new TypeError('Failed to fetch'));
 		await click(/^ ?Rotate/);
-		expect(alertText()).toContain('Failed to rotate');
+		expect(alertText()).toContain('the old link may no longer work');
 		ws.close();
 		await vi.advanceTimersByTimeAsync(1500);
 		return lastSocket();
@@ -687,6 +687,17 @@ describe('rotation whose answer got lost', () => {
 		expect(lastSocket().last('auth_host')).toMatchObject({ room_id: 'hijkmnp', host_token: 'host-token' });
 		expect(window.location.hash).toBe('#hijkmnp');
 		expect(text()).toContain('File Room');
+		expect(alertText()).toBe('');
+	});
+
+	it('shows the new link when the user presses Rotate again', async () => {
+		await openHost();
+		fetchMock.mockRejectedValueOnce(new TypeError('Failed to fetch')).mockResolvedValueOnce(rotated.clone());
+		await click(/^ ?Rotate/);
+		await click(/^ ?Rotate/);
+		expect(fetchMock.mock.calls.map(([, init]) => JSON.parse(String(init!.body)).room_id))
+			.toEqual(Array(2).fill(HOST.roomId));
+		expect(window.location.hash).toBe('#hijkmnp');
 		expect(alertText()).toBe('');
 	});
 
