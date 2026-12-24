@@ -168,7 +168,15 @@
 
 	async function logout() {
 		if (!me) return;
-		await apiRequest('/api/v1/accounts/logout', { method: 'POST', csrfToken: me.csrf_token });
+		errorMsg = '';
+		try {
+			await apiRequest('/api/v1/accounts/logout', { method: 'POST', csrfToken: me.csrf_token });
+		} catch (err) {
+			if (!(err instanceof ApiClientError && err.status === 401)) {
+				errorMsg = 'The server did not confirm the sign-out, so you may still be signed in. Please try again.';
+				return;
+			}
+		}
 		me = null;
 		noticeMsg = 'Signed out.';
 	}
@@ -176,7 +184,13 @@
 	async function deleteAccount() {
 		if (!me) return;
 		if (!confirm('Permanently delete your account, passkeys, and owned links?')) return;
-		await apiRequest('/api/v1/accounts/me', { method: 'DELETE', csrfToken: me.csrf_token });
+		errorMsg = '';
+		try {
+			await apiRequest('/api/v1/accounts/me', { method: 'DELETE', csrfToken: me.csrf_token });
+		} catch (err) {
+			errorMsg = err instanceof ApiClientError ? err.message : 'The account could not be deleted. Please try again.';
+			return;
+		}
 		me = null;
 		noticeMsg = 'Account permanently deleted.';
 	}
@@ -195,7 +209,7 @@
 			<p class="page-sub">
 				<span>Optional WebAuthn Passkeys</span>
 				<span class="sub-sep">·</span>
-				<span>30-day link lifetime &amp; history</span>
+				<span>Longer link lifetime &amp; history</span>
 			</p>
 		</div>
 		{#if me}

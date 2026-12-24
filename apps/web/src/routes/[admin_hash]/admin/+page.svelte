@@ -365,8 +365,12 @@
 			if (res.server_revoked === false) {
 				warn = 'Local cookie cleared, but server session revocation could not be confirmed.';
 			}
-		} catch {
-			warn = 'Local session cleared; server logout request could not be confirmed.';
+		} catch (err) {
+			// The cookie is HttpOnly: only the server can end the session.
+			if (!(err instanceof ApiClientError && err.status === 401)) {
+				bannerError = 'The server did not confirm the sign-out, so you may still be signed in. Please try again.';
+				return;
+			}
 		}
 		resetConsoleState();
 		loginError = warn;
