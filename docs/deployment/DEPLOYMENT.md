@@ -42,7 +42,7 @@ Check the route badge during a transfer. **Secure Relay** means the relay forwar
 Caddy automatically requests, validates (HTTP-01 / TLS-ALPN-01), and renews **Let's Encrypt** certificates for `ICED_DOMAIN` as soon as DNS `A`/`AAAA` points to the server and ports `80`/`443` are open. Certificates are persisted in the `caddy_data` Docker volume.
 
 ### IPv6
-Publish an `AAAA` record only with `ICED_DOCKER_IPV6=true` in `.env`. Without it, Docker passes every IPv6 visitor to Caddy under the same bridge address, so all of them share one rate limit, one ban and no country. The installer turns it on for new installations with an IPv6 route and Docker Engine 27 or newer. To change it on a running stack:
+Publish an `AAAA` record only with `ICED_DOCKER_IPV6=true` in `.env`. Without it, Docker passes every IPv6 visitor to Caddy under the same bridge address, so all of them share one rate limit, one ban and no country. The installer sets the key if `.env` does not have it yet, to `true` with an IPv6 route and Docker Engine 27 or newer. This also happens when you update an installation from before this setting existed. An existing value stays. If the setting no longer matches the running network, the installer stops the containers once and creates the network anew. To change it by hand on a running stack:
 
 ```bash
 docker compose down

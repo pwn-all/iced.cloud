@@ -16,7 +16,9 @@ curl -fsSL https://raw.githubusercontent.com/pwn-all/iced.cloud/main/scripts/ins
 
 ## Native Linux binaries
 
-Needs Ubuntu 24.04+ or Debian 12+ (Valkey, or Redis 6.2 and newer) and a server where nothing else uses Valkey, Redis or Caddy. The installer stops if it finds their existing configuration.
+Needs Ubuntu 24.04+ or Debian 12+ (Valkey, or Redis 6.2 and newer) and a server where nothing else uses Valkey, Redis or Caddy. The installer stops before it changes anything if it finds a store configuration or a Caddyfile that someone else wrote.
+
+The release binary needs the glibc of a current distribution. If the server has an older one, as Debian 12 may, the installer says so and you need the [build from source](#native-build-from-source) or Docker.
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/pwn-all/iced.cloud/main/scripts/install.sh | sudo bash -s -- --mode binary --version 1.1.0
@@ -65,9 +67,11 @@ curl -fsSL https://raw.githubusercontent.com/pwn-all/iced.cloud/main/scripts/ins
 
 ### Running it again
 
-A second run keeps the deployment mode, all secrets and every setting in `.env`, including keys the installer does not know. It replaces only the version, the resource limits and what you pass as an option or environment variable. The previous file stays next to it as `.env.previous`. With a new `--domain`, the web address, the passkey domain and the matching allowed origin follow; existing passkeys do not work on another domain.
+A second run keeps the deployment mode, all secrets and every setting in `.env`, including keys the installer does not know. It replaces only the version, the resource limits and what you pass as an option or environment variable. The previous file stays next to it as `.env.previous`. If the installer cannot tell which `ICED_MASTER_KEK_HEX` is in use, it stops without changing anything, because existing links cannot be read with another key. With a new `--domain`, the web address, the passkey domain and the matching allowed origin follow; existing passkeys do not work on another domain.
 
-The command ends with an error if a requested release does not exist or if the site does not become reachable over HTTPS. In the second case the services keep running, and the output shows their state.
+In native mode the installer replaces `/etc/caddy/Caddyfile` only if nobody changed it, and keeps the old one as `Caddyfile.previous`. A file you changed by hand stays as it is on a rerun; with a new `--domain` the installer stops until you have changed the domain in that file yourself.
+
+The command ends with an error if a requested release does not exist or if the site does not work. In the first case nothing that runs is touched. The site works if `/readyz` reports `ready`, the start page is the web client and the API refuses a link to an `.exe` file, all over HTTPS at the public address. Otherwise the services keep running, and the output names the failed check and shows their state.
 
 <details>
 <summary><strong>All Installer Options</strong></summary>
@@ -81,12 +85,12 @@ The command ends with an error if a requested release does not exist or if the s
 | `--print-profile` | — | Dry-run: print detected hardware & adaptive limits and exit |
 | `--version <VER>` | `ICED_VERSION` | Release tag/version (default: `1.1.0`, e.g. `v1.1.0` or `latest`) |
 | `--domain <DOMAIN>` | `ICED_DOMAIN` | Public domain for Automatic Let's Encrypt HTTPS |
-| `--email <EMAIL>` | `ACME_EMAIL` | Optional ACME contact email |
+| `--email <EMAIL>` | `ACME_EMAIL` | Optional contact address. Stored in `.env`, not sent to Let's Encrypt |
 | `--maxmind-account-id <ID>` | `MAXMIND_ACCOUNT_ID` | Optional MaxMind Account ID (`GeoLite2-Country.mmdb`) |
 | `--maxmind-license-key <KEY>` | `MAXMIND_LICENSE_KEY` | Optional MaxMind License Key |
 | `--gsb-key <KEY>` | `ICED_GOOGLE_SAFE_BROWSING_KEY` | Optional Google Safe Browsing v4 key (domain-only lookup) |
 | `--vt-key <KEY>` | `ICED_VIRUSTOTAL_API_KEY` | Optional VirusTotal v3 key (domain-only lookup + `creation_date`) |
-| `--dir <PATH>` | `ICED_INSTALL_DIR` | Installation path (default: `/opt/iced-cloud`) |
+| `--dir <PATH>` | `ICED_INSTALL_DIR` | Installation path (default: the checkout it runs in, or `/opt/iced-cloud`) |
 | `--enable-registration` | `ICED_REGISTRATION_ENABLED=true` | Enable optional WebAuthn/Passkey accounts |
 | `--non-interactive` | — | Run unattended without TTY prompts |
 | `--skip-cron` | — | Skip installing `/etc/cron.d/iced-cloud-feeds` |

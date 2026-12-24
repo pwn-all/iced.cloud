@@ -32,7 +32,7 @@ umask 022 # The services do not run as root and must be able to read what is ins
 
 REPO_SLUG="${ICED_REPO_SLUG:-pwn-all/iced.cloud}"
 REPO_URL="${ICED_REPO_URL:-https://github.com/${REPO_SLUG}.git}"
-INSTALL_DIR="${ICED_INSTALL_DIR:-/opt/iced-cloud}"
+INSTALL_DIR="${ICED_INSTALL_DIR:-}" # Empty: the current checkout, or /opt/iced-cloud
 ICED_VERSION="${ICED_VERSION:-1.1.0}"
 DEPLOY_MODE="${ICED_DEPLOY_MODE:-}" # docker | binary
 FORCE_BUILD=0
@@ -86,7 +86,7 @@ Adaptive Resource Auto-Tuning:
 
 Domain & Optional Threat/GeoIP Keys:
   --domain <DOMAIN>                Public domain for Automatic Let's Encrypt TLS (e.g. iced.example.com)
-  --email <EMAIL>                  Email for Let's Encrypt ACME registration (optional)
+  --email <EMAIL>                  Contact address, only stored in .env (optional)
   --maxmind-account-id <ID>        MaxMind Account ID for GeoLite2-Country.mmdb (optional)
   --maxmind-license-key <KEY>      MaxMind License Key for GeoLite2-Country.mmdb (optional)
   --gsb-key <KEY>                  Google Safe Browsing v4 API key (optional, domain-only)
@@ -126,26 +126,55 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-# Detect if we are already running inside an iced.cloud git checkout
+# A directory the operator names wins over the checkout this script runs in
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" 2>/dev/null && pwd || true)"
-if [[ -f "./docker-compose.yml" && -f "./Cargo.toml" && -d "./crates" ]]; then
+if [[ -n "${INSTALL_DIR}" ]]; then
+  INSTALL_DIR="$(realpath -ms -- "${INSTALL_DIR}")"
+elif [[ -f "./docker-compose.yml" && -f "./Cargo.toml" && -d "./crates" ]]; then
   INSTALL_DIR="$(pwd)"
 elif [[ -n "${SCRIPT_DIR}" && -f "${SCRIPT_DIR}/../docker-compose.yml" && -f "${SCRIPT_DIR}/../Cargo.toml" ]]; then
   INSTALL_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
+else
+  INSTALL_DIR="/opt/iced-cloud"
 fi
 
-# Settings of an earlier run. A file without a master key is only a copy of .env.example.
-OLD_ENV="${INSTALL_DIR}/.env"
-grep -qsE '^ICED_MASTER_KEK_HEX=.' "${OLD_ENV}" || OLD_ENV=/dev/null
+WORK_TMP="$(mktemp -d)"
+trap 'rm -rf "${WORK_TMP}" "${INSTALL_DIR}/.new-release"' EXIT
 
-# Read as text: .env is not a shell script, and nothing in it may run as root
-old_env() {
-  sed -n "s/^$1=//p" "${OLD_ENV}" | tail -n 1 | sed -E "s/^\"(.*)\"\$/\1/; s/^'(.*)'\$/\1/"
+# Settings of an earlier run, read as text: .env is not a shell script, and nothing in it may run as
+# root. The copy has no indentation, no `export` and no CR, which other readers of .env accept.
+ENV_FILE="${INSTALL_DIR}/.env"
+OLD_ENV="${WORK_TMP}/old.env"
+if [[ -r "${ENV_FILE}" ]]; then
+  sed -E 's/\r$//; s/^[[:space:]]*(export[[:space:]]+)?([A-Za-z_][A-Za-z0-9_]*)=/\2=/' "${ENV_FILE}" > "${OLD_ENV}"
+else
+  : > "${OLD_ENV}"
+fi
+
+old_values() { # Every value of a key, without quotes and trailing comments
+  sed -n "s/^$1=//p" "${OLD_ENV}" \
+    | sed -E "s/^\"([^\"]*)\"([[:space:]].*)?\$/\1/; t; s/^'([^']*)'([[:space:]].*)?\$/\1/; t; s/[[:space:]]+#.*//; s/[[:space:]]+\$//"
 }
+old_env() { old_values "$1" | tail -n 1; }
+
+# Existing links cannot be read without the master key. Stop rather than write a new one over it.
+OLD_KEK="$(old_env ICED_MASTER_KEK_HEX)"
+if [[ "$(old_values ICED_MASTER_KEK_HEX | grep . | sort -u)" != "${OLD_KEK}" ]] \
+  || grep -qE '^[^#]*[^#A-Za-z0-9_]ICED_MASTER_KEK_HEX[[:space:]]*[=:]|^ICED_MASTER_KEK_HEX([[:space:]]+=|:)' "${OLD_ENV}" \
+  || [[ -n "${OLD_KEK}" && ! "${OLD_KEK}" =~ ^[0-9A-Fa-f]{64}$ ]]; then
+  err "Cannot tell which ICED_MASTER_KEK_HEX in ${ENV_FILE} is in use. Leave exactly one line ICED_MASTER_KEK_HEX=<64 hex digits> and run this again. Nothing was changed."
+fi
+PREVIOUS_KEK="$(sed -nE 's/^[[:space:]]*(export[[:space:]]+)?ICED_MASTER_KEK_HEX=["'\'']?([0-9A-Fa-f]{64}).*/\2/p' "${ENV_FILE}.previous" 2>/dev/null | tail -n 1 || true)"
+if [[ -z "${OLD_KEK}" && -n "${PREVIOUS_KEK}" ]]; then
+  err "${ENV_FILE} has no ICED_MASTER_KEK_HEX, but ${ENV_FILE}.previous does. Restore that file, or move it away for a new installation. Nothing was changed."
+fi
+# Without a master key the file is only a copy of .env.example
+RERUN=1
+[[ -n "${OLD_KEK}" ]] || { RERUN=0; : > "${OLD_ENV}"; }
 
 # Precedence: command line, environment, earlier run, default
 OLD_MODE="$(sed -n 's/^# Deployment mode: \([a-z]*\).*/\1/p' "${OLD_ENV}" | tail -n 1)"
-[[ -n "${OLD_MODE}" || "${OLD_ENV}" == /dev/null ]] || OLD_MODE="docker" # Set up by hand
+[[ -n "${OLD_MODE}" || "${RERUN}" -eq 0 ]] || OLD_MODE="docker" # Set up by hand
 OLD_DOMAIN="$(old_env ICED_DOMAIN)"
 DOMAIN="${DOMAIN:-${OLD_DOMAIN}}"
 ACME_EMAIL="${ACME_EMAIL:-$(old_env ACME_EMAIL)}"
@@ -367,6 +396,9 @@ echo -e "${NC}"
 if [[ "${EUID}" -ne 0 ]]; then
   err "Please run as root (e.g. sudo ./scripts/install.sh)."
 fi
+if [[ ! -r "${ENV_FILE}" && ( -e "${ENV_FILE}" || -L "${ENV_FILE}" ) ]]; then
+  err "Cannot read ${ENV_FILE}. It may hold the keys of an existing installation."
+fi
 
 ok "Detected hardware: ${HOST_CPUS} vCPU / ${HOST_RAM_MB} MiB RAM -> adaptive profile: ${DETECTED_PROFILE} (API ${ICED_API_MEM_LIMIT}/${ICED_API_CPU_LIMIT} CPU, Valkey ${VALKEY_MAXMEMORY}, PG ${ICED_PG_SHARED_BUFFERS} shared_buffers, nofile ${ICED_NOFILE_LIMIT})"
 
@@ -405,8 +437,57 @@ if is_tty && [[ "${FORCE_BUILD}" -eq 0 ]]; then
   fi
 fi
 
+render_caddyfile() { # site address
+  cat <<CADDY
+{
+    servers {
+        protocols h1 h2 h3
+    }
+}
+
+$1 {
+    encode zstd gzip
+    header {
+        Strict-Transport-Security "max-age=63072000; includeSubDomains; preload"
+        X-Content-Type-Options "nosniff"
+        Referrer-Policy "no-referrer"
+        X-Frame-Options "DENY"
+        Permissions-Policy "geolocation=(), microphone=(), camera=(), payment=(), usb=(), interest-cohort=(), local-network=(self), local-network-access=(self)"
+        -Server
+    }
+    handle /api/* {
+        reverse_proxy 127.0.0.1:8080
+    }
+    handle /healthz {
+        reverse_proxy 127.0.0.1:8080
+    }
+    handle /readyz {
+        reverse_proxy 127.0.0.1:8080
+    }
+    handle {
+        reverse_proxy 127.0.0.1:3000
+    }
+}
+CADDY
+}
+
+CADDYFILE=/etc/caddy/Caddyfile
+CADDYFILE_MARK="# Written by iced.cloud install.sh. Left alone after a change by hand. sha256"
+
+# Nothing is lost by replacing a file that this installer or the package wrote and nobody changed
+caddyfile_is_unchanged() {
+  local sum
+  sum="$(tail -n +2 "${CADDYFILE}" | sha256sum | cut -d ' ' -f 1)"
+  [[ "$(head -n 1 "${CADDYFILE}")" == "${CADDYFILE_MARK} ${sum}" ]] && return
+  # Earlier versions of this installer wrote no checksum
+  cmp -s <(render_caddyfile SITE) <(sed -E 's/^[^[:space:]{}].* \{$/SITE {/' "${CADDYFILE}") && return
+  grep -qF "${CADDYFILE} $(md5sum < "${CADDYFILE}" | cut -d ' ' -f 1)" \
+    <<<"$(dpkg-query -W -f='${Conffiles}\n' caddy 2>/dev/null)"
+}
+
 # A native install takes over the Valkey/Redis and Caddy of this host. Stop before changing anything
 # if they already serve something else, or if the services could not read their files.
+KEEP_CADDYFILE=0
 check_native_host() {
   local conf
   for conf in /etc/valkey/valkey.conf /etc/redis/redis.conf; do
@@ -414,9 +495,12 @@ check_native_host() {
       err "${conf} belongs to an existing Valkey/Redis. A native install would replace its password, switch off persistence and restart it. Use --mode docker, or remove it first if nothing needs it."
     fi
   done
-  conf=/etc/caddy/Caddyfile
-  if [[ -f "${conf}" ]] && ! grep -qE 'reverse_proxy 127\.0\.0\.1:8080|root \* /usr/share/caddy' "${conf}"; then
-    err "${conf} already serves other sites, and a native install would replace it. Use --mode docker, or move them to another server first."
+  if [[ -f "${CADDYFILE}" ]] && ! caddyfile_is_unchanged; then
+    if [[ "${OLD_MODE}" == "binary" ]] && { [[ "${DOMAIN}" == "${OLD_DOMAIN}" ]] || grep -qwF -- "${DOMAIN}" "${CADDYFILE}"; }; then
+      KEEP_CADDYFILE=1
+    else
+      err "${CADDYFILE} was written by hand, and a native install for ${DOMAIN:-a new domain} would replace it. Use --mode docker, or move its sites to another server first. If this file already serves iced.cloud, change its domain by hand and run this again."
+    fi
   fi
 
   local dir="${INSTALL_DIR}"
@@ -459,9 +543,6 @@ if [[ "${DEPLOY_MODE}" == "docker" ]]; then
   ensure_docker
 fi
 
-WORK_TMP="$(mktemp -d)"
-trap 'rm -rf "${WORK_TMP}"' EXIT
-
 # 2. Clone repository if not already in a checkout
 if [[ ! -f "${INSTALL_DIR}/docker-compose.yml" ]]; then
   log "Cloning iced.cloud into ${INSTALL_DIR}..."
@@ -482,8 +563,15 @@ fall_back_to_build() {
     err "$1, and ${INSTALL_DIR} is not a checkout of ${RELEASE_TAG}. Pass --build to build what is there."
   fi
   warn "$1; building from source instead."
-  SOURCE="local source build"
+  use_local_build
 }
+
+# A build contains what is checked out, whatever version was asked for
+use_local_build() {
+  SOURCE="local source build"
+  INSTALLED="$(git -c safe.directory='*' -C "${INSTALL_DIR}" describe --tags --always --dirty 2>/dev/null || echo "local checkout")"
+}
+INSTALLED="${RELEASE_TAG}"
 
 # 3. Apply kernel TCP/WSS sysctl tuning (best-effort; skipped inside unprivileged containers)
 if [[ "${SKIP_SYSCTL}" -eq 0 && -f "${INSTALL_DIR}/infrastructure/sysctl/99-iced-wss.conf" && -d /etc/sysctl.d ]]; then
@@ -542,8 +630,10 @@ if [[ -z "${VT_KEY}" ]] && is_tty; then
 fi
 
 # 5. Generate strong cryptographic keys & write hardened `.env` (keeping the settings of an earlier run)
-if [[ "${OLD_ENV}" != /dev/null ]]; then
-  warn "Existing ${OLD_ENV} found: keeping its secrets and settings, renewing version and resource limits."
+if [[ "${RERUN}" -eq 1 ]]; then
+  warn "Existing ${ENV_FILE} found: keeping its secrets and settings, renewing version and resource limits."
+elif [[ -e "${ENV_FILE}" ]]; then
+  warn "${ENV_FILE} has no master key: writing a new file. The old one stays as ${ENV_FILE}.previous."
 fi
 
 rand_hex32() { openssl rand -hex 32; }
@@ -595,7 +685,12 @@ fi
 ALLOWED_ORIGINS="$(old_env ICED_ALLOWED_ORIGINS)"
 ALLOWED_ORIGINS="${ALLOWED_ORIGINS:-${PUBLIC_BASE_URL}}"
 if [[ -n "${OLD_BASE_URL}" ]]; then
-  ALLOWED_ORIGINS="${ALLOWED_ORIGINS//"${OLD_BASE_URL}"/"${PUBLIC_BASE_URL}"}"
+  IFS=, read -ra origins <<<"${ALLOWED_ORIGINS}"
+  for i in "${!origins[@]}"; do
+    origin="${origins[i]//[[:space:]]/}"
+    [[ "${origin,,}" != "${OLD_BASE_URL,,}" ]] || origins[i]="${PUBLIC_BASE_URL}"
+  done
+  ALLOWED_ORIGINS="$(IFS=,; echo "${origins[*]}")"
 fi
 
 # IPv6 needs an engine that assigns private subnets by itself. See docker-compose.yml.
@@ -658,7 +753,11 @@ keep_old_settings() {
     }'
 }
 
-[[ "${OLD_ENV}" == /dev/null ]] || cp -p "${OLD_ENV}" "${OLD_ENV}.previous"
+if [[ -e "${ENV_FILE}" ]]; then
+  # A backup with another master key is the only copy of that key
+  [[ -z "${PREVIOUS_KEK}" || "${PREVIOUS_KEK}" == "${OLD_KEK}" ]] || mv "${ENV_FILE}.previous" "${ENV_FILE}.previous.$(date +%s)"
+  cp -p "${ENV_FILE}" "${ENV_FILE}.previous"
+fi
 keep_old_settings > "${WORK_TMP}/env" <<EOF
 # Generated by iced.cloud install.sh on $(date -u +%Y-%m-%dT%H:%M:%SZ)
 # Deployment mode: ${DEPLOY_MODE} | Adaptive profile: ${DETECTED_PROFILE} (${HOST_CPUS} vCPU / ${HOST_RAM_MB} MiB RAM)
@@ -738,7 +837,7 @@ ICED_WEBAUTHN_RP_ORIGIN=${PUBLIC_BASE_URL}
 
 RUST_LOG=info,iced_api=info
 EOF
-write_secret_file "${INSTALL_DIR}/.env" < "${WORK_TMP}/env"
+write_secret_file "${ENV_FILE}" < "${WORK_TMP}/env"
 ok "Atomically wrote hardened ${INSTALL_DIR}/.env (mode 0600, ICED_ADMIN_SETUP_TOKEN generated — not logged)"
 
 # 6. Populate GeoIP (MaxMind + Tor) and Local Threat-Intelligence Feeds
@@ -774,19 +873,36 @@ fi
 # ==============================================================================
 # 8A. Docker Compose Deployment (prebuilt GHCR images OR local --build)
 # ==============================================================================
+# Compose changes a network in place but loses its service names, and Caddy no longer finds the API
+remove_changed_network() {
+  local config wanted=false current
+  config="$(docker compose config)"
+  grep -q '^    enable_ipv6: true' <<<"${config}" && wanted=true
+  current="$(docker network inspect --format '{{.EnableIPv6}}' "$(sed -n 's/^name: //p' <<<"${config}")_public" 2>/dev/null || true)"
+  if [[ -n "${current}" && "${current}" != "${wanted}" ]]; then
+    warn "IPv6 of the public network changes to ${wanted}: stopping the containers once to create it anew."
+    docker compose down
+  fi
+}
+
 deploy_docker() {
   if [[ "${FORCE_BUILD}" -eq 1 ]]; then
     log "Building and starting iced.cloud containers locally (--build requested)..."
-    SOURCE="local source build"
-    docker compose up -d --build
+    use_local_build
+    docker compose build
+    remove_changed_network
+    docker compose up -d --no-build
   else
     log "Pulling official prebuilt GHCR images (tag: ${DOCKER_TAG}) — zero compilation required..."
     if docker compose pull; then
       ok "Pulled prebuilt images cleanly; starting stack with adaptive profile '${DETECTED_PROFILE}'..."
+      remove_changed_network
       docker compose up -d --no-build
     else
       fall_back_to_build "No prebuilt images for tag '${DOCKER_TAG}'"
-      docker compose up -d --build
+      docker compose build
+      remove_changed_network
+      docker compose up -d --no-build
     fi
   fi
 }
@@ -794,7 +910,7 @@ deploy_docker() {
 # ==============================================================================
 # 8B. Native Linux Binary + systemd Deployment (prebuilt Release OR local --build)
 # ==============================================================================
-install_binary_prereqs() {
+install_binary_packages() {
   log "Ensuring native runtime dependencies (PostgreSQL, Valkey/Redis, Node.js, Caddy)..."
   apt-get update -qq
   DEBIAN_FRONTEND=noninteractive apt-get install -y -qq postgresql curl gnupg apt-transport-https
@@ -803,6 +919,11 @@ install_binary_prereqs() {
   if ! command -v valkey-server >/dev/null 2>&1 && ! command -v redis-server >/dev/null 2>&1; then
     DEBIAN_FRONTEND=noninteractive apt-get install -y -qq valkey-server 2>/dev/null \
       || DEBIAN_FRONTEND=noninteractive apt-get install -y -qq redis-server
+    # The check for a foreign store must not stop the next try if a later step fails
+    local conf
+    for conf in /etc/valkey/valkey.conf /etc/redis/redis.conf; do
+      [[ ! -f "${conf}" ]] || echo "# Managed by iced.cloud install.sh" >> "${conf}"
+    done
   fi
   # Older Redis has no GETDEL, so creating and opening links would fail (Ubuntu 22.04 ships 6.0)
   if ! command -v valkey-server >/dev/null 2>&1; then
@@ -831,6 +952,9 @@ install_binary_prereqs() {
     }
   fi
 
+}
+
+configure_local_services() {
   # Provision local PostgreSQL role & database idempotently
   systemctl enable --now postgresql
   su - postgres -c "psql -v ON_ERROR_STOP=1" <<SQL >/dev/null
@@ -856,9 +980,11 @@ SQL
     vk_svc="redis-server"
     vk_conf="/etc/redis/redis.conf"
   fi
+  systemctl enable --now "${vk_svc}"
   if [[ -f "${vk_conf}" ]]; then
-    sed -i -E '/^(requirepass|maxmemory|maxmemory-policy|appendonly|save) |^# Managed by iced.cloud/d' "${vk_conf}"
-    cat >> "${vk_conf}" <<VKCONF
+    local vk_new="${WORK_TMP}/store.conf"
+    sed -E '/^(requirepass|maxmemory|maxmemory-policy|appendonly|save) |^# Managed by iced.cloud/d' "${vk_conf}" > "${vk_new}"
+    cat >> "${vk_new}" <<VKCONF
 # Managed by iced.cloud install.sh (adaptive profile: ${DETECTED_PROFILE})
 save ""
 appendonly no
@@ -866,18 +992,22 @@ maxmemory ${VALKEY_MAXMEMORY}
 maxmemory-policy noeviction
 requirepass ${VALKEY_PASSWORD}
 VKCONF
+    # A restart ends every open room and session, because nothing is written to disk
+    if ! cmp -s "${vk_new}" "${vk_conf}"; then
+      [[ "${RERUN}" -eq 0 ]] || warn "The settings of ${vk_svc} changed: restarting it, which ends open rooms and sessions."
+      cat "${vk_new}" > "${vk_conf}" # Keeps owner and mode
+      systemctl restart "${vk_svc}"
+    fi
   fi
-  systemctl enable --now "${vk_svc}"
-  systemctl restart "${vk_svc}"
   ok "Local ephemeral ${vk_svc} ready (maxmemory=${VALKEY_MAXMEMORY}, policy=noeviction)"
 }
 
-install_prebuilt_binaries() {
+stage_prebuilt_release() {
   local arch
   arch="$(uname -m)"
   if [[ "${arch}" != "x86_64" ]]; then
     fall_back_to_build "Prebuilt binaries exist only for linux-x86_64 (detected: ${arch})"
-    build_native_binaries
+    stage_local_build
     return
   fi
 
@@ -886,9 +1016,10 @@ install_prebuilt_binaries() {
     log "Resolving latest GitHub Release tag for ${REPO_SLUG}..."
     tag="$(curl -fsSL "https://api.github.com/repos/${REPO_SLUG}/releases/latest" \
       | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1 || true)"
-    [[ -n "${tag}" ]] || { fall_back_to_build "Could not resolve the latest release tag"; build_native_binaries; return; }
+    [[ -n "${tag}" ]] || { fall_back_to_build "Could not resolve the latest release tag"; stage_local_build; return; }
   fi
 
+  INSTALLED="${tag}"
   local base_url="https://github.com/${REPO_SLUG}/releases/download/${tag}"
   local api_tar="iced-api-${tag}-linux-x86_64.tar.gz"
   local web_tar="iced-web-${tag}-node26.tar.gz"
@@ -901,7 +1032,7 @@ install_prebuilt_binaries() {
     curl -fsSL "${base_url}/${web_tar}" -o "${tmp_dl}/${web_tar}"
   ); then
     fall_back_to_build "Release archives for '${tag}' are not available"
-    build_native_binaries
+    stage_local_build
     return
   fi
 
@@ -909,15 +1040,15 @@ install_prebuilt_binaries() {
   (cd "${tmp_dl}" && sha256sum --ignore-missing -c SHA256SUMS)
   ok "SHA-256 checksums verified for ${api_tar} and ${web_tar}"
 
-  mkdir -p "${INSTALL_DIR}/bin" "${INSTALL_DIR}/web"
-  tar -xzf "${tmp_dl}/${api_tar}" -C "${INSTALL_DIR}/bin"
-  chmod 0755 "${INSTALL_DIR}/bin/iced-api"
-  rm -rf "${INSTALL_DIR}/web/build" "${INSTALL_DIR}/web/node_modules"
-  tar -xzf "${tmp_dl}/${web_tar}" -C "${INSTALL_DIR}/web"
-  ok "Installed official prebuilt binaries into ${INSTALL_DIR}/bin/iced-api and ${INSTALL_DIR}/web"
+  tar -xzf "${tmp_dl}/${api_tar}" -C "${NEW_RELEASE}/bin"
+  tar -xzf "${tmp_dl}/${web_tar}" -C "${NEW_RELEASE}/web"
+  if grep -q 'not found' <<<"$(ldd "${NEW_RELEASE}/bin/iced-api" 2>&1)"; then
+    fall_back_to_build "The release binary needs newer system libraries than this server has"
+    stage_local_build
+  fi
 }
 
-build_native_binaries() {
+stage_local_build() {
   log "Compiling iced.cloud Rust API + WASM + SvelteKit locally from source..."
   DEBIAN_FRONTEND=noninteractive apt-get install -y -qq build-essential pkg-config libssl-dev
 
@@ -941,27 +1072,37 @@ build_native_binaries() {
     (cd apps/web && pnpm install --frozen-lockfile && pnpm run build)
   )
 
-  mkdir -p "${INSTALL_DIR}/bin" "${INSTALL_DIR}/web"
-  install -m 0755 "${INSTALL_DIR}/target/release/iced-api" "${INSTALL_DIR}/bin/iced-api"
-  rm -rf "${INSTALL_DIR}/web/build"
-  cp -a "${INSTALL_DIR}/apps/web/build" "${INSTALL_DIR}/web/build"
-  cp -a "${INSTALL_DIR}/apps/web/package.json" "${INSTALL_DIR}/web/package.json"
-  ok "Built and installed local binaries into ${INSTALL_DIR}/bin/iced-api and ${INSTALL_DIR}/web"
+  rm -rf "${NEW_RELEASE}"
+  mkdir -p "${NEW_RELEASE}/bin" "${NEW_RELEASE}/web"
+  cp -a "${INSTALL_DIR}/target/release/iced-api" "${NEW_RELEASE}/bin/iced-api"
+  cp -a "${INSTALL_DIR}/apps/web/build" "${INSTALL_DIR}/apps/web/package.json" "${NEW_RELEASE}/web/"
 }
 
 deploy_binary() {
-  install_binary_prereqs
+  # The running services are not touched before the new release is complete
+  install_binary_packages
+  NEW_RELEASE="${INSTALL_DIR}/.new-release"
+  rm -rf "${NEW_RELEASE}"
+  mkdir -p "${NEW_RELEASE}/bin" "${NEW_RELEASE}/web"
   if [[ "${FORCE_BUILD}" -eq 1 ]]; then
-    SOURCE="local source build"
-    build_native_binaries
+    use_local_build
+    stage_local_build
   else
-    install_prebuilt_binaries
+    stage_prebuilt_release
   fi
 
   local node_bin
   node_bin="$(command -v node)"
   runuser -u nobody -- test -x "${node_bin}" \
     || err "The web service runs without root rights and cannot start ${node_bin}. Install Node.js system-wide."
+
+  configure_local_services
+  mkdir -p "${INSTALL_DIR}/bin" "${INSTALL_DIR}/web"
+  install -m 0755 "${NEW_RELEASE}/bin/iced-api" "${INSTALL_DIR}/bin/iced-api"
+  rm -rf "${INSTALL_DIR}/web/build" "${INSTALL_DIR}/web/node_modules"
+  cp -a "${NEW_RELEASE}/web/." "${INSTALL_DIR}/web/"
+  ok "Installed ${INSTALLED} (${SOURCE}) into ${INSTALL_DIR}/bin/iced-api and ${INSTALL_DIR}/web"
+
   local api_cpu_quota_pct
   api_cpu_quota_pct="$(awk -v c="${ICED_API_CPU_LIMIT}" 'BEGIN { printf "%d%%", c * 100 }')"
   local web_cpu_quota_pct
@@ -1026,37 +1167,13 @@ WantedBy=multi-user.target
 UNIT
 
   # Configure Caddy reverse proxy for Automatic Let's Encrypt HTTPS
-  cat > /etc/caddy/Caddyfile <<CADDY
-{
-    servers {
-        protocols h1 h2 h3
-    }
-}
-
-${DOMAIN} {
-    encode zstd gzip
-    header {
-        Strict-Transport-Security "max-age=63072000; includeSubDomains; preload"
-        X-Content-Type-Options "nosniff"
-        Referrer-Policy "no-referrer"
-        X-Frame-Options "DENY"
-        Permissions-Policy "geolocation=(), microphone=(), camera=(), payment=(), usb=(), interest-cohort=(), local-network=(self), local-network-access=(self)"
-        -Server
-    }
-    handle /api/* {
-        reverse_proxy 127.0.0.1:8080
-    }
-    handle /healthz {
-        reverse_proxy 127.0.0.1:8080
-    }
-    handle /readyz {
-        reverse_proxy 127.0.0.1:8080
-    }
-    handle {
-        reverse_proxy 127.0.0.1:3000
-    }
-}
-CADDY
+  if [[ "${KEEP_CADDYFILE}" -eq 1 ]]; then
+    warn "${CADDYFILE} was changed by hand and stays as it is."
+  else
+    [[ ! -f "${CADDYFILE}" ]] || cp -p "${CADDYFILE}" "${CADDYFILE}.previous"
+    render_caddyfile "${DOMAIN}" > "${WORK_TMP}/Caddyfile"
+    { echo "${CADDYFILE_MARK} $(sha256sum < "${WORK_TMP}/Caddyfile" | cut -d ' ' -f 1)"; cat "${WORK_TMP}/Caddyfile"; } > "${CADDYFILE}"
+  fi
 
   systemctl daemon-reload
   systemctl enable --now iced-api.service iced-web.service caddy.service
@@ -1070,12 +1187,28 @@ else
   deploy_docker
 fi
 
-# 9. Wait for readiness and run live smoke checks
+# 9. Wait until the site works as a visitor sees it: API, web client and link checks
+CURL=(curl -s --max-time 5)
+[[ "${PUBLIC_BASE_URL}" != "https://localhost" ]] || CURL+=(-k) # Caddy signs localhost itself
+shows() { # path, expected text
+  [[ "$("${CURL[@]}" -o "${WORK_TMP}/body" -w '%{http_code}' "${PUBLIC_BASE_URL}$1")" == 200 ]] \
+    && grep -qF "$2" "${WORK_TMP}/body"
+}
+site_works() {
+  PROBLEM="${PUBLIC_BASE_URL}/readyz does not report ready"
+  shows /readyz '"status":"ready"' || return
+  PROBLEM="${PUBLIC_BASE_URL}/ does not show the web client"
+  shows / '_app/immutable' || return
+  PROBLEM="the API at ${PUBLIC_BASE_URL} does not refuse a link to an .exe file"
+  [[ "$("${CURL[@]}" -o /dev/null -w '%{http_code}' -X POST "${PUBLIC_BASE_URL}/api/v1/links/preview" \
+    -H 'Content-Type: application/json' -H "Origin: ${PUBLIC_BASE_URL}" \
+    -d '{"url":"https://example.org/payload.exe"}')" == 403 ]]
+}
+
 log "Waiting for services and TLS certificate provisioning on ${PUBLIC_BASE_URL}..."
 READY=0
-READYZ_TMP="${WORK_TMP}/readyz"
 for _ in $(seq 1 45); do
-  if curl -fsS --max-time 5 "${PUBLIC_BASE_URL}/readyz" >"${READYZ_TMP}" 2>/dev/null; then
+  if site_works; then
     READY=1
     break
   fi
@@ -1083,20 +1216,9 @@ for _ in $(seq 1 45); do
 done
 
 if [[ "${READY}" -eq 1 ]]; then
-  ok "iced.cloud is LIVE with valid HTTPS at ${PUBLIC_BASE_URL}!"
-  echo "    /readyz: $(cat "${READYZ_TMP}")"
-
-  smoke_code="$(curl -s -o /dev/null -w '%{http_code}' -X POST "${PUBLIC_BASE_URL}/api/v1/links/preview" \
-    -H 'Content-Type: application/json' \
-    -H "Origin: ${PUBLIC_BASE_URL}" \
-    -d '{"url":"https://example.org/payload.exe"}' || true)"
-  if [[ "${smoke_code}" == "403" ]]; then
-    ok "Anti-malware smoke test passed (.exe blocked with HTTP 403)"
-  else
-    warn "Anti-malware smoke test returned HTTP ${smoke_code}"
-  fi
+  ok "iced.cloud is LIVE at ${PUBLIC_BASE_URL}!"
 else
-  warn "HTTPS readiness check timed out on ${PUBLIC_BASE_URL}/readyz."
+  warn "The site does not work yet: ${PROBLEM}."
   warn "Ensure DNS A/AAAA for ${DOMAIN} points to this server and ports 80/443 are open."
   if [[ "${DEPLOY_MODE}" == "docker" ]]; then
     docker compose ps
@@ -1108,9 +1230,9 @@ fi
 echo ""
 echo -e "${GREEN}==================================================================${NC}"
 if [[ "${READY}" -eq 1 ]]; then
-  echo -e "  ${BLUE}iced.cloud${NC} (${RELEASE_TAG}) deployed at: ${GREEN}${PUBLIC_BASE_URL}${NC}"
+  echo -e "  ${BLUE}iced.cloud${NC} (${INSTALLED}) deployed at: ${GREEN}${PUBLIC_BASE_URL}${NC}"
 else
-  echo -e "  ${BLUE}iced.cloud${NC} (${RELEASE_TAG}) started, but ${YELLOW}not reachable yet${NC} at ${PUBLIC_BASE_URL}"
+  echo -e "  ${BLUE}iced.cloud${NC} (${INSTALLED}) started, but ${YELLOW}not reachable yet${NC} at ${PUBLIC_BASE_URL}"
 fi
 echo -e "  Mode / Source:           ${DEPLOY_MODE} (${SOURCE})"
 echo -e "  Adaptive profile:        ${DETECTED_PROFILE} (${HOST_CPUS} vCPU / ${HOST_RAM_MB} MiB RAM)"

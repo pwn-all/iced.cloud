@@ -63,7 +63,7 @@ fi
 
 # 6. Optional: PhishTank verified online CSV (uses ICED_PHISHTANK_KEY, or the one in ICED_ENV_FILE)
 if [[ -z "${ICED_PHISHTANK_KEY:-}" && -r "${ICED_ENV_FILE:-}" ]]; then
-  ICED_PHISHTANK_KEY="$(sed -n 's/^ICED_PHISHTANK_KEY=//p' "${ICED_ENV_FILE}" | tail -n 1)"
+  ICED_PHISHTANK_KEY="$(sed -nE "s/^[[:space:]]*(export[[:space:]]+)?ICED_PHISHTANK_KEY=[\"']?([A-Za-z0-9]+).*/\2/p" "${ICED_ENV_FILE}" | tail -n 1)"
 fi
 if [[ -n "${ICED_PHISHTANK_KEY:-}" ]]; then
   tmp_gz="${FEED_DIR}/.phishtank.csv.gz.tmp.$$"
