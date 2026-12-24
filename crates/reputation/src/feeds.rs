@@ -224,6 +224,11 @@ impl ThreatFeedStore {
                 );
                 continue;
             }
+            // Not in the fingerprints, so it is loaded as soon as the API may read it
+            if let Err(e) = File::open(&path) {
+                tracing::warn!(file = name, error = %e, "Skipping unreadable feed file");
+                continue;
+            }
             let mtime = meta
                 .modified()
                 .ok()

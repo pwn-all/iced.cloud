@@ -62,6 +62,7 @@ case "${url}" in
   */releases/download/*) exit 0 ;;
   */online-valid.csv.gz) echo "${url}" > /tmp/phishtank; exit 22 ;;
   */readyz) body="{\"status\":\"ready\"}"; [[ -z "${NOT_READY:-}" ]] || { code=503; body="{\"status\":\"degraded\"}"; } ;;
+  */torbulkexitlist) [[ -e /tmp/tor ]] || exit 22; body="$(cat /tmp/tor)" ;;
   */api/v1/links/preview) code="${PREVIEW_CODE:-403}" ;;
   https://*.example/|https://localhost/) body="<link href=/_app/immutable/start.js>" ;;
   *) exit 22 ;;
@@ -130,6 +131,19 @@ check "a new domain is accepted" run --domain two.example
 check "the web address follows the domain" has "ICED_PUBLIC_BASE_URL=https://two.example"
 check "passkeys follow the domain" has "ICED_WEBAUTHN_RP_ID=two.example"
 check "other origins stay" has "ICED_ALLOWED_ORIGINS=https://two.example,https://one.example.org,https://app.example"
+
+tor_list="${APP}/data/geoip/tor-exit-nodes.txt"
+refresh_tor() { bash "${APP}/scripts/update-geoip.sh" "${APP}/data/geoip" > /tmp/out.log 2>&1; }
+printf '192.0.2.%s\n' {1..200} > /tmp/tor
+check "a list of Tor exits is stored" refresh_tor
+cp /tmp/tor /tmp/tor.good
+check "completely" cmp -s /tmp/tor.good "${tor_list}"
+for bad in '<html>maintenance</html>' 192.0.2.1 "$(cat /tmp/tor.good; echo '<html>')"; do
+  echo "${bad}" > /tmp/tor
+  check "a damaged one is not an error" refresh_tor
+  check "but the good one stays" cmp -s /tmp/tor.good "${tor_list}"
+done
+rm /tmp/tor
 
 # Whatever the file looks like, the key that reads the links must survive
 cp "${APP}/.env" /tmp/good.env

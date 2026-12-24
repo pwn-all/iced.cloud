@@ -18,12 +18,15 @@ mkdir -p "${GEOIP_DIR}"
 # 1. Official Tor Project bulk exit list (no account required)
 tor_tmp="${GEOIP_DIR}/.tor-exit-nodes.txt.tmp.$$"
 if curl -fsSL --connect-timeout 10 --max-time 30 -o "${tor_tmp}" "https://check.torproject.org/torbulkexitlist"; then
-  if [[ -s "${tor_tmp}" ]]; then
+  # An error page or a cut-off list would replace the last good copy. Tor has over 1,000 exits.
+  if [[ "$(grep -c . "${tor_tmp}")" -ge 100 ]] \
+    && ! grep -qvE '^([0-9]{1,3}(\.[0-9]{1,3}){3}|[0-9A-Fa-f:]+)?$' "${tor_tmp}"; then
     chmod 0644 "${tor_tmp}"
     mv -f "${tor_tmp}" "${GEOIP_DIR}/tor-exit-nodes.txt"
     echo "[ok] updated tor-exit-nodes.txt ($(wc -l < "${GEOIP_DIR}/tor-exit-nodes.txt") IPs)"
   else
     rm -f "${tor_tmp}"
+    echo "[warn] the Tor exit node list is damaged; keeping existing snapshot" >&2
   fi
 else
   rm -f "${tor_tmp}"

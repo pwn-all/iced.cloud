@@ -45,7 +45,8 @@ type Mmdb = maxminddb::Reader<Vec<u8>>;
 struct WatchedFile<T> {
     path: PathBuf,
     parse: fn(&Path) -> Result<T, String>,
-    /// Modification time and size of the last attempt, also of a failed one.
+    /// Modification time and size of the copy in use. A file that could not be read is tried again
+    /// even if only its permissions change.
     seen: Mutex<Option<(SystemTime, u64)>>,
     current: RwLock<Option<Arc<T>>>,
 }
@@ -75,9 +76,9 @@ impl<T> WatchedFile<T> {
         if stamp.is_none() || *seen == stamp {
             return;
         }
-        *seen = stamp;
         match (self.parse)(&self.path) {
             Ok(data) => {
+                *seen = stamp;
                 *self.current.write().unwrap() = Some(Arc::new(data));
                 tracing::info!(file = %self.path.display(), "Loaded IP data file");
             }
@@ -401,6 +402,23 @@ impl IpIntelligenceProvider for TestIpIntelligence {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_file_that_could_not_be_loaded_is_tried_again() {
+        let path = std::env::temp_dir().join(format!("iced-retry-{}.txt", std::process::id()));
+        let write = |text: &str| {
+            std::fs::write(&path, text).unwrap();
+            let file = std::fs::File::options().write(true).open(&path).unwrap();
+            file.set_modified(SystemTime::UNIX_EPOCH).unwrap();
+        };
+        write("not a list\n");
+        let list = WatchedFile::open(path.to_str().unwrap(), load_tor_list);
+        assert!(list.get().is_none());
+        write("192.0.2.10\n"); // Same size and time
+        list.reload_if_changed();
+        std::fs::remove_file(&path).unwrap();
+        assert!(list.get().is_some());
+    }
 
     #[tokio::test]
     async fn a_new_tor_list_is_used_without_a_restart_and_a_damaged_one_is_not() {

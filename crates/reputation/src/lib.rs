@@ -1376,6 +1376,26 @@ mod tests {
         Arc::new(MemoryEphemeralStore::new(Arc::new(SystemClock)))
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_feed_is_loaded_once_the_api_may_read_it() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("iced-feed-mode-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mode = |bits| {
+            let path = dir.join("locked.txt");
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(bits)).unwrap();
+        };
+        std::fs::write(dir.join("open.txt"), "one.example\n").unwrap();
+        std::fs::write(dir.join("locked.txt"), "two.example\n").unwrap();
+        mode(0o000); // Has no effect for root, who finds both feeds at once
+        let store = ThreatFeedStore::from_dir(Some(dir.clone()));
+        mode(0o644);
+        store.reload_if_changed().unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(store.stats().loaded_files, 2);
+    }
+
     #[tokio::test]
     async fn listed_tenants_of_shared_platforms_are_blocked_but_the_platform_is_not() {
         let dir = std::env::temp_dir().join(format!("iced-feeds-{}", std::process::id()));
