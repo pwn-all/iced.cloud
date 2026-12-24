@@ -843,12 +843,20 @@ describe('receiver during a transfer', () => {
 			}
 		};
 		vi.stubGlobal('showDirectoryPicker', async () => folder);
-		const dc = await connect(await join());
+		let dc = await connect(await join());
 		await dc.receive(manifestFrame(FILE_SIZE, 'why?.txt'), chunkFrame(0));
-		await dc.receive(chunkFrame(1, true), encodeFrame(FRAME_FILE_COMPLETE, new Uint8Array(), 1));
-		expect(dc.log()).toContain('transfer_complete_ack');
 		expect(text()).toContain('1 file has another name in your folder');
 		expect(text()).toContain('"why?.txt" is saved as "why_.txt"');
+		await dc.receive(encodeFrame(FRAME_FILE_CHUNK, new Uint8Array(4), 9, 0));
+		expect(atForm()).toBe(true);
+
+		await submitPin();
+		dc = await connect(await handshake());
+		await dc.receive(manifestFrame(), chunkFrame(0));
+		expect(text()).toContain('Current: a.bin');
+		expect(text()).not.toContain('another name');
+		await dc.receive(chunkFrame(1, true), encodeFrame(FRAME_FILE_COMPLETE, new Uint8Array(), 1));
+		expect(dc.log()).toContain('transfer_complete_ack');
 	});
 
 	it('finishes over the open channel after the room was closed', async () => {

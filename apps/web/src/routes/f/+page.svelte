@@ -3301,6 +3301,7 @@
 							(json) => crypto.validateManifestJson(json),
 							(m) => {
 								receiverManifest = m;
+								receiverRenamed = [];
 								receiveFiles();
 							},
 							(t) => {
