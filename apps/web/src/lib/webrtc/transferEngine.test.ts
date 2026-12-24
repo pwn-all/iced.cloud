@@ -182,7 +182,7 @@ describe('Resume prefix hashing & Wake Lock controller', () => {
 			async free() {
 				freed = true;
 			}
-		}));
+		}), () => false);
 		expect(received).toEqual([1, 2, 3, 4, 5]);
 		expect(digest).toBe('a'.repeat(64));
 		expect(freed).toBe(true);

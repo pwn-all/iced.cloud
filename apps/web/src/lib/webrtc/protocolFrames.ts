@@ -426,17 +426,22 @@ function readBlobSlice(blob: Blob): Promise<ArrayBuffer> {
 	});
 }
 
-/** Compute standard SHA-256 of `file[0..byteOffset)` in O(1) RAM using Rust/WASM `sha2`. */
+/**
+ * Compute standard SHA-256 of `file[0..byteOffset)` in O(1) RAM using Rust/WASM `sha2`.
+ * Returns null once `stopped` says that nobody waits for the result any more.
+ */
 export async function computeFilePrefixSha256(
 	file: Blob,
 	byteOffset: number,
-	createSha256: () => Promise<AsyncSha256Handle>
-): Promise<string> {
+	createSha256: () => Promise<AsyncSha256Handle>,
+	stopped: () => boolean
+): Promise<string | null> {
 	const hasher = await createSha256();
 	try {
 		let offset = 0;
 		const limit = Math.min(file.size, Math.max(0, byteOffset));
 		while (offset < limit) {
+			if (stopped()) return null;
 			const end = Math.min(limit, offset + HASH_SLICE_BYTES);
 			const buf = await readBlobSlice(file.slice(offset, end));
 			await hasher.update(new Uint8Array(buf));

@@ -2774,9 +2774,10 @@ export class HostFileSender {
 			const expectedHex = await computeFilePrefixSha256(
 				activeFile.file,
 				req.byte_offset,
-				createSha256
+				createSha256,
+				() => this.cancelled
 			);
-			if (expectedHex.toLowerCase() !== req.prefix_sha256_hex.toLowerCase()) {
+			if (expectedHex?.toLowerCase() !== req.prefix_sha256_hex.toLowerCase()) {
 				return null;
 			}
 		}

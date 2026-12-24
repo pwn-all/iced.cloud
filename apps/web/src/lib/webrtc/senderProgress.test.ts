@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { AsyncTransferSession } from '@lib/crypto/cryptoWorkerClient';
-import { encodeReceivedBitmap } from './protocolFrames';
+import { encodeReceivedBitmap, HASH_SLICE_BYTES } from './protocolFrames';
 import { FRAME_CONTROL, FRAME_FILE_CHUNK, FRAME_FILE_COMPLETE, HostFileSender } from './transferEngine';
 
 const pc = { connectionState: 'connected', getStats: async () => new Map() } as unknown as RTCPeerConnection;
@@ -310,6 +310,20 @@ describe('receiver limits', () => {
 			expect(plan?.resumeChunkIndex).toBe(ok ? index : undefined);
 		}
 	);
+
+	it('stops reading a partial file once the attempt is cancelled', async () => {
+		const sender = new HostFileSender();
+		const size = 3 * HASH_SLICE_BYTES;
+		const update = vi.fn(async () => sender.cancel());
+		const free = vi.fn(async () => {});
+		const plan = await sender['validateResumeRequest'](
+			{ completed_file_ids: [], current_file_id: 1, byte_offset: size, expected_chunk_index: 3, prefix_sha256_hex: 'a'.repeat(64) },
+			[{ ...items([size])[0], file: new File([new Uint8Array(size)], 'a') }], HASH_SLICE_BYTES,
+			async () => ({ update, snapshotHex: async () => 'a'.repeat(64), free }));
+		expect(plan).toBeNull();
+		expect(update).toHaveBeenCalledTimes(1);
+		expect(free).toHaveBeenCalledTimes(1);
+	});
 });
 
 describe('TURN TCP frontier recovery', () => {
