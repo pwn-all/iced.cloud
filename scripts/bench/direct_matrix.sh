@@ -2,7 +2,8 @@
 # Direct UDP transfers between the iced-host and iced-recv namespaces over a
 # shaped veth pair, one browser transfer per key.
 #
-# Usage: direct_matrix.sh HTTPS_ORIGIN BUILDS_DIR SAMPLES_DIR RESULTS_DIR KEY...
+# Usage: ICED_NETEM_DIR=DIR direct_matrix.sh HTTPS_ORIGIN BUILDS_DIR SAMPLES_DIR RESULTS_DIR KEY...
+# DIR holds the executable "launch", which starts Chromium in the namespace $ICED_LAB_SIDE.
 # KEY = build-file-rttMs-rateMbit-lossPct-queueMs-trial, for example
 #       E61-64-70-100-0-50-1 uses BUILDS_DIR/E61 and SAMPLES_DIR/64.bin.
 #
@@ -16,6 +17,13 @@ if (( $# < 5 )); then
 	echo "Usage: $0 HTTPS_ORIGIN BUILDS_DIR SAMPLES_DIR RESULTS_DIR KEY..." >&2
 	exit 2
 fi
+# Without it both browsers run on the host's own network, outside the shaped link
+if [[ ! -x ${ICED_NETEM_DIR:-}/launch ]]; then
+	echo "Set ICED_NETEM_DIR to the directory with the launch wrapper (see README.md)." >&2
+	exit 2
+fi
+ICED_NETEM_DIR=$(realpath -e "$ICED_NETEM_DIR")
+export ICED_NETEM_DIR
 origin=$1
 builds=$(realpath -e "$2")
 samples=$(realpath -e "$3")
@@ -23,10 +31,22 @@ mkdir -p -m 700 -- "$4"
 out=$(realpath -e "$4")
 shift 4
 cd "$(dirname "$0")"
-for ns in iced-host iced-recv; do ip netns pids "$ns" >/dev/null; done
-cleanup() { ip -n iced-host link del fast0 2>/dev/null || true; }
-trap cleanup EXIT
+declare -A routes
+for ns in iced-host iced-recv; do
+	ip netns pids "$ns" >/dev/null
+	routes[$ns]=$(ip -n "$ns" route show default)
+done
+cleanup() {
+	ip -n iced-host link del fast0 2>/dev/null || true
+	for ns in iced-host iced-recv; do
+		while read -ra route; do
+			(( ${#route[@]} == 0 )) || ip -n "$ns" route replace "${route[@]}" || true
+		done <<< "${routes[$ns]}"
+	done
+}
 ip -n iced-host link add fast0 type veth peer name fast1 netns iced-recv
+trap cleanup EXIT # Only now: a fast0 that existed before is not ours
+trap 'exit 130' INT TERM
 ip -n iced-host addr add 10.177.0.1/30 dev fast0
 ip -n iced-recv addr add 10.177.0.2/30 dev fast1
 ip -n iced-host link set fast0 up
@@ -36,6 +56,7 @@ ip -n iced-recv route replace default via 10.177.0.1
 ip netns exec iced-host ethtool -K fast0 tso off gso off gro off >/dev/null
 ip netns exec iced-recv ethtool -K fast1 tso off gso off gro off >/dev/null
 udp() { ip netns exec "$1" awk '/^Udp:/{n++} n==2 && /^Udp:/{print $6, $7; exit}' /proc/net/snmp; }
+sent() { ip netns exec iced-host cat /sys/class/net/fast0/statistics/tx_bytes; }
 status=0
 for key in "$@"; do
 	IFS=- read -r build size rtt rate loss qms trial <<< "$key"
@@ -58,10 +79,14 @@ $(grep -o 'backlog [0-9]*b [0-9]*p' <<< "$l" | head -1)"
 	done ) > "$out/$key.q" 2>/dev/null &
 	sampler=$!
 	before="recv $(udp iced-recv) host $(udp iced-host)"
+	sent=$(sent)
 	echo "$key $(date -u +%FT%TZ)"
 	if ! ICED_TRACE=1 timeout "${ICED_TIMEOUT:-300}" node turn_file.mjs "$origin" "$builds/$build" \
 		"$samples/$size.bin" --direct > "$out/$key.json" 2> "$out/$key.err"; then
 		echo "FAILED $key"
+		status=1
+	elif (( $(sent) - sent < $(stat -Lc %s "$samples/$size.bin") )); then
+		echo "FAILED $key: the file did not cross the shaped link"
 		status=1
 	fi
 	kill "$sampler" 2>/dev/null || true

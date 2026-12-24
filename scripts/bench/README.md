@@ -41,6 +41,8 @@ CONCURRENCY=50 \
 node --max-old-space-size=4096 scripts/bench/wan_soak_and_storm.mjs
 ```
 
+The held rooms have to outlive the soak. The run ends with an error if the server allows them less than `SOAK_SECS`, so a 24-hour soak needs `ICED_MAX_ROOM_LIFETIME_SECS=87300` or more on the test server (default 86400).
+
 > **Tip:** Run against an isolated staging PostgreSQL database and Valkey DB index with `ICED_ROOM_ADMIT_GLOBAL_PER_MIN` raised above your target burst rate, and monitor true physical `PSS` (`/proc/<pid>/smaps_rollup`) across Nginx/Caddy, `iced-api`, `iced-web`, Valkey, and PostgreSQL to avoid double-counting PostgreSQL `shared_buffers` in summed `VmRSS`.
 
 ## One browser transfer over TURN TCP
@@ -150,7 +152,7 @@ An optional fourth argument sets a target aggregate payload rate in Mbit/s. For 
 
 ## Direct UDP matrix with a corrected bottleneck queue
 
-`direct_matrix.sh HTTPS_ORIGIN BUILDS_DIR SAMPLES_DIR RESULTS_DIR KEY...` runs one direct transfer per key between the `iced-host` and `iced-recv` namespaces over a shaped veth pair. A key `E61-64-70-100-0-50-1` selects `BUILDS_DIR/E61`, `SAMPLES_DIR/64.bin`, 70 ms RTT, 100 Mbit/s each way, no random loss, a 50 ms bottleneck queue and trial 1. netem counts packets in its delay line against `limit`, so the script sizes the limit for the delay line plus the queue. A fixed `limit 1000` leaves no queue at all from about 200 ms RTT at 100 Mbit/s. The script samples the sender queue every 100 ms into `.q`, saves UDP buffer error counters for both namespaces in `.udp`, streams sender diagnostics to `.err` (`ICED_TRACE`) and keeps the usual JSON result. Summarize with `python3 -I direct_summary.py RESULTS_DIR/*.json`. See [P2P-RATE.md](../../docs/architecture/P2P-RATE.md) for results and the shared direct controller.
+`direct_matrix.sh HTTPS_ORIGIN BUILDS_DIR SAMPLES_DIR RESULTS_DIR KEY...` runs one direct transfer per key between the `iced-host` and `iced-recv` namespaces over a shaped veth pair. Set `ICED_NETEM_DIR` to the directory with the `launch` wrapper described above, which starts the browsers in these namespaces. A run whose bytes did not cross the shaped link fails. The default routes of both namespaces point to the pair during the runs and are restored afterwards. A key `E61-64-70-100-0-50-1` selects `BUILDS_DIR/E61`, `SAMPLES_DIR/64.bin`, 70 ms RTT, 100 Mbit/s each way, no random loss, a 50 ms bottleneck queue and trial 1. netem counts packets in its delay line against `limit`, so the script sizes the limit for the delay line plus the queue. A fixed `limit 1000` leaves no queue at all from about 200 ms RTT at 100 Mbit/s. The script samples the sender queue every 100 ms into `.q`, saves UDP buffer error counters for both namespaces in `.udp`, streams sender diagnostics to `.err` (`ICED_TRACE`) and keeps the usual JSON result. Summarize with `python3 -I direct_summary.py RESULTS_DIR/*.json`. See [P2P-RATE.md](../../docs/architecture/P2P-RATE.md) for results and the shared direct controller.
 
 ## Comparing verified downloads
 

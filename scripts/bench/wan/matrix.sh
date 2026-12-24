@@ -8,6 +8,6 @@ for key in "$@"; do
     echo "$key FAILED: the network was not shaped"; failed=1; continue
   fi
   ./run.sh $b $f.bin "$key" >/dev/null || failed=1
-  python3 -I sum.py "out/$key.json"
+  python3 -I sum.py "out/$key.json" || failed=1
 done
 exit $failed

@@ -3,9 +3,16 @@
 # Usage: setup.sh up | down | shape RTT_MS DOWN_MBIT UP_MBIT QUEUE_MS [LOSS%]
 set -eu
 NS=icedrx; V=icedrx0
+SAVED=/run/iced-lab-ip-forward # Setting before "up"; also says that the nft table is ours
 BLOCK_UDP_RULE=drop; [ "${ALLOW_UDP:-0}" = 1 ] && BLOCK_UDP_RULE=accept
 case "$1" in
 up)
+  if [ ! -e $SAVED ] && nft list table inet iced_lab >/dev/null 2>&1; then
+    echo "The nftables table inet iced_lab is not from this script. Remove it first." >&2; exit 1
+  fi
+  [ -e $SAVED ] || sysctl -n net.ipv4.ip_forward > $SAVED
+  # Traffic of others passes, unless this script is the one that turns forwarding on
+  OTHERS=accept; [ "$(cat $SAVED)" = 0 ] && OTHERS=drop
   ip netns add $NS 2>/dev/null || true
   ip link show $V >/dev/null 2>&1 || ip link add $V type veth peer name eth0 netns $NS
   ip addr replace 10.44.0.1/24 dev $V; ip link set $V up
@@ -18,11 +25,13 @@ up)
   nft -f - <<NFT
 table inet iced_lab {
   chain lab_forward {
-    type filter hook forward priority 0; policy drop;
+    type filter hook forward priority 0; policy accept;
+    iifname != "$V" oifname != "$V" ${OTHERS}
     ct state established,related accept
     iifname "$V" udp dport 53 accept
     iifname "$V" meta l4proto udp ${BLOCK_UDP_RULE}
     iifname "$V" accept
+    drop
   }
   chain lab_postrouting {
     type nat hook postrouting priority 100;
@@ -33,8 +42,11 @@ NFT
   sysctl -qw net.ipv4.ip_forward=1
   ;;
 down)
-  sysctl -qw net.ipv4.ip_forward=0
-  nft delete table inet iced_lab 2>/dev/null || true
+  if [ -e $SAVED ]; then
+    sysctl -qw net.ipv4.ip_forward="$(cat $SAVED)"
+    nft delete table inet iced_lab 2>/dev/null || true
+    rm $SAVED
+  fi
   ip link del $V 2>/dev/null || true
   ip netns del $NS 2>/dev/null || true
   rm -rf /etc/netns/$NS

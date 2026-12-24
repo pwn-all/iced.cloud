@@ -296,7 +296,7 @@ function pct(arr, p) {
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-async function createAndJoinRoom(idx, salt = 0) {
+async function createAndJoinRoom(idx, salt = 0, ttl = 3600) {
   const hostIp = ipFor(idx * 2 + 1, salt);
   const peerIp = ipFor(idx * 2 + 2, salt);
   let hostWs = null;
@@ -304,7 +304,7 @@ async function createAndJoinRoom(idx, salt = 0) {
   try {
     const created = await postJson(
       '/api/v1/rooms',
-      { connection_mode: 'local_network_only', explicit_relay_consent: false, ttl_seconds: 3600 },
+      { connection_mode: 'local_network_only', explicit_relay_consent: false, ttl_seconds: ttl },
       hostIp
     );
     hostWs = await MinimalWs.connect(hostIp);
@@ -342,6 +342,7 @@ async function createAndJoinRoom(idx, salt = 0) {
     return {
       roomId: created.room_id,
       hostToken: created.host_token,
+      expiresAt: Date.parse(created.expires_at),
       hostIp,
       peerIp,
       hostWs,
@@ -493,7 +494,7 @@ async function runSoakMode() {
   const initErrors = new Map();
   await runPool(Array.from({ length: STEADY_ROOMS }, (_, i) => i), CONCURRENCY, async (i) => {
     try {
-      heldRooms.push(await createAndJoinRoom(i, 2));
+      heldRooms.push(await createAndJoinRoom(i, 2, SOAK_SECS + 900));
     } catch (e) {
       const k = String(e.message || e).slice(0, 80);
       initErrors.set(k, (initErrors.get(k) || 0) + 1);
@@ -502,6 +503,11 @@ async function runSoakMode() {
 
   const startMs = Date.now();
   const endMs = startMs + SOAK_SECS * 1000;
+  if (heldRooms.some((r) => r.expiresAt < endMs)) {
+    throw new Error(
+      `The server ends rooms before the soak does. Set ICED_MAX_ROOM_LIFETIME_SECS to ${SOAK_SECS + 900} or more, or lower SOAK_SECS.`
+    );
+  }
   let churnOk = 0;
   let churnFail = 0;
   let waveCount = 0;
@@ -515,21 +521,24 @@ async function runSoakMode() {
   const churnWorkers = Array.from({ length: CHURN_CONCURRENCY }, async () => {
     while (Date.now() < endMs) {
       const id = churnSeq++;
+      let r = null;
       try {
-        const r = await createAndJoinRoom(id, 3);
+        r = await createAndJoinRoom(id, 3);
         if (relaySamples.length < 5000) relaySamples.push(r.relayMs);
         await sleep(500);
-        await postJson(
-          `/api/v1/rooms/${r.roomId}/close`,
-          { host_token: r.hostToken },
+        const res = await postJson(
+          '/api/v1/rooms/close',
+          { room_id: r.roomId, host_token: r.hostToken },
           r.hostIp
-        ).catch(() => {});
-        r.hostWs.destroy();
-        r.peerWs.destroy();
+        );
+        if (res.closed !== true) throw new Error('room not closed');
         churnOk += 1;
       } catch {
         churnFail += 1;
         await sleep(250);
+      } finally {
+        r?.hostWs.destroy();
+        r?.peerWs.destroy();
       }
     }
   });
