@@ -11,6 +11,13 @@ import {
 
 const notFound = () => new DOMException('No such entry', 'NotFoundError');
 
+/** Names that Chromium 161 refuses in a chosen folder, taken from a run of the real browser. */
+const refused = [
+	/["*:<>?\\|\p{Cc}\p{Cf}\p{Noncharacter_Code_Point}]/u,
+	/^\.?[\p{White_Space}~]|^\.\.|[\p{White_Space}.~]$/u,
+	/\.(lnk|url|scf|\{.*\})$|^(desktop\.ini|thumbs\.db)$/i
+];
+
 /** A directory with the browser's rules: a handle creates an empty file, close() commits its data. */
 class FakeDirectory {
 	files = new Map<string, string>();
@@ -18,6 +25,7 @@ class FakeDirectory {
 	denied = false;
 
 	async getDirectoryHandle(name: string, opts?: { create?: boolean }) {
+		if (refused.some((rule) => rule.test(name))) throw new TypeError('Name is not allowed.');
 		if (!this.dirs.has(name)) {
 			if (!opts?.create) throw notFound();
 			this.dirs.set(name, new FakeDirectory());
@@ -28,6 +36,7 @@ class FakeDirectory {
 	async getFileHandle(name: string, opts?: { create?: boolean }) {
 		await new Promise((resolve) => setTimeout(resolve, 0));
 		if (this.denied) throw new DOMException('Permission revoked', 'NotAllowedError');
+		if (refused.some((rule) => rule.test(name))) throw new TypeError('Name is not allowed.');
 		if (this.dirs.has(name)) throw new DOMException('Is a directory', 'TypeMismatchError');
 		if (!this.files.has(name)) {
 			if (!opts?.create) throw notFound();
@@ -78,8 +87,11 @@ function fakeLocks() {
 
 const json = (data: unknown) => new TextEncoder().encode(JSON.stringify(data));
 
-function receiver(dir: FakeDirectory | null, files: Record<string, string>) {
-	const saver = new ReceiverFileSaver(dir as unknown as FileSystemDirectoryHandle | null);
+function receiver(
+	dir: FakeDirectory | null, files: Record<string, string>,
+	opts?: ConstructorParameters<typeof ReceiverFileSaver>[1]
+) {
+	const saver = new ReceiverFileSaver(dir as unknown as FileSystemDirectoryHandle | null, opts);
 	const pc = { getStats: async () => new Map() } as unknown as RTCPeerConnection;
 	const dc = { readyState: 'open', send: () => {} } as unknown as RTCDataChannel;
 	const receive = (frame_type: number, plaintext: Uint8Array, file_id = 0) => {
@@ -149,6 +161,48 @@ describe('saving into a chosen folder', () => {
 		expect(dir.files.get('report.pdf')).toBe('mine');
 		expect(dir.files.get('iced_1000_report.pdf')).toBe('also mine');
 		expect([...dir.files.values()]).toContain('new');
+	});
+
+	it.each([
+		['notes.txt~', 'notes.txt_'],
+		['~$letter.docx', '_$letter.docx'],
+		['..profile', '._profile'],
+		['Really? "Yes" <b>*|.txt', 'Really_ _Yes_ _b___.txt'],
+		['family \u{1F469}\u200D\u{1F467}.jpg', 'family \u{1F469}\u{1F467}.jpg'],
+		['desktop.ini', 'desktop.ini_'],
+		['Thumbs.db', 'Thumbs.db_'],
+		['Example.URL', 'Example.URL_'],
+		['Trash.{645FF040-5081-101B-9F08-00AA002F954E}', 'Trash.{645FF040-5081-101B-9F08-00AA002F954E}_'],
+		['\u00AD', '_']
+	])('saves "%s", which the browser refuses, as "%s"', async (name, saved) => {
+		const dir = new FakeDirectory();
+		const onRenamed = vi.fn();
+		const rx = receiver(dir, { [`${name}/${name}`]: 'one', 'plain.txt': 'two' }, { onRenamed });
+		await rx.start();
+		await rx.chunk();
+		await rx.finish();
+		await rx.chunk(2);
+		await rx.finish(2);
+		expect([...dir.dirs.get(saved)!.files]).toEqual([[saved, 'one']]);
+		expect([...dir.files]).toEqual([['plain.txt', 'two']]);
+		expect(onRenamed.mock.calls).toEqual([[`${name}/${name}`, `${saved}/${saved}`]]);
+	});
+
+	it('keeps files apart whose names become the same, and names that are allowed', async () => {
+		vi.spyOn(Date, 'now').mockReturnValue(1000);
+		const dir = new FakeDirectory();
+		const onRenamed = vi.fn();
+		const files = { 'a?.txt': '1', 'a*.txt': '2', '.hidden': '3', 'a ~ b.txt': '4', 'a.lnk.txt': '5' };
+		const rx = receiver(dir, files, { onRenamed });
+		await rx.start();
+		for (let id = 1; id <= 5; id++) {
+			await rx.chunk(id);
+			await rx.finish(id);
+		}
+		expect(Object.fromEntries(dir.files)).toEqual({
+			'a_.txt': '1', 'iced_1001_a_.txt': '2', '.hidden': '3', 'a ~ b.txt': '4', 'a.lnk.txt': '5'
+		});
+		expect(onRenamed.mock.calls).toEqual([['a?.txt', 'a_.txt'], ['a*.txt', 'iced_1001_a_.txt']]);
 	});
 
 	it('reports a folder it may no longer read instead of treating the name as free', async () => {

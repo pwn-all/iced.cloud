@@ -4378,6 +4378,7 @@ export class ReceiverFileSaver {
 	private onResumeTicket?: (ticket: string, roomId: string | null) => void;
 	private onResumeState?: (accepted: boolean, checkpoint: ResumeCheckpoint | null) => void;
 	private onRelayOffer?: (offer: RelayOffer) => void;
+	private onRenamed?: (original: string, saved: string) => void;
 	private relayLimits = false;
 
 	constructor(
@@ -4388,6 +4389,8 @@ export class ReceiverFileSaver {
 			onResumeState?: (accepted: boolean, checkpoint: ResumeCheckpoint | null) => void;
 			/** Join a bulk lane over the server's WebSocket relay (relayLane.ts). */
 			onRelayOffer?: (offer: RelayOffer) => void;
+			/** A file got another path in the chosen folder than the sender gave it. */
+			onRenamed?: (original: string, saved: string) => void;
 		}
 	) {
 		this.dirHandle = dirHandle;
@@ -4395,6 +4398,7 @@ export class ReceiverFileSaver {
 		this.onResumeTicket = opts?.onResumeTicket;
 		this.onResumeState = opts?.onResumeState;
 		this.onRelayOffer = opts?.onRelayOffer;
+		this.onRenamed = opts?.onRenamed;
 		const isMobile = isMobileDevice();
 		this.maxReorderBytes = isMobile ? MOBILE_MAX_REORDER_BYTES : DESKTOP_MAX_REORDER_BYTES;
 		this.initialCreditBytes = isMobile ? MOBILE_FLOW_CREDIT_BYTES : DESKTOP_FLOW_CREDIT_BYTES;
@@ -5361,13 +5365,15 @@ export class ReceiverFileSaver {
 			this.fileHasher = await this.createSha256();
 		}
 		if (this.dirHandle) {
-			const parts = entry.relative_path.split('/');
+			const parts = entry.relative_path.split('/').map(savableName);
 			let dir = this.dirHandle;
 			for (let i = 0; i < parts.length - 1; i++) {
 				dir = await dir.getDirectoryHandle(parts[i], { create: true });
 			}
 			this.placeholder = await reserveFileName(dir, parts[parts.length - 1]);
 			this.currentWriter = await this.placeholder.file.createWritable();
+			const saved = [...parts.slice(0, -1), this.placeholder.name].join('/');
+			if (saved !== entry.relative_path) this.onRenamed?.(entry.relative_path, saved);
 		} else if (this.opfsRoot) {
 			// Earlier downloads may still be using quota until their object URLs expire.
 			if (this.completedFileIds.size > 0) await this.checkOpfsSpace(entry.size);
@@ -5478,6 +5484,21 @@ export class ReceiverFileSaver {
 
 function isMobileDevice(): boolean {
 	return typeof navigator !== 'undefined' && (/android/i.test(navigator.userAgent) || isIosDevice());
+}
+
+/**
+ * Chromium refuses some names in a chosen folder that are common elsewhere, such as "notes.txt~"
+ * or "desktop.ini", and one refusal would end the whole transfer. The list comes from a run of
+ * Chromium 161. What the manifest check refuses anyway is left out, for example ":" and "CON".
+ */
+function savableName(name: string): string {
+	const safe = name
+		.replace(/\p{Cf}/gu, '')
+		.replace(/["*<>?|\p{Noncharacter_Code_Point}]/gu, '_')
+		.replace(/^(\.?)[\s~]/, '$1_')
+		.replace(/^\.\./, '._')
+		.replace(/[\s.~]$/, '_') || '_';
+	return /\.(lnk|url|scf|\{.*\})$|^(desktop\.ini|thumbs\.db)$/i.test(safe) ? `${safe}_` : safe;
 }
 
 /**

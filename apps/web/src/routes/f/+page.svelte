@@ -228,6 +228,7 @@
 	let receiverTurnAttemptCount = 0;
 	let receiverConnError = '';
 	let receiverManifest: FileManifest | null = null;
+	let receiverRenamed: Array<{ original: string; saved: string }> = [];
 	let receiverTelemetry: TransferTelemetry | null = null;
 	let receiverWs: WebSocket | null = null;
 	let receiverPingTimer: ReturnType<typeof setInterval> | null = null;
@@ -3140,6 +3141,9 @@
 						onRelayOffer: (offer) => {
 							void handleReceiverRelayLane(offer, crypto);
 						},
+						onRenamed: (original, saved) => {
+							receiverRenamed = [...receiverRenamed, { original, saved }];
+						},
 						onResumeState: (accepted) => {
 							// The answer of a connection that is being left.
 							if (receiverSuspending) return;
@@ -3829,6 +3833,13 @@
 			</div>
 			{#if receiverManifest}
 				<p class="muted file-cur">Current: {receiverTelemetry.currentFileName || 'Completed'}</p>
+			{/if}
+			{#if receiverRenamed.length > 0}
+				<p class="muted" style="font-size:0.78rem;overflow-wrap:anywhere">
+					{receiverRenamed.length === 1 ? '1 file has' : `${receiverRenamed.length} files have`} another name in your
+					folder, because the browser refused the original one or it was taken. "{receiverRenamed[0].original}" is
+					saved as "{receiverRenamed[0].saved}".
+				</p>
 			{/if}
 			{#if receiverStage === 'completed' && !receiverDirHandle}
 				<p class="muted" style="font-size:0.78rem">

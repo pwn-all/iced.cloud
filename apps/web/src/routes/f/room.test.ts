@@ -694,9 +694,9 @@ const ADMISSION = {
 	host_peer_id: HOST.hostPeerId, ice_servers: [{ urls: 'stun:stun.example' }]
 };
 const FILE_SIZE = 2 * CHUNK_PAYLOAD_BYTES;
-const manifestFrame = (size = FILE_SIZE) => encodeFrame(FRAME_MANIFEST, new TextEncoder().encode(JSON.stringify({
+const manifestFrame = (size = FILE_SIZE, name = 'a.bin') => encodeFrame(FRAME_MANIFEST, new TextEncoder().encode(JSON.stringify({
 	protocol_version: 1, total_files: 1, total_bytes: size,
-	entries: [{ file_id: 1, relative_path: 'a.bin', size, mime_type: null, sha256_hex: null }]
+	entries: [{ file_id: 1, relative_path: name, size, mime_type: null, sha256_hex: null }]
 })));
 const chunkFrame = (index: number, last = false) =>
 	encodeFrame(FRAME_FILE_CHUNK, new Uint8Array(CHUNK_PAYLOAD_BYTES), 1, index, last ? FLAG_FINAL_CHUNK : 0);
@@ -784,6 +784,23 @@ describe('receiver during a transfer', () => {
 		await dc.receive(chunkFrame(1, true), encodeFrame(FRAME_FILE_COMPLETE, new Uint8Array(), 1));
 		expect(dc.log()).toContain('transfer_complete_ack');
 		expect(text()).toMatch(/download folder.*is missing.*ask the sender/);
+	});
+
+	it('names a file that got another name in the chosen folder', async () => {
+		const file = { createWritable: async () => ({ write: async () => {}, close: async () => {} }) };
+		const folder = {
+			getFileHandle: async (_name: string, opts: { create: boolean }) => {
+				if (opts.create) return file;
+				throw new DOMException('No such file', 'NotFoundError');
+			}
+		};
+		vi.stubGlobal('showDirectoryPicker', async () => folder);
+		const dc = await connect(await join());
+		await dc.receive(manifestFrame(FILE_SIZE, 'why?.txt'), chunkFrame(0));
+		await dc.receive(chunkFrame(1, true), encodeFrame(FRAME_FILE_COMPLETE, new Uint8Array(), 1));
+		expect(dc.log()).toContain('transfer_complete_ack');
+		expect(text()).toContain('1 file has another name in your folder');
+		expect(text()).toContain('"why?.txt" is saved as "why_.txt"');
 	});
 
 	it('finishes over the open channel after the room was closed', async () => {
