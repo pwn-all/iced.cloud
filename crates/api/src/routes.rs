@@ -587,6 +587,7 @@ async fn room_close_handler(
 ) -> Response {
     match state.rooms.close_room(&req.room_id, &req.host_token).await {
         Ok(room_uid) => {
+            crate::relay::close_room(&room_uid); // Without waiting for the broadcast
             state
                 .signaling
                 .notify_room_closed(&room_uid, "Host closed the room.")

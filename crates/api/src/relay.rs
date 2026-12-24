@@ -25,6 +25,8 @@ use axum::{
 };
 use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{SinkExt, StreamExt};
+use iced_common::ErrorCode;
+use iced_rooms::RoomService;
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
@@ -169,6 +171,25 @@ pub(crate) fn close_room(room_uid: &str) {
         .retain(|_, p| p.room.as_ref().is_none_or(|r| r.uid != room_uid));
 }
 
+async fn room_is_finished(rooms: &RoomService, room_uid: &str) -> bool {
+    // An outage of the store ends no transfer
+    matches!(rooms.load_active_room_by_uid(room_uid).await,
+        Err(e) if e.code == ErrorCode::RoomUnavailable)
+}
+
+/// End the pairs of rooms that no longer exist. `close_room` misses a lost broadcast, and a host
+/// that did not come back in time.
+pub(crate) async fn end_pairs_of_finished_rooms(rooms: &RoomService) {
+    let uids: Vec<String> = registry().pairs_per_room.keys().cloned().collect();
+    futures_util::stream::iter(uids)
+        .for_each_concurrent(32, |uid| async move {
+            if room_is_finished(rooms, &uid).await {
+                close_room(&uid);
+            }
+        })
+        .await;
+}
+
 pub async fn relay_ws_handler(
     ws: WebSocketUpgrade,
     State(state): State<Arc<AppState>>,
@@ -288,7 +309,16 @@ async fn handle_relay_socket(
             let outcome = outcome.or_else(|| rx.try_recv().ok());
             match outcome {
                 Some((other, other_guard, mut pair_guard)) if alive => {
-                    pipe(socket, other, &mut pair_guard).await;
+                    // The room may have closed after its host was verified, but before
+                    // `close_room` could find this pair
+                    if room_is_finished(&state.rooms, &pair_guard.room.uid).await {
+                        tokio::join!(
+                            reject(socket, "unauthorized"),
+                            reject(other, "unauthorized")
+                        );
+                    } else {
+                        pipe(socket, other, &mut pair_guard).await;
+                    }
                     drop(pair_guard);
                     drop(other_guard);
                 }
@@ -442,6 +472,10 @@ async fn pipe(a: WebSocket, b: WebSocket, pair: &mut PairGuard) {
     }
 }
 
+/// `end_pairs_of_finished_rooms` also ends the pairs that other tests hold.
+#[cfg(test)]
+pub(crate) static PAIR_TESTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -479,6 +513,7 @@ mod tests {
 
     #[test]
     fn pairs_one_host_with_one_peer_and_frees_the_slot() {
+        let _serial = PAIR_TESTS.blocking_lock();
         let Join::Wait(_, _rx) = join(key(1), Side::Peer, v4(1), None) else {
             panic!("first arrival waits");
         };
@@ -552,6 +587,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_pair_ends_with_its_room_whoever_came_first() {
+        let _serial = PAIR_TESTS.lock().await;
         let soon = Duration::from_millis(50);
         for (n, first, second) in [(10, Side::Host, Side::Peer), (11, Side::Peer, Side::Host)] {
             let of = |side| (side == Side::Host).then(|| room_for("short", soon));

@@ -194,13 +194,19 @@ impl AppState {
                         }
                     }
                     BusEvent::Reconnected => {
-                        state.reconcile_pow_settings().await;
+                        state.reconcile_missed_broadcasts().await;
                     }
                 }
             }
         });
 
         Ok(())
+    }
+
+    /// Catch up on what a lost Pub/Sub message would have changed on this replica.
+    pub async fn reconcile_missed_broadcasts(&self) {
+        self.reconcile_pow_settings().await;
+        relay::end_pairs_of_finished_rooms(&self.rooms).await;
     }
 
     /// Pull the authoritative versioned runtime PoW settings from PostgreSQL and apply ONLY if newer.
@@ -715,6 +721,86 @@ mod tests {
             }
         }
         panic!("closed sockets must free their places");
+    }
+
+    #[tokio::test]
+    async fn a_relay_pair_does_not_outlive_its_room() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let _serial = relay::PAIR_TESTS.lock().await;
+        let (app, state, _admin_repo) = test_app();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let service = app.into_make_service_with_connect_info::<SocketAddr>();
+        tokio::spawn(async move { axum::serve(listener, service).await });
+
+        let join = |hello: serde_json::Value| async move {
+            let mut socket = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let request = "GET /api/v1/relay HTTP/1.1\r\nHost: localhost\r\n\
+                Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\n\
+                Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n";
+            socket.write_all(request.as_bytes()).await.unwrap();
+            let mut head = Vec::new();
+            while !head.ends_with(b"\r\n\r\n") {
+                head.push(socket.read_u8().await.unwrap());
+            }
+            // One text frame, with a mask of zeros
+            let hello = hello.to_string();
+            let mut frame = vec![0x81, 0x80 | 126];
+            frame.extend((hello.len() as u16).to_be_bytes());
+            frame.extend([0; 4]);
+            frame.extend(hello.as_bytes());
+            socket.write_all(&frame).await.unwrap();
+            socket
+        };
+        let mut rooms = Vec::new();
+        for ticket in ["ab".repeat(32), "cd".repeat(32)] {
+            let room = state
+                .rooms
+                .create_room(
+                    iced_rooms::CreateRoomRequest {
+                        connection_mode: iced_common::ConnectionMode::AutomaticDirect,
+                        explicit_relay_consent: true,
+                        ttl_seconds: None,
+                    },
+                    addr.ip(),
+                )
+                .await
+                .unwrap();
+            let uid = state.rooms.resolve_room_uid(&room.room_id).await.unwrap();
+            let host = join(serde_json::json!({
+                "role": "host", "room_id": room.room_id, "host_token": room.host_token, "ticket": ticket,
+            }))
+            .await;
+            rooms.push((iced_rooms::room_state_key(&uid), ticket, host));
+        }
+        // Both hosts are verified and wait
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let (closed_key, ticket, _host) = rooms.pop().unwrap();
+        state.ephemeral.del(&closed_key).await.unwrap();
+        let mut late = join(serde_json::json!({ "role": "peer", "ticket": ticket })).await;
+        let mut answer = [0u8; 24];
+        late.read_exact(&mut answer).await.unwrap();
+        assert_eq!(&answer[2..], br#"{"error":"unauthorized"#);
+
+        let (open_key, ticket, _host) = rooms.pop().unwrap();
+        let mut paired = join(serde_json::json!({ "role": "peer", "ticket": ticket })).await;
+        let mut answer = [0u8; 17];
+        paired.read_exact(&mut answer).await.unwrap();
+        assert_eq!(&answer[2..], br#"{"paired":true}"#);
+        relay::end_pairs_of_finished_rooms(&state.rooms).await;
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), paired.read_u8())
+                .await
+                .is_err(),
+            "a pair of an open room stays"
+        );
+        // The closing message got lost
+        state.ephemeral.del(&open_key).await.unwrap();
+        relay::end_pairs_of_finished_rooms(&state.rooms).await;
+        tokio::time::timeout(Duration::from_secs(2), paired.read_to_end(&mut Vec::new()))
+            .await
+            .expect("the pair ends with its room")
+            .unwrap();
     }
 
     #[tokio::test]

@@ -203,14 +203,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Start cluster Pub/Sub listeners (cross-replica signaling + PoW config invalidation)
     state.start_cluster_workers().await?;
 
-    // Periodic 30s PostgreSQL reconciliation for RuntimePowSettings (self-heals missed Pub/Sub messages)
-    let pow_reconcile_state = state.clone();
+    // Runtime settings and relay pairs also follow changes whose Pub/Sub message got lost
+    let reconcile_state = state.clone();
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_secs(30));
         interval.tick().await;
         loop {
             interval.tick().await;
-            pow_reconcile_state.reconcile_pow_settings().await;
+            reconcile_state.reconcile_missed_broadcasts().await;
         }
     });
 
