@@ -72,7 +72,7 @@ Valkey stores strictly ephemeral correctness state (room state, monotonic fencin
 
 PostgreSQL holds encrypted links, issued-ID uniqueness registry, abuse reports, optional Passkey accounts, and versioned `runtime_security_settings`.
 
-- **Recommended HA mode:** PostgreSQL 19 Primary + Synchronous Standby managed by **Patroni** (with `etcd`/`Consul` DCS) fronted by **pgBouncer** (transaction pooling, `max_client_conn` sized to `replicas * ICED_PG_MAX_CONNECTIONS`; note session-level `pg_try_advisory_lock` requires session pooling or direct primary access for cleanup jobs).
+- **Recommended HA mode:** PostgreSQL 19 Primary + Synchronous Standby managed by **Patroni** (with `etcd`/`Consul` DCS) fronted by **pgBouncer** with **session pooling** (`pool_mode = session`, with a pool of at least `replicas * ICED_PG_MAX_CONNECTIONS` server connections). Do not use transaction pooling: `iced-api` has one `DATABASE_URL`, and its cleanup and migrations take session-level advisory locks. With transaction pooling, a lock can stay behind on a pooled connection, and the cleanup then no longer deletes expired data.
 - **Consistency guarantees:**
   - One-time / N-time link open decrements execute inside a single conditional SQL `UPDATE ... RETURNING` on the primary, with an optimistic access-policy guard.
   - `RuntimePowSettings` commits a strictly monotonic microsecond timestamp version (`GREATEST(NOW(), updated_at + 1us)`) to PostgreSQL first, broadcasts over Valkey Pub/Sub, and reconciles every 30s using `update_if_newer(settings, version)` so lagging read replicas can never revert a newer setting.
