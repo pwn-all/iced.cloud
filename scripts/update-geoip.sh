@@ -32,7 +32,8 @@ fi
 
 # 2. MaxMind GeoLite2-Country.mmdb (requires Account ID + License Key)
 if [[ -n "${MAXMIND_ACCOUNT_ID:-}" && -n "${MAXMIND_LICENSE_KEY:-}" ]]; then
-  tmp_dir="$(mktemp -d)"
+  # Same file system as the target, so the API never sees a half-copied database
+  tmp_dir="$(mktemp -d "${GEOIP_DIR}/.tmp.XXXXXX")"
   trap 'rm -rf "${tmp_dir}"' EXIT
 
   download_mmdb() {

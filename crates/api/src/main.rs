@@ -145,15 +145,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let reputation = Arc::new(rep_builder.build());
 
-    // Background atomic feed reloader (checks feed directory mtimes every 60s without blocking requests)
+    // Background reloader for threat feeds, GeoIP databases and the Tor exit list
+    // (checks file mtimes every 60s without blocking requests)
     let reload_store = feed_store.clone();
+    let (reload_geoip, reload_intel) = (geoip.clone(), ip_intel.clone());
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_secs(60));
         interval.tick().await; // skip immediate tick (already loaded at startup)
         loop {
             interval.tick().await;
             let store = reload_store.clone();
+            let (geoip, ip_intel) = (reload_geoip.clone(), reload_intel.clone());
             let _ = tokio::task::spawn_blocking(move || {
+                geoip.reload_if_changed();
+                ip_intel.reload_if_changed();
                 if let Err(e) = store.reload_if_changed() {
                     tracing::warn!(error = %e, "Threat feed reload check failed");
                 }
