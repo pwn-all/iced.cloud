@@ -59,10 +59,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 tracing::warn!(
                 "VALKEY_URL not set; using in-memory ephemeral store & cluster bus (dev mode only)"
             );
-                (
-                    Arc::new(MemoryEphemeralStore::new(clock.clone())),
-                    Arc::new(MemoryClusterBus::new()),
-                )
+                let store = Arc::new(MemoryEphemeralStore::new(clock.clone()));
+                let sweeper = store.clone();
+                tokio::spawn(async move {
+                    loop {
+                        tokio::time::sleep(Duration::from_secs(60)).await;
+                        sweeper.remove_expired().await;
+                    }
+                });
+                (store, Arc::new(MemoryClusterBus::new()))
             }
             None => {
                 return Err("VALKEY_URL is required in production mode".into());

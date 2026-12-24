@@ -1394,6 +1394,16 @@ impl MemoryEphemeralStore {
             inner: RwLock::new(MemoryInner::default()),
         }
     }
+
+    /// Free what has expired. Valkey does this itself; reads here only skip such entries.
+    pub async fn remove_expired(&self) {
+        let now = self.clock.now();
+        let mut guard = self.inner.write().await;
+        guard.kv.retain(|_, e| e.expires_at > now);
+        guard.zsets.retain(|_, (_, exp)| *exp > now);
+        guard.hashes.retain(|_, (_, exp)| *exp > now);
+        guard.lists.retain(|_, (_, exp)| *exp > now);
+    }
 }
 
 #[async_trait]
@@ -2373,6 +2383,23 @@ impl EphemeralStore for MemoryEphemeralStore {
 mod tests {
     use super::*;
     use iced_core::FixedClock;
+
+    #[tokio::test]
+    async fn expired_entries_give_their_memory_back() {
+        let clock = Arc::new(FixedClock::new(Utc::now()));
+        let store = MemoryEphemeralStore::new(clock.clone());
+        for i in 0..100 {
+            let id = format!("pow:used:{i}");
+            store.set_ex(&id, "link", 120).await.unwrap();
+            let list = format!("mb:{i}");
+            store.mailbox_push(&list, "x", 2, 60).await.unwrap();
+        }
+        store.set_ex("session", "long", 1_800).await.unwrap();
+        clock.advance(Duration::seconds(121));
+        store.remove_expired().await;
+        let inner = store.inner.read().await;
+        assert_eq!((inner.kv.len(), inner.lists.len()), (1, 0));
+    }
 
     #[tokio::test]
     async fn expired_peer_cannot_be_revived_and_mailbox_overflow_preserves_fifo() {
