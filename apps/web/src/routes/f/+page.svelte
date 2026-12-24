@@ -454,7 +454,6 @@
 		const restored: PendingHostRoomHandoff = {
 			...resumeHostMeta,
 			iceServers: [...freshIceServers, ...customIce],
-			customIce,
 			pinOrPassword: resumePin,
 			files: resumeFiles
 		};

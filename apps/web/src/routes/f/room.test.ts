@@ -1097,6 +1097,16 @@ describe('restoring a room', () => {
 		await click('Send files');
 		expect(FakePeerConnection.rooms[0].config.iceServers).toEqual([{ urls: ['stun:one.example'] }, turn]);
 	});
+
+	it('asks for the TURN password again after the room was resumed without it', async () => {
+		fetchMock.mockResolvedValue(json({ ice_servers: [{ urls: ['stun:one.example'] }] }));
+		await reloadHost({ iceServers: [turn], customIce: [turn] });
+		await submitResume();
+		await unmount(app!);
+		clearPendingHostRoom();
+		await open();
+		expect(text()).toContain('turn:own.example:3478');
+	});
 });
 
 describe('connection deadline of the host', () => {
