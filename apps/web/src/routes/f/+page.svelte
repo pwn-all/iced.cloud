@@ -2269,8 +2269,8 @@
 		try {
 			// Suspend saver without aborting open disk/OPFS writer so exact byte offset + SHA-256 prefix survive sleep
 			const checkpoint = await saver.suspendForReconnect();
-			// The user or the host may have ended the attempt meanwhile.
-			if (receiverStage !== 'reconnecting') return;
+			// The user, the host or the end of the room may have ended the attempt meanwhile.
+			if (mode !== 'receiver' || receiverStage !== 'reconnecting') return;
 			if (!checkpoint) {
 				endReceiverAttempt('Connection lost before transfer could be checkpointed. Please restart.');
 				return;

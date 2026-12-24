@@ -10,6 +10,7 @@ import {
 	FRAME_FILE_CHUNK,
 	FRAME_FILE_COMPLETE,
 	FRAME_MANIFEST,
+	ReceiverFileSaver,
 	setPendingHostRoom,
 	type PendingHostRoomHandoff
 } from '@lib/webrtc/transferEngine';
@@ -830,6 +831,24 @@ describe('receiver during a transfer', () => {
 		const { ws, dc } = await receiving();
 		await ws.receive({ type: 'room_closed', reason: 'Closed by host.' });
 		dc.close();
+		await settle();
+		expect(text()).toContain('Room Unavailable');
+		expect(text()).toContain('Closed by host.');
+	});
+
+	it('keeps that reason when it arrives while the partial file is still being saved', async () => {
+		const { ws, dc } = await receiving();
+		let write = () => {};
+		const suspend = ReceiverFileSaver.prototype.suspendForReconnect;
+		vi.spyOn(ReceiverFileSaver.prototype, 'suspendForReconnect').mockImplementation(async function (this: ReceiverFileSaver) {
+			await new Promise<void>((resolve) => (write = resolve));
+			return suspend.call(this);
+		});
+		dc.close();
+		await settle();
+		expect(text()).toContain('Connection interrupted');
+		await ws.receive({ type: 'room_closed', reason: 'Closed by host.' });
+		write();
 		await settle();
 		expect(text()).toContain('Room Unavailable');
 		expect(text()).toContain('Closed by host.');
