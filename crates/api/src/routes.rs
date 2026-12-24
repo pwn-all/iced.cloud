@@ -611,10 +611,28 @@ async fn room_unlock_handler(
     }
 }
 
+/// Limit host actions that hand out something new each time: a permanently reserved
+/// invitation ID, or TURN credentials.
+async fn check_host_action_limit(
+    state: &AppState,
+    scope: &str,
+    peer: SocketAddr,
+    headers: &HeaderMap,
+) -> Result<(), ApiError> {
+    let limiter = state.rooms.rate_limiter();
+    let ip_hash = limiter.ip_hash(client_ip_from(state, peer, headers));
+    limiter.check_window(scope, &ip_hash, 20, 60).await
+}
+
 async fn room_rotate_handler(
     State(state): State<Arc<AppState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
     Json(req): Json<HostRoomActionRequest>,
 ) -> Response {
+    if let Err(e) = check_host_action_limit(&state, "room_rotate_ip", addr, &headers).await {
+        return api_err_response(e);
+    }
     match state
         .rooms
         .rotate_invitation(&req.room_id, &req.host_token)
@@ -639,8 +657,13 @@ async fn room_rotate_handler(
 
 async fn room_ice_refresh_handler(
     State(state): State<Arc<AppState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
     Json(req): Json<HostRoomActionRequest>,
 ) -> Response {
+    if let Err(e) = check_host_action_limit(&state, "room_ice_ip", addr, &headers).await {
+        return api_err_response(e);
+    }
     match state
         .rooms
         .refresh_host_ice(&req.room_id, &req.host_token)

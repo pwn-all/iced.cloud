@@ -557,6 +557,43 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn new_invitations_and_relay_credentials_are_limited_per_client() {
+        let (app, state, _admin_repo) = test_app();
+        for path in ["/api/v1/rooms/rotate", "/api/v1/rooms/ice"] {
+            let req = iced_rooms::CreateRoomRequest {
+                connection_mode: iced_common::ConnectionMode::AutomaticDirect,
+                explicit_relay_consent: false,
+                ttl_seconds: None,
+            };
+            let ip = "127.0.0.1".parse().unwrap();
+            let mut room = state.rooms.create_room(req, ip).await.unwrap();
+            let mut statuses = Vec::new();
+            for _ in 0..21 {
+                let body = serde_json::json!({
+                    "room_id": room.room_id, "host_token": room.host_token,
+                });
+                let req = Request::builder()
+                    .method("POST")
+                    .uri(path)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::ORIGIN, "https://iced.cloud")
+                    .extension(ConnectInfo("127.0.0.1:4000".parse::<SocketAddr>().unwrap()))
+                    .body(Body::from(body.to_string()))
+                    .unwrap();
+                let res = app.clone().oneshot(req).await.unwrap();
+                statuses.push(res.status());
+                let body = res.into_body().collect().await.unwrap().to_bytes();
+                let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                if let Some(new_id) = json["new_room_id"].as_str() {
+                    room.room_id = new_id.to_string();
+                }
+            }
+            assert!(statuses[..20].iter().all(|s| *s == StatusCode::OK));
+            assert_eq!(statuses[20], StatusCode::TOO_MANY_REQUESTS, "{path}");
+        }
+    }
+
+    #[tokio::test]
     async fn one_client_cannot_open_signaling_sockets_without_end() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let (app, _state, _admin_repo) = test_app();
