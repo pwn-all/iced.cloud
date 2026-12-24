@@ -318,11 +318,14 @@ impl AppConfig {
             max_room_lifetime_secs: env::var("ICED_MAX_ROOM_LIFETIME_SECS")
                 .ok()
                 .and_then(|s| s.parse().ok())
-                .unwrap_or(86_400),
+                .unwrap_or(86_400)
+                // Rooms live at least five minutes; the year keeps date arithmetic in range
+                .clamp(300, 31_536_000),
             room_host_reconnect_timeout_secs: env::var("ICED_ROOM_HOST_RECONNECT_SECS")
                 .ok()
                 .and_then(|s| s.parse().ok())
-                .unwrap_or(120),
+                .unwrap_or(120)
+                .min(31_536_000),
             room_admit_global_per_min: env::var("ICED_ROOM_ADMIT_GLOBAL_PER_MIN")
                 .ok()
                 .and_then(|s| s.parse().ok())
@@ -475,5 +478,28 @@ fn extract_origin_hostname(origin: &str) -> Option<String> {
         None
     } else {
         Some(host.to_ascii_lowercase())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn room_lifetimes_stay_within_what_rooms_can_use() {
+        // The only test of this crate that touches the environment
+        env::set_var("DATABASE_URL", "postgres://localhost/unused");
+        for (configured, effective) in [
+            ("120", 300),
+            ("300", 300),
+            ("604800", 604_800),
+            ("18446744073709551615", 31_536_000),
+        ] {
+            env::set_var("ICED_MAX_ROOM_LIFETIME_SECS", configured);
+            env::set_var("ICED_ROOM_HOST_RECONNECT_SECS", configured);
+            let config = AppConfig::from_env().unwrap();
+            assert_eq!(config.max_room_lifetime_secs, effective);
+            assert!(config.room_host_reconnect_timeout_secs <= 31_536_000);
+        }
     }
 }
