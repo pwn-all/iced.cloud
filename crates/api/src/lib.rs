@@ -1476,6 +1476,8 @@ mod tests {
 
     #[tokio::test]
     async fn multi_replica_pow_sync_leader_lock_and_prometheus_metrics() {
+        // Its bus reconnects, which ends pairs of rooms that this test does not know
+        let _serial = relay::PAIR_TESTS.lock().await;
         let clock = Arc::new(FixedClock::new(Utc::now()));
         let link_repo = Arc::new(MemoryLinkRepository::new());
         let acct_repo = Arc::new(MemoryAccountRepository::new());
