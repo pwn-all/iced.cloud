@@ -1309,7 +1309,10 @@ impl LinkService {
         self.repo
             .rotate_admin_verifier(link_id, new_verifier.to_vec())
             .await
-            .map_err(|_| ApiError::link_unavailable())?;
+            .map_err(|e| match e {
+                StorageError::NotFound => ApiError::link_unavailable(),
+                _ => ApiError::new(ErrorCode::InternalError, "Failed to rotate the admin key."),
+            })?;
 
         let new_admin_url = format!("{}/l#{link_id}!{new_secret}", self.config.public_base_url);
         Ok((new_secret, new_admin_url))

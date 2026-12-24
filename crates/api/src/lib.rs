@@ -468,6 +468,9 @@ mod tests {
                 .unwrap_err();
             assert_eq!(err.code, iced_common::ErrorCode::ServiceUnavailable);
         }
+        // Nor does the link count as gone when its key cannot be stored
+        let err = state.links.rotate_admin_key("ahJ2bG3").await.unwrap_err();
+        assert_eq!(err.code, iced_common::ErrorCode::InternalError);
         let limiter = RateLimiter::new(state.ephemeral.clone(), state.config.rate_limit_pepper);
         assert_eq!(
             limiter.check_ban("admin_auth", owner).await.unwrap(),
