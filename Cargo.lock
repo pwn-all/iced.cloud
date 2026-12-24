@@ -1511,7 +1511,7 @@ dependencies = [
 
 [[package]]
 name = "iced-api"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "axum",
  "axum-extra",
@@ -1549,7 +1549,7 @@ dependencies = [
 
 [[package]]
 name = "iced-common"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "getrandom 0.4.4",
  "proptest",
@@ -1561,7 +1561,7 @@ dependencies = [
 
 [[package]]
 name = "iced-core"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "chrono",
  "hex",
@@ -1573,7 +1573,7 @@ dependencies = [
 
 [[package]]
 name = "iced-crypto"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "chacha20poly1305",
  "getrandom 0.4.4",
@@ -1595,7 +1595,7 @@ dependencies = [
 
 [[package]]
 name = "iced-crypto-wasm"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "getrandom 0.2.17",
  "getrandom 0.4.4",
@@ -1610,7 +1610,7 @@ dependencies = [
 
 [[package]]
 name = "iced-geoip"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "async-trait",
  "iced-common",
@@ -1623,7 +1623,7 @@ dependencies = [
 
 [[package]]
 name = "iced-links"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "chrono",
  "iced-common",
@@ -1646,7 +1646,7 @@ dependencies = [
 
 [[package]]
 name = "iced-reputation"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -1673,7 +1673,7 @@ dependencies = [
 
 [[package]]
 name = "iced-rooms"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "base64 0.23.1",
  "chrono",
@@ -1692,7 +1692,7 @@ dependencies = [
 
 [[package]]
 name = "iced-security"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "chacha20poly1305",
  "chrono",
@@ -1711,7 +1711,7 @@ dependencies = [
 
 [[package]]
 name = "iced-signaling"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "chrono",
  "futures-util",
@@ -1727,7 +1727,7 @@ dependencies = [
 
 [[package]]
 name = "iced-storage"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "async-trait",
  "chrono",

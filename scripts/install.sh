@@ -24,7 +24,7 @@ umask 022 # The services do not run as root and must be able to read what is ins
 #   curl -fsSL https://raw.githubusercontent.com/pwn-all/iced.cloud/main/scripts/install.sh | sudo bash -s -- --mode docker --build
 #
 #   # 1-Click Native Binary (use official SHA-256-verified release binaries):
-#   curl -fsSL https://raw.githubusercontent.com/pwn-all/iced.cloud/main/scripts/install.sh | sudo bash -s -- --mode binary --version 1.1.0
+#   curl -fsSL https://raw.githubusercontent.com/pwn-all/iced.cloud/main/scripts/install.sh | sudo bash -s -- --mode binary --version 1.2.0
 #
 #   # 1-Click Native Binary (compile Rust + WASM + Web locally from source):
 #   curl -fsSL https://raw.githubusercontent.com/pwn-all/iced.cloud/main/scripts/install.sh | sudo bash -s -- --mode binary --build
@@ -33,7 +33,7 @@ umask 022 # The services do not run as root and must be able to read what is ins
 REPO_SLUG="${ICED_REPO_SLUG:-pwn-all/iced.cloud}"
 REPO_URL="${ICED_REPO_URL:-https://github.com/${REPO_SLUG}.git}"
 INSTALL_DIR="${ICED_INSTALL_DIR:-}" # Empty: the current checkout, or /opt/iced-cloud
-ICED_VERSION="${ICED_VERSION:-1.1.0}"
+ICED_VERSION="${ICED_VERSION:-1.2.0}"
 DEPLOY_MODE="${ICED_DEPLOY_MODE:-}" # docker | binary
 FORCE_BUILD=0
 SOURCE="official prebuilt"
@@ -76,7 +76,7 @@ Deployment & Build Modes:
                                      binary = Native systemd services + Caddy HTTPS (PG + Valkey + Node 26)
   --prebuilt                       Use official prebuilt GHCR images or GitHub Release binaries (default)
   --build                          Compile locally from source instead of pulling prebuilt images/binaries
-  --version <VER>                  Release version tag (default: 1.1.0; accepts 1.1.0, v1.1.0, or latest)
+  --version <VER>                  Release version tag (default: 1.2.0; accepts 1.2.0, v1.2.0, or latest)
 
 Adaptive Resource Auto-Tuning:
   --profile <auto|small|medium|large|xl>
