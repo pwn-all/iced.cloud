@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Sanitize reqwest errors so API keys in query strings or target URLs never appear in logs.
-fn sanitize_http_error(provider: &str, err: &reqwest::Error) -> ReputationError {
+pub(crate) fn sanitize_http_error(provider: &str, err: &reqwest::Error) -> ReputationError {
     if err.is_timeout() {
         ReputationError::ProviderUnavailable(format!("{provider} request timed out"))
     } else if err.is_connect() {

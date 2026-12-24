@@ -1,3 +1,4 @@
+use crate::providers::sanitize_http_error;
 use crate::ReputationError;
 use chrono::{DateTime, Utc};
 use reqwest::StatusCode;
@@ -76,7 +77,7 @@ impl RdapClient {
             .header("accept", "application/rdap+json, application/json")
             .send()
             .await
-            .map_err(|e| ReputationError::ProviderUnavailable(format!("RDAP: {e}")))?;
+            .map_err(|e| sanitize_http_error("RDAP", &e))?;
 
         match resp.status() {
             s if s.is_success() => {}
@@ -91,7 +92,7 @@ impl RdapClient {
         let body: RdapResponse = resp
             .json()
             .await
-            .map_err(|e| ReputationError::ProviderUnavailable(format!("RDAP: {e}")))?;
+            .map_err(|e| sanitize_http_error("RDAP", &e))?;
         Ok(parse_registration_event(&body.events))
     }
 }
@@ -110,6 +111,30 @@ fn parse_registration_event(events: &[RdapEvent]) -> Option<DateTime<Utc>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The error goes to the log, where destinations have no place.
+    #[tokio::test]
+    async fn a_failed_lookup_does_not_name_the_domain() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = RdapClient::new(format!("http://{}", listener.local_addr().unwrap()));
+        let lookup = client.lookup_registration_date("private.example");
+        let hang_up = async { drop(listener.accept().await) };
+        let (failed, ()) = tokio::join!(lookup, hang_up);
+        let text = failed.unwrap_err().to_string();
+        assert!(!text.contains("private"), "{text}");
+        // And with an answer that is not JSON
+        let html = async {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let _ = socket.read(&mut [0; 4096]).await;
+            let answer = b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\n<html>";
+            socket.write_all(answer).await.unwrap();
+        };
+        let lookup = client.lookup_registration_date("private.example");
+        let (failed, ()) = tokio::join!(lookup, html);
+        let text = failed.unwrap_err().to_string();
+        assert!(!text.contains("private"), "{text}");
+    }
 
     #[test]
     fn parses_rdap_registration_event() {
