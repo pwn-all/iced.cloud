@@ -10,7 +10,7 @@ use iced_storage::{
     PeerCasOutcome, PeerRemoveOutcome, CLUSTER_BROADCAST_CHANNEL,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -310,6 +310,28 @@ struct LocalHostHandle {
     lease: HostLease,
     active_room_id: Arc<RwLock<String>>,
     tx: mpsc::Sender<ServerSignal>,
+    /// Receivers this host was told about and that it still takes for present.
+    receivers: std::sync::Mutex<HashSet<String>>,
+}
+
+impl LocalHostHandle {
+    fn receivers(&self) -> std::sync::MutexGuard<'_, HashSet<String>> {
+        self.receivers.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The queue for `signal`, after noting who it says has come or gone.
+    fn tx_for(&self, signal: &ServerSignal) -> mpsc::Sender<ServerSignal> {
+        match signal {
+            ServerSignal::PeerJoined { peer_id, .. } => {
+                self.receivers().insert(peer_id.clone());
+            }
+            ServerSignal::PeerDisconnected { peer_id } => {
+                self.receivers().remove(peer_id);
+            }
+            _ => {}
+        }
+        self.tx.clone()
+    }
 }
 
 struct LocalPeerHandle {
@@ -725,7 +747,7 @@ impl SignalingHub {
                                 .map(|g| g == h.lease.generation)
                                 .unwrap_or(true)
                             {
-                                Some((h.tx.clone(), h.lease.clone()))
+                                Some((h.tx_for(&signal), h.lease.clone()))
                             } else {
                                 None
                             }
@@ -851,7 +873,7 @@ impl SignalingHub {
     /// Captures local candidate snapshots before I/O so newly joined handles are never evicted by stale reads,
     /// and never evicts local sockets on transient backend errors.
     pub async fn reconcile_local_rooms(&self) {
-        let snapshots: Vec<(String, Option<HostLease>, Vec<String>)> = {
+        let snapshots: Vec<_> = {
             let map = self.local_rooms.read().await;
             map.iter()
                 .map(|(uid, local)| {
@@ -859,15 +881,19 @@ impl SignalingHub {
                         uid.clone(),
                         local.host.as_ref().map(|h| h.lease.clone()),
                         local.peers.keys().cloned().collect(),
+                        local.host.as_ref().map(|h| h.receivers().clone()),
                     )
                 })
                 .collect()
         };
 
         futures_util::stream::iter(snapshots)
-            .for_each_concurrent(RECONCILE_CONCURRENCY, |(uid, lease, peer_ids)| {
-                self.reconcile_local_room(uid, lease, peer_ids)
-            })
+            .for_each_concurrent(
+                RECONCILE_CONCURRENCY,
+                |(uid, lease, peer_ids, receivers)| {
+                    self.reconcile_local_room(uid, lease, peer_ids, receivers.unwrap_or_default())
+                },
+            )
             .await;
     }
 
@@ -876,6 +902,7 @@ impl SignalingHub {
         uid: String,
         observed_host_lease: Option<HostLease>,
         observed_peer_ids: Vec<String>,
+        known_receivers: HashSet<String>,
     ) {
         let room = match self.room_service.load_active_room_by_uid(&uid).await {
             Ok(room) => room,
@@ -953,7 +980,7 @@ impl SignalingHub {
 
         // Reconcile local Peers against authoritative live Valkey roster
         // (skip on transient error; ONLY evict candidates that existed prior to I/O!)
-        if !observed_peer_ids.is_empty() {
+        if !observed_peer_ids.is_empty() || !known_receivers.is_empty() {
             let Ok(live_peers) = self
                 .room_service
                 .ephemeral()
@@ -962,17 +989,24 @@ impl SignalingHub {
             else {
                 return;
             };
-            let candidate_set: std::collections::HashSet<String> =
-                observed_peer_ids.into_iter().collect();
+            let candidate_set: HashSet<String> = observed_peer_ids.into_iter().collect();
             self.abandon_stranded_admissions(&uid, &live_peers, &candidate_set)
                 .await;
-            let live_ids: std::collections::HashSet<String> =
-                live_peers.into_iter().map(|(pid, _)| pid).collect();
+            let live_ids: HashSet<String> = live_peers.into_iter().map(|(pid, _)| pid).collect();
 
             let evicted_peer_txs = {
                 let mut map = self.local_rooms.write().await;
                 let mut evicted = Vec::new();
                 if let Some(local) = map.get_mut(&uid) {
+                    // Their replica crashed or their lease lapsed, so nobody told the host
+                    if let Some(host) = &local.host {
+                        for peer_id in known_receivers.difference(&live_ids) {
+                            if host.receivers().remove(peer_id) {
+                                let peer_id = peer_id.clone();
+                                send_notice(&host.tx, ServerSignal::PeerDisconnected { peer_id });
+                            }
+                        }
+                    }
                     local.peers.retain(|pid, handle| {
                         if !candidate_set.contains(pid) || live_ids.contains(pid) {
                             true
@@ -1008,7 +1042,7 @@ impl SignalingHub {
                     r.host
                         .as_ref()
                         .filter(|h| h.lease.generation == lease.generation)
-                        .map(|h| h.tx.clone())
+                        .map(|h| h.tx_for(&signal))
                 })
             }
             .ok_or_else(|| ApiError::new(ErrorCode::RoomUnavailable, "Host offline."))?;
@@ -1399,6 +1433,7 @@ impl SignalingHub {
                 lease: lease.clone(),
                 active_room_id: active_room_id.clone(),
                 tx: tx.clone(),
+                receivers: std::sync::Mutex::default(),
             });
             prev_tx.map(|h| h.tx)
         };
@@ -1485,17 +1520,14 @@ impl SignalingHub {
                 self.abandon_admission(&room_uid, &p.peer_id).await;
                 continue;
             }
-            let _ = deliver_local(
-                &tx,
-                ServerSignal::PeerJoined {
-                    peer_id: p.peer_id.clone(),
-                    peer_name: p.peer_name,
-                    browser_family: p.browser_family,
-                    os_label: p.os_label,
-                    stage: p.stage,
-                },
-            )
-            .await;
+            let joined = ServerSignal::PeerJoined {
+                peer_id: p.peer_id.clone(),
+                peer_name: p.peer_name,
+                browser_family: p.browser_family,
+                os_label: p.os_label,
+                stage: p.stage,
+            };
+            let _ = self.route_to_host(&room_uid, &lease, joined).await;
             if matches!(
                 p.stage,
                 PeerAuthStage::AwaitingHostApproval | PeerAuthStage::Approved
@@ -1705,7 +1737,7 @@ impl SignalingHub {
 
     async fn apply_local_room_rotated(&self, room_uid: &str) {
         // Capture local peer candidates BEFORE I/O so peers joining after rotation are never evicted.
-        let candidate_peer_ids: std::collections::HashSet<String> = {
+        let candidate_peer_ids: HashSet<String> = {
             let map = self.local_rooms.read().await;
             match map.get(room_uid) {
                 Some(local) => local.peers.keys().cloned().collect(),
@@ -1735,8 +1767,7 @@ impl SignalingHub {
         };
         // Keep EVERY peer present in the authoritative post-rotation roster (both Approved peers
         // and any brand-new peer already admitted on the new invitation!).
-        let live_roster: std::collections::HashSet<String> =
-            live_entries.into_iter().map(|(pid, _)| pid).collect();
+        let live_roster: HashSet<String> = live_entries.into_iter().map(|(pid, _)| pid).collect();
 
         let (handles_to_update, evicted_txs, canonical_room_id) = {
             let mut map = self.local_rooms.write().await;
@@ -1887,6 +1918,7 @@ impl SignalingHub {
                         }
                         PeerRemoveOutcome::Removed(prev) => prev,
                     };
+                    self.forget_receiver(room_uid, &peer_id).await;
                     let Some(raw) = prev_json else {
                         return Ok(());
                     };
@@ -1950,6 +1982,7 @@ impl SignalingHub {
                     }
                     PeerRemoveOutcome::Removed(prev) => prev,
                 };
+                self.forget_receiver(room_uid, &peer_id).await;
                 if let Some(raw) = prev {
                     if let Ok(peer) = serde_json::from_str::<DistributedPeerRecord>(&raw) {
                         let _ = self
@@ -2374,7 +2407,7 @@ impl SignalingHub {
         else {
             return;
         };
-        let authorized_peers: std::collections::HashSet<String> = live_entries
+        let authorized_peers: HashSet<String> = live_entries
             .into_iter()
             .filter_map(|(pid, json)| {
                 serde_json::from_str::<DistributedPeerRecord>(&json)
@@ -2446,6 +2479,14 @@ impl SignalingHub {
         removed_tx
     }
 
+    /// The host turned this receiver away itself and needs no notice that it is gone.
+    async fn forget_receiver(&self, room_uid: &str, peer_id: &str) {
+        let map = self.local_rooms.read().await;
+        if let Some(host) = map.get(room_uid).and_then(|local| local.host.as_ref()) {
+            host.receivers().remove(peer_id);
+        }
+    }
+
     /// End an admission whose handshake cannot finish because a message got lost on our side. The
     /// receiver connects again with a new one, and nobody is blamed for a wrong PIN.
     async fn abandon_admission(&self, room_uid: &str, peer_id: &str) {
@@ -2481,7 +2522,7 @@ impl SignalingHub {
         &self,
         room_uid: &str,
         live_peers: &[(String, String)],
-        local_ids: &std::collections::HashSet<String>,
+        local_ids: &HashSet<String>,
     ) {
         let handshakes: Vec<DistributedPeerRecord> = live_peers
             .iter()
@@ -3762,6 +3803,65 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    /// A crashed replica cannot say goodbye for its receivers. Their records just run out.
+    #[tokio::test]
+    async fn the_host_learns_of_receivers_that_vanished() {
+        let cluster = TwoReplicas::start().await;
+        let mut room = cluster.host_room().await;
+        let (stays, _stays_rx) = cluster.join(&room, "198.51.100.2", 8).await;
+        let (rejected, _rejected_rx) = cluster.join(&room, "198.51.100.3", 8).await;
+        let (guessed, _guessed_rx) = cluster.join(&room, "198.51.100.6", 8).await;
+        let (left, _left_rx) = cluster.join(&room, "198.51.100.4", 8).await;
+        let (vanished, _vanished_rx) = cluster.join(&room, "198.51.100.5", 8).await;
+        for _ in 0..5 {
+            let signal = next(&mut room.host_rx).await;
+            assert!(matches!(signal, ServerSignal::PeerJoined { .. }));
+        }
+        let reject = ClientSignal::HostRejectPeer {
+            peer_id: rejected.clone(),
+        };
+        cluster.host_sends(&room, reject).await.unwrap();
+        let wrong_pin = auth_outcome(&guessed, false);
+        cluster.host_sends(&room, wrong_pin).await.unwrap();
+        cluster.peer_hub.disconnect_peer(&room.uid, &left).await;
+        let run_out = |peer_id: String| {
+            let (zset, hash) = (
+                room_peers_zset_key(&room.uid),
+                room_peer_data_hash_key(&room.uid),
+            );
+            let store = cluster.rooms.ephemeral();
+            async move {
+                store
+                    .remove_peer(&zset, &hash, &peer_id, None)
+                    .await
+                    .unwrap();
+            }
+        };
+        run_out(vanished.clone()).await;
+        while !is_farewell(&next(&mut room.host_rx).await, &left) {}
+
+        cluster.host_hub.reconcile_local_rooms().await;
+        let signal = next(&mut room.host_rx).await;
+        assert!(is_farewell(&signal, &vanished), "{signal:?}");
+        cluster.host_hub.reconcile_local_rooms().await;
+        assert!(room.host_rx.try_recv().is_err(), "everybody else is known");
+
+        // A host that connects again gets the list of receivers, and this one may be gone already
+        let (host_tx, mut host_rx) = mpsc::channel(64);
+        cluster
+            .host_hub
+            .register_host(&room.room_id, &room.host_token, host_tx)
+            .await
+            .unwrap();
+        run_out(stays.clone()).await;
+        cluster.host_hub.reconcile_local_rooms().await;
+        assert!(matches!(
+            next(&mut host_rx).await,
+            ServerSignal::PeerJoined { peer_id, .. } if peer_id == stays
+        ));
+        assert!(is_farewell(&next(&mut host_rx).await, &stays));
     }
 
     #[tokio::test]
