@@ -48,10 +48,8 @@ const DANGEROUS_FILE_EXTENSIONS: &[&str] = &[
     ".scr",
     ".bat",
     ".cmd",
-    ".com",
     ".pif",
     ".hta",
-    ".js",
     ".jse",
     ".vbs",
     ".vbe",
@@ -299,6 +297,10 @@ pub fn is_nested_shortener(host: &str) -> bool {
 }
 
 pub fn has_dangerous_file_extension(raw_path: &str) -> bool {
+    file_name_ends_with(raw_path, DANGEROUS_FILE_EXTENSIONS)
+}
+
+pub(crate) fn file_name_ends_with(raw_path: &str, extensions: &[&str]) -> bool {
     let decoded = percent_decode_str(raw_path)
         .decode_utf8_lossy()
         .to_ascii_lowercase();
@@ -306,9 +308,7 @@ pub fn has_dangerous_file_extension(raw_path: &str) -> bool {
     if last_segment.is_empty() {
         return false;
     }
-    DANGEROUS_FILE_EXTENSIONS
-        .iter()
-        .any(|ext| last_segment.ends_with(ext))
+    extensions.iter().any(|ext| last_segment.ends_with(ext))
 }
 
 fn is_ambiguous_numeric_host(raw_host: &str) -> bool {
@@ -594,6 +594,17 @@ mod tests {
                 validate_destination_url(bad, "iced.cloud").is_err(),
                 "Expected URL to be rejected: {bad}"
             );
+        }
+    }
+
+    #[test]
+    fn accepts_pages_whose_name_ends_like_a_script() {
+        for ok in [
+            "https://github.com/vercel/next.js",
+            "https://en.wikipedia.org/wiki/Node.js",
+            "https://web.archive.org/web/2020/https://example.com",
+        ] {
+            assert!(validate_destination_url(ok, "iced.cloud").is_ok(), "{ok}");
         }
     }
 

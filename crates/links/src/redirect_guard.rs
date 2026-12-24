@@ -1,10 +1,14 @@
 use crate::url_validator::{
-    has_dangerous_file_extension, resolve_public_socket_addrs, validate_destination_url,
+    file_name_ends_with, has_dangerous_file_extension, resolve_public_socket_addrs,
+    validate_destination_url,
 };
 use iced_common::{ApiError, ErrorCode};
 use reqwest::header::{CONTENT_DISPOSITION, CONTENT_TYPE, LOCATION};
 use std::collections::HashSet;
+use std::future::Future;
+use std::net::SocketAddr;
 use std::time::{Duration, Instant};
+use tokio::time::timeout_at;
 use url::Url;
 
 const DANGEROUS_CONTENT_TYPES: &[&str] = &[
@@ -23,6 +27,9 @@ const DANGEROUS_CONTENT_TYPES: &[&str] = &[
     "application/hta",
     "application/java-archive",
 ];
+
+/// Dangerous as a download, but common at the end of ordinary page addresses (`/vercel/next.js`).
+const ATTACHMENT_ONLY_EXTENSIONS: &[&str] = &[".com", ".js"];
 
 #[derive(Debug, Clone)]
 pub struct RedirectInspectResult {
@@ -46,7 +53,30 @@ pub async fn inspect_redirect_chain(
     own_public_host: &str,
     max_hops: usize,
 ) -> Result<RedirectInspectResult, ApiError> {
-    let total_deadline = Instant::now() + Duration::from_secs(5);
+    let total = Duration::from_secs(5);
+    follow_redirects(
+        initial_url,
+        own_public_host,
+        max_hops,
+        total,
+        |url| async move { resolve_public_socket_addrs(&url).await },
+    )
+    .await
+}
+
+/// `resolve` must only return addresses that are safe to connect to.
+async fn follow_redirects<F, R>(
+    initial_url: &Url,
+    own_public_host: &str,
+    max_hops: usize,
+    total: Duration,
+    resolve: F,
+) -> Result<RedirectInspectResult, ApiError>
+where
+    F: Fn(Url) -> R,
+    R: Future<Output = Result<Vec<SocketAddr>, ApiError>>,
+{
+    let total_deadline = Instant::now() + total;
     let per_hop_timeout = Duration::from_secs(2);
     let max_hops = max_hops.clamp(1, 10);
 
@@ -76,9 +106,11 @@ pub async fn inspect_redirect_chain(
         };
 
         // Resolve & validate all DNS records before connecting; pin the validated public SocketAddr!
-        let addrs = match resolve_public_socket_addrs(&current).await {
-            Ok(a) => a,
-            Err(e) => {
+        let looked_up = timeout_at(total_deadline.into(), resolve(current.clone())).await;
+        let addrs = match looked_up {
+            Err(_) => break,
+            Ok(Ok(a)) => a,
+            Ok(Err(e)) => {
                 // If an intermediate hop points to a private/loopback IP -> hard reject!
                 if hops > 0 {
                     return Err(ApiError::new(
@@ -91,41 +123,33 @@ pub async fn inspect_redirect_chain(
         };
         let pinned_addr = addrs[0];
 
-        let remaining = total_deadline.saturating_duration_since(Instant::now());
-        let step_timeout = per_hop_timeout.min(remaining);
-        if step_timeout.is_zero() {
-            break;
-        }
-
         let Ok(client) = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .no_proxy()
             .referer(false)
             .resolve(&host, pinned_addr)
-            .timeout(step_timeout)
             .user_agent("iced-cloud-safety-check/1.0")
             .build()
         else {
             break;
         };
 
-        let resp = match client.head(current.clone()).send().await {
-            Ok(r) if r.status().as_u16() == 405 || r.status().as_u16() == 501 => {
-                match client
-                    .get(current.clone())
-                    .header("Range", "bytes=0-0")
-                    .send()
-                    .await
-                {
-                    Ok(r2) => r2,
-                    Err(_) => break,
-                }
+        // One deadline for HEAD and the fallback GET together
+        let hop_deadline = total_deadline.min(Instant::now() + per_hop_timeout);
+        let probe = timeout_at(hop_deadline.into(), async {
+            let resp = client.head(current.clone()).send().await?;
+            if !matches!(resp.status().as_u16(), 405 | 501) {
+                return Ok(resp);
             }
-            Ok(r) => r,
-            Err(_) => {
-                // Target may block bots/HEAD or be temporarily slow; keep current verified URL
-                break;
-            }
+            client
+                .get(current.clone())
+                .header("Range", "bytes=0-0")
+                .send()
+                .await
+        });
+        let Ok(Ok(resp)) = probe.await else {
+            // Target may block bots/HEAD or be temporarily slow; keep current verified URL
+            break;
         };
 
         let status = resp.status().as_u16();
@@ -157,7 +181,7 @@ pub async fn inspect_redirect_chain(
 
             hops += 1;
             current = next_url;
-            if hops >= max_hops {
+            if hops > max_hops {
                 return Err(ApiError::new(
                     ErrorCode::UnsafeDestination,
                     "Destination URL exceeds the maximum allowed redirect chain depth.",
@@ -202,7 +226,9 @@ pub fn check_response_headers_for_malware(
         .and_then(|v| v.to_str().ok())
     {
         if let Some(filename) = extract_content_disposition_filename(cd) {
-            if has_dangerous_file_extension(&format!("/{filename}")) {
+            if has_dangerous_file_extension(&filename)
+                || file_name_ends_with(&filename, ATTACHMENT_ONLY_EXTENSIONS)
+            {
                 return Err(ApiError::new(
                     ErrorCode::UnsafeDestination,
                     "Destination serves a dangerous executable or installer attachment.",
@@ -236,6 +262,89 @@ mod tests {
     use super::*;
     use reqwest::header::{HeaderMap, HeaderValue};
 
+    /// Answers `/r/N` with a redirect to `/r/N-1`, and `/slow` after a second (405 for HEAD).
+    async fn redirect_server() -> SocketAddr {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let n = socket.read(&mut buf).await.unwrap_or(0);
+                    let request = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let path = request.split(' ').nth(1).unwrap_or("/");
+                    let head = match path.strip_prefix("/r/").and_then(|n| n.parse::<u32>().ok()) {
+                        Some(n) if n > 0 => format!("302 Found\r\nLocation: /r/{}", n - 1),
+                        Some(_) => "200 OK".into(),
+                        None => {
+                            tokio::time::sleep(Duration::from_millis(1200)).await;
+                            if request.starts_with("HEAD") {
+                                "405 Method Not Allowed".into()
+                            } else {
+                                "302 Found\r\nLocation: /r/0".into()
+                            }
+                        }
+                    };
+                    let _ = socket
+                        .write_all(
+                            format!(
+                                "HTTP/1.1 {head}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            )
+                            .as_bytes(),
+                        )
+                        .await;
+                });
+            }
+        });
+        addr
+    }
+
+    #[tokio::test]
+    async fn follows_as_many_redirects_as_allowed_and_keeps_the_deadlines() {
+        let addr = redirect_server().await;
+        let follow = |path: &str, max_hops, total, dns: Duration| {
+            let url = Url::parse(&format!("http://hop.example{path}")).unwrap();
+            async move {
+                let started = Instant::now();
+                let res = follow_redirects(&url, "iced.cloud", max_hops, total, |_| async move {
+                    tokio::time::sleep(dns).await;
+                    Ok(vec![addr])
+                })
+                .await;
+                (res, started.elapsed())
+            }
+        };
+        let five = Duration::from_secs(5);
+        assert_eq!(
+            follow("/r/1", 1, five, Duration::ZERO)
+                .await
+                .0
+                .unwrap()
+                .hop_count,
+            1
+        );
+        assert!(follow("/r/2", 1, five, Duration::ZERO).await.0.is_err());
+        assert_eq!(
+            follow("/r/5", 5, five, Duration::ZERO)
+                .await
+                .0
+                .unwrap()
+                .hop_count,
+            5
+        );
+
+        // HEAD and the fallback GET share the two seconds of one hop
+        let (res, took) = follow("/slow", 5, five, Duration::ZERO).await;
+        assert_eq!(res.unwrap().hop_count, 0);
+        assert!(took < Duration::from_millis(2300), "{took:?}");
+
+        // DNS counts towards the total
+        let half = Duration::from_millis(500);
+        let (_, took) = follow("/r/5", 5, half, Duration::from_millis(400)).await;
+        assert!(took < Duration::from_millis(700), "{took:?}");
+    }
+
     #[test]
     fn blocks_executable_content_type_and_disposition() {
         let mut h1 = HeaderMap::new();
@@ -251,6 +360,13 @@ mod tests {
             HeaderValue::from_static(r#"attachment; filename="invoice.pdf.exe""#),
         );
         assert!(check_response_headers_for_malware(&h2).is_err());
+
+        for name in ["update.js", "SETUP.COM", "update%2Ejs"] {
+            let mut h = HeaderMap::new();
+            let value = format!("attachment; filename={name}");
+            h.insert(CONTENT_DISPOSITION, value.parse().unwrap());
+            assert!(check_response_headers_for_malware(&h).is_err(), "{name}");
+        }
 
         let mut h3 = HeaderMap::new();
         h3.insert(
