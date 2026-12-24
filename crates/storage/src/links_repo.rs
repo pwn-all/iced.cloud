@@ -1249,6 +1249,7 @@ impl LinkRepository for PgLinkRepository {
             .map_err(|e| StorageError::Database(e.to_string()))?;
 
         if global_count >= MAX_STORED_REPORTS_GLOBAL {
+            tracing::warn!("Abuse report table is full, new reports are dropped");
             return Ok(None);
         }
 

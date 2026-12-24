@@ -1530,12 +1530,15 @@ impl LinkService {
             }
         }
 
-        // 3. Global intake rate limits (checked after PoW)
+        // 3. Global load shedding (checked after PoW). Reports about invented IDs count here, so a
+        // small or daily budget would let a few clients switch off reporting for everyone.
         self.rate_limiter
-            .check_window("abuse_report_global_1m", "all", 60, 60)
-            .await?;
-        self.rate_limiter
-            .check_window("abuse_report_global_24h", "all", 2_000, 86_400)
+            .check_window(
+                "abuse_report_global_1m",
+                "all",
+                GLOBAL_LOAD_SHED_PER_MIN,
+                60,
+            )
             .await?;
 
         let reference = Uuid::new_v4();
@@ -1965,6 +1968,54 @@ mod tests {
             .issue_create_link_pow_challenge("sess", owner)
             .await
             .is_ok());
+    }
+
+    /// Reports about invented IDs count too, and an IPv6 customer can hold 65,536 networks.
+    #[tokio::test]
+    async fn nobody_can_switch_off_abuse_reports_for_everyone_else() {
+        let f = build_fixture();
+        let mut pow = f.service.pow_settings.snapshot();
+        pow.abuse_report_pow_enabled = false;
+        f.service.pow_settings.update(pow);
+        let visitor: IpAddr = "198.51.100.10".parse().unwrap();
+        let report = |id: &str, ip: IpAddr| {
+            let request = AbuseReportRequest {
+                resource_id: id.into(),
+                resource_type: None,
+                category: "phishing".into(),
+                details: String::new(),
+                pow: None,
+                client_session: "sess".into(),
+            };
+            f.service.report_abuse(request, ip, |_| async { Ok(false) })
+        };
+
+        // One IPv6 site: 5 reports in ten minutes and 20 a day for a network, eight times that here
+        let mut accepted = Vec::new();
+        for window in 0..6u32 {
+            let mut count = 0;
+            for network in window * 100..window * 100 + 100 {
+                let ip = format!("2001:db8:1:{network:x}::1").parse().unwrap();
+                count += usize::from(report("ahJ2bG3", ip).await.is_ok());
+            }
+            accepted.push(count);
+            f.clock.advance(Duration::seconds(601));
+        }
+        assert_eq!(accepted, [40, 40, 40, 40, 0, 0]);
+
+        // Many ordinary visitors in one minute
+        for host in 0..2_100u32 {
+            let ip = IpAddr::from((0x0a00_0000 + host).to_be_bytes());
+            assert!(report("ahJ2bG3", ip).await.is_ok());
+        }
+        let created = f
+            .service
+            .create_link(default_create_req("https://example.org/a"), None, visitor)
+            .await
+            .unwrap();
+        assert!(report(&created.id, visitor).await.unwrap().persisted);
+        let elsewhere = "2001:db8:2::1".parse().unwrap();
+        assert!(report(&created.id, elsewhere).await.unwrap().persisted);
     }
 
     #[tokio::test]
