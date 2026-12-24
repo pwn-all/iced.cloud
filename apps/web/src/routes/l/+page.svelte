@@ -116,6 +116,8 @@
 	let selectedCountry: string | null = null;
 	let chartLoading = false;
 	let rotatedAdminUrl = '';
+	let rotating = false;
+	let rotationUnanswered = false;
 	let mgmtNotice = '';
 	let mgmtError = '';
 	let qrOpen = false;
@@ -159,6 +161,8 @@
 	async function openLink() {
 		visit.abort();
 		visit = new AbortController();
+		rotatedAdminUrl = mgmtNotice = mgmtError = '';
+		rotating = rotationUnanswered = false;
 		const parsed = parseLinkFragment(window.location.hash);
 		if (!parsed) {
 			view = 'melted';
@@ -685,16 +689,32 @@
 	}
 
 	async function rotateAdminKey() {
-		if (!info) return;
+		// One at a time: only the key of the last rotation works.
+		if (!info || rotating) return;
+		const { signal } = visit;
+		rotating = true;
+		mgmtError = '';
+		mgmtNotice = '';
 		try {
 			const res = await request<{ admin_url: string; admin_secret: string }>(
 				`/api/v1/manage/links/${info.id}/rotate-key`,
 				{ method: 'POST', csrfToken }
 			);
 			rotatedAdminUrl = res.admin_url;
-			mgmtNotice = 'Key rotated! Previous keys and sessions are now invalid. Save the new link below.';
+			rotationUnanswered = false;
+			mgmtNotice =
+				'Key rotated. The old private link and all other management sessions no longer work. Save the new link below.';
 		} catch (err) {
-			mgmtError = err instanceof ApiClientError ? err.message : 'Failed to rotate key.';
+			if (signal.aborted) return;
+			if (err instanceof ApiClientError && err.status < 500) {
+				mgmtError = err.message;
+			} else {
+				// The server may have changed the key all the same.
+				rotatedAdminUrl = '';
+				rotationUnanswered = true;
+			}
+		} finally {
+			if (!signal.aborted) rotating = false;
 		}
 	}
 
@@ -859,7 +879,7 @@
 					<MaterialIcons name={info.status === 'active' ? 'pause' : 'play'} size={15} />
 					<span>{info.status === 'active' ? 'Pause' : 'Resume'}</span>
 				</button>
-				<button type="button" class="btn btn-sm" on:click={rotateAdminKey} title="Rotate private admin key">
+				<button type="button" class="btn btn-sm" disabled={rotating} on:click={rotateAdminKey} title="Rotate private admin key">
 					<MaterialIcons name="key" size={15} />
 					<span>Rotate</span>
 				</button>
@@ -893,6 +913,12 @@
 		{/if}
 		{#if mgmtError}
 			<div class="alert alert-error" role="alert">{mgmtError}</div>
+		{/if}
+		{#if rotationUnanswered}
+			<div class="alert alert-warning" role="alert">
+				The server did not answer, so your private link may no longer work. Press Rotate again to get a new one
+				before you leave this page.
+			</div>
 		{/if}
 		{#if rotatedAdminUrl}
 			<div class="alert alert-warning">

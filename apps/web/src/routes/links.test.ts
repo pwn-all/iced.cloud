@@ -7,9 +7,9 @@ const refusal = (status: number, message: string) => json({ error: { code: 'X', 
 const link = { id: 'abcdefg', status: 'active', expires_at: '', remaining_seconds: 60, successful_opens: 0, max_opens: null };
 
 let app: Record<string, unknown>;
-async function open(...answers: Response[]) {
+async function open(...answers: (Response | null)[]) {
 	const queue = [...answers];
-	vi.stubGlobal('fetch', async () => queue.shift()!);
+	vi.stubGlobal('fetch', async () => queue.shift() ?? Promise.reject(new TypeError('Failed to fetch')));
 	app = mount(LinksPage, { target: document.body });
 	await settle();
 }
@@ -38,9 +38,21 @@ it('asks to sign in only when nobody is signed in', async () => {
 
 it('does not keep an old error beside a new management link', async () => {
 	await open(json({ csrf_token: 'c' }), json({ links: [link] }),
-		refusal(503, 'Try again.'), json({ admin_url: 'https://one.example/l#abcdefg!key' }));
+		refusal(429, 'Try again.'), json({ admin_url: 'https://one.example/l#abcdefg!key' }));
 	await reissue();
 	expect(alertText()).toBe('Try again.');
+	await reissue();
+	expect(document.body.textContent).toContain('abcdefg!key');
+	expect(alertText()).toBe('');
+});
+
+it('says that the key may have changed when the server gives no answer', async () => {
+	await open(json({ csrf_token: 'c' }), json({ links: [link] }),
+		null, refusal(502, ''), json({ admin_url: 'https://one.example/l#abcdefg!key' }));
+	for (let i = 0; i < 2; i++) {
+		await reissue();
+		expect(alertText()).toContain('management link of #abcdefg may no longer work');
+	}
 	await reissue();
 	expect(document.body.textContent).toContain('abcdefg!key');
 	expect(alertText()).toBe('');

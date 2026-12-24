@@ -44,7 +44,10 @@
 			);
 			rotatedUrl = res.admin_url;
 		} catch (err) {
-			errorMsg = err instanceof ApiClientError ? err.message : 'Failed to rotate key.';
+			errorMsg =
+				err instanceof ApiClientError && err.status < 500
+					? err.message
+					: `The server did not answer, so the private management link of #${id} may no longer work. Press Reissue Key again to get a new one.`;
 		}
 	}
 

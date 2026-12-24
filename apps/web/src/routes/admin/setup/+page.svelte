@@ -25,6 +25,7 @@
 	let showPassword = false;
 	let submitting = false;
 	let errorMsg = '';
+	let unanswered = false;
 	let createdPath = '';
 	let createdFullUrl = '';
 	let copied = false;
@@ -86,10 +87,16 @@
 			passwordConfirm = '';
 			view = 'completed';
 		} catch (err) {
-			if (err instanceof ApiClientError && err.status === 404) {
-				view = 'locked';
+			if (!(err instanceof ApiClientError) || err.status >= 500) {
+				unanswered = true;
+				errorMsg = 'The server did not answer, so the setup may be finished or not. Please try again.';
+			} else if (err.status !== 404) {
+				errorMsg = err.message;
+			} else if (unanswered) {
+				errorMsg =
+					'The setup was already finished, but its answer with the secret admin URL was lost and cannot be repeated. To start again, delete the row in the database table admin_panel_config and reload this page.';
 			} else {
-				errorMsg = err instanceof ApiClientError ? err.message : 'Unable to complete admin setup.';
+				view = 'locked';
 			}
 		} finally {
 			submitting = false;

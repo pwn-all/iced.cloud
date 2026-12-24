@@ -22,6 +22,7 @@ interface Pending {
 	url: string;
 	init: RequestInit;
 	reply: (body: unknown, status?: number) => Promise<void>;
+	lose: () => Promise<void>;
 }
 let requests: Pending[] = [];
 
@@ -64,6 +65,10 @@ beforeEach(() => {
 			url, init, path: new URL(url, 'https://iced.test').pathname + new URL(url, 'https://iced.test').search,
 			reply: async (body, status = 200) => {
 				resolve(new Response(JSON.stringify(body), { status }));
+				await settle();
+			},
+			lose: async () => {
+				reject(new TypeError('Failed to fetch'));
 				await settle();
 			}
 		});
@@ -183,5 +188,94 @@ describe('managing a link', () => {
 		const change = requests.at(-1)!;
 		expect(change.init.method).toBe('PATCH');
 		expect(JSON.stringify(change.init.headers)).not.toContain('token-of-this-site');
+	});
+
+	const press = async (label: string) => {
+		range(label).click();
+		await settle();
+	};
+	const NEW_KEY = { admin_secret: 'x', admin_url: 'https://iced.test/l#abcdefg!NEWKEY' };
+
+	for (const [reason, fail] of [
+		['the connection breaks', (r: Pending) => r.lose()],
+		['a proxy answers for the server', (r: Pending) => r.reply('Bad gateway', 502)]
+	] as const) {
+		it(`says that the key may have changed when ${reason}, and rotates again`, async () => {
+			await manage();
+			await press('Rotate');
+			await fail(pending('/rotate-key'));
+			expect(text()).toContain('may no longer work');
+			expect(text()).toContain('Press Rotate again');
+
+			// The warning has to survive other actions: without a new key the owner is locked out.
+			await press('Pause');
+			await requests.at(-1)!.reply({ ...LINK, status: 'paused' });
+			expect(text()).toContain('Press Rotate again');
+
+			await press('Rotate');
+			await pending('/rotate-key').reply(NEW_KEY);
+			expect(requests.filter((r) => r.path.endsWith('/rotate-key'))).toHaveLength(2);
+			expect(text()).toContain(NEW_KEY.admin_url);
+			expect(text()).not.toContain('Press Rotate again');
+		});
+	}
+
+	it('hides a new private link once a later rotation may have replaced it', async () => {
+		await manage();
+		await press('Rotate');
+		await pending('/rotate-key').reply(NEW_KEY);
+		await press('Rotate');
+		await pending('/rotate-key').lose();
+		expect(text()).not.toContain(NEW_KEY.admin_url);
+	});
+
+	it('keeps the old private link when the server refuses to rotate', async () => {
+		await manage();
+		await press('Rotate');
+		await pending('/rotate-key').reply({ error: { code: 'RATE_LIMITED', message: 'Slow down.' } }, 429);
+		expect(text()).toContain('Slow down.');
+		expect(text()).not.toContain('may no longer work');
+	});
+
+	it('sends one rotation at a time, so that the key on the page is the last one', async () => {
+		await manage();
+		range('Rotate').click();
+		range('Rotate').click();
+		await settle();
+		expect(requests.filter((r) => r.path.endsWith('/rotate-key'))).toHaveLength(1);
+	});
+
+	it('keeps managing the link after a rotation', async () => {
+		vi.stubGlobal('confirm', () => true);
+		await manage();
+		await press('Rotate');
+		await pending('/rotate-key').reply(NEW_KEY);
+		expect(text()).toContain('all other management sessions no longer work');
+		expect(text()).not.toContain('sessions are now invalid');
+
+		await press('Pause');
+		await requests.at(-1)!.reply({ ...LINK, status: 'paused' });
+		expect(text()).toContain('Link temporarily paused.');
+		await press('Save');
+		await requests.at(-1)!.reply(LINK);
+		expect(text()).toContain('Access policies updated.');
+		// Still there: the owner may not have saved it yet.
+		expect(text()).toContain(NEW_KEY.admin_url);
+		await press('Delete');
+		expect(requests.at(-1)!.init.method).toBe('DELETE');
+		await requests.at(-1)!.reply({ deleted: true });
+		expect(text()).not.toContain('Access policies updated.');
+	});
+
+	it('does not show the new key of one link on the page of another', async () => {
+		await manage();
+		await press('Rotate');
+		await pending('/rotate-key').reply(NEW_KEY);
+		window.location.hash = '#hijkmnp';
+		await settle();
+		await requests.find((r) => r.path.endsWith('/links/hijkmnp'))!.reply({ ...LINK, id: 'hijkmnp' });
+		await pending('hijkmnp/analytics').reply(stats(1));
+		expect(text()).toContain('#hijkmnp');
+		expect(text()).not.toContain(NEW_KEY.admin_url);
 	});
 });
