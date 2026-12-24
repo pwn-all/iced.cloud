@@ -17,7 +17,7 @@
 | PoW challenges & admission tokens | Valkey | 60–120 seconds (single-use) | Atomic `GETDEL` on use or TTL expiry |
 | Rate-limit counters & temporary IP bans | Valkey | Window duration (one minute to one day) or ban duration (15m / 1h / 24h) | Stored under HMAC-SHA-256(`ICED_RATE_LIMIT_PEPPER_HEX`, ip_bucket); the pepper changes only when the operator replaces it; auto-expired via TTL |
 | Short-lived management & auth sessions | Valkey | 30 min (management, admin panel) / 7 days (account, revocable) | Stored under a hash of the session token; Valkey TTL + explicit DEL on logout/rotation/deletion |
-| Abuse reports | PostgreSQL | 90 days, or 30 days after a moderator closed the report | Contains link or room ID, category, sanitized notes and a keyed hash of the reporter IP against duplicate reports; the cleanup replaces that hash after 24 hours |
+| Abuse reports | PostgreSQL | 90 days, or 30 days after a moderator closed the report; the cleanup runs every 15 minutes | Contains link or room ID, category, sanitized notes and a keyed hash of the reporter IP against duplicate reports; the cleanup replaces that hash after 24 hours |
 | Registered accounts & passkeys | PostgreSQL | Until user deletes account | Immediate cascade deletion via `/account` |
 
 The administrator can set both link lifetimes between 1 and 3,650 days in the admin panel. An operator who changes them should publish the new values.

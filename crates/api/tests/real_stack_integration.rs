@@ -815,6 +815,73 @@ async fn real_valkey_unreadable_roster_does_not_look_empty_to_the_host() {
     assert!(connect().await.is_ok());
 }
 
+fn assemble_state(pool: sqlx::PgPool, ephemeral: Arc<dyn EphemeralStore>) -> Arc<AppState> {
+    AppState::assemble(
+        Arc::new(AppConfig::for_testing()),
+        Arc::new(SystemClock),
+        Arc::new(PgLinkRepository::new(pool.clone())),
+        Arc::new(PgAccountRepository::new(pool.clone())),
+        Arc::new(PgAdminRepository::new(pool)),
+        ephemeral.clone(),
+        Arc::new(TestGeoIpProvider::new()),
+        Arc::new(TestIpIntelligence::default()),
+        Arc::new(ReputationEngine::new(vec![], ephemeral, false)),
+        Arc::new(RuntimePowSettings::new(
+            DynamicPowSettings::testing_default(8),
+        )),
+    )
+    .unwrap()
+}
+
+#[tokio::test]
+async fn real_valkey_a_report_that_could_not_be_counted_can_be_sent_again() {
+    let Some((_serial, pool, valkey)) = connect_real_stack().await else {
+        return;
+    };
+    let id = insert_link(
+        &PgLinkRepository::new(pool.clone()),
+        chrono::Duration::hours(1),
+    )
+    .await;
+    let state = assemble_state(pool, valkey.clone());
+    // Another address each time, as the limits per address outlive a test run
+    let ip = IpAddr::from((0x0A00_0000 | Utc::now().timestamp_subsec_micros()).to_be_bytes());
+    let report = |session: &'static str| {
+        let (state, id) = (state.clone(), id.clone());
+        async move {
+            let challenge = state
+                .links
+                .issue_abuse_pow_challenge(&id, session, ip)
+                .await
+                .unwrap()
+                .challenge
+                .unwrap();
+            let request = iced_links::AbuseReportRequest {
+                resource_id: id,
+                resource_type: None,
+                category: "spam".into(),
+                details: String::new(),
+                pow: Some(solve_pow(&challenge)),
+                client_session: session.into(),
+            };
+            state
+                .links
+                .report_abuse(request, ip, |_| async { Ok(false) })
+                .await
+        }
+    };
+    let counter = format!("abuse:res:24h:link:{id}");
+    valkey.set_ex(&counter, "damaged", 60).await.unwrap();
+    assert!(report("report-1").await.is_err());
+    valkey.del(&counter).await.unwrap();
+    assert!(report("report-2").await.unwrap().persisted);
+    assert!(!report("report-3").await.unwrap().persisted, "a duplicate");
+    let limiter =
+        iced_storage::RateLimiter::new(state.ephemeral.clone(), state.config.rate_limit_pepper);
+    let marker = format!("abuse:dedup:link:{id}:{}", limiter.ip_hash(ip));
+    assert!(valkey.ttl_secs(&marker).await.unwrap() > Some(80_000));
+}
+
 #[tokio::test]
 async fn real_postgres_failing_cleanup_is_reported_although_the_leader_lock_works() {
     let Some((_serial, pool, _valkey)) = connect_real_stack().await else {
@@ -829,24 +896,12 @@ async fn real_postgres_failing_cleanup_is_reported_although_the_leader_lock_work
         )
         .await
         .unwrap();
-    let clock = Arc::new(SystemClock);
-    let ephemeral: Arc<dyn EphemeralStore> =
-        Arc::new(iced_storage::MemoryEphemeralStore::new(clock.clone()));
-    let state = AppState::assemble(
-        Arc::new(AppConfig::for_testing()),
-        clock,
-        Arc::new(PgLinkRepository::new(empty.clone())),
-        Arc::new(PgAccountRepository::new(empty.clone())),
-        Arc::new(PgAdminRepository::new(empty)),
-        ephemeral.clone(),
-        Arc::new(TestGeoIpProvider::new()),
-        Arc::new(TestIpIntelligence::default()),
-        Arc::new(ReputationEngine::new(vec![], ephemeral, false)),
-        Arc::new(RuntimePowSettings::new(
-            DynamicPowSettings::testing_default(8),
-        )),
-    )
-    .unwrap();
+    let state = assemble_state(
+        empty,
+        Arc::new(iced_storage::MemoryEphemeralStore::new(Arc::new(
+            SystemClock,
+        ))),
+    );
 
     assert!(state.run_cleanup_cycle_as_leader(1).await);
     let metrics = state
@@ -935,6 +990,91 @@ async fn real_postgres_policy_edits_respect_expiry_and_wipe_finished_links() {
         .update_policies(&id, Utc::now(), max_opens(9))
         .await
         .is_err());
+
+    // The link expires while the edit waits for its row
+    let id = insert_link(&repo, chrono::Duration::milliseconds(300)).await;
+    let mut other = pool.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM links WHERE id = $1 FOR UPDATE")
+        .bind(&id)
+        .execute(&mut *other)
+        .await
+        .unwrap();
+    let revive = LinkPolicyUpdate {
+        expires_at: Some(late),
+        ..Default::default()
+    };
+    let edit = repo.update_policies(&id, Utc::now(), revive);
+    let (edited, ()) = tokio::join!(edit, async {
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        other.commit().await.unwrap();
+    });
+    assert!(matches!(
+        edited,
+        Err(iced_storage::StorageError::Conflict(_))
+    ));
+
+    // Two edits that were each checked against an empty list
+    let id = insert_link(&repo, chrono::Duration::hours(1)).await;
+    let allow = LinkPolicyUpdate {
+        geo_allow_countries: Some(vec!["DE".into()]),
+        ..Default::default()
+    };
+    let block = LinkPolicyUpdate {
+        geo_block_countries: Some(vec!["FR".into()]),
+        ..Default::default()
+    };
+    repo.update_policies(&id, Utc::now(), allow).await.unwrap();
+    let edited = repo.update_policies(&id, Utc::now(), block).await;
+    assert!(matches!(
+        edited,
+        Err(iced_storage::StorageError::Conflict(_))
+    ));
+}
+
+#[tokio::test]
+async fn real_postgres_cleanup_wipes_links_that_an_old_version_left_used_up() {
+    let Some((_serial, pool, _valkey)) = connect_real_stack().await else {
+        return;
+    };
+    let repo = PgLinkRepository::new(pool.clone());
+    let mut left = Vec::new();
+    for (status, opens, limit) in [
+        ("paused", 3, Some(3)),
+        ("active", 3, Some(2)),
+        ("active", 2, Some(3)),
+        ("active", 3, None::<i64>),
+        ("blocked_malicious", 3, Some(3)),
+    ] {
+        let id = insert_link(&repo, chrono::Duration::hours(1)).await;
+        sqlx::query(
+            "UPDATE links SET status = $2, successful_opens = $3, max_opens = $4 WHERE id = $1",
+        )
+        .bind(&id)
+        .bind(status)
+        .bind(opens)
+        .bind(limit)
+        .execute(&pool)
+        .await
+        .unwrap();
+        left.push(id);
+    }
+    repo.purge_expired(Utc::now()).await.unwrap();
+    let mut seen = Vec::new();
+    for id in &left {
+        let link = repo.get_link(id).await.unwrap().unwrap();
+        seen.push((link.status, link.envelope.is_some()));
+    }
+    use iced_common::LinkStatus::{Active, BlockedMalicious, Expired};
+    assert_eq!(
+        seen,
+        [
+            (Expired, false),
+            (Expired, false),
+            (Active, true),
+            (Active, true),
+            (BlockedMalicious, true)
+        ]
+    );
 }
 
 #[tokio::test]
@@ -987,14 +1127,34 @@ async fn real_postgres_analytics_deduplicate_labels_and_cap_their_number() {
     }
     open("r7.example".into(), vec![]).await.unwrap();
 
+    // Several new labels in one event: together they must not exceed the cap either
+    sqlx::query(
+        "INSERT INTO link_analytics_dimensions (link_id, dimension, label, count)
+         SELECT $1, 'attribution', 'n=' || i, 5 FROM generate_series(1, 497) i",
+    )
+    .bind(&id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let pairs = (0..5).map(|i| ("new".to_string(), i.to_string()));
+    let known = ("source".to_string(), "x".to_string());
+    open("r7.example".into(), pairs.chain([known]).collect())
+        .await
+        .unwrap();
+    let more = ["y", "z"].map(|v| ("new".to_string(), v.to_string()));
+    open("r7.example".into(), more.into()).await.unwrap();
+
     let sum = repo
         .get_analytics(&id, AnalyticsGranularity::Hour)
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(sum.total_successful_opens, 10);
-    assert_eq!(sum.countries[0].count, 10);
-    assert_eq!(sum.attribution[0].count, 1);
+    assert_eq!(sum.total_successful_opens, 12);
+    assert_eq!(sum.countries[0].count, 12);
+    assert_eq!(sum.attribution.len(), 501, "500 labels plus `other`");
+    let attributed = |label: &str| sum.attribution.iter().find(|a| a.label == label);
+    assert_eq!(attributed("source=x").unwrap().count, 2);
+    assert_eq!(attributed("other").unwrap().count, 5);
     assert_eq!(sum.referrers.len(), 501, "500 labels plus `other`");
     let count = |label: &str| {
         sum.referrers
@@ -1004,7 +1164,7 @@ async fn real_postgres_analytics_deduplicate_labels_and_cap_their_number() {
             .count
     };
     assert_eq!(count("other"), 7);
-    assert_eq!(count("r7.example"), 6);
+    assert_eq!(count("r7.example"), 8);
 }
 
 #[tokio::test]
@@ -1064,6 +1224,48 @@ async fn real_postgres_abuse_reports_expire_lose_the_reporter_and_share_one_cap(
     assert!(hashes.contains(&"h3"));
     let distinct: std::collections::HashSet<_> = hashes.iter().collect();
     assert_eq!(distinct.len(), 3, "moderators still see three reporters");
+
+    // More than one batch, as after an upgrade
+    sqlx::query(
+        "INSERT INTO abuse_reports (resource_id, resource_type, category, created_at)
+         SELECT 'zzzzzz5', 'room', 'spam', $1 FROM generate_series(1, 2500)",
+    )
+    .bind(now - chrono::Duration::days(91))
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert_eq!(repo.purge_abuse_reports(now).await.unwrap(), 2_500);
+
+    // Two moderators edit one report: both get back what they wrote themselves
+    let admin = Arc::new(PgAdminRepository::new(pool.clone()));
+    let report: uuid::Uuid =
+        sqlx::query_scalar("SELECT id FROM abuse_reports WHERE reporter_ip_hash = 'h3'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    let moderators: Vec<_> = ["first", "second"]
+        .into_iter()
+        .map(|name| {
+            let admin = admin.clone();
+            tokio::spawn(async move {
+                for i in 0..100 {
+                    let notes = format!("{name} {i}");
+                    let got = admin
+                        .update_abuse_report(report, "reviewing", &notes)
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    assert_eq!(
+                        (got.status.as_str(), got.moderator_notes),
+                        ("reviewing", notes)
+                    );
+                }
+            })
+        })
+        .collect();
+    for m in moderators {
+        m.await.unwrap();
+    }
 
     // One free slot: concurrent reports about different resources must not both take it
     sqlx::query("TRUNCATE abuse_reports")

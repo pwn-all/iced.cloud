@@ -68,7 +68,7 @@ pub struct LinkRecord {
 }
 
 impl LinkRecord {
-    fn is_finished(&self, now: DateTime<Utc>) -> bool {
+    pub fn is_finished(&self, now: DateTime<Utc>) -> bool {
         self.expires_at <= now
             || self
                 .max_opens
@@ -101,6 +101,11 @@ impl LinkRecord {
         }
         if let Some(gb) = update.geo_block_countries {
             self.geo_block_countries = gb;
+        }
+        if !self.geo_allow_countries.is_empty() && !self.geo_block_countries.is_empty() {
+            return Err(StorageError::Conflict(
+                "Allowlist and blocklist countries cannot both be non-empty.".into(),
+            ));
         }
         if let Some(bt) = update.block_tor {
             self.block_tor = bt;
@@ -356,7 +361,7 @@ pub trait LinkRepository: Send + Sync {
     /// past their retention (closed ones earlier than open ones) in bounded batches.
     async fn purge_abuse_reports(&self, now: DateTime<Utc>) -> Result<u64, StorageError>;
 
-    /// Periodic cleanup: wipe destination ciphertexts past `expires_at`,
+    /// Periodic cleanup: wipe destination ciphertexts of expired and used-up links,
     /// and delete links + analytics past `max_expires_at` (preserving `issued_ids`).
     async fn purge_expired(&self, now: DateTime<Utc>) -> Result<(u64, u64), StorageError>;
     async fn health_check(&self) -> Result<(), StorageError>;
@@ -722,6 +727,7 @@ impl LinkRepository for PgLinkRepository {
         now: DateTime<Utc>,
         update: LinkPolicyUpdate,
     ) -> Result<LinkRecord, StorageError> {
+        let started = std::time::Instant::now();
         let mut tx = self
             .pool
             .begin()
@@ -752,8 +758,9 @@ impl LinkRepository for PgLinkRepository {
 
         let mut current = row_to_link(&row);
 
-        // Evaluated inside the FOR UPDATE transaction
-        current.apply_update(now, update)?;
+        // Evaluated inside the FOR UPDATE transaction. The link may have expired during the wait for it.
+        let waited = Duration::from_std(started.elapsed()).unwrap_or_default();
+        current.apply_update(now + waited, update)?;
 
         let os_strings: Vec<String> = current
             .allowed_os
@@ -964,20 +971,25 @@ impl LinkRepository for PgLinkRepository {
                 // The totals row locked above serializes events per link, so the cap holds under load
                 sqlx::query(
                     r#"
-                    INSERT INTO link_analytics_dimensions (link_id, dimension, label, count)
-                    SELECT DISTINCT $1, d.dim, CASE
-                        WHEN EXISTS (
+                    WITH incoming AS (
+                        SELECT DISTINCT d.dim, d.lbl, EXISTS (
                             SELECT 1 FROM link_analytics_dimensions k
                             WHERE k.link_id = $1 AND k.dimension = d.dim AND k.label = d.lbl
-                        ) OR (
+                        ) AS known
+                        FROM UNNEST($2::text[], $3::text[]) AS d(dim, lbl)
+                    ), numbered AS (
+                        SELECT i.*, ROW_NUMBER() OVER (PARTITION BY dim, known ORDER BY lbl) + (
                             SELECT COUNT(*) FROM link_analytics_dimensions k
-                            WHERE k.link_id = $1 AND k.dimension = d.dim
-                        ) < $4 THEN d.lbl
-                        ELSE $5
-                    END, 1
-                    FROM UNNEST($2::text[], $3::text[]) AS d(dim, lbl)
+                            WHERE k.link_id = $1 AND k.dimension = i.dim
+                        ) AS place
+                        FROM incoming i
+                    )
+                    INSERT INTO link_analytics_dimensions (link_id, dimension, label, count)
+                    SELECT $1, dim, CASE WHEN known OR place <= $4 THEN lbl ELSE $5 END, COUNT(*)
+                    FROM numbered
+                    GROUP BY 2, 3
                     ON CONFLICT (link_id, dimension, label) DO UPDATE SET
-                        count = link_analytics_dimensions.count + 1
+                        count = link_analytics_dimensions.count + EXCLUDED.count
                     "#,
                 )
                 .bind(&event.link_id)
@@ -1287,28 +1299,39 @@ impl LinkRepository for PgLinkRepository {
         .await
         .map_err(|e| StorageError::Database(e.to_string()))?;
 
-        let deleted = sqlx::query(
-            r#"
-            DELETE FROM abuse_reports
-            WHERE id IN (
-                SELECT id FROM abuse_reports
-                WHERE created_at < $1
-                   OR (status IN ('actioned', 'dismissed') AND updated_at < $2)
-                LIMIT 1000
+        // Small batches, so that no statement holds many rows. All stored reports fit into one run.
+        const BATCH: i64 = 1_000;
+        let mut deleted = 0;
+        for _ in 0..=MAX_STORED_REPORTS_GLOBAL / BATCH {
+            let batch = sqlx::query(
+                r#"
+                DELETE FROM abuse_reports
+                WHERE id IN (
+                    SELECT id FROM abuse_reports
+                    WHERE created_at < $1
+                       OR (status IN ('actioned', 'dismissed') AND updated_at < $2)
+                    LIMIT $3
+                )
+                "#,
             )
-            "#,
-        )
-        .bind(now - Duration::days(ABUSE_REPORT_RETENTION_DAYS))
-        .bind(now - Duration::days(CLOSED_ABUSE_REPORT_RETENTION_DAYS))
-        .execute(&self.pool)
-        .await
-        .map_err(|e| StorageError::Database(e.to_string()))?
-        .rows_affected();
+            .bind(now - Duration::days(ABUSE_REPORT_RETENTION_DAYS))
+            .bind(now - Duration::days(CLOSED_ABUSE_REPORT_RETENTION_DAYS))
+            .bind(BATCH)
+            .execute(&self.pool)
+            .await
+            .map_err(|e| StorageError::Database(e.to_string()))?
+            .rows_affected();
+            deleted += batch;
+            if batch < BATCH as u64 {
+                break;
+            }
+        }
         Ok(deleted)
     }
 
     async fn purge_expired(&self, now: DateTime<Utc>) -> Result<(u64, u64), StorageError> {
-        // 1. Wipe expired destination URLs while retaining analytics until max_expires_at
+        // 1. Wipe destinations of expired and used-up links while retaining analytics until
+        // max_expires_at. An edit in version 1.1.0 could leave a link used up without wiping it.
         let wiped = sqlx::query(
             r#"
             UPDATE links
@@ -1317,7 +1340,11 @@ impl LinkRepository for PgLinkRepository {
                 destination_nonce = NULL,
                 wrapped_dek = NULL,
                 wrapped_dek_nonce = NULL
-            WHERE expires_at <= $1 AND destination_ciphertext IS NOT NULL
+            WHERE destination_ciphertext IS NOT NULL
+              AND (
+                  expires_at <= $1
+                  OR (status IN ('active', 'paused') AND successful_opens >= max_opens)
+              )
             "#,
         )
         .bind(now)
@@ -1807,7 +1834,7 @@ impl LinkRepository for MemoryLinkRepository {
         let mut st = self.state.lock().await;
         let mut wiped = 0u64;
         for link in st.links.values_mut() {
-            if link.expires_at <= now && link.envelope.is_some() {
+            if link.is_finished(now) && link.envelope.is_some() {
                 link.status = LinkStatus::Expired;
                 link.envelope = None;
                 wiped += 1;

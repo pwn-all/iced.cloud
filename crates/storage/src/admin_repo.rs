@@ -854,14 +854,25 @@ impl AdminRepository for PgAdminRepository {
         status: &str,
         moderator_notes: &str,
     ) -> Result<Option<AbuseReportRecord>, StorageError> {
-        let updated = sqlx::query(
+        // One statement: a second query could return what another moderator changed in between
+        let row = sqlx::query(
             r#"
-            UPDATE abuse_reports
-            SET status = $2,
-                moderator_notes = $3,
-                updated_at = NOW()
-            WHERE id = $1
-            RETURNING id
+            WITH ar AS (
+                UPDATE abuse_reports
+                SET status = $2,
+                    moderator_notes = $3,
+                    updated_at = NOW()
+                WHERE id = $1
+                RETURNING *
+            )
+            SELECT
+                ar.id, ar.resource_id, ar.resource_type, ar.category, ar.details,
+                ar.status, ar.moderator_notes, ar.created_at, ar.updated_at,
+                l.status AS link_status,
+                l.reputation_verdict AS link_reputation_verdict
+            FROM ar
+            LEFT JOIN links l
+                ON ar.resource_type = 'link' AND l.id = ar.resource_id
             "#,
         )
         .bind(id)
@@ -871,10 +882,7 @@ impl AdminRepository for PgAdminRepository {
         .await
         .map_err(|e| StorageError::Database(e.to_string()))?;
 
-        if updated.is_none() {
-            return Ok(None);
-        }
-        self.get_abuse_report(id).await
+        Ok(row.as_ref().map(row_to_abuse_report))
     }
 
     async fn delete_abuse_report(&self, id: Uuid) -> Result<bool, StorageError> {

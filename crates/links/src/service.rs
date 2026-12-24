@@ -1164,7 +1164,9 @@ impl LinkService {
 
         LinkManagementInfo {
             id: link.id.clone(),
-            status: if link.expires_at <= now && link.status == LinkStatus::Active {
+            status: if link.is_finished(now)
+                && matches!(link.status, LinkStatus::Active | LinkStatus::Paused)
+            {
                 LinkStatus::Expired
             } else {
                 link.status
@@ -1211,16 +1213,6 @@ impl LinkService {
             Some(list) => Some(parse_country_list(list)?),
             None => None,
         };
-
-        let effective_allow = next_allow.as_ref().unwrap_or(&existing.geo_allow_countries);
-        let effective_block = next_block.as_ref().unwrap_or(&existing.geo_block_countries);
-
-        if !effective_allow.is_empty() && !effective_block.is_empty() {
-            return Err(ApiError::new(
-                ErrorCode::PolicyConflict,
-                "Allowlist and blocklist countries cannot both be non-empty.",
-            ));
-        }
 
         if let Some(ref os_list) = req.allowed_os {
             if os_list.is_empty() {
@@ -1598,11 +1590,12 @@ impl LinkService {
             ResourceType::Room => "room",
         };
 
-        // 5. Per-(IP, resource) 24-hour deduplication (prevents same IP spamming one link)
+        // 5. Per-(IP, resource) 24-hour deduplication (prevents same IP spamming one link). Short
+        // until the report is stored: a store that fails now may not be able to take it back.
         let dedup_key = format!("abuse:dedup:{rt_str}:{}:{ip_hash}", req.resource_id);
         let is_new_for_ip = self
             .ephemeral
-            .set_nx_ex(&dedup_key, "1", 86_400)
+            .set_nx_ex(&dedup_key, "1", 60)
             .await
             .map_err(|_| {
                 ApiError::new(
@@ -1617,8 +1610,40 @@ impl LinkService {
             });
         }
 
+        let stored = self
+            .store_abuse_report(
+                rt_str,
+                AbuseReportInput {
+                    resource_id: req.resource_id,
+                    resource_type: canonical_type,
+                    category: canonical_cat.to_string(),
+                    details,
+                    reporter_ip_hash: ip_hash,
+                },
+            )
+            .await;
+        let _ = match stored {
+            Ok(_) => {
+                self.ephemeral
+                    .compare_and_expire(&dedup_key, "1", 86_400)
+                    .await
+            }
+            Err(_) => self.ephemeral.compare_and_del(&dedup_key, "1").await,
+        };
+        Ok(AbuseReportOutcome {
+            reference,
+            persisted: stored?,
+        })
+    }
+
+    /// Returns `false` if the resource has enough reports already.
+    async fn store_abuse_report(
+        &self,
+        rt_str: &str,
+        report: AbuseReportInput,
+    ) -> Result<bool, ApiError> {
         // 6. Per-resource sliding intake caps (10/hour, 30/day) — silently drop without leaking oracle
-        let res_hour_key = format!("abuse:res:1h:{rt_str}:{}", req.resource_id);
+        let res_hour_key = format!("abuse:res:1h:{rt_str}:{}", report.resource_id);
         let hour_cnt = self
             .ephemeral
             .incr_with_ttl(&res_hour_key, 3_600)
@@ -1630,13 +1655,10 @@ impl LinkService {
                 )
             })?;
         if hour_cnt > 10 {
-            return Ok(AbuseReportOutcome {
-                reference,
-                persisted: false,
-            });
+            return Ok(false);
         }
 
-        let res_day_key = format!("abuse:res:24h:{rt_str}:{}", req.resource_id);
+        let res_day_key = format!("abuse:res:24h:{rt_str}:{}", report.resource_id);
         let day_cnt = self
             .ephemeral
             .incr_with_ttl(&res_day_key, 86_400)
@@ -1648,39 +1670,15 @@ impl LinkService {
                 )
             })?;
         if day_cnt > 30 {
-            return Ok(AbuseReportOutcome {
-                reference,
-                persisted: false,
-            });
+            return Ok(false);
         }
 
         // 7. Persist into PostgreSQL with transactional existence check + per-resource (100) & global (100k) caps.
-        // If PostgreSQL fails transiently, roll back the 24h IP dedup key so the user can retry cleanly.
-        let inserted = match self
-            .repo
-            .create_abuse_report(AbuseReportInput {
-                resource_id: req.resource_id,
-                resource_type: canonical_type,
-                category: canonical_cat.to_string(),
-                details,
-                reporter_ip_hash: ip_hash,
-            })
-            .await
-        {
-            Ok(id) => id,
-            Err(_) => {
-                let _ = self.ephemeral.del(&dedup_key).await;
-                return Err(ApiError::new(
-                    ErrorCode::InternalError,
-                    "Failed to save abuse report.",
-                ));
-            }
-        };
-
-        Ok(AbuseReportOutcome {
-            reference,
-            persisted: inserted.is_some(),
-        })
+        let inserted =
+            self.repo.create_abuse_report(report).await.map_err(|_| {
+                ApiError::new(ErrorCode::InternalError, "Failed to save abuse report.")
+            })?;
+        Ok(inserted.is_some())
     }
 
     pub async fn allocate_unique_id(
@@ -2432,8 +2430,12 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(info.status, LinkStatus::Expired);
-        let stored = f.repo.get_link(&link.id).await.unwrap().unwrap();
+        let mut stored = f.repo.get_link(&link.id).await.unwrap().unwrap();
         assert!(stored.envelope.is_none());
+        // The same link as version 1.1.0 left it: used up, but neither expired nor wiped
+        stored.status = LinkStatus::Paused;
+        let info = f.service.build_management_info(&stored);
+        assert_eq!(info.status, LinkStatus::Expired);
         assert!(edit(link.id, serde_json::json!({ "max_opens": 5 }))
             .await
             .is_err());
