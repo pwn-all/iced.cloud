@@ -188,8 +188,8 @@
 	}
 	const hostActiveAttempt = new Map<string, number>();
 	const hostPeerQueues = new Map<string, Promise<void>>();
-	const RESUME_TICKET_TTL_MS = 600_000; // 10-minute rolling resume ticket window (refreshed on live progress)
-	const RECEIVER_RECONNECT_GRACE_MS = 180_000; // 3-minute partial-file retention window on unexpected disconnect
+	const RESUME_TICKET_TTL_MS = 600_000; // A resume ticket lasts 10 minutes from the end of its connection
+	const RECEIVER_RECONNECT_GRACE_MS = 180_000; // 3 minutes without a connection until the partial file is dropped
 	const hostResumeTickets = new Map<string, { ticket: string; peerId: string; expiresAt: number }>();
 	const hostPeerResumeExpected = new Set<string>();
 	// Receivers that hold a checkpoint this page cannot verify, for example after a reload.
@@ -253,6 +253,9 @@
 	let receiverResumeCheckpoint: ResumeCheckpoint | null = null;
 	let receiverReconnectTimer: ReturnType<typeof setTimeout> | null = null;
 	let receiverGraceTimer: ReturnType<typeof setTimeout> | null = null;
+	let receiverGraceEndsAt = 0;
+	/** What is left of the reconnect window while the host checks the partial file. */
+	let receiverGraceLeftMs: number | null = null;
 	let receiverReconnectAttempts = 0;
 	let receiverReconnectInFlight = false;
 	let receiverSuspending = false;
@@ -542,8 +545,37 @@
 			clearTimeout(receiverGraceTimer);
 			receiverGraceTimer = null;
 		}
+		receiverGraceLeftMs = null;
 		clearReceiverProgressTimer();
 		receiverReconnectInFlight = false;
+	}
+
+	function endReconnectAfter(ms: number, message: string) {
+		clearTimeout(receiverGraceTimer ?? undefined);
+		receiverGraceTimer = setTimeout(() => {
+			if (receiverStage === 'reconnecting') endReceiverAttempt(message);
+		}, ms);
+	}
+
+	function runReconnectWindow(ms: number) {
+		receiverGraceLeftMs = null;
+		receiverGraceEndsAt = performance.now() + ms;
+		endReconnectAfter(ms, 'Reconnect window expired (3 minutes). Partial data was discarded — please restart the transfer.');
+	}
+
+	/** To resume, the host first reads and hashes its copy of the partial file. That is no lost connection. */
+	function pauseReconnectWindow() {
+		clearReceiverProgressTimer();
+		receiverGraceLeftMs = Math.max(0, receiverGraceEndsAt - performance.now());
+		// Ten minutes, and the time to read the partial file at 10 MB/s.
+		endReconnectAfter(
+			600_000 + (receiverResumeCheckpoint?.byteOffset ?? 0) / 10_000,
+			'The host did not finish checking the partial file in time. Partial data was discarded — please restart the transfer.'
+		);
+	}
+
+	function continueReconnectWindow() {
+		if (receiverGraceLeftMs !== null) runReconnectWindow(receiverGraceLeftMs);
 	}
 
 	function clearReceiverProgressTimer() {
@@ -1971,7 +2003,7 @@
 				const ticketEntry = {
 					ticket,
 					peerId,
-					expiresAt: Date.now() + RESUME_TICKET_TTL_MS
+					expiresAt: Infinity
 				};
 				hostResumeTickets.set(ticket, ticketEntry);
 				try {
@@ -1984,10 +2016,6 @@
 						session,
 						hostData!.files,
 						(telemetry) => {
-							// Keep resume ticket alive with rolling expiry while active transfer progresses!
-							if (telemetry.state === 'transferring' && hostResumeTickets.get(ticket) === ticketEntry) {
-								ticketEntry.expiresAt = Date.now() + RESUME_TICKET_TTL_MS;
-							}
 							updatePeer(peerId, { telemetry });
 						},
 						{
@@ -2040,6 +2068,7 @@
 						loseControlPath();
 					}
 				} finally {
+					ticketEntry.expiresAt = Date.now() + RESUME_TICKET_TTL_MS;
 					// A prior transfer can finish unwinding after a new attempt.
 					if (hostPcs.get(peerId) === pc) closeHostLanes(peerId);
 				}
@@ -2233,6 +2262,7 @@
 		if (receiverStage === 'transferring') {
 			void triggerReceiverReconnect(pc);
 		} else if (receiverStage === 'connected' || receiverStage === 'reconnecting') {
+			continueReconnectWindow();
 			expectReceiverProgress(5_000, 'Connection lost before the transfer started. Please try again.');
 		}
 	}
@@ -2280,11 +2310,7 @@
 		errorMsg = '';
 		noticeMsg = '';
 		clearReceiverReconnectTimers();
-		receiverGraceTimer = setTimeout(() => {
-			if (receiverStage === 'reconnecting') {
-				endReceiverAttempt('Reconnect window expired (3 minutes). Partial data was discarded — please restart the transfer.');
-			}
-		}, RECEIVER_RECONNECT_GRACE_MS);
+		runReconnectWindow(RECEIVER_RECONNECT_GRACE_MS);
 		// The server connection stays until the next attempt. It can still say that the host ended this.
 		await suspendAndReconnect(1200);
 	}
@@ -2294,6 +2320,7 @@
 		// Suspending: already on the way. Not suspended: the host just accepted the partial file.
 		if (receiverSuspending || !activeReceiverSaver?.isSuspended()) return;
 		receiverJoin?.abort();
+		continueReconnectWindow();
 		clearReceiverPingTimer();
 		clearReceiverProgressTimer();
 		receiverWs?.close();
@@ -3122,6 +3149,7 @@
 		receiverConnectedStage = null;
 		receiverStageDeadlineMs = Date.now() + stageTimeoutMs;
 		receiverConnError = '';
+		continueReconnectWindow();
 		expectReceiverProgress(60_000, 'The host did not start the transfer in time. Please try again.');
 		// A TCP retry means no UDP path: the host will offer relay lanes as soon
 		// as the control lane opens. Overlap their handshakes with its setup.
@@ -3249,9 +3277,7 @@
 			dc.onopen = async () => {
 				if (receiverPc !== pc) return;
 				clearReceiverStallTimer();
-				// To resume, the host first hashes its copy of the partial file, which
-				// takes a while for a large one. The three-minute window still applies.
-				if (saver.isSuspended()) clearReceiverProgressTimer();
+				if (saver.isSuspended()) pauseReconnectWindow();
 				else expectReceiverProgress(60_000, fileListLate);
 				const details = await detectConnectionDetails(pc);
 				if (receiverPc !== pc || receiverActiveAttempt !== attemptId) return;
@@ -3774,7 +3800,12 @@
 			{/if}
 		{:else if receiverStage === 'reconnecting'}
 			<div class="alert alert-warning" role="status">
-				<strong>Connection interrupted</strong> — waiting for screen/network to re-authenticate with fresh post-quantum keys and resume
+				{#if receiverGraceLeftMs !== null}
+					<strong>Connected again</strong> — the host is checking the part you already have. This takes a while for a
+					large file. Then the transfer resumes
+				{:else}
+					<strong>Connection interrupted</strong> — waiting for screen/network to re-authenticate with fresh post-quantum keys and resume
+				{/if}
 				{#if receiverResumeCheckpoint}
 					from {formatBytes(receiverResumeCheckpoint.transferredBytes)} / {formatBytes(
 						receiverResumeCheckpoint.totalBytes

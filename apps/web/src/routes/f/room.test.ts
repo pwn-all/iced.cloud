@@ -1073,6 +1073,76 @@ describe('receiver resume', () => {
 		await finish(dc);
 	});
 
+	/** Reconnect after `ms` without a connection. */
+	async function connectAfter(ms: number) {
+		await vi.advanceTimersByTimeAsync(ms);
+		while (lastSocket().readyState !== FakeSocket.CONNECTING) await vi.advanceTimersByTimeAsync(100);
+		return connect(await handshake());
+	}
+
+	it('waits more than three minutes while the host checks a large partial file', async () => {
+		await interrupted();
+		const dc = await connectAfter(0);
+		expect(text()).toContain('the host is checking');
+		await vi.advanceTimersByTimeAsync(400_000);
+		await finish(dc);
+	});
+
+	it('goes on with the rest of the three minutes when that connection fails too', async () => {
+		await interrupted();
+		const dc = await connectAfter(100_000);
+		await vi.advanceTimersByTimeAsync(300_000);
+		dc.close();
+		await vi.advanceTimersByTimeAsync(60_000);
+		expect(text()).toContain('Connection interrupted');
+		await vi.advanceTimersByTimeAsync(20_000);
+		expect(atForm()).toBe(true);
+		expect(alertText()).toContain('Reconnect window expired');
+	});
+
+	it('keeps the rest of the three minutes when the host changes the route during its check', async () => {
+		await interrupted();
+		await connectAfter(100_000);
+		await vi.advanceTimersByTimeAsync(300_000);
+		const dc = await connect(lastSocket(), 2);
+		await vi.advanceTimersByTimeAsync(300_000);
+		dc.close();
+		await vi.advanceTimersByTimeAsync(60_000);
+		expect(text()).toContain('Connection interrupted');
+	});
+
+	it('ends when the host never answers on the open channel', async () => {
+		await interrupted();
+		const dc = await connectAfter(0);
+		await vi.advanceTimersByTimeAsync(700_000);
+		expect(atForm()).toBe(true);
+		expect(alertText()).toContain('The host did not finish checking');
+		expect(dc.readyState).toBe('closed');
+		await vi.advanceTimersByTimeAsync(60_000);
+		expect(FakeSocket.all.every((ws) => ws.readyState === FakeSocket.CLOSED)).toBe(true);
+	});
+
+	it('gives the host more time for more data', async () => {
+		const suspend = ReceiverFileSaver.prototype.suspendForReconnect;
+		vi.spyOn(ReceiverFileSaver.prototype, 'suspendForReconnect').mockImplementation(async function (this: ReceiverFileSaver) {
+			return { ...(await suspend.call(this))!, byteOffset: 30e9 };
+		});
+		await interrupted();
+		await connectAfter(0);
+		await vi.advanceTimersByTimeAsync(3_000_000);
+		expect(text()).toContain('the host is checking');
+	});
+
+	it('lets the user cancel while the host checks', async () => {
+		await interrupted();
+		const dc = await connectAfter(0);
+		await vi.advanceTimersByTimeAsync(300_000);
+		await click('Cancel & discard');
+		expect(atForm()).toBe(true);
+		expect(dc.readyState).toBe('closed');
+		expect(alertText()).toContain('cancelled');
+	});
+
 	it('leaves the old connection when the user retries, and keeps the partial file', async () => {
 		await interrupted();
 		const old = await connect(await handshake());
@@ -1465,6 +1535,36 @@ describe('resume ticket of the host', () => {
 		connections().at(-1)!.open();
 		await settle();
 		expect(connections().at(-1)!.log()).toEqual(['resume_ticket']);
+	});
+
+	it('lasts ten minutes from the loss of its connection, not from the start of a long check', async () => {
+		const { ws } = await resuming();
+		let checked = () => {};
+		vi.spyOn(engine, 'createSha256').mockImplementation(async () => {
+			await new Promise<void>((resolve) => (checked = resolve));
+			throw new Error('The file cannot be read.');
+		});
+		const dc = connections().at(-1)!;
+		dc.open();
+		await settle();
+		await dc.receive(control({
+			type: 'resume_request', completed_file_ids: [], current_file_id: 1,
+			byte_offset: 4, expected_chunk_index: 1, prefix_sha256_hex: 'a'.repeat(64)
+		}));
+		await vi.advanceTimersByTimeAsync(700_000);
+		dc.close();
+		checked();
+		await vi.advanceTimersByTimeAsync(500_000);
+		await authenticate(ws, 'p3');
+		await ws.receive(proof('p3', dc.frames[0].body!.ticket));
+		expect(ws.last('host_approve_peer')).toMatchObject({ peer_id: 'p3' });
+
+		connections().at(-1)!.close();
+		await ws.receive({ type: 'peer_disconnected', peer_id: 'p3' });
+		await vi.advanceTimersByTimeAsync(700_000);
+		await authenticate(ws, 'p4');
+		await ws.receive(proof('p4', dc.frames[0].body!.ticket));
+		expect(ws.last('host_approve_peer')).toMatchObject({ peer_id: 'p3' });
 	});
 
 	it('is worthless after the host declined the receiver', async () => {
