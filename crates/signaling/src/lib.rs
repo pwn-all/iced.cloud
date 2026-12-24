@@ -407,6 +407,21 @@ impl DeduplicationCache {
     }
 }
 
+/// The answer to a host whose lease is not in the store. Only a takeover is final: a host page that
+/// is told `UNAUTHORIZED` drops the room and the selected files, otherwise it connects again.
+fn host_lease_lost(current: &Result<Option<HostLease>, ApiError>) -> ApiError {
+    match current {
+        Ok(Some(_)) => ApiError::new(
+            ErrorCode::Unauthorized,
+            "Superseded by a newer Host connection.",
+        ),
+        _ => ApiError::new(
+            ErrorCode::ServiceUnavailable,
+            "Host connection lost. Please reconnect.",
+        ),
+    }
+}
+
 async fn deliver_local(tx: &mpsc::Sender<ServerSignal>, msg: ServerSignal) -> Result<(), ApiError> {
     match tokio::time::timeout(SIGNAL_SEND_TIMEOUT, tx.send(msg)).await {
         Ok(Ok(())) => Ok(()),
@@ -901,9 +916,10 @@ impl SignalingHub {
         }
 
         // Reconcile local Host lease ownership (skip on transient error; evict ONLY exact observed lease!)
+        // A host whose lease merely lapsed is closed by its next ping and connects again.
         if let Some(expected_lease) = observed_host_lease {
-            if let Ok(live_lease) = self.room_service.get_host_lease(&uid).await {
-                if live_lease.as_ref() != Some(&expected_lease) {
+            if let Ok(Some(live_lease)) = self.room_service.get_host_lease(&uid).await {
+                if live_lease != expected_lease {
                     let superseded_host_tx = {
                         let mut map = self.local_rooms.write().await;
                         let mut out = None;
@@ -927,7 +943,7 @@ impl SignalingHub {
                             &tx,
                             ServerSignal::Error {
                                 code: ErrorCode::Unauthorized,
-                                message: "Host lease expired or superseded.".into(),
+                                message: "Superseded by a newer Host connection.".into(),
                             },
                         );
                     }
@@ -972,7 +988,8 @@ impl SignalingHub {
                 evicted
             };
             for (pid, tx) in evicted_peer_txs {
-                send_notice(&tx, ServerSignal::PeerRejected { peer_id: pid });
+                // Not a rejection, which would end a running transfer: its lease may have lapsed
+                send_notice(&tx, ServerSignal::PeerDisconnected { peer_id: pid });
             }
         }
     }
@@ -1261,19 +1278,10 @@ impl SignalingHub {
         room_uid: &str,
         expected_generation: u64,
     ) -> Result<HostLease, ApiError> {
-        let Some(lease) = self.room_service.get_host_lease(room_uid).await? else {
-            return Err(ApiError::new(
-                ErrorCode::Unauthorized,
-                "Host session lease has expired.",
-            ));
-        };
-        if lease.generation != expected_generation {
-            return Err(ApiError::new(
-                ErrorCode::Unauthorized,
-                "Superseded host connection rejected.",
-            ));
+        match self.room_service.get_host_lease(room_uid).await {
+            Ok(Some(lease)) if lease.generation == expected_generation => Ok(lease),
+            other => Err(host_lease_lost(&other)),
         }
-        Ok(lease)
     }
 
     async fn load_live_peer(
@@ -1335,10 +1343,8 @@ impl SignalingHub {
                 })? {
                 PeerCasOutcome::Applied => return Ok((rec, out)),
                 PeerCasOutcome::FencedOut => {
-                    return Err(ApiError::new(
-                        ErrorCode::Unauthorized,
-                        "Host lease was superseded before peer mutation.",
-                    ));
+                    let current = self.room_service.get_host_lease(room_uid).await;
+                    return Err(host_lease_lost(&current));
                 }
                 PeerCasOutcome::NotFound => {
                     return Err(if host_fence.is_some() {
@@ -1400,7 +1406,7 @@ impl SignalingHub {
         // Recheck shared lease in Valkey to close out-of-order cross-replica registration windows.
         match self.room_service.get_host_lease(&room_uid).await {
             Ok(Some(cur)) if cur == lease => {}
-            _ => {
+            other => {
                 // Remove our exact handle only if still installed, and perform fenced release.
                 {
                     let mut map = self.local_rooms.write().await;
@@ -1422,10 +1428,7 @@ impl SignalingHub {
                     .room_service
                     .release_host_lease(&room_uid, &lease)
                     .await;
-                return Err(ApiError::new(
-                    ErrorCode::Unauthorized,
-                    "Superseded by a newer Host connection.",
-                ));
+                return Err(host_lease_lost(&other));
             }
         }
 
@@ -1879,10 +1882,8 @@ impl SignalingHub {
                             ApiError::new(ErrorCode::ServiceUnavailable, "Room store unavailable.")
                         })? {
                         PeerRemoveOutcome::FencedOut => {
-                            return Err(ApiError::new(
-                                ErrorCode::Unauthorized,
-                                "Host lease was superseded before rejecting peer.",
-                            ));
+                            let current = self.room_service.get_host_lease(room_uid).await;
+                            return Err(host_lease_lost(&current));
                         }
                         PeerRemoveOutcome::Removed(prev) => prev,
                     };
@@ -1944,10 +1945,8 @@ impl SignalingHub {
                         ApiError::new(ErrorCode::ServiceUnavailable, "Room store unavailable.")
                     })? {
                     PeerRemoveOutcome::FencedOut => {
-                        return Err(ApiError::new(
-                            ErrorCode::Unauthorized,
-                            "Host lease was superseded before rejecting peer.",
-                        ));
+                        let current = self.room_service.get_host_lease(room_uid).await;
+                        return Err(host_lease_lost(&current));
                     }
                     PeerRemoveOutcome::Removed(prev) => prev,
                 };
@@ -2292,7 +2291,12 @@ impl SignalingHub {
         let (_, peer) = self
             .load_live_peer(room_uid, to_peer_id)
             .await
-            .map_err(|_| ApiError::new(ErrorCode::BadRequest, "Target peer not found."))?;
+            .map_err(|e| match e.code {
+                ErrorCode::Unauthorized => {
+                    ApiError::new(ErrorCode::BadRequest, "Target peer not found.")
+                }
+                _ => e,
+            })?;
         if peer.stage != PeerAuthStage::Approved {
             return Err(ApiError::new(
                 ErrorCode::Forbidden,
@@ -3655,6 +3659,109 @@ mod tests {
         cluster.peer_hub.reconcile_local_rooms().await;
         assert!(is_farewell(&next(&mut cut_off_rx).await, &cut_off));
         assert!(approved_rx.try_recv().is_err(), "transfers may go on");
+    }
+
+    /// Whether the host is told for good that its room is in other hands. Its page then drops the
+    /// room together with the selected files.
+    fn is_takeover(err: &ApiError) -> bool {
+        match err.code {
+            ErrorCode::Unauthorized => true,
+            ErrorCode::ServiceUnavailable => false,
+            _ => panic!("{err:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn only_a_takeover_is_final_for_a_host_that_connects() {
+        for taken_over in [false, true] {
+            let cluster = TwoReplicas::start().await;
+            let room = cluster.host_room().await;
+            let key = room_host_lease_key(&room.uid);
+
+            // The new connection has its lease and waits for the lock when the lease goes away
+            let lock = cluster.peer_hub.local_rooms.write().await;
+            let hub = cluster.peer_hub.clone();
+            let (id, token) = (room.room_id.clone(), room.host_token.clone());
+            let connecting =
+                tokio::spawn(
+                    async move { hub.register_host(&id, &token, mpsc::channel(8).0).await },
+                );
+            let claimed = async {
+                loop {
+                    let lease = cluster.rooms.get_host_lease(&room.uid).await.unwrap();
+                    if lease.is_some_and(|l| l.generation > room.generation) {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            };
+            tokio::time::timeout(Duration::from_secs(3), claimed)
+                .await
+                .unwrap();
+            if taken_over {
+                cluster
+                    .rooms
+                    .claim_host_lease(&room.uid, "host", "node-host")
+                    .await
+                    .unwrap();
+            } else {
+                cluster.rooms.ephemeral().del(&key).await.unwrap();
+            }
+            drop(lock);
+            let err = connecting.await.unwrap().err().expect("no lease, no host");
+            assert_eq!(is_takeover(&err), taken_over, "{err:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_lapsed_lease_is_not_final_for_host_or_receiver() {
+        let cluster = TwoReplicas::start().await;
+        let mut room = cluster.host_room().await;
+        let (peer_id, mut peer_rx) = cluster.join(&room, "198.51.100.2", 8).await;
+        assert!(matches!(
+            next(&mut room.host_rx).await,
+            ServerSignal::PeerJoined { .. }
+        ));
+        let store = cluster.rooms.ephemeral();
+
+        let key = room_host_lease_key(&room.uid);
+        store.del(&key).await.unwrap();
+        let reject = || ClientSignal::HostRejectPeer {
+            peer_id: peer_id.clone(),
+        };
+        let err = cluster.host_sends(&room, reject()).await.unwrap_err();
+        assert!(!is_takeover(&err), "{err:?}");
+        cluster.host_hub.reconcile_local_rooms().await;
+        assert!(room.host_rx.try_recv().is_err(), "the next ping closes it");
+
+        // The receiver may be in the middle of a transfer that needs no server
+        store
+            .remove_peer(
+                &room_peers_zset_key(&room.uid),
+                &room_peer_data_hash_key(&room.uid),
+                &peer_id,
+                None,
+            )
+            .await
+            .unwrap();
+        cluster.peer_hub.reconcile_local_rooms().await;
+        assert!(is_farewell(&next(&mut peer_rx).await, &peer_id));
+
+        cluster
+            .rooms
+            .claim_host_lease(&room.uid, "host", "node-peer")
+            .await
+            .unwrap();
+        let err = cluster.host_sends(&room, reject()).await.unwrap_err();
+        assert!(is_takeover(&err), "{err:?}");
+        cluster.host_hub.reconcile_local_rooms().await;
+        assert!(matches!(
+            next(&mut room.host_rx).await,
+            ServerSignal::Error {
+                code: ErrorCode::Unauthorized,
+                ..
+            }
+        ));
     }
 
     #[tokio::test]

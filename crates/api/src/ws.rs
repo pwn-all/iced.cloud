@@ -95,7 +95,8 @@ async fn handle_signaling_socket(
             let _ = send_signal(
                 &mut ws_tx,
                 &ServerSignal::Error {
-                    code: ErrorCode::Unauthorized,
+                    // Not a refusal: on a slow network the message may just come too late
+                    code: ErrorCode::BadRequest,
                     message: "Authentication required as first WebSocket message.".into(),
                 },
             )
