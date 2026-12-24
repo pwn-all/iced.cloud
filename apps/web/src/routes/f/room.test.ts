@@ -994,6 +994,18 @@ describe('receiver that hears nothing', () => {
 		}
 	);
 
+	it('waits for a long file list as long as parts of it arrive', async () => {
+		const dc = await connect(await join());
+		const list = manifestFrame().slice(4);
+		const size = Math.ceil(list.byteLength / 4);
+		for (let i = 0; i < 4; i++) {
+			await vi.advanceTimersByTimeAsync(40_000);
+			await dc.receive(encodeFrame(FRAME_MANIFEST, list.slice(i * size, (i + 1) * size), 0, i, i === 3 ? FLAG_FINAL_CHUNK : 0));
+		}
+		expect(alertText()).toBe('');
+		expect(dc.log()).toContain('manifest_ready');
+	});
+
 	it('returns to the form when the host hangs up before sending the file list', async () => {
 		const dc = await connect(await join());
 		dc.close();

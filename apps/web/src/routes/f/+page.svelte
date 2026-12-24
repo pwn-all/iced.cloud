@@ -3143,6 +3143,7 @@
 			}
 		};
 
+		const fileListLate = 'The host did not send its file list in time. Please try again.';
 		let acceptedPrimaryDc = false;
 		pc.ondatachannel = (ev) => {
 			const dc = ev.channel;
@@ -3163,7 +3164,7 @@
 				// To resume, the host first hashes its copy of the partial file, which
 				// takes a while for a large one. The three-minute window still applies.
 				if (saver.isSuspended()) clearReceiverProgressTimer();
-				else expectReceiverProgress(60_000, 'The host did not send its file list in time. Please try again.');
+				else expectReceiverProgress(60_000, fileListLate);
 				const details = await detectConnectionDetails(pc);
 				if (receiverPc !== pc || receiverActiveAttempt !== attemptId) return;
 				const winnerStage = mapConnTypeToStage(
@@ -3190,6 +3191,8 @@
 			const dispatchPrimaryMsg = createOrderedDcMessageQueue(
 				(bytes) => {
 					if (!receiverSession || receiverPc !== pc) return;
+					// A long file list takes many frames, so only the silence between them counts.
+					if (receiverProgressTimer) expectReceiverProgress(60_000, fileListLate);
 					if (!receiverConnectedStage) {
 						clearReceiverStallTimer();
 						void detectConnectionDetails(pc).then((d) => {
