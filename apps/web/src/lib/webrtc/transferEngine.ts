@@ -3138,8 +3138,8 @@ export class HostFileSender {
 			alreadyTransferredBytes: number;
 		} | null = null;
 
-		if (options?.expectResumeRequest) {
-			const req = await this.waitForResumeRequest(dc);
+		if (options?.expectResumeRequest || options?.rejectResume) {
+			const req = options.rejectResume ? null : await this.waitForResumeRequest(dc);
 			if (this.cancelled) return;
 			if (req && (req.chunk_payload_bytes === undefined ||
 				(req.chunk_payload_bytes === DIRECT_PAYLOAD_BYTES && this.canUseDirectFrames()))) {

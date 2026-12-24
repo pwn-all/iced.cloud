@@ -361,6 +361,8 @@ export interface HostSendOptions {
 	resumeTicket?: string;
 	/** True when Host already verified a fresh PQ session + crypto_resume_proof for this peer. */
 	expectResumeRequest?: boolean;
+	/** The receiver holds a checkpoint that cannot be verified. Tell it to start over. */
+	rejectResume?: boolean;
 	/** Async streaming SHA-256 factory (Worker-backed WasmSha256) for O(1)-RAM prefix verification. */
 	createSha256?: () => Promise<AsyncSha256Handle>;
 	/** Keep L0 strictly control-only once any bulk lane (L1..LN) is open (enabled for >= 4 MiB transfers). */

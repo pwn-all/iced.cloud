@@ -4,6 +4,9 @@ import type { AsyncTransferSession } from '@lib/crypto/cryptoWorkerClient';
 import { resetApiBaseUrl, setApiBaseUrl } from '@lib/api';
 import {
 	clearPendingHostRoom,
+	FLAG_FINAL_CHUNK,
+	FRAME_CONTROL,
+	FRAME_MANIFEST,
 	setPendingHostRoom,
 	type PendingHostRoomHandoff
 } from '@lib/webrtc/transferEngine';
@@ -56,6 +59,149 @@ class FakeSocket extends EventTarget {
 	}
 }
 
+class FakeChannel extends EventTarget {
+	readyState = 'connecting';
+	binaryType = 'arraybuffer';
+	bufferedAmount = 0;
+	bufferedAmountLowThreshold = 0;
+	onopen: (() => void) | null = null;
+	onclose: (() => void) | null = null;
+	onerror: (() => void) | null = null;
+	onmessage: ((ev: { data: unknown }) => void) | null = null;
+	frames: Array<{ type: number; body: Record<string, unknown> | null }> = [];
+
+	constructor(readonly label: string) {
+		super();
+	}
+	send(wire: Uint8Array) {
+		const { header, plaintext } = decodeFrame(wire);
+		let body = null;
+		try {
+			body = JSON.parse(new TextDecoder().decode(plaintext));
+		} catch {
+			// file data
+		}
+		this.frames.push({ type: header.frame_type, body });
+	}
+	open() {
+		this.readyState = 'open';
+		this.onopen?.();
+		this.dispatchEvent(new Event('open'));
+	}
+	close() {
+		if (this.readyState === 'closed') return;
+		this.readyState = 'closed';
+		this.onclose?.();
+		this.dispatchEvent(new Event('close'));
+	}
+	async receive(...frames: Uint8Array[]) {
+		for (const frame of frames) this.onmessage?.({ data: frame.slice().buffer });
+		await settle();
+	}
+	/** Names of the control messages and manifests sent so far. */
+	log() {
+		return this.frames.map(({ type, body }) => (type === FRAME_MANIFEST ? 'manifest' : body?.type ?? 'data'));
+	}
+}
+
+class FakePeerConnection extends EventTarget {
+	static all: FakePeerConnection[] = [];
+	connectionState = 'new';
+	iceConnectionState = 'new';
+	iceGatheringState = 'new';
+	signalingState = 'stable';
+	localDescription: unknown = null;
+	remoteDescription: { type: string; sdp: string } | null = null;
+	channels: FakeChannel[] = [];
+	ondatachannel: ((ev: { channel: FakeChannel }) => void) | null = null;
+	onconnectionstatechange: (() => void) | null = null;
+	oniceconnectionstatechange: (() => void) | null = null;
+
+	constructor(readonly config: RTCConfiguration) {
+		super();
+		FakePeerConnection.all.push(this);
+	}
+	createDataChannel(label: string) {
+		const channel = new FakeChannel(label);
+		this.channels.push(channel);
+		return channel;
+	}
+	async createOffer() {
+		return { type: 'offer', sdp: 'v=0' };
+	}
+	async createAnswer() {
+		return { type: 'answer', sdp: 'v=0' };
+	}
+	async setLocalDescription(d: { type: string }) {
+		this.localDescription = d;
+		if (d.type === 'offer') this.signalingState = 'have-local-offer';
+	}
+	async setRemoteDescription(d: { type: string; sdp: string }) {
+		this.remoteDescription = d;
+		this.signalingState = d.type === 'answer' ? 'stable' : 'have-remote-offer';
+	}
+	async addIceCandidate() {}
+	async getStats() {
+		return new Map();
+	}
+	close() {
+		this.connectionState = 'closed';
+	}
+	/** The page's own transfer channel (not a probe or round-trip channel). */
+	get main() {
+		return this.channels.find((c) => c.label === 'iced-pq-transfer')!;
+	}
+	static get rooms() {
+		return FakePeerConnection.all.filter((pc) => pc.main || pc.ondatachannel);
+	}
+}
+
+/** Test framing: [type, flags, file, chunk] followed by the plaintext. */
+function encodeFrame(type: number, plaintext: Uint8Array, file = 0, chunk = 0, flags = FLAG_FINAL_CHUNK) {
+	const wire = new Uint8Array(4 + plaintext.byteLength);
+	wire.set([type, flags, file, chunk]);
+	wire.set(plaintext, 4);
+	return wire;
+}
+function decodeFrame(wire: Uint8Array) {
+	const [frame_type, flags, file_id, chunk_index] = wire;
+	return { header: { frame_type, flags, file_id, chunk_index, seq: 0 }, plaintext: wire.slice(4) };
+}
+const control = (body: object) => encodeFrame(FRAME_CONTROL, new TextEncoder().encode(JSON.stringify(body)));
+
+let sessions = 0;
+function fakeSession(): AsyncTransferSession {
+	const id = ++sessions;
+	return {
+		sasCode: `SAS-${id}`,
+		sessionIdHex: `session-${id}`,
+		getTxDataSeq: () => 0n,
+		getTxControlSeq: () => 0n,
+		deriveLane: async () => fakeSession(),
+		sealFrame: async (type: number, file: number, chunk: bigint, flags: number, plaintext: Uint8Array) =>
+			encodeFrame(type, plaintext, file, Number(chunk), flags),
+		openFrame: async (wire: Uint8Array) => decodeFrame(wire),
+		free: vi.fn(async () => {})
+	} as unknown as AsyncTransferSession;
+}
+
+const engine = {
+	isWorkerBacked: true,
+	validateManifestJson: vi.fn(async (_json: string) => {}),
+	computeResumeProof: vi.fn(async (ticket: string, session: string) => `${ticket}/${session}`),
+	verifyResumeProof: vi.fn(async (ticket: string, _session: string, proof: string) => proof.startsWith(`${ticket}/`)),
+	createSha256: async () => ({ update: async () => {}, snapshotHex: async () => 'a'.repeat(64), free: async () => {} }),
+	hostHandshakeRespond: vi.fn(async (..._args: string[]) => ({
+		serverHelloJson: 'server-hello', finish: async () => fakeSession(), free: async () => {}
+	})),
+	receiverHandshakeStart: vi.fn(async (..._args: string[]) => ({
+		clientHelloJson: 'client-hello',
+		finish: async (): Promise<{ clientConfirmJson: string; session: AsyncTransferSession }> =>
+			({ clientConfirmJson: 'client-confirm', session: fakeSession() }),
+		free: async () => {}
+	}))
+};
+
 async function settle() {
 	for (let i = 0; i < 20; i++) await Promise.resolve();
 	await vi.advanceTimersByTimeAsync(0);
@@ -63,6 +209,13 @@ async function settle() {
 }
 
 const text = () => document.body.textContent!.replace(/\s+/g, ' ');
+
+/** jsdom files cannot be streamed. */
+function source(data: string): File {
+	return Object.assign(new File([data], 'a.txt'), {
+		stream: () => new Response(data).body as ReadableStream<Uint8Array<ArrayBuffer>>
+	});
+}
 
 const HOST: PendingHostRoomHandoff = {
 	roomId: 'abcdefg',
@@ -75,7 +228,7 @@ const HOST: PendingHostRoomHandoff = {
 	fallbackEnabled: true,
 	hostedRelay: true,
 	iceServers: [{ urls: 'stun:stun.example' }],
-	files: []
+	files: [{ fileId: 1, relativePath: 'a.txt', file: source('data'), size: 4, mimeType: '' }]
 };
 
 let app: Record<string, unknown> | null = null;
@@ -93,6 +246,27 @@ async function openHost(room: Partial<PendingHostRoomHandoff> = {}) {
 	ws.open();
 	await ws.receive({ type: 'authenticated', role: 'host', room_id: HOST.roomId, peer_id: HOST.hostPeerId });
 	return ws;
+}
+
+const joined = (peer_id: string, stage = 'authenticating') =>
+	({ type: 'peer_joined', peer_id, peer_name: `Name ${peer_id}`, browser_family: 'Firefox', os_label: 'Linux', stage });
+const hello = (from_peer_id: string) => ({ type: 'crypto_client_hello', from_peer_id, payload: '{}' });
+const confirmed = (from_peer_id: string) => ({ type: 'crypto_client_confirm', from_peer_id, payload: '{}' });
+
+/** A receiver joins and proves that it knows the PIN. */
+async function authenticate(ws: FakeSocket, id = 'p1') {
+	await ws.receive(joined(id));
+	await ws.receive(hello(id));
+	await ws.receive(confirmed(id));
+}
+
+const button = (label: string | RegExp) =>
+	[...document.querySelectorAll('button')].find((b) => b.textContent!.replace(/\s+/g, ' ').match(label));
+async function click(label: string | RegExp) {
+	const target = button(label);
+	if (!target) throw new Error(`No button "${label}" in: ${text()}`);
+	target.click();
+	await settle();
 }
 
 /** The state after a page reload: only the tab's session storage is left. */
@@ -127,8 +301,11 @@ beforeEach(() => {
 	resetApiBaseUrl();
 	window.sessionStorage.clear();
 	vi.stubGlobal('WebSocket', FakeSocket);
-	vi.stubGlobal('RTCPeerConnection', class {});
-	crypto.load.mockResolvedValue({ isWorkerBacked: true });
+	vi.stubGlobal('RTCPeerConnection', FakePeerConnection);
+	FakePeerConnection.all = [];
+	sessions = 0;
+	crypto.load.mockResolvedValue(engine);
+	engine.hostHandshakeRespond.mockClear();
 });
 
 afterEach(async () => {
@@ -154,5 +331,209 @@ describe('backend of a room', () => {
 		await submitResume();
 		expect(fetchMock.mock.calls.map(([url]) => url)).toEqual(['https://one.example/api/v1/rooms/ice']);
 		expect(FakeSocket.all.map((ws) => ws.url)).toEqual(['wss://one.example/api/v1/signaling']);
+	});
+});
+
+describe('host approval', () => {
+	it('shows only the code of its own handshake and does not tell the server', async () => {
+		const ws = await openHost();
+		await authenticate(ws);
+		expect(text()).toContain('SAS: SAS-1');
+		expect(ws.last('host_auth_outcome')).toMatchObject({ authenticated: true, sas_code: null });
+
+		await ws.receive(joined('p2'));
+		await ws.receive({
+			type: 'peer_auth_updated', peer_id: 'p2', stage: 'awaiting_host_approval', sas_code: 'FORGED'
+		});
+		expect(text()).not.toContain('FORGED');
+		expect(button('Send files to Name p2')).toBeUndefined();
+	});
+
+	it('does not let a second handshake replace the receiver whose code was compared', async () => {
+		const ws = await openHost();
+		await authenticate(ws);
+		await ws.receive(hello('p1'));
+		await ws.receive(confirmed('p1'));
+		expect(engine.hostHandshakeRespond).toHaveBeenCalledOnce();
+		expect(text()).toContain('SAS: SAS-1');
+
+		await ws.receive({ type: 'peer_disconnected', peer_id: 'p1' });
+		await ws.receive(joined('p1'));
+		await ws.receive(hello('p1'));
+		await ws.receive(confirmed('p1'));
+		expect(engine.hostHandshakeRespond).toHaveBeenCalledOnce();
+		expect(button('Send files')).toBeUndefined();
+	});
+
+	it('says why Send cannot run while the server is unreachable', async () => {
+		const ws = await openHost();
+		await authenticate(ws);
+		ws.close();
+		await click('Send files');
+		expect(document.querySelector('.alert-error')?.textContent).toMatch(/server/i);
+		expect(FakePeerConnection.rooms).toEqual([]);
+	});
+});
+
+describe('failed PIN attempts', () => {
+	it('turns receivers away without blaming them once the local limit is reached', async () => {
+		const ws = await openHost();
+		for (let i = 0; i < 12; i++) {
+			await ws.receive(joined(`guess${i}`));
+			await ws.receive(hello(`guess${i}`));
+			await ws.receive({ type: 'peer_disconnected', peer_id: `guess${i}` });
+		}
+		await ws.receive(joined('honest'));
+		await ws.receive(hello('honest'));
+		expect(ws.last('host_reject_peer')).toMatchObject({ peer_id: 'honest' });
+		expect(ws.last('host_auth_outcome')).toBeUndefined();
+		expect(text()).toContain('Room locally locked');
+	});
+
+	it('accepts receivers again after the invitation was rotated', async () => {
+		const ws = await openHost();
+		for (let i = 0; i < 12; i++) {
+			await ws.receive(joined(`guess${i}`));
+			await ws.receive(hello(`guess${i}`));
+		}
+		fetchMock.mockResolvedValue(json({ new_room_id: 'hijkmnp', new_share_url: 'https://one.example/f#hijkmnp' }));
+		await click(/^ ?Rotate/);
+		await authenticate(ws, 'honest');
+		expect(button('Send files to Name honest')).toBeDefined();
+	});
+
+	it('does not report its own crypto failure as a wrong PIN', async () => {
+		const ws = await openHost();
+		engine.hostHandshakeRespond.mockRejectedValueOnce(new Error('Crypto worker terminated.'));
+		await ws.receive(joined('p1'));
+		await ws.receive(hello('p1'));
+		expect(ws.last('host_reject_peer')).toMatchObject({ peer_id: 'p1' });
+		expect(ws.last('host_auth_outcome')).toBeUndefined();
+	});
+});
+
+describe('host connection to the server', () => {
+	const alive = () => FakeSocket.all.at(-1)!;
+
+	it('keeps trying to reconnect with a capped delay', async () => {
+		await openHost();
+		for (let i = 0; i < 12; i++) {
+			const before = FakeSocket.all.length;
+			alive().close();
+			await vi.advanceTimersByTimeAsync(30_000);
+			expect(FakeSocket.all.length).toBe(before + 1);
+		}
+	});
+
+	it('counts attempts until the server accepts the host again', async () => {
+		await openHost();
+		alive().close();
+		for (const delay of [1500, 3000, 4500]) {
+			const before = FakeSocket.all.length;
+			await vi.advanceTimersByTimeAsync(delay - 1);
+			expect(FakeSocket.all.length).toBe(before);
+			await vi.advanceTimersByTimeAsync(1);
+			expect(FakeSocket.all.length).toBe(before + 1);
+			alive().open();
+			alive().close();
+		}
+	});
+
+	it('reconnects at once when the network returns', async () => {
+		await openHost();
+		alive().close();
+		window.dispatchEvent(new Event('online'));
+		await settle();
+		expect(FakeSocket.all.length).toBe(2);
+		await vi.advanceTimersByTimeAsync(60_000);
+		expect(FakeSocket.all.length).toBe(2);
+	});
+
+	it.each([
+		['ROOM_UNAVAILABLE', 'This room has expired.'],
+		['UNAUTHORIZED', 'Superseded by a newer Host connection.']
+	])('stops when the server answers %s', async (code, message) => {
+		await openHost();
+		alive().close();
+		await vi.advanceTimersByTimeAsync(1500);
+		alive().open();
+		await alive().receive({ type: 'error', code, message });
+		alive().close();
+		await vi.advanceTimersByTimeAsync(120_000);
+		expect(FakeSocket.all.length).toBe(2);
+		expect(text()).toContain(message);
+	});
+
+	it('opens no connection after the page was left during startup', async () => {
+		let ready!: (value: unknown) => void;
+		crypto.load.mockReturnValue(new Promise((resolve) => { ready = resolve; }));
+		setPendingHostRoom(HOST);
+		await open();
+		await unmount(app!);
+		app = null;
+		ready(engine);
+		await settle();
+		expect(FakeSocket.all).toEqual([]);
+	});
+
+	async function sending() {
+		const ws = await openHost();
+		await authenticate(ws);
+		await click('Send files');
+		const dc = FakePeerConnection.rooms[0].main;
+		dc.open();
+		await settle();
+		await dc.receive(control({ type: 'manifest_ready' }));
+		expect(dc.log()).toContain('manifest');
+		return { ws, dc };
+	}
+
+	it('lets a running transfer finish when the room ends', async () => {
+		const { ws, dc } = await sending();
+		await ws.receive({ type: 'room_closed', reason: 'Room expired.' });
+		ws.close();
+		expect(dc.readyState).toBe('open');
+		expect(text()).toContain('Room expired.');
+		expect(text()).toContain('File Room');
+		await vi.advanceTimersByTimeAsync(5_000);
+		expect(FakeSocket.all.length).toBe(1);
+	});
+});
+
+describe('host page after a reload', () => {
+	async function resumed() {
+		fetchMock.mockResolvedValue(json({ ice_servers: [] }));
+		await reloadHost();
+		await submitResume();
+		const ws = FakeSocket.all.at(-1)!;
+		ws.open();
+		await ws.receive({ type: 'authenticated', role: 'host', room_id: HOST.roomId, peer_id: HOST.hostPeerId });
+		return ws;
+	}
+
+	it('sends back a waiting receiver whose handshake was lost, but no approved one', async () => {
+		const ws = await resumed();
+		await ws.receive(
+			joined('waiting', 'awaiting_host_approval'),
+			{ type: 'peer_auth_updated', peer_id: 'waiting', stage: 'awaiting_host_approval' },
+			joined('busy', 'approved'),
+			{ type: 'peer_auth_updated', peer_id: 'busy', stage: 'approved' }
+		);
+		expect(ws.sent.filter((m) => m.type === 'host_reject_peer').map((m) => m.peer_id)).toEqual(['waiting']);
+		expect(button('Send files')).toBeUndefined();
+	});
+
+	it('restarts a transfer whose checkpoint it no longer knows', async () => {
+		const ws = await resumed();
+		await authenticate(ws);
+		await ws.receive({ type: 'crypto_resume_proof', from_peer_id: 'p1', proof: 'old-ticket/session' });
+		expect(ws.last('host_approve_peer')).toBeUndefined();
+		await click('Send files');
+		const dc = FakePeerConnection.rooms[0].main;
+		dc.open();
+		await settle();
+		const log = dc.log();
+		expect(log).toContain('resume_rejected');
+		expect(log.indexOf('resume_rejected')).toBeLessThan(log.indexOf('manifest'));
 	});
 });

@@ -183,9 +183,12 @@
 	const RECEIVER_RECONNECT_GRACE_MS = 180_000; // 3-minute partial-file retention window on unexpected disconnect
 	const hostResumeTickets = new Map<string, { ticket: string; peerId: string; expiresAt: number }>();
 	const hostPeerResumeExpected = new Set<string>();
+	// Receivers that hold a checkpoint this page cannot verify, for example after a reload.
+	const hostPeerResumeUnknown = new Set<string>();
 	let hostPingTimer: ReturnType<typeof setInterval> | null = null;
 	let hostReconnectTimer: ReturnType<typeof setTimeout> | null = null;
 	let hostReconnectAttempts = 0;
+	let hostAuthenticated = false;
 	let hostExplicitlyClosed = false;
 	const hostPakeBudget = new HostPakeBudget(MAX_HOST_PAKE_ATTEMPTS); // Independent host-side online PAKE cap (C-01)
 
@@ -341,10 +344,10 @@
 			wakeLockState = s;
 		});
 		if (typeof document !== 'undefined') {
-			document.addEventListener('visibilitychange', handleReceiverWakeOrOnline);
+			document.addEventListener('visibilitychange', handleWakeOrOnline);
 		}
 		if (typeof window !== 'undefined') {
-			window.addEventListener('online', handleReceiverWakeOrOnline);
+			window.addEventListener('online', handleWakeOrOnline);
 		}
 		supportsDirectoryPicker =
 			typeof (window as unknown as { showDirectoryPicker?: unknown }).showDirectoryPicker ===
@@ -404,6 +407,7 @@
 		} catch {
 			// Fall back to existing STUN/custom servers if refresh endpoint is momentarily unreachable
 		}
+		if (hostExplicitlyClosed) return;
 		const restored: PendingHostRoomHandoff = {
 			...resumeHostMeta,
 			iceServers: freshIceServers,
@@ -418,10 +422,10 @@
 
 	onDestroy(() => {
 		if (typeof document !== 'undefined') {
-			document.removeEventListener('visibilitychange', handleReceiverWakeOrOnline);
+			document.removeEventListener('visibilitychange', handleWakeOrOnline);
 		}
 		if (typeof window !== 'undefined') {
-			window.removeEventListener('online', handleReceiverWakeOrOnline);
+			window.removeEventListener('online', handleWakeOrOnline);
 		}
 		wakeLock?.destroy();
 		wakeLock = null;
@@ -476,7 +480,11 @@
 		receiverReconnectInFlight = false;
 	}
 
-	function handleReceiverWakeOrOnline() {
+	function handleWakeOrOnline() {
+		if (hostReconnectTimer && hostData && navigator.onLine !== false) {
+			clearHostReconnectTimer();
+			void startHostSignaling(hostData);
+		}
 		if (
 			mode === 'receiver' &&
 			receiverStage === 'reconnecting' &&
@@ -671,6 +679,7 @@
 		closeHostPc(peerId);
 		hostActiveAttempt.delete(peerId);
 		hostPeerQueues.delete(peerId);
+		hostPeerResumeUnknown.delete(peerId);
 		const hsEntry = hostHandshakes.get(peerId);
 		if (hsEntry) {
 			void hsEntry.hs.free();
@@ -788,22 +797,21 @@
 			await ensureCrypto();
 		} catch (e) {
 			errorMsg = e instanceof Error ? e.message : 'WASM crypto unavailable.';
+			if (hostReconnectAttempts > 0) scheduleHostReconnect();
 			return;
 		}
+		// The page may have been left, or the room closed, in the meantime.
+		if (hostExplicitlyClosed) return;
 
-		hostExplicitlyClosed = false;
 		clearHostReconnectTimer();
 		clearHostPingTimer();
 
 		const ws = new WebSocket(signalingUrl());
 		hostWs = ws;
+		hostAuthenticated = false;
 
 		ws.onopen = () => {
 			if (hostWs !== ws) return;
-			hostReconnectAttempts = 0;
-			if (noticeMsg.startsWith('Signaling disconnected')) {
-				noticeMsg = '';
-			}
 			const current = hostData ?? data;
 			ws.send(
 				JSON.stringify({
@@ -847,21 +855,39 @@
 		ws.onclose = () => {
 			if (hostWs !== ws) return;
 			clearHostPingTimer();
-			if (hostExplicitlyClosed || mode !== 'host' || !hostData) return;
-
-			if (hostReconnectAttempts < 5) {
-				hostReconnectAttempts += 1;
-				const delayMs = 1500 * hostReconnectAttempts;
-				noticeMsg = `Signaling disconnected — reconnecting (attempt ${hostReconnectAttempts}/5)... Active P2P transfers continue uninterrupted.`;
-				hostReconnectTimer = setTimeout(() => {
-					if (!hostExplicitlyClosed && mode === 'host' && hostData) {
-						void startHostSignaling(hostData);
-					}
-				}, delayMs);
-			} else {
-				noticeMsg = 'Signaling disconnected. Active P2P transfers continue, but new peers cannot join.';
-			}
+			scheduleHostReconnect();
 		};
+	}
+
+	// Keep trying until the server says that the room is gone. It closes a room
+	// two minutes after its host, and the files and PIN exist only on this page.
+	function scheduleHostReconnect() {
+		if (hostExplicitlyClosed || mode !== 'host' || !hostData) return;
+		hostReconnectAttempts += 1;
+		noticeMsg = 'Signaling disconnected — reconnecting... Active P2P transfers continue uninterrupted.';
+		clearHostReconnectTimer();
+		hostReconnectTimer = setTimeout(() => {
+			hostReconnectTimer = null;
+			if (hostData) void startHostSignaling(hostData);
+		}, Math.min(15_000, 1500 * hostReconnectAttempts));
+	}
+
+	/** The server ended the room or gave it to another tab. Transfers run without it. */
+	function handleHostRoomEnded(reason: string) {
+		hostExplicitlyClosed = true;
+		clearHostReconnectTimer();
+		if (peers.some((p) => hostTransferRunning(p.peerId))) {
+			noticeMsg = `${reason} Running transfers continue, but nobody else can join.`;
+			return;
+		}
+		cleanupAll();
+		mode = 'closed';
+		errorMsg = reason;
+	}
+
+	function hostTransferRunning(peerId: string): boolean {
+		const state = peers.find((p) => p.peerId === peerId)?.telemetry?.state;
+		return hostDcs.get(peerId)?.readyState === 'open' && state !== 'completed' && state !== 'cancelled';
 	}
 
 	async function handleHostServerSignal(msg: Record<string, unknown>) {
@@ -869,6 +895,12 @@
 
 		switch (msg.type) {
 			case 'pong': {
+				break;
+			}
+			case 'authenticated': {
+				hostAuthenticated = true;
+				hostReconnectAttempts = 0;
+				if (noticeMsg.startsWith('Signaling disconnected')) noticeMsg = '';
 				break;
 			}
 			case 'peer_joined': {
@@ -905,11 +937,12 @@
 				const stage = String(msg.stage);
 				const existing = peers.find((p) => p.peerId === pid);
 				if (existing && existing.stage === 'authenticating') {
+					// Only a handshake on this page can put a receiver up for approval, with
+					// the code from that handshake. After a reload the server still lists
+					// receivers whose keys are gone. They have to join again.
 					if (stage === 'awaiting_host_approval') {
-						updatePeer(pid, {
-							stage: 'awaiting_host_approval',
-							sasCode: msg.sas_code ? String(msg.sas_code) : existing.sasCode
-						});
+						rejectPeer(pid);
+						noticeMsg = `${existing.peerName} must open the link and join again because this page was reloaded.`;
 					} else if (stage === 'approved') {
 						updatePeer(pid, { stage: 'approved' });
 					}
@@ -918,6 +951,9 @@
 			}
 			case 'crypto_client_hello': {
 				const fromPeer = String(msg.from_peer_id);
+				// One handshake per admission. Another one could swap the receiver
+				// after the user has compared the code.
+				if (peers.find((p) => p.peerId === fromPeer)?.stage !== 'authenticating') return;
 				// Reserve online PAKE attempt SYNCHRONOUSLY before first await & before sending ServerHello (C-01).
 				// Abandoned handshakes that omit ClientConfirm keep this attempt consumed.
 				const reservation = hostPakeBudget.reserve(fromPeer);
@@ -929,14 +965,8 @@
 								'Too many unconfirmed or failed PIN handshake attempts were received. Click Unlock to reset the local host attempt budget.'
 						};
 					}
-					hostWs.send(
-						JSON.stringify({
-							type: 'host_auth_outcome',
-							peer_id: fromPeer,
-							authenticated: false,
-							sas_code: null
-						})
-					);
+					// This receiver did nothing wrong. A failed outcome would count against its network.
+					rejectPeer(fromPeer);
 					return;
 				}
 				try {
@@ -963,15 +993,8 @@
 						})
 					);
 				} catch {
-					hostPakeBudget.forgetPeer(fromPeer);
-					hostWs.send(
-						JSON.stringify({
-							type: 'host_auth_outcome',
-							peer_id: fromPeer,
-							authenticated: false,
-							sas_code: null
-						})
-					);
+					// No PIN was checked yet, so this is not a failed attempt.
+					rejectPeer(fromPeer);
 				}
 				break;
 			}
@@ -984,18 +1007,17 @@
 					const session = await hsEntry.hs.finish(String(msg.payload));
 					// Cryptographically verified confirm -> refund reservation ONLY within the same unlock epoch!
 					hostPakeBudget.refundConfirmed(fromPeer, hsEntry.epoch);
-					const sas = session.sasCode;
-					await hostSessions.get(fromPeer)?.free();
 					hostSessions.set(fromPeer, session);
 					// Fresh PQ parent session -> reset monotonic lane incarnation counter safely
 					hostLaneIncarnations.delete(fromPeer);
-					updatePeer(fromPeer, { stage: 'awaiting_host_approval', sasCode: sas });
+					updatePeer(fromPeer, { stage: 'awaiting_host_approval', sasCode: session.sasCode });
+					// Both sides compute the code. The server has no use for it.
 					hostWs.send(
 						JSON.stringify({
 							type: 'host_auth_outcome',
 							peer_id: fromPeer,
 							authenticated: true,
-							sas_code: sas
+							sas_code: null
 						})
 					);
 				} catch {
@@ -1041,6 +1063,9 @@
 				) {
 					noticeMsg = 'Reconnected peer verified with fresh post-quantum keys — resuming from checkpoint.';
 					await approveAndSendToPeer(fromPeer, true);
+				} else {
+					hostPeerResumeUnknown.add(fromPeer);
+					noticeMsg = 'A receiver wants to continue an interrupted transfer that this page cannot verify. Send starts it again from the beginning.';
 				}
 				break;
 			}
@@ -1162,24 +1187,24 @@
 				break;
 			}
 			case 'room_closed': {
-				hostExplicitlyClosed = true;
-				cleanupAll();
-				mode = 'closed';
-				errorMsg = String(msg.reason || 'Room closed.');
+				handleHostRoomEnded(String(msg.reason || 'Room closed.'));
 				break;
 			}
 			case 'error': {
-				errorMsg = String(msg.message || 'Signaling error');
+				const reason = String(msg.message || 'Signaling error');
+				// Before the server accepts the host, an unavailable room is gone for good.
+				// Later the same code can mean a single receiver, and the reconnect decides.
+				if (msg.code === 'UNAUTHORIZED' || (msg.code === 'ROOM_UNAVAILABLE' && !hostAuthenticated)) {
+					handleHostRoomEnded(reason);
+				} else {
+					errorMsg = reason;
+				}
 				break;
 			}
 			case 'peer_disconnected': {
 				const pid = String(msg.peer_id);
 				const peerRow = peers.find((p) => p.peerId === pid);
-				const dc = hostDcs.get(pid);
-				const hasActiveDataChannel =
-					dc?.readyState === 'open' &&
-					(peerRow?.telemetry?.state === 'transferring' || peerRow?.telemetry?.state === 'paused');
-				if (hasActiveDataChannel) {
+				if (hostTransferRunning(pid)) {
 					// Preserve active direct P2P transfer even if signaling WebSocket dropped
 					break;
 				}
@@ -1194,8 +1219,13 @@
 	}
 
 	async function approveAndSendToPeer(peerId: string, isResume = false) {
-		if (!hostData || !hostWs || hostWs.readyState !== WebSocket.OPEN) return;
-		if (!hostSessions.has(peerId)) return;
+		const session = hostSessions.get(peerId);
+		if (!hostData || !session) return;
+		if (hostWs?.readyState !== WebSocket.OPEN) {
+			errorMsg = 'Not connected to the server. Wait for the reconnect, then press Send again.';
+			return;
+		}
+		errorMsg = '';
 
 		// Acquire Screen Wake Lock synchronously inside user click gesture (critical for Safari iOS!)
 		void wakeLock?.setActive(true);
@@ -1223,7 +1253,7 @@
 		});
 
 		// P0: Single Simultaneous ICE connection gathering host/LAN + STUN + UDP TURN (3478/443) together!
-		await startHostConnection(peerId, false);
+		await startHostConnection(peerId, false, session);
 	}
 
 	// One bulk lane over the WebSocket relay. The ticket travels to the
@@ -1430,10 +1460,10 @@
 		}
 	}
 
-	async function startHostConnection(peerId: string, includeTcpTurn: boolean) {
+	/** `session` is the one the user approved. A retry must not pick up another one. */
+	async function startHostConnection(peerId: string, includeTcpTurn: boolean, session: AsyncTransferSession) {
 		if (!hostData || !hostWs || hostWs.readyState !== WebSocket.OPEN) return;
-		const session = hostSessions.get(peerId);
-		if (!session) return;
+		if (hostSessions.get(peerId) !== session) return;
 
 		closeHostPc(peerId);
 		const attemptId = (hostAttemptSeq.get(peerId) ?? 0) + 1;
@@ -1477,7 +1507,7 @@
 			clearHostStageTimer(peerId);
 
 			if (canFallbackTcpTurn) {
-				void startHostConnection(peerId, true);
+				void startHostConnection(peerId, true, session);
 				return;
 			}
 
@@ -1811,6 +1841,7 @@
 
 				const expectResume = hostPeerResumeExpected.has(peerId);
 				hostPeerResumeExpected.delete(peerId);
+				const rejectResume = hostPeerResumeUnknown.delete(peerId);
 				pruneExpiredResumeTickets();
 				const ticket = generateResumeTicket();
 				const ticketEntry = {
@@ -1838,6 +1869,7 @@
 						{
 							resumeTicket: ticket,
 							expectResumeRequest: expectResume,
+							rejectResume,
 							createSha256: () => crypto.createSha256(),
 							dedicatedControlLane: useDedicatedControlPlane,
 							rttChannel: rttDc,
@@ -1920,7 +1952,9 @@
 	function rejectPeer(peerId: string) {
 		revokeHostTicketsForPeer(peerId);
 		hostPeerResumeExpected.delete(peerId);
-		hostWs?.send(JSON.stringify({ type: 'host_reject_peer', peer_id: peerId }));
+		if (hostWs?.readyState === WebSocket.OPEN) {
+			hostWs.send(JSON.stringify({ type: 'host_reject_peer', peer_id: peerId }));
+		}
 		cleanupPeer(peerId);
 		updatePeer(peerId, { stage: 'rejected' });
 	}
@@ -1957,6 +1991,8 @@
 			setPendingHostRoom(hostData);
 			roomId = res.new_room_id;
 			window.history.replaceState(null, '', appPath(`/f#${res.new_room_id}`));
+			// Nobody who guessed at the old link knows the new one.
+			hostPakeBudget.unlock();
 			frozenBanner = null;
 			noticeMsg = 'Invitation rotated. Old link can no longer accept new joins.';
 		} catch (err) {
