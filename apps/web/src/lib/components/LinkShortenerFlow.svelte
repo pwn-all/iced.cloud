@@ -63,10 +63,8 @@
 			settingsOpen = false;
 			return true;
 		}
-		if (step === 'created') {
-			step = preview ? 'settings' : 'input';
-			return true;
-		}
+		// The page shows the only copy of the private link. Leaving it takes a button.
+		if (step === 'created') return true;
 		if (step === 'settings') {
 			step = 'input';
 			return true;
