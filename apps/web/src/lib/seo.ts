@@ -1,3 +1,6 @@
+import { building } from '$app/env';
+import { CAN_CHOOSE_BACKEND } from '@lib/api';
+
 export interface RouteSeo {
 	title: string;
 	description: string;
@@ -8,7 +11,14 @@ export interface RouteSeo {
 	suppressTitle?: boolean;
 }
 
-export const SITE_ORIGIN = 'https://iced.cloud';
+const SITE_ORIGIN = 'https://iced.cloud';
+
+/** The address of the server behind this page. Pages that are built in advance cannot know it. */
+export const siteOrigin = (url: Pick<URL, 'origin'>) => (building || CAN_CHOOSE_BACKEND ? SITE_ORIGIN : url.origin);
+
+/** The documents are written for iced.cloud. On another server they have to name that one. */
+export const forSite = (text: string, url: Pick<URL, 'origin'>) => text.replaceAll(SITE_ORIGIN, siteOrigin(url));
+
 export const OG_IMAGE_PATH = '/og-image.jpg';
 export const OG_IMAGE_WIDTH = '1344';
 export const OG_IMAGE_HEIGHT = '756';

@@ -1,5 +1,7 @@
 import { describe, expect, it } from 'vitest';
-import { resolveRouteSeo } from './seo';
+import llmsTxt from './docs/llms-full.txt?raw';
+import sitemapXml from './docs/sitemap.xml?raw';
+import { forSite, resolveRouteSeo } from './seo';
 
 describe('SEO route metadata and AI discoverability', () => {
 	const publicRoutes = ['/', '/link', '/file', '/security', '/ai', '/privacy', '/terms', '/abuse'];
@@ -29,6 +31,15 @@ describe('SEO route metadata and AI discoverability', () => {
 		expect(seo.jsonLd).toContain('https://share.example/link');
 		expect(seo.jsonLd).not.toContain('https://iced.cloud');
 		expect(resolveRouteSeo('/l', 'https://share.example').canonicalUrl).toBeNull();
+	});
+
+	it('writes the guides and the sitemap for the server that serves them', () => {
+		for (const text of [llmsTxt, sitemapXml]) {
+			expect(text).toContain('https://iced.cloud/');
+			const served = forSite(text, new URL('https://share.example/llms-full.txt'));
+			expect(served).toContain('https://share.example/');
+			expect(served).not.toContain('https://iced.cloud');
+		}
 	});
 
 	it('strictly marks ephemeral, account, and hidden admin routes as noindex without canonical or JSON-LD', () => {

@@ -1,7 +1,6 @@
 <script lang="ts">
 	import '../app.css';
 	import { onMount } from 'svelte';
-	import { building } from '$app/env';
 	import { afterNavigate } from '$app/navigation';
 	import { page } from '$app/state';
 	import {
@@ -20,8 +19,8 @@
 		OG_IMAGE_HEIGHT,
 		OG_IMAGE_PATH,
 		OG_IMAGE_WIDTH,
-		SITE_ORIGIN,
-		resolveRouteSeo
+		resolveRouteSeo,
+		siteOrigin
 	} from '@lib/seo';
 
 	const href = (p: string) => appPath(p);
@@ -29,9 +28,8 @@
 	// `$:` does not track $app/state.
 	let normalizedPath = stripBasePath(page.url.pathname);
 	afterNavigate(() => (normalizedPath = stripBasePath(page.url.pathname)));
-	// Pages that are built in advance do not know which address will serve them.
-	const siteOrigin = building || CAN_CHOOSE_BACKEND ? SITE_ORIGIN : page.url.origin;
-	$: seo = resolveRouteSeo(normalizedPath, siteOrigin);
+	const origin = siteOrigin(page.url);
+	$: seo = resolveRouteSeo(normalizedPath, origin);
 	$: jsonLdTag = seo.jsonLd
 		? `<script type="application/ld+json">${seo.jsonLd}<` + `/script>`
 		: '';
@@ -132,14 +130,14 @@
 		{#if seo.canonicalUrl}
 			<meta property="og:url" content={seo.canonicalUrl} />
 		{/if}
-		<meta property="og:image" content={siteOrigin + OG_IMAGE_PATH} />
+		<meta property="og:image" content={origin + OG_IMAGE_PATH} />
 		<meta property="og:image:width" content={OG_IMAGE_WIDTH} />
 		<meta property="og:image:height" content={OG_IMAGE_HEIGHT} />
 		<meta property="og:image:alt" content={OG_IMAGE_ALT} />
 		<meta name="twitter:card" content="summary_large_image" />
 		<meta name="twitter:title" content={seo.title} />
 		<meta name="twitter:description" content={seo.description} />
-		<meta name="twitter:image" content={siteOrigin + OG_IMAGE_PATH} />
+		<meta name="twitter:image" content={origin + OG_IMAGE_PATH} />
 		<meta name="twitter:image:alt" content={OG_IMAGE_ALT} />
 		{#if jsonLdTag}
 			<!-- eslint-disable-next-line svelte/no-at-html-tags -->

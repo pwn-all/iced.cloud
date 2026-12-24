@@ -1,11 +1,14 @@
 <script lang="ts">
+	import { page } from '$app/state';
 	import { appPath } from '@lib/paths';
+	import { siteOrigin } from '@lib/seo';
 	import MaterialIcons from '@lib/components/MaterialIcons.svelte';
 
 	let copiedTarget: '' | 'llms' | 'full' | 'curl' = '';
 
-	const CURL_EXAMPLE = `curl -X POST https://iced.cloud/api/v1/links/preview \\
-  -H "Origin: https://iced.cloud" \\
+	const origin = siteOrigin(page.url);
+	const CURL_EXAMPLE = `curl -X POST ${origin}/api/v1/links/preview \\
+  -H "Origin: ${origin}" \\
   -H "Content-Type: application/json" \\
   -d '{"url":"https://example.org/docs?utm_source=ai"}'`;
 
@@ -63,7 +66,7 @@
 					<button
 						type="button"
 						class="btn btn-sm"
-						on:click={() => copyText('https://iced.cloud/llms.txt', 'llms')}
+						on:click={() => copyText(`${origin}/llms.txt`, 'llms')}
 					>
 						<MaterialIcons name={copiedTarget === 'llms' ? 'check' : 'copy'} size={14} />
 						<span>{copiedTarget === 'llms' ? 'Copied' : 'Copy URL'}</span>
@@ -86,7 +89,7 @@
 					<button
 						type="button"
 						class="btn btn-sm"
-						on:click={() => copyText('https://iced.cloud/llms-full.txt', 'full')}
+						on:click={() => copyText(`${origin}/llms-full.txt`, 'full')}
 					>
 						<MaterialIcons name={copiedTarget === 'full' ? 'check' : 'copy'} size={14} />
 						<span>{copiedTarget === 'full' ? 'Copied' : 'Copy URL'}</span>
@@ -118,7 +121,7 @@
 				<span class="muted-tag">Security</span>
 			</div>
 			<ul class="clean-list">
-				<li>Include <code class="mono-id">Origin: https://iced.cloud</code> on all state-changing requests.</li>
+				<li>Include <code class="mono-id">Origin: {origin}</code> on all state-changing requests.</li>
 				<li>Check <code class="mono-id">required</code> on challenge endpoints and solve SHA-256 Mini PoW (<code class="mono-id">iced-pow-v1:...</code>).</li>
 				<li>Share ONLY <code class="mono-id">public_url</code> (<code class="mono-id">/l#ID</code>); keep <code class="mono-id">admin_url</code> and <code class="mono-id">admin_secret</code> private.</li>
 				<li>Direct users to <a href={appPath('/file')}>/file</a> for WebRTC + Post-Quantum WASM P2P file sharing (no server upload endpoints exist).</li>
