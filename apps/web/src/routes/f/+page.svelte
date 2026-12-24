@@ -7,6 +7,7 @@
 		ApiClientError,
 		formatBytes,
 		formatDuration,
+		getApiBaseUrl,
 		resolveSignalingWsUrl
 	} from '@lib/api';
 	import {
@@ -128,6 +129,8 @@
 	}
 
 	let roomId = '';
+	// The backend this room lives on. It stays fixed when the user selects another one.
+	let roomApiBase = getApiBaseUrl();
 	let mode: 'loading' | 'host' | 'host_resume' | 'receiver' | 'frozen' | 'closed' | 'unsupported' =
 		'loading';
 	let errorMsg = '';
@@ -357,12 +360,15 @@
 		const handoff = getPendingHostRoom(id);
 		if (handoff) {
 			hostData = handoff;
+			roomApiBase = handoff.apiBase;
 			mode = 'host';
 			await startHostSignaling(handoff);
 		} else {
 			const sessionMeta = getSessionHostRoomMeta(id);
 			if (sessionMeta) {
 				resumeHostMeta = sessionMeta;
+				// A room opened before the backend was stored lives on the selected one.
+				roomApiBase = sessionMeta.apiBase ??= roomApiBase;
 				mode = 'host_resume';
 			} else {
 				mode = 'receiver';
@@ -388,6 +394,7 @@
 		let freshIceServers = resumeHostMeta.iceServers;
 		try {
 			const iceRes = await apiRequest<{ ice_servers: RTCIceServer[] }>('/api/v1/rooms/ice', {
+				base: roomApiBase,
 				method: 'POST',
 				body: { room_id: resumeHostMeta.roomId, host_token: resumeHostMeta.hostToken }
 			});
@@ -761,7 +768,7 @@
 	}
 
 	function signalingUrl(): string {
-		return resolveSignalingWsUrl();
+		return resolveSignalingWsUrl(roomApiBase);
 	}
 
 	async function ensureCrypto(): Promise<AsyncCryptoEngine> {
@@ -1922,6 +1929,7 @@
 		if (!hostData) return;
 		try {
 			await apiRequest('/api/v1/rooms/unlock', {
+				base: roomApiBase,
 				method: 'POST',
 				body: { room_id: hostData.roomId, host_token: hostData.hostToken }
 			});
@@ -1939,6 +1947,7 @@
 			const res = await apiRequest<{ new_room_id: string; new_share_url: string }>(
 				'/api/v1/rooms/rotate',
 				{
+					base: roomApiBase,
 					method: 'POST',
 					body: { room_id: hostData.roomId, host_token: hostData.hostToken }
 				}
@@ -1965,6 +1974,7 @@
 		}
 		try {
 			await apiRequest('/api/v1/rooms/close', {
+				base: roomApiBase,
 				method: 'POST',
 				body: { room_id: hostData.roomId, host_token: hostData.hostToken }
 			});
@@ -2138,6 +2148,7 @@
 	async function joinRoomAsReceiver(isReconnect = false) {
 		if (!isReconnect) {
 			receiverUserCancelled = false;
+			roomApiBase = getApiBaseUrl();
 			clearReceiverReconnectTimers();
 			receiverResumeTicket = null;
 			receiverResumeCheckpoint = null;
@@ -2191,6 +2202,7 @@
 					host_peer_id: string;
 					ice_servers: RTCIceServer[];
 				}>('/api/v1/rooms/admission', {
+					base: roomApiBase,
 					method: 'POST',
 					body: { room_id: roomId },
 					signal

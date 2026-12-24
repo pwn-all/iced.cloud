@@ -4,7 +4,7 @@
 	import { cubicOut } from 'svelte/easing';
 	import { goto, preloadCode } from '$app/navigation';
 	import { appPath } from '@lib/paths';
-	import { apiRequest, ApiClientError, formatBytes } from '@lib/api';
+	import { apiRequest, ApiClientError, formatBytes, getApiBaseUrl } from '@lib/api';
 	import { generateRandomPin, validatePinOrPassword } from '@lib/crypto/p2pCrypto';
 	import { loadAsyncCryptoEngine } from '@lib/crypto/cryptoWorkerClient';
 	import {
@@ -183,6 +183,7 @@
 			const backendConnectionMode = 'automatic_direct';
 			const backendRelayConsent = fallbackEnabled && fallbackProvider === 'hosted';
 
+			const apiBase = getApiBaseUrl();
 			const res = await apiRequest<{
 				room_id: string;
 				share_url: string;
@@ -191,6 +192,7 @@
 				connection_mode: string;
 				ice_servers: RTCIceServer[];
 			}>('/api/v1/rooms', {
+				base: apiBase,
 				method: 'POST',
 				body: {
 					connection_mode: backendConnectionMode,
@@ -215,6 +217,7 @@
 				hostToken: res.host_token,
 				hostPeerId: res.host_peer_id,
 				shareUrl: res.share_url,
+				apiBase,
 				pinOrPassword: credential,
 				connectionMode: displayMode,
 				fallbackEnabled,

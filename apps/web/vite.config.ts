@@ -54,7 +54,9 @@ export default defineConfig({
 	resolve: {
 		alias: {
 			'@lib': path.resolve('src/lib')
-		}
+		},
+		// Component tests mount pages, which needs Svelte's browser build.
+		...(process.env.VITEST ? { conditions: ['browser'] } : {})
 	},
 	server: {
 		proxy: {

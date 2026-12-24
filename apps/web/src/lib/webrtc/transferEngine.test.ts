@@ -224,6 +224,7 @@ describe('Host handoff & TURN credential hygiene', () => {
 		const handoff: PendingHostRoomHandoff = {
 			roomId: 'p4Xn8Ws',
 			shareUrl: 'https://iced.cloud/f#p4Xn8Ws',
+			apiBase: 'https://iced.cloud',
 			hostToken: 'host_secret_token_12345',
 			hostPeerId: 'host_peer_1',
 			connectionMode: 'automatic_direct',

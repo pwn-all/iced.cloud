@@ -48,17 +48,25 @@ export function normalizeApiBaseUrl(raw: string): string | null {
 	}
 }
 
+// This tab's backend. A choice made in another tab must not send the tokens
+// of a room or page that is open here to a different server.
+let activeApiBase: string | null = null;
+
 export function getApiBaseUrl(): string {
-	if (typeof window !== 'undefined') {
-		try {
-			const stored = window.localStorage.getItem(API_BASE_STORAGE_KEY);
-			if (stored !== null) {
-				const norm = normalizeApiBaseUrl(stored);
-				if (norm !== null) return norm;
-			}
-		} catch {
-			// storage blocked
+	if (typeof window === 'undefined') return COMPILE_TIME_DEFAULT_API_BASE;
+	activeApiBase ??= storedApiBaseUrl();
+	return activeApiBase;
+}
+
+function storedApiBaseUrl(): string {
+	try {
+		const stored = window.localStorage.getItem(API_BASE_STORAGE_KEY);
+		if (stored !== null) {
+			const norm = normalizeApiBaseUrl(stored);
+			if (norm !== null) return norm;
 		}
+	} catch {
+		// storage blocked
 	}
 	return COMPILE_TIME_DEFAULT_API_BASE;
 }
@@ -68,6 +76,7 @@ export function setApiBaseUrl(raw: string): string {
 	if (norm === null) {
 		throw new Error('Backend URL must be a valid https:// origin (or http://localhost).');
 	}
+	activeApiBase = norm;
 	if (typeof window !== 'undefined') {
 		try {
 			if (!norm && !COMPILE_TIME_DEFAULT_API_BASE) {
@@ -83,6 +92,7 @@ export function setApiBaseUrl(raw: string): string {
 }
 
 export function resetApiBaseUrl(): string {
+	activeApiBase = COMPILE_TIME_DEFAULT_API_BASE;
 	if (typeof window !== 'undefined') {
 		try {
 			window.localStorage.removeItem(API_BASE_STORAGE_KEY);
@@ -93,14 +103,12 @@ export function resetApiBaseUrl(): string {
 	return COMPILE_TIME_DEFAULT_API_BASE;
 }
 
-export function resolveApiUrl(path: string): string {
+export function resolveApiUrl(path: string, base = getApiBaseUrl()): string {
 	if (/^https?:\/\//i.test(path)) return path;
-	const base = getApiBaseUrl();
 	return base ? `${base}${path}` : path;
 }
 
-export function resolveSignalingWsUrl(): string {
-	const base = getApiBaseUrl();
+export function resolveSignalingWsUrl(base = getApiBaseUrl()): string {
 	if (base) {
 		const u = new URL(base);
 		const proto = u.protocol === 'https:' ? 'wss:' : 'ws:';
@@ -117,6 +125,8 @@ export async function apiRequest<T>(
 		body?: unknown;
 		csrfToken?: string;
 		signal?: AbortSignal;
+		/** Backend that owns the room or link. Defaults to the selected one. */
+		base?: string;
 	} = {}
 ): Promise<T> {
 	const headers: Record<string, string> = {};
@@ -127,7 +137,7 @@ export async function apiRequest<T>(
 		headers['X-CSRF-Token'] = options.csrfToken;
 	}
 
-	const res = await fetch(resolveApiUrl(path), {
+	const res = await fetch(resolveApiUrl(path, options.base), {
 		method: options.method ?? 'GET',
 		signal: options.signal,
 		headers,

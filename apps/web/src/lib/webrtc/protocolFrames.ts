@@ -587,6 +587,8 @@ export interface PendingHostRoomHandoff {
 	hostToken: string;
 	hostPeerId: string;
 	shareUrl: string;
+	/** Backend that created the room. The host token must never go to another one. */
+	apiBase: string;
 	pinOrPassword: string;
 	connectionMode: string;
 	fallbackEnabled: boolean;
@@ -602,6 +604,7 @@ export interface SessionHostRoomMeta {
 	hostToken: string;
 	hostPeerId: string;
 	shareUrl: string;
+	apiBase: string;
 	connectionMode: string;
 	fallbackEnabled: boolean;
 	hostedRelay?: boolean;
@@ -630,6 +633,7 @@ export function setPendingHostRoom(data: PendingHostRoomHandoff): void {
 				hostToken: data.hostToken,
 				hostPeerId: data.hostPeerId,
 				shareUrl: data.shareUrl,
+				apiBase: data.apiBase,
 				connectionMode: data.connectionMode,
 				fallbackEnabled: data.fallbackEnabled,
 				hostedRelay: data.hostedRelay,
