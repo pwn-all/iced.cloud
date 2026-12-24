@@ -197,6 +197,41 @@ export interface FileManifest {
 	entries: FileManifestEntry[];
 }
 
+export const MAX_MANIFEST_BYTES = 4 * 1024 * 1024; // 4 MiB bounded manifest cap
+
+/** The file list exactly as the receiver gets it. */
+export function encodeManifest(files: SelectedFileItem[]): Uint8Array<ArrayBuffer> {
+	const manifest: FileManifest = {
+		protocol_version: 1,
+		total_files: files.length,
+		total_bytes: files.reduce((acc, f) => acc + f.size, 0),
+		entries: files.map((f) => ({
+			file_id: f.fileId,
+			relative_path: f.relativePath,
+			size: f.size,
+			mime_type: f.mimeType || null,
+			sha256_hex: null
+		}))
+	};
+	const bytes = new TextEncoder().encode(JSON.stringify(manifest));
+	if (bytes.byteLength > MAX_MANIFEST_BYTES) {
+		throw new Error('The file list is too long (more than 4 MiB of names). Send fewer files, or pack them into an archive.');
+	}
+	return bytes;
+}
+
+/** Check a selection the way the receiver will, before a room is opened for it. */
+export async function checkFileSelection(
+	files: SelectedFileItem[],
+	validateManifestJson: (json: string) => Promise<void>
+): Promise<void> {
+	try {
+		await validateManifestJson(new TextDecoder().decode(encodeManifest(files)));
+	} catch (err) {
+		throw new Error(`Invalid file selection: ${err instanceof Error ? err.message : String(err)}`);
+	}
+}
+
 export interface TransferTelemetry {
 	state: 'idle' | 'transferring' | 'paused' | 'completed' | 'cancelled' | 'error';
 	transferredBytes: number;
@@ -597,6 +632,8 @@ export interface PendingHostRoomHandoff {
 	/** The host chose iced.cloud's relays. Only then may bulk data use the API's WebSocket relay. */
 	hostedRelay?: boolean;
 	iceServers: RTCIceServer[];
+	/** The part of `iceServers` that the user entered. The server cannot supply it again. */
+	customIce?: RTCIceServer[];
 	files: SelectedFileItem[];
 }
 
@@ -611,6 +648,7 @@ export interface SessionHostRoomMeta {
 	fallbackEnabled: boolean;
 	hostedRelay?: boolean;
 	iceServers: RTCIceServer[];
+	customIce?: RTCIceServer[];
 }
 
 const HOST_HANDOFF_KEY = '__icedPendingHostRoom';
@@ -639,7 +677,8 @@ export function setPendingHostRoom(data: PendingHostRoomHandoff): void {
 				connectionMode: data.connectionMode,
 				fallbackEnabled: data.fallbackEnabled,
 				hostedRelay: data.hostedRelay,
-				iceServers: stripIceCredentials(data.iceServers)
+				iceServers: stripIceCredentials(data.iceServers),
+				customIce: data.customIce && stripIceCredentials(data.customIce)
 			};
 			window.sessionStorage.setItem(sessionMetaKey(data.roomId), JSON.stringify(meta));
 		} catch {

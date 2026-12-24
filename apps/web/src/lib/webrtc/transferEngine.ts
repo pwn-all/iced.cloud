@@ -46,6 +46,7 @@ import {
 	FRAME_MANIFEST,
 	FRAME_REKEY,
 	FRAME_WIRE_OVERHEAD_BYTES,
+	MAX_MANIFEST_BYTES,
 	MAX_REORDER_WINDOW_CHUNKS,
 	RELAY_INIT_HIGH_WATER,
 	RELAY_MAX_HIGH_WATER,
@@ -62,6 +63,7 @@ import {
 	computeFilePrefixSha256,
 	decodeReceivedBitmap,
 	detectConnectionDetails,
+	encodeManifest,
 	readConnectionPath,
 	type ConnectionPath,
 	encodeReceivedBitmap,
@@ -93,6 +95,7 @@ export {
 	FRAME_REKEY,
 	FRAME_WIRE_OVERHEAD_BYTES,
 	MAX_REORDER_WINDOW_CHUNKS,
+	checkFileSelection,
 	clearPendingHostRoom,
 	collectDroppedFiles,
 	collectFileList,
@@ -123,7 +126,6 @@ export {
 	type TransferTelemetry
 } from './protocolFrames';
 
-const MAX_MANIFEST_BYTES = 4 * 1024 * 1024; // 4 MiB bounded manifest cap
 const REKEY_TRIGGER_SEQ = 16_000_000n; // Trigger synchronized Rekey before Rust's 1 << 24 (16,777,216) cap
 const LANE_DISCARD_POLL_INTERVAL_MS = 500; // Fast 500ms closed-loop polling of packetsDiscardedOnSend & per-lane RTT
 
@@ -3106,18 +3108,6 @@ export class HostFileSender {
 
 		let chunkPayloadBytes = this.computeSafeChunkPayloadBytes(pc);
 		this.negotiatedPayloadBytes = chunkPayloadBytes;
-		const manifest: FileManifest = {
-			protocol_version: 1,
-			total_files: files.length,
-			total_bytes: totalBytes,
-			entries: files.map((f) => ({
-				file_id: f.fileId,
-				relative_path: f.relativePath,
-				size: f.size,
-				mime_type: f.mimeType || null,
-				sha256_hex: null
-			}))
-		};
 
 		// Deliver fresh single-use resume ticket inside the PQ-encrypted channel
 		if (options?.resumeTicket && dc.readyState === 'open') {
@@ -3180,10 +3170,7 @@ export class HostFileSender {
 		// Send manifest on fresh transfers
 		if (!resumePlan) {
 			chunkPayloadBytes = this.computeSafeChunkPayloadBytes(pc);
-			const manifestBytes = new TextEncoder().encode(JSON.stringify(manifest));
-			if (manifestBytes.byteLength > MAX_MANIFEST_BYTES) {
-				throw new Error('Manifest exceeds maximum supported size (4 MiB).');
-			}
+			const manifestBytes = encodeManifest(files);
 			let mOffset = 0;
 			let mIdx = 0n;
 			do {

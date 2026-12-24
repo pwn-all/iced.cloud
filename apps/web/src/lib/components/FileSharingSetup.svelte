@@ -8,6 +8,7 @@
 	import { generateRandomPin, validatePinOrPassword } from '@lib/crypto/p2pCrypto';
 	import { loadAsyncCryptoEngine } from '@lib/crypto/cryptoWorkerClient';
 	import {
+		checkFileSelection,
 		collectDroppedFiles,
 		collectFileList,
 		setPendingHostRoom,
@@ -157,24 +158,9 @@
 			// Validate manifest via Rust/WASM BEFORE creating room (catches duplicate paths, reserved Windows names, etc. early!)
 			try {
 				const crypto = await loadAsyncCryptoEngine();
-				const preManifest = {
-					protocol_version: 1,
-					total_files: files.length,
-					total_bytes: files.reduce((acc, f) => acc + f.size, 0),
-					entries: files.map((f) => ({
-						file_id: f.fileId,
-						relative_path: f.relativePath,
-						size: f.size,
-						mime_type: f.mimeType || null,
-						sha256_hex: null
-					}))
-				};
-				await crypto.validateManifestJson(JSON.stringify(preManifest));
+				await checkFileSelection(files, (json) => crypto.validateManifestJson(json));
 			} catch (e) {
-				errorMsg =
-					e instanceof Error
-						? `Invalid file selection: ${e.message}`
-						: 'Invalid file names or duplicate paths in selection.';
+				errorMsg = e instanceof Error ? e.message : 'Invalid file names or duplicate paths in selection.';
 				return;
 			}
 
@@ -201,10 +187,7 @@
 			});
 
 			// Merge custom STUN/TURN locally on Host (never leaks credentials to server)
-			const effectiveIceServers =
-				fallbackEnabled && fallbackProvider === 'custom' && customIce
-					? [...res.ice_servers, ...customIce]
-					: res.ice_servers;
+			const effectiveIceServers = customIce ? [...res.ice_servers, ...customIce] : res.ice_servers;
 
 			const displayMode = !fallbackEnabled
 				? 'Direct P2P (LAN-first)'
@@ -223,6 +206,7 @@
 				fallbackEnabled,
 				hostedRelay: backendRelayConsent,
 				iceServers: effectiveIceServers,
+				customIce: customIce ?? undefined,
 				files
 			});
 

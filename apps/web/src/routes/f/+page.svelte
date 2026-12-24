@@ -12,7 +12,8 @@
 	} from '@lib/api';
 	import {
 		generateResumeTicket,
-		parseRoomFragment
+		parseRoomFragment,
+		validatePinOrPassword
 	} from '@lib/crypto/p2pCrypto';
 	import {
 		loadAsyncCryptoEngine,
@@ -41,6 +42,7 @@
 		formatRouteBadge,
 		hasTcpOrTlsTurnServer,
 		hasTurnServer,
+		isTurnIceServer,
 		mapConnTypeToStage,
 		queryLocalNetworkPermissionState,
 		recordCandidateDiag,
@@ -49,6 +51,7 @@
 		type PeerRow
 	} from '@lib/webrtc/iceHelpers';
 	import {
+		checkFileSelection,
 		clearPendingHostRoom,
 		collectFileList,
 		detectConnectionDetails,
@@ -142,6 +145,9 @@
 	let resumePin = '';
 	let resumeFiles: SelectedFileItem[] = [];
 	let resumeFileInput: HTMLInputElement | null = null;
+	let resumeTurnUser = '';
+	let resumeTurnPassword = '';
+	$: resumeTurnUrls = (resumeHostMeta?.customIce ?? []).filter(isTurnIceServer).flatMap((s) => s.urls);
 	let hostWs: WebSocket | null = null;
 	let peers: PeerRow[] = [];
 	let frozenBanner: { title: string; message: string } | null = null;
@@ -252,8 +258,10 @@
 	let receiverJoin: AbortController | null = null;
 	let receiverIceDiag: IceDiagSummary | null = null;
 
+	// From the approval until the transfer ends or no route works.
 	$: hasActiveHostTransfer = peers.some(
-		(p) => p.stage === 'approved' || p.telemetry?.state === 'transferring'
+		(p) => p.stage === 'approved' && p.connStage !== null &&
+			p.telemetry?.state !== 'completed' && p.telemetry?.state !== 'cancelled'
 	);
 	$: transferScreenAwakeNeeded =
 		(mode === 'host' && hasActiveHostTransfer) ||
@@ -392,12 +400,21 @@
 			errorMsg = 'Select the files you want to share in this room.';
 			return;
 		}
-		if (resumePin.length < 6) {
-			errorMsg = 'Re-enter your room PIN or password (minimum 6 characters).';
+		const check = validatePinOrPassword(resumePin, /^\d+$/.test(resumePin) ? 'pin' : 'password');
+		if (!check.valid) {
+			errorMsg = check.error ?? 'Re-enter your room PIN or password.';
 			return;
 		}
-		// Refresh fresh short-lived HMAC TURN credentials from server (sessionStorage deliberately strips them)
-		let freshIceServers = resumeHostMeta.iceServers;
+		try {
+			const crypto = await ensureCrypto();
+			await checkFileSelection(resumeFiles, (json) => crypto.validateManifestJson(json));
+		} catch (err) {
+			errorMsg = err instanceof Error ? err.message : 'Invalid file names or duplicate paths in selection.';
+			return;
+		}
+		// Refresh fresh short-lived HMAC TURN credentials from server (sessionStorage deliberately strips them).
+		// A TURN server without them would make every connection fail.
+		let freshIceServers = resumeHostMeta.iceServers.filter((s) => !isTurnIceServer(s));
 		try {
 			const iceRes = await apiRequest<{ ice_servers: RTCIceServer[] }>('/api/v1/rooms/ice', {
 				base: roomApiBase,
@@ -411,9 +428,16 @@
 			// Fall back to existing STUN/custom servers if refresh endpoint is momentarily unreachable
 		}
 		if (hostExplicitlyClosed) return;
+		// The user's own servers are not known to the backend, and their password was never stored.
+		const customIce = (resumeHostMeta.customIce ?? []).flatMap((s) => {
+			if (!isTurnIceServer(s)) return [s];
+			return resumeTurnUser && resumeTurnPassword
+				? [{ ...s, username: resumeTurnUser, credential: resumeTurnPassword }] : [];
+		});
 		const restored: PendingHostRoomHandoff = {
 			...resumeHostMeta,
-			iceServers: freshIceServers,
+			iceServers: [...freshIceServers, ...customIce],
+			customIce,
 			pinOrPassword: resumePin,
 			files: resumeFiles
 		};
@@ -1630,10 +1654,8 @@
 					pc.iceConnectionState !== 'completed'
 				) {
 					earlyUdpFallbackArmed = true;
-					const earlyGraceMs = 4_500;
-					clearHostStageTimer(peerId);
-					updatePeer(peerId, { stageDeadlineMs: Date.now() + earlyGraceMs });
-					hostStageTimers.set(peerId, setTimeout(() => {
+					// The ordinary deadline keeps running, in case a candidate stops this one.
+					setTimeout(() => {
 						if (
 							!opened &&
 							!escalated &&
@@ -1647,7 +1669,7 @@
 						) {
 							escalateOrFail();
 						}
-					}, earlyGraceMs));
+					}, 4_500);
 				}
 			});
 
@@ -3222,7 +3244,8 @@
 		<p class="muted">
 			The page was reloaded, so the browser cleared your in-memory files and PIN. Re-select your
 			files and re-enter the PIN to resume hosting <span class="mono-id">#{resumeHostMeta.roomId}</span>
-			without changing the room link.
+			without changing the room link. Use the same PIN as before: receivers who already have it
+			cannot join with a different one.
 		</p>
 		{#if errorMsg}<div class="alert alert-error" role="alert">{errorMsg}</div>{/if}
 		<form class="stack" on:submit|preventDefault={resumeAsHost}>
@@ -3252,6 +3275,29 @@
 					required
 				/>
 			</label>
+			{#if resumeTurnUrls.length > 0}
+				<p class="muted">
+					This room used your own TURN server
+					<span class="mono-id">{resumeTurnUrls.join(', ')}</span>. Its login was not stored. Enter it
+					again, or leave it empty to continue without this server.
+				</p>
+				<input
+					type="text"
+					class="field-input"
+					bind:value={resumeTurnUser}
+					placeholder="TURN username"
+					aria-label="Room TURN username"
+					autocomplete="off"
+				/>
+				<input
+					type="password"
+					class="field-input"
+					bind:value={resumeTurnPassword}
+					placeholder="TURN credential"
+					aria-label="Room TURN credential"
+					autocomplete="off"
+				/>
+			{/if}
 			<button type="submit" class="btn btn-primary">Resume Host Room</button>
 		</form>
 	</section>

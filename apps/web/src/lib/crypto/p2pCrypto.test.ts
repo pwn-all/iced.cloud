@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import {
 	generateRandomPin,
@@ -56,6 +57,22 @@ describe('PIN and password policy', () => {
 		const weakPasswords = ['qwerty', 'asdfgh', 'password', 'test123', 'abcdef', '12345'];
 		for (const pw of weakPasswords) {
 			expect(validatePinOrPassword(pw, 'password').valid, `Password ${pw} should fail`).toBe(false);
+		}
+	});
+
+	// Rust defines the policy (crates/crypto/src/password_policy.rs). This page checks
+	// the same rules while the user types.
+	it('rejects everything on the Rust blocklist', () => {
+		const rust = readFileSync('../../crates/crypto/src/password_policy.rs', 'utf8');
+		const list = rust.slice(rust.indexOf('COMMON_BLOCKLIST'), rust.indexOf('];'));
+		const entries = [...list.matchAll(/"([^"]+)"/g)].map((m) => m[1]);
+		expect(entries.length).toBeGreaterThan(50);
+		expect(entries.filter((entry) => validatePinOrPassword(entry, 'password').valid)).toEqual([]);
+	});
+
+	it('finds patterns in characters outside the basic plane like Rust does', () => {
+		for (const weak of ['😀😀😀😀😀😀', '😀😁😀😁😀😁', '😀😀😁😁😂😂']) {
+			expect(validatePinOrPassword(weak, 'password').valid, weak).toBe(false);
 		}
 	});
 

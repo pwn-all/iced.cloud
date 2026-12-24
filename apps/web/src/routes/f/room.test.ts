@@ -783,3 +783,114 @@ describe('receiver that hears nothing', () => {
 		expect(atForm()).toBe(true);
 	});
 });
+
+describe('screen wake lock', () => {
+	const release = vi.fn(async () => {});
+	const request = vi.fn(async () => ({
+		released: false, release, addEventListener: () => {}, removeEventListener: () => {}
+	}));
+
+	beforeEach(() => {
+		release.mockClear();
+		request.mockClear();
+		Object.defineProperty(navigator, 'wakeLock', { value: { request }, configurable: true });
+	});
+	afterEach(() => {
+		Reflect.deleteProperty(navigator, 'wakeLock');
+		Reflect.deleteProperty(window, 'showDirectoryPicker');
+	});
+
+	it('ends with the last transfer of the host', async () => {
+		const ws = await openHost();
+		await authenticate(ws);
+		await click('Send files');
+		expect(request).toHaveBeenCalled();
+		const dc = FakePeerConnection.rooms[0].main;
+		dc.open();
+		await settle();
+		await dc.receive(control({ type: 'manifest_ready' }));
+		expect(release).not.toHaveBeenCalled();
+		await dc.receive(
+			control({ type: 'file_complete_ack', file_id: 1 }),
+			control({ type: 'transfer_complete_ack', files: 1, bytes: 4 })
+		);
+		await vi.advanceTimersByTimeAsync(2_000);
+		expect(text()).toContain('100.0%');
+		expect(release).toHaveBeenCalled();
+	});
+
+	it('ends when the receiver does not choose a folder', async () => {
+		Object.assign(window, {
+			showDirectoryPicker: async () => { throw new DOMException('Cancelled', 'AbortError'); }
+		});
+		await open();
+		await submitPin();
+		expect(request).toHaveBeenCalled();
+		expect(release).toHaveBeenCalled();
+	});
+});
+
+describe('restoring a room', () => {
+	const turn = { urls: ['turn:own.example:3478'], username: 'me', credential: 'secret' };
+
+	it('checks the files before it opens the room again', async () => {
+		fetchMock.mockResolvedValue(json({ ice_servers: [] }));
+		engine.validateManifestJson.mockRejectedValueOnce(new Error('Duplicate path "a.txt".'));
+		await reloadHost();
+		await submitResume();
+		expect(alertText()).toContain('Duplicate path');
+		expect(FakeSocket.all).toEqual([]);
+	});
+
+	it('refuses a PIN that no room can have', async () => {
+		await reloadHost();
+		await submitResume('123456');
+		expect(alertText()).toContain('too common');
+		expect(FakeSocket.all).toEqual([]);
+	});
+
+	it('keeps the TURN server of the user and asks for its password again', async () => {
+		fetchMock.mockResolvedValue(json({ ice_servers: [{ urls: ['stun:one.example'] }] }));
+		await reloadHost({ hostedRelay: false, iceServers: [{ urls: 'stun:old.example' }, turn], customIce: [turn] });
+		expect(text()).toContain('turn:own.example:3478');
+		const [user, password] = ['Room TURN username', 'Room TURN credential'].map(
+			(label) => document.querySelector<HTMLInputElement>(`input[aria-label="${label}"]`)!
+		);
+		user.value = 'me';
+		password.value = 'secret';
+		for (const field of [user, password]) field.dispatchEvent(new Event('input', { bubbles: true }));
+		await submitResume();
+		const ws = lastSocket();
+		ws.open();
+		await ws.receive({ type: 'authenticated', role: 'host', room_id: HOST.roomId, peer_id: HOST.hostPeerId });
+		await authenticate(ws);
+		await click('Send files');
+		expect(FakePeerConnection.rooms[0].config.iceServers).toEqual([{ urls: ['stun:one.example'] }, turn]);
+	});
+});
+
+describe('connection deadline of the host', () => {
+	it('still falls back in time when late UDP candidates cancel the early fallback', async () => {
+		const servers = [
+			{ urls: 'stun:stun.example' },
+			{ urls: ['turn:turn.example?transport=udp', 'turns:turn.example?transport=tcp'], username: 'u', credential: 'c' }
+		];
+		const ws = await openHost({ iceServers: servers });
+		await authenticate(ws);
+		await click('Send files');
+		const [first] = FakePeerConnection.rooms;
+		for (let i = 0; i < 2; i++) {
+			first.dispatchEvent(Object.assign(new Event('icecandidateerror'), { errorCode: 701 }));
+		}
+		await vi.advanceTimersByTimeAsync(4_000);
+		await ws.receive({
+			type: 'rtc_ice_candidate', from_peer_id: 'p1', attempt_id: 1, lane_id: 0,
+			candidate: { candidate: 'candidate:1 1 udp 1 203.0.113.5 5000 typ srflx', sdpMid: '0' }
+		});
+		await vi.advanceTimersByTimeAsync(7_000);
+		expect(FakePeerConnection.rooms).toHaveLength(1);
+		await vi.advanceTimersByTimeAsync(1_500);
+		expect(FakePeerConnection.rooms).toHaveLength(2);
+		expect(FakePeerConnection.rooms[1].config.iceTransportPolicy).toBe('relay');
+	});
+});

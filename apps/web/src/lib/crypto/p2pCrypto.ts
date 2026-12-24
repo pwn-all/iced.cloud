@@ -44,13 +44,18 @@ export function parseRoomFragment(hash: string): string | null {
 	return isValidPublicId(clean) ? clean : null;
 }
 
+// Same rules as crates/crypto/src/password_policy.rs. A test compares the lists.
 const COMMON_WEAK = new Set([
 	'000000', '111111', '222222', '333333', '444444', '555555', '666666', '777777', '888888',
 	'999999', '123456', '654321', '123123', '112233', '121212', '012345', '543210', '1234567',
-	'12345678', '123456789', '1234567890', '00000000', '11111111', '696969', '420420', '987654',
-	'qwerty', 'qwertyuiop', 'qwerty123', 'asdfgh', 'asdfghjkl', 'zxcvbn', 'password', 'password1',
-	'password123', 'passw0rd', 'letmein', 'welcome', 'admin123', 'test123', 'iloveyou', 'abc123',
-	'abcdef', 'secret', 'secret123', 'icedcloud', 'freeze'
+	'12345678', '123456789', '1234567890', '00000000', '11111111', '696969', '420420', '135790',
+	'246810', '102030', '111222', '123321', '100200', '987654', 'qwerty', 'qwertyuiop', 'qwerty123',
+	'asdfgh', 'asdfghjkl', 'zxcvbn', 'zxcvbnm', 'qazwsx', '1qaz2wsx', 'password', 'password1',
+	'password123', 'passw0rd', 'p@ssword', 'letmein', 'welcome', 'admin123', 'administrator',
+	'test123', 'testing', 'iloveyou', 'monkey', 'dragon', 'baseball', 'football', 'sunshine',
+	'princess', 'shadow', 'master', 'trustno1', 'abc123', 'abcdef', 'aaaaaa', 'secret', 'secret123',
+	'icedcloud', 'freeze', '098765', '123450', '555666', '789456', '147258', '258369', '159753',
+	'321654'
 ]);
 
 const KEYBOARD_ROWS = [
@@ -87,34 +92,20 @@ export function validatePinOrPassword(value: string, kind: 'pin' | 'password'): 
 	if (COMMON_WEAK.has(lower)) {
 		return { valid: false, error: 'This PIN or password is too common. Choose a stronger one.' };
 	}
-	if (chars.every((c) => c.toLowerCase() === lower[0])) {
+	const folded = Array.from(lower);
+	if (folded.every((c) => c === folded[0])) {
 		return { valid: false, error: 'Avoid repeating the same character.' };
 	}
-	for (const period of [1, 2, 3]) {
-		if (lower.length >= period * 2 && lower.length % period === 0) {
-			const pat = lower.slice(0, period);
-			if (pat.repeat(lower.length / period) === lower) {
-				return { valid: false, error: 'Avoid simple repeating patterns.' };
-			}
+	for (const period of [2, 3]) {
+		if (folded.length % period === 0 && folded.every((c, i) => c === folded[i % period])) {
+			return { valid: false, error: 'Avoid simple repeating patterns.' };
 		}
 	}
-	if (lower.length >= 6 && lower.length <= 8 && lower.length % 2 === 0) {
-		let allPairs = true;
-		for (let i = 0; i < lower.length; i += 2) {
-			if (lower[i] !== lower[i + 1]) allPairs = false;
-		}
-		if (allPairs) {
-			return { valid: false, error: 'Avoid paired repetitions like 112233.' };
-		}
+	if (folded.length <= 8 && folded.length % 2 === 0 && folded.every((c, i) => c === folded[i - (i % 2)])) {
+		return { valid: false, error: 'Avoid paired repetitions like 112233.' };
 	}
-	let asc = true;
-	let desc = true;
-	for (let i = 1; i < lower.length; i++) {
-		const diff = lower.charCodeAt(i) - lower.charCodeAt(i - 1);
-		if (diff !== 1) asc = false;
-		if (diff !== -1) desc = false;
-	}
-	if (asc || desc) {
+	const steps = folded.slice(1).map((c, i) => c.codePointAt(0)! - folded[i].codePointAt(0)!);
+	if (steps.every((step) => step === 1) || steps.every((step) => step === -1)) {
 		return { valid: false, error: 'Avoid sequential digits or letters.' };
 	}
 	if (lower.length <= 10 && KEYBOARD_ROWS.some((row) => row.includes(lower))) {

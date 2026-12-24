@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import {
 	CHUNK_PAYLOAD_BYTES,
+	checkFileSelection,
 	clearPendingHostRoom,
 	computeFilePrefixSha256,
 	decodeReceivedBitmap,
@@ -216,6 +217,19 @@ describe('Resume prefix hashing & Wake Lock controller', () => {
 				value: origWakeLock
 			});
 		}
+	});
+});
+
+describe('file selection check', () => {
+	it('refuses a list that is too long to send before the validator sees it', async () => {
+		const validate = vi.fn(async () => {});
+		const files = Array.from({ length: 5000 }, (_, i) => ({
+			fileId: i + 1, relativePath: `${'d'.repeat(900)}/${i}`, file: new File([], 'x'), size: 0, mimeType: ''
+		}));
+		await expect(checkFileSelection(files, validate)).rejects.toThrow(/file list is too long/);
+		expect(validate).not.toHaveBeenCalled();
+		await checkFileSelection(files.slice(0, 3), validate);
+		expect(validate).toHaveBeenCalledOnce();
 	});
 });
 
