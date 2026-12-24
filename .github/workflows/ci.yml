@@ -270,6 +270,8 @@ jobs:
           bash -n scripts/install.sh
           bash -n scripts/update-geoip.sh
           bash -n infrastructure/reputation/update-feeds.sh
+      - name: Run the installer in a container with stubs
+        run: bash scripts/test-install.sh
       - name: Validate Docker Compose syntax
         env:
           ICED_DOMAIN: iced.example.com
