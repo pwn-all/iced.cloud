@@ -1928,13 +1928,24 @@ mod tests {
             .await
             .unwrap();
 
+        // The shared budget is nearly used up: rejected requests must not take the rest of it
+        for _ in 0..GLOBAL_LOAD_SHED_PER_MIN - 100 {
+            f.service
+                .rate_limiter
+                .check_window("admin_auth_global", "all", GLOBAL_LOAD_SHED_PER_MIN, 60)
+                .await
+                .unwrap();
+        }
         // Correct credentials, so the noisy client never gets a strike or a ban
-        for _ in 0..600 {
-            let _ = f
+        let mut rejected = 0;
+        for _ in 0..200 {
+            let res = f
                 .service
                 .authorize_management(&noisy_link.id, &noisy_link.admin_secret, noisy)
                 .await;
+            rejected += usize::from(res.is_err());
         }
+        assert_eq!(rejected, 185, "15 per minute and address");
         assert!(f
             .service
             .authorize_management(&created.id, &created.admin_secret, owner)
@@ -2716,48 +2727,51 @@ mod tests {
         assert_eq!(after_wipe.status, LinkStatus::Active);
         assert!(after_wipe.envelope.is_some());
 
-        // API-03: Owner tightens access policy after evaluation -> atomic_consume_open rejects stale policy!
-        let stale_policy = iced_storage::EvaluatedLinkPolicy {
-            geo_allow_countries: vec![],
-            geo_block_countries: vec![],
-            block_tor: false,
-            block_vpn: false,
-            allowed_os: vec![],
+        // API-03: any policy change after the evaluation makes the evaluated policy stale
+        let policy = || async {
+            let link = f.repo.get_link(&created.id).await.unwrap().unwrap();
+            iced_storage::EvaluatedLinkPolicy {
+                geo_allow_countries: link.geo_allow_countries,
+                geo_block_countries: link.geo_block_countries,
+                block_tor: link.block_tor,
+                block_vpn: link.block_vpn,
+                allowed_os: link.allowed_os,
+            }
         };
-        f.repo
-            .update_policies(
-                &created.id,
-                f.clock.now(),
-                LinkPolicyUpdate {
-                    status: None,
-                    geo_allow_countries: Some(vec!["DE".into()]),
-                    geo_block_countries: None,
-                    block_tor: Some(true),
-                    block_vpn: None,
-                    allowed_os: None,
-                    expires_at: None,
-                    max_opens: None,
-                    allowed_attribution_keys: None,
-                },
-            )
-            .await
-            .unwrap();
-        let outcome = f
-            .repo
-            .atomic_consume_open(&created.id, f.clock.now(), &stale_policy, &|_env| {
+        let (repo, id, now) = (&f.repo, &created.id, f.clock.now());
+        let consume = |evaluated| async move {
+            repo.atomic_consume_open(id, now, &evaluated, &|_env| {
                 Ok("https://example.org/protected".into())
             })
             .await
-            .unwrap();
-        assert!(matches!(outcome, ResolveAttemptOutcome::Unavailable));
-        assert_eq!(
+            .unwrap()
+        };
+        let edits: [fn(&mut LinkPolicyUpdate); 5] = [
+            |u| u.geo_allow_countries = Some(vec!["DE".into()]),
+            |u| u.block_tor = Some(true),
+            |u| u.block_vpn = Some(true),
+            |u| u.allowed_os = Some(vec![OsPlatform::Linux]),
+            |u| {
+                u.geo_allow_countries = Some(vec![]);
+                u.geo_block_countries = Some(vec!["US".into()]);
+            },
+        ];
+        for edit in edits {
+            let evaluated = policy().await;
+            let mut update = LinkPolicyUpdate::default();
+            edit(&mut update);
             f.repo
-                .get_link(&created.id)
+                .update_policies(&created.id, f.clock.now(), update)
                 .await
-                .unwrap()
-                .unwrap()
-                .successful_opens,
-            0
-        );
+                .unwrap();
+            assert!(matches!(
+                consume(evaluated).await,
+                ResolveAttemptOutcome::Unavailable
+            ));
+        }
+        assert!(matches!(
+            consume(policy().await).await,
+            ResolveAttemptOutcome::Consumed { .. }
+        ));
     }
 }
