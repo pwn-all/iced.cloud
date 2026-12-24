@@ -116,4 +116,4 @@ curl -fsS https://<your-domain>/readyz
 
 - Perform daily encrypted `pg_dump` backups retained for a maximum of **7 days** (rolling purge).
 - Do **not** back up Valkey (strictly ephemeral state).
-- Expired destination URLs are wiped immediately on expiration or `max_opens` exhaustion; `domain_reputation_cache` rows not scanned within **30 days** are automatically purged in the background.
+- Destination URLs are wiped by the open that reaches `max_opens`, and after expiration by the next visit or the cleanup that runs every minute; `domain_reputation_cache` rows not scanned within **30 days** are automatically purged in the background.
