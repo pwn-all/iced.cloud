@@ -41,7 +41,7 @@ Opening a link always needs a proof of work. Creating a link and reporting abuse
 ### URL Shortener
 | Method | Path | Auth | Purpose |
 |---|---|---|---|
-| `POST` | `/api/v1/links/preview` | Optional session | Parse, validate, sanitize tracking params, and return cleaned URL preview + warnings (HTTP, IDN/punycode, removed params) |
+| `POST` | `/api/v1/links/preview` | Optional session | Parse, validate, remove known tracking parameters (by exact name, such as `utm_source` or `fbclid`; `feature`, `pp`, `ref_url`, `sc_cid` and `spm` only on the services they belong to), and return cleaned URL preview + warnings (HTTP, IDN/punycode, removed params) |
 | `POST` | `/api/v1/links/create-challenge` | Public | Proof-of-work challenge for creating a link. Body: `{ client_session }` |
 | `POST` | `/api/v1/links` | Optional session + PoW | Create shortened link; returns `{ id, public_url, admin_url, admin_secret, cleaned_url, removed_tracking_params, expires_at, max_expires_at, max_opens, warnings }` |
 | `POST` | `/api/v1/links/challenge` | Public | Issue single-use Mini PoW challenge bound to the link, operation `resolve`, and ephemeral client token. Body: `{ id, client_session }` |

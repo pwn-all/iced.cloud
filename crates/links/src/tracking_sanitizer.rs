@@ -1,10 +1,13 @@
 use iced_common::{ApiError, ErrorCode};
 use url::Url;
 
-/// ClearURLs-inspired dictionary of known marketing/tracking query parameters.
-/// Functional parameters (video IDs, search queries, product IDs, pagination, etc.)
-/// are explicitly preserved.
-const EXACT_TRACKING_PARAMS: &[&str] = &[
+/// Known click IDs and campaign parameters, removed on every site.
+///
+/// Exact names only, and only such that no ordinary site uses for its content. A name like `ad_id`,
+/// `utm_zone` or `wt_min` can decide which page opens, and a broken link is worse than a campaign
+/// label that stays.
+const TRACKING_PARAMS: &[&str] = &[
+    // Click IDs
     "fbclid",
     "gclid",
     "dclid",
@@ -14,10 +17,22 @@ const EXACT_TRACKING_PARAMS: &[&str] = &[
     "msclkid",
     "yclid",
     "ymclid",
-    "mc_cid",
-    "mc_eid",
+    "twclid",
+    "ttclid",
+    "li_fat_id",
+    "epik",
     "igshid",
     "igsh",
+    "rb_clickid",
+    "sclid",
+    "irclickid",
+    "clickid",
+    "zanpid",
+    "wickedid",
+    "ref_src",
+    // Newsletters
+    "mc_cid",
+    "mc_eid",
     "_hsenc",
     "_hsmi",
     "hsctatracking",
@@ -26,23 +41,41 @@ const EXACT_TRACKING_PARAMS: &[&str] = &[
     "oly_anon_id",
     "vero_id",
     "vero_conv",
-    "wickedid",
-    "twclid",
-    "ttclid",
-    "li_fat_id",
-    "s_cid",
-    "spm",
-    "ref_src",
-    "ref_url",
-    "zanpid",
-    "epik",
-    "pp",
-    "feature",
-    "rb_clickid",
-    "sclid",
-    "irclickid",
-    "clickid",
-    "sc_cid",
+    // Campaigns
+    "utm_source",
+    "utm_medium",
+    "utm_campaign",
+    "utm_term",
+    "utm_content",
+    "utm_id",
+    "utm_source_platform",
+    "utm_creative_format",
+    "utm_marketing_tactic",
+    "utm_name",
+    "utm_referrer",
+    "utm_reader",
+    "utm_brand",
+    "utm_social",
+    "utm_social-type",
+    "utm_cid",
+    "utm_swu",
+    "utm_viz_id",
+    "utm_pubreferrer",
+    "utm_keyword",
+    "utm_creative",
+    "utm_adgroup",
+    "utm_placement",
+    "utm_network",
+    "utm_device",
+    "utm_matchtype",
+    "ga_source",
+    "ga_medium",
+    "ga_campaign",
+    "ga_term",
+    "ga_content",
+    "ga_place",
+    "wt_mc",
+    "wt_zmc",
     "pk_campaign",
     "pk_kwd",
     "pk_source",
@@ -67,7 +100,25 @@ const EXACT_TRACKING_PARAMS: &[&str] = &[
     "hsa_tgt",
 ];
 
-const TRACKING_PREFIXES: &[&str] = &["utm_", "icid", "wt_", "ad_", "ga_"];
+/// Names that mean tracking on one service only, with its domains.
+const SERVICE_TRACKING_PARAMS: &[(&str, &[&str])] = &[
+    ("feature", &["youtube.com", "youtu.be"]),
+    ("pp", &["youtube.com", "youtu.be"]),
+    ("ref_url", &["twitter.com", "x.com"]),
+    ("sc_cid", &["redhat.com"]),
+    (
+        "spm",
+        &[
+            "alibaba.com",
+            "alibabacloud.com",
+            "aliexpress.com",
+            "aliyun.com",
+            "1688.com",
+            "taobao.com",
+            "tmall.com",
+        ],
+    ),
+];
 
 const SIGNATURE_PARAM_INDICATORS: &[&str] = &[
     "x-amz-signature",
@@ -87,12 +138,15 @@ pub struct TrackingSanitizeResult {
     pub has_signature_params: bool,
 }
 
-fn is_tracking_param(key: &str) -> bool {
+fn is_tracking_param(key: &str, host: &str) -> bool {
     let lower = key.to_ascii_lowercase();
-    if EXACT_TRACKING_PARAMS.contains(&lower.as_str()) {
-        return true;
-    }
-    TRACKING_PREFIXES.iter().any(|p| lower.starts_with(p))
+    TRACKING_PARAMS.contains(&lower.as_str())
+        || SERVICE_TRACKING_PARAMS.iter().any(|(name, domains)| {
+            *name == lower
+                && domains
+                    .iter()
+                    .any(|d| host == *d || host.ends_with(&format!(".{d}")))
+        })
 }
 
 fn is_signature_param(key: &str) -> bool {
@@ -149,7 +203,7 @@ pub fn sanitize_tracking_parameters(
         if is_signature_param(&decoded_key) {
             has_signature_params = true;
         }
-        if !allow_tracking_params && is_tracking_param(&decoded_key) {
+        if !allow_tracking_params && is_tracking_param(&decoded_key, url.host_str().unwrap_or("")) {
             removed.push(decoded_key);
         } else {
             kept_raw.push((*seg).to_string());
@@ -264,5 +318,62 @@ mod tests {
         .unwrap();
         assert!(res.cleaned_url.as_str().contains("utm_source=newsletter"));
         assert!(res.cleaned_url.as_str().contains("campaign=winter_2026"));
+    }
+
+    fn removed(url: &str) -> Vec<String> {
+        let url = Url::parse(url).unwrap();
+        let res = sanitize_tracking_parameters(&url, false, &[]).unwrap();
+        res.removed_params
+    }
+
+    #[test]
+    fn a_name_that_can_carry_the_content_survives() {
+        for url in [
+            "https://ads.example.org/view?ad_id=123&ad_type=flat",
+            "https://example.org/roadmap?feature=dark-mode&pp=20",
+            "https://maps.example.org/?utm_zone=33&utm_easting=500000&utm_northing=5700000",
+            "https://parts.example.org/?icid=NE555&s_cid=12&sc_cid=7",
+            "https://shop.example.org/?wt_min=5&wt_max=20&ga_order=price&spm=4",
+            "https://example.org/login?ref_url=https%3A%2F%2Fexample.org%2Fdoc%2F7",
+            // Not the services the names belong to
+            "https://notyoutube.com/?feature=share",
+            "https://youtube.com.example.org/?pp=2",
+            // Nothing to remove, so the signature stays valid
+            "https://cdn.example.com/a.pdf?ad_id=9&Signature=abc",
+        ] {
+            assert_eq!(removed(url), Vec::<String>::new(), "{url}");
+        }
+    }
+
+    #[test]
+    fn names_of_one_service_are_removed_there() {
+        for (url, names) in [
+            (
+                "https://m.youtube.com/watch?v=dQw4w9WgXcQ&feature=share&pp=ygU",
+                vec!["feature", "pp"],
+            ),
+            (
+                "https://youtu.be/dQw4w9WgXcQ?feature=shared",
+                vec!["feature"],
+            ),
+            (
+                "https://www.aliexpress.com/item/1.html?spm=a2g0o",
+                vec!["spm"],
+            ),
+            (
+                "https://x.com/a/status/1?ref_src=twsrc&ref_url=https%3A%2F%2Fexample.org",
+                vec!["ref_src", "ref_url"],
+            ),
+            (
+                "https://www.redhat.com/en/blog?sc_cid=701f2",
+                vec!["sc_cid"],
+            ),
+            (
+                "https://example.org/?UTM_Source=a&utm_id=1&wt_mc=b&ga_campaign=c&id=7",
+                vec!["UTM_Source", "utm_id", "wt_mc", "ga_campaign"],
+            ),
+        ] {
+            assert_eq!(removed(url), names, "{url}");
+        }
     }
 }
