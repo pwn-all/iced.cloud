@@ -109,7 +109,8 @@ describe('direct file frame negotiation', () => {
 		lane.rttMs = lane.minRttMs = 110;
 		lane.ackP50Ms = 145;
 		lane.pacingRateBps = DIRECT_COLD_PACING_BPS;
-		const start = lane.probeAuthAt;
+		// A whole number: with a fraction, start + 110 - start can be less than 110
+		const start = (lane.probeAuthAt = 1000);
 		lane.lastAuthBytes = payload * 5;
 		sender['probeDirectRate'](lane, start + 109);
 		expect(lane.pacingRateBps).toBe(DIRECT_COLD_PACING_BPS);
