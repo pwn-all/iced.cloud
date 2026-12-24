@@ -215,6 +215,17 @@ export function isTurnIceServer(server: RTCIceServer): boolean {
 	return urls.some((u) => /^turns?:/i.test(u));
 }
 
+/**
+ * Whether a TURN login has ended or ends soon. The user name of a temporary login starts
+ * with the end as Unix time. The margin also covers a device clock that is a little wrong.
+ */
+export function turnLoginEnds(servers: RTCIceServer[], marginMs = 10 * 60_000): boolean {
+	return servers.some((s) => {
+		const end = isTurnIceServer(s) && /^(\d+):/.exec(s.username ?? '');
+		return end && Number(end[1]) * 1000 < Date.now() + marginMs;
+	});
+}
+
 export function isUdpTurnUrl(url: string): boolean {
 	return /^turn:/i.test(url) && !/[?&]transport=tcp\b/i.test(url);
 }

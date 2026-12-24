@@ -47,6 +47,7 @@
 		mapConnTypeToStage,
 		queryLocalNetworkPermissionState,
 		recordCandidateDiag,
+		turnLoginEnds,
 		type IceDiagSummary,
 		type LanProbeResult,
 		type PeerRow
@@ -176,6 +177,7 @@
 	const hostLaneScaleTimers = new Map<string, UnthrottledTimerHandle>();
 	const hostLaneDrainTimers = new Map<string, Map<number, ReturnType<typeof setTimeout>>>();
 	const hostIceDiags = new Map<string, IceDiagSummary>();
+	let hostIceRenewal: Promise<RTCIceServer[] | null> | null = null;
 	const hostStageTimers = new Map<string, ReturnType<typeof setTimeout>>();
 	const hostSenders = new Map<string, HostFileSender>();
 	const hostAttemptSeq = new Map<string, number>();
@@ -432,19 +434,8 @@
 		}
 		// Refresh fresh short-lived HMAC TURN credentials from server (sessionStorage deliberately strips them).
 		// A TURN server without them would make every connection fail.
-		let freshIceServers = resumeHostMeta.iceServers.filter((s) => !isTurnIceServer(s));
-		try {
-			const iceRes = await apiRequest<{ ice_servers: RTCIceServer[] }>('/api/v1/rooms/ice', {
-				base: roomApiBase,
-				method: 'POST',
-				body: { room_id: resumeHostMeta.roomId, host_token: resumeHostMeta.hostToken }
-			});
-			if (Array.isArray(iceRes.ice_servers) && iceRes.ice_servers.length > 0) {
-				freshIceServers = iceRes.ice_servers;
-			}
-		} catch {
-			// Fall back to existing STUN/custom servers if refresh endpoint is momentarily unreachable
-		}
+		const freshIceServers = (await fetchHostIce(resumeHostMeta)) ??
+			resumeHostMeta.iceServers.filter((s) => !isTurnIceServer(s));
 		if (hostExplicitlyClosed) return;
 		// The user's own servers are not known to the backend, and their password was never stored.
 		const customIce = (resumeHostMeta.customIce ?? []).flatMap((s) => {
@@ -462,6 +453,35 @@
 		hostData = restored;
 		mode = 'host';
 		await startHostSignaling(restored);
+	}
+
+	/** The servers of this deployment with a new TURN login, or null when it cannot be reached. */
+	async function fetchHostIce(room: { roomId: string; hostToken: string }): Promise<RTCIceServer[] | null> {
+		try {
+			const res = await apiRequest<{ ice_servers: RTCIceServer[] }>('/api/v1/rooms/ice', {
+				base: roomApiBase,
+				method: 'POST',
+				body: { room_id: room.roomId, host_token: room.hostToken },
+				signal: AbortSignal.timeout(5_000)
+			});
+			return Array.isArray(res.ice_servers) && res.ice_servers.length > 0 ? res.ice_servers : null;
+		} catch {
+			return null;
+		}
+	}
+
+	/**
+	 * The TURN login of the server ends long before the room does, and a TURN server refuses new
+	 * connections with it. Those that are open go on. Without an answer the old list stays.
+	 */
+	async function renewHostIce() {
+		if (!hostData?.fallbackEnabled) return;
+		const ownUrls = new Set((hostData.customIce ?? []).map((s) => String(s.urls)));
+		const own = hostData.iceServers.filter((s) => ownUrls.has(String(s.urls)));
+		if (!turnLoginEnds(hostData.iceServers.filter((s) => !own.includes(s)))) return;
+		hostIceRenewal ??= fetchHostIce(hostData).finally(() => (hostIceRenewal = null));
+		const fresh = await hostIceRenewal;
+		if (fresh && hostData) hostData = { ...hostData, iceServers: [...fresh, ...own] };
 	}
 
 	onDestroy(() => {
@@ -1427,6 +1447,8 @@
 			hostLaneIncarnations.get(peerId)?.get(laneId) === incarnation && hostPcs.get(peerId) === primary &&
 			!sender.wasTransportLost() && !sender.bulkDeliveryComplete();
 		try {
+			await renewHostIce();
+			if (!current()) return;
 			const laneSession = await primarySession.deriveLane(laneId, incarnation);
 			if (!current() || hostControlState(primary) !== 'ready') {
 				await laneSession.free();
@@ -1540,6 +1562,11 @@
 		if (!hostData || hostSessions.get(peerId) !== session) return;
 
 		closeHostPc(peerId);
+		const attemptId = (hostAttemptSeq.get(peerId) ?? 0) + 1;
+		hostAttemptSeq.set(peerId, attemptId);
+		hostActiveAttempt.set(peerId, attemptId);
+		await renewHostIce();
+		if (hostSessions.get(peerId) !== session || hostActiveAttempt.get(peerId) !== attemptId) return;
 		if (hostWs?.readyState !== WebSocket.OPEN) {
 			updatePeer(peerId, {
 				connStage: null,
@@ -1548,9 +1575,6 @@
 			});
 			return;
 		}
-		const attemptId = (hostAttemptSeq.get(peerId) ?? 0) + 1;
-		hostAttemptSeq.set(peerId, attemptId);
-		hostActiveAttempt.set(peerId, attemptId);
 
 		const peerOs = peers.find((p) => p.peerId === peerId)?.osLabel ?? '';
 		const iosPair = /ios|iphone|ipad|ipod/i.test(peerOs) || /iphone|ipad|ipod/i.test(navigator.userAgent) ||
@@ -2368,22 +2392,22 @@
 		}
 
 		try {
+			const requestAdmission = (signal: AbortSignal) => apiRequest<{
+				room_id: string;
+				admission_token: string;
+				peer_id: string;
+				peer_name: string;
+				host_peer_id: string;
+				ice_servers: RTCIceServer[];
+			}>('/api/v1/rooms/admission', {
+				base: roomApiBase,
+				method: 'POST',
+				body: { room_id: roomId },
+				signal
+			});
 			const { ws, prepared } = await prepareReceiverSignaling(signalingUrl(), signal, async () => {
 				signal.throwIfAborted();
-				const admission = apiRequest<{
-					room_id: string;
-					admission_token: string;
-					peer_id: string;
-					peer_name: string;
-					host_peer_id: string;
-					ice_servers: RTCIceServer[];
-				}>('/api/v1/rooms/admission', {
-					base: roomApiBase,
-					method: 'POST',
-					body: { room_id: roomId },
-					signal
-				});
-				const [crypto, adm] = await Promise.all([ensureCrypto(), admission]);
+				const [crypto, adm] = await Promise.all([ensureCrypto(), requestAdmission(signal)]);
 				return { crypto, adm };
 			});
 			if (signal.aborted) {
@@ -2401,6 +2425,19 @@
 			let hs: AsyncReceiverHandshake | null = null;
 			let admitted = false;
 			const current = () => !signal.aborted && receiverWs === ws;
+			// Only an admission gives a receiver a TURN login, and the approval or a new lane can
+			// come after its end. The rest of the new admission stays unused and expires.
+			const iceServers = async () => {
+				if (turnLoginEnds(adm.ice_servers)) {
+					try {
+						const { ice_servers } = await requestAdmission(AbortSignal.timeout(5_000));
+						if (Array.isArray(ice_servers) && ice_servers.length > 0) adm.ice_servers = ice_servers;
+					} catch {
+						// The other routes may still work.
+					}
+				}
+				return adm.ice_servers;
+			};
 			const releaseHandshake = async () => {
 				const pending = hs;
 				hs = null;
@@ -2541,17 +2578,19 @@
 									? msg.attempt_id
 									: (receiverActiveAttempt ?? 0) + 1;
 							if (includeTcpTurn) receiverTurnAvailable = true;
+							if (laneId > 0 && receiverActiveAttempt !== null && attemptId !== receiverActiveAttempt) {
+								return;
+							}
+							const servers = await iceServers();
+							if (!current()) return;
 							if (laneId > 0) {
-								if (receiverActiveAttempt !== null && attemptId !== receiverActiveAttempt) {
-									return;
-								}
 								await handleReceiverParallelLaneOffer(
 									laneId,
 									laneIncarnation,
 									includeTcpTurn,
 									attemptId,
 									String(msg.sdp),
-									adm.ice_servers,
+									servers,
 									adm.host_peer_id,
 									ws,
 									crypto
@@ -2561,7 +2600,7 @@
 									includeTcpTurn,
 									attemptId,
 									String(msg.sdp),
-									adm.ice_servers,
+									servers,
 									adm.host_peer_id,
 									ws,
 									crypto

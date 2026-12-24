@@ -1259,6 +1259,100 @@ describe('restoring a room', () => {
 	});
 });
 
+describe('TURN login of the server', () => {
+	const HOUR = 3_600_000;
+	const stun = { urls: ['stun:hosted.example'] };
+	const own = { urls: ['turn:own.example'], username: '1:me', credential: 'mine' };
+	/** The user name starts with the time when the login ends. */
+	const login = (credential: string, ms = HOUR) => ({
+		urls: ['turn:hosted.example', 'turns:hosted.example?transport=tcp'],
+		username: `${Math.floor((Date.now() + ms) / 1000)}:abc`, credential
+	});
+	const used = (pc = lastRoom()) => pc.config.iceServers!.filter((s) => s.credential).map((s) => s.credential);
+	const asked = () => fetchMock.mock.calls.map(([url, init]) => [new URL(url, 'https://iced.example').pathname, JSON.parse(String(init!.body))]);
+
+	async function hostAfter(ms: number) {
+		const ws = await openHost({ iceServers: [stun, login('old'), own], customIce: [own] });
+		await vi.advanceTimersByTimeAsync(ms);
+		await authenticate(ws);
+		return ws;
+	}
+
+	it('is renewed before a connection when it ended, beside the own servers of the user', async () => {
+		await hostAfter(2 * HOUR);
+		fetchMock.mockImplementation(async () => json({ ice_servers: [stun, login('new')] }));
+		await click('Send files');
+		expect(asked()).toEqual([['/api/v1/rooms/ice', { room_id: HOST.roomId, host_token: 'host-token' }]]);
+		expect(used()).toEqual(['new', 'mine']);
+		await vi.advanceTimersByTimeAsync(20_000);
+		expect(FakePeerConnection.rooms).toHaveLength(2);
+		expect(asked()).toHaveLength(1);
+	});
+
+	it('is not requested again while it is valid', async () => {
+		await hostAfter(HOUR / 2);
+		await click('Send files');
+		expect(used()).toEqual(['old', 'mine']);
+		expect(asked()).toEqual([]);
+	});
+
+	it.each([
+		['cannot be reached', async () => { throw new TypeError('Failed to fetch'); }],
+		['is busy', async () => json({ error: { code: 'RATE_LIMITED', message: 'Too many requests.' } }, 429)]
+	])('does not stop a connection when the server %s', async (_name, answer) => {
+		await hostAfter(2 * HOUR);
+		fetchMock.mockImplementation(answer);
+		await click('Send files');
+		expect(used()).toEqual(['old', 'mine']);
+	});
+
+	it('is renewed for more lanes of a long transfer, which goes on undisturbed', async () => {
+		const files = [{ ...HOST.files[0], size: 64 * 1024 * 1024 }];
+		const ws = await openHost({ files, iceServers: [stun, login('old')] });
+		await authenticate(ws);
+		await click('Send files');
+		const main = FakePeerConnection.rooms[0];
+		main.main.open();
+		await settle();
+		const lanes = () => FakePeerConnection.all.filter((pc) => pc.channels.some((c) => c.label !== 'iced-pq-transfer'
+			&& /lane/.test(c.label)));
+		expect(lanes().length).toBeGreaterThan(0);
+		vi.setSystemTime(Date.now() + 2 * HOUR);
+		fetchMock.mockImplementation(async () => json({ ice_servers: [stun, login('new')] }));
+		const before = lanes().length;
+		for (const lane of lanes()) for (const channel of lane.channels) channel.close();
+		await vi.advanceTimersByTimeAsync(5_000);
+		expect(lanes().length).toBeGreaterThan(before);
+		expect(used(lanes().at(-1))).toEqual(['new']);
+		expect(asked()).toHaveLength(1);
+		expect(main.connectionState).toBe('new');
+	});
+
+	it('is renewed for a receiver that waited long for the approval', async () => {
+		let credential = 'old';
+		fetchMock.mockImplementation(async () => json({ ...ADMISSION, ice_servers: [stun, login(credential)] }));
+		await open();
+		await submitPin();
+		const ws = await handshake();
+		await vi.advanceTimersByTimeAsync(2 * HOUR);
+		credential = 'new';
+		await connect(ws);
+		expect(used()).toEqual(['new']);
+		expect(asked()).toEqual(Array(2).fill(['/api/v1/rooms/admission', { room_id: HOST.roomId }]));
+	});
+
+	it('does not stop a receiver when the room gives out no new one', async () => {
+		fetchMock.mockImplementation(async () => json({ ...ADMISSION, ice_servers: [stun, login('old')] }));
+		await open();
+		await submitPin();
+		const ws = await handshake();
+		await vi.advanceTimersByTimeAsync(2 * HOUR);
+		fetchMock.mockImplementation(async () => json({ error: { code: 'ROOM_FROZEN', message: 'Room frozen.' } }, 423));
+		await connect(ws);
+		expect(used()).toEqual(['old']);
+	});
+});
+
 describe('resume ticket of the host', () => {
 	const proof = (from_peer_id: string, ticket: unknown) =>
 		({ type: 'crypto_resume_proof', from_peer_id, proof: `${ticket}/session` });
