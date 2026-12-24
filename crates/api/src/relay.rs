@@ -12,6 +12,7 @@
 //! present the same random 256-bit ticket, which the host sends to the
 //! receiver over the encrypted control lane. Sockets pair on that ticket.
 
+use crate::routes::client_ip_from;
 use crate::AppState;
 use axum::{
     extract::{
@@ -23,7 +24,6 @@ use axum::{
 };
 use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{SinkExt, StreamExt};
-use iced_core::extract_client_ip;
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
@@ -200,12 +200,7 @@ pub async fn relay_ws_handler(
         None if !state.config.production_mode => {}
         _ => return StatusCode::FORBIDDEN.into_response(),
     }
-    let client_ip = extract_client_ip(
-        addr.ip(),
-        headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()),
-        headers.get("x-real-ip").and_then(|v| v.to_str().ok()),
-        &state.config.trusted_proxies,
-    );
+    let client_ip = client_ip_from(&state, addr, &headers);
     let prefix = ip_prefix(client_ip);
     let Some(guard) = SocketGuard::acquire(prefix) else {
         return StatusCode::TOO_MANY_REQUESTS.into_response();

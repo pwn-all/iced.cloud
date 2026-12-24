@@ -536,6 +536,19 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_forwarded_for_line_of_the_client_does_not_hide_the_one_of_the_proxy() {
+        let (_app, state, _admin_repo) = test_app();
+        let mut headers = axum::http::HeaderMap::new();
+        headers.append("x-forwarded-for", "198.51.100.99".parse().unwrap());
+        headers.append("x-forwarded-for", "203.0.113.7".parse().unwrap());
+        let proxy: SocketAddr = "127.0.0.1:4000".parse().unwrap();
+        assert_eq!(
+            routes::client_ip_from(&state, proxy, &headers).to_string(),
+            "203.0.113.7"
+        );
+    }
+
+    #[tokio::test]
     async fn security_headers_messenger_preview_and_full_link_flow() {
         let (app, _state, _admin_repo) = test_app();
 

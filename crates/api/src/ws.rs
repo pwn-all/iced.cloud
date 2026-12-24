@@ -1,3 +1,4 @@
+use crate::routes::client_ip_from;
 use crate::AppState;
 use axum::{
     extract::{
@@ -10,7 +11,6 @@ use axum::{
 };
 use futures_util::{SinkExt, StreamExt};
 use iced_common::{error::ApiErrorEnvelope, ApiError, ErrorCode};
-use iced_core::extract_client_ip;
 use iced_rooms::HostLease;
 use iced_signaling::{ClientSignal, ServerSignal, MAX_SIGNALING_MSG_BYTES};
 use std::net::{IpAddr, SocketAddr};
@@ -47,12 +47,7 @@ pub async fn signaling_ws_handler(
         return (StatusCode::FORBIDDEN, Json(ApiErrorEnvelope::from(err))).into_response();
     }
 
-    let client_ip = extract_client_ip(
-        addr.ip(),
-        headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()),
-        headers.get("x-real-ip").and_then(|v| v.to_str().ok()),
-        &state.config.trusted_proxies,
-    );
+    let client_ip = client_ip_from(&state, addr, &headers);
 
     ws.max_message_size(MAX_SIGNALING_MSG_BYTES)
         .max_frame_size(MAX_SIGNALING_MSG_BYTES)

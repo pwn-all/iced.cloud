@@ -136,10 +136,18 @@ fn api_err_response(err: ApiError) -> Response {
     (status, Json(ApiErrorEnvelope::from(err))).into_response()
 }
 
-fn client_ip_from(state: &AppState, peer: SocketAddr, headers: &HeaderMap) -> IpAddr {
+pub(crate) fn client_ip_from(state: &AppState, peer: SocketAddr, headers: &HeaderMap) -> IpAddr {
+    // Some proxies add a line of their own instead of extending the client's one
+    let forwarded_for: Vec<&str> = headers
+        .get_all("x-forwarded-for")
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .collect();
     extract_client_ip(
         peer.ip(),
-        headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()),
+        (!forwarded_for.is_empty())
+            .then(|| forwarded_for.join(","))
+            .as_deref(),
         headers.get("x-real-ip").and_then(|v| v.to_str().ok()),
         &state.config.trusted_proxies,
     )

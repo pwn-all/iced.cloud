@@ -19,16 +19,20 @@ pub fn extract_client_ip(
     }
 
     if let Some(xff) = x_forwarded_for {
-        let hops: Vec<IpAddr> = xff
-            .split(',')
-            .filter_map(|s| s.trim().parse::<IpAddr>().ok())
-            .collect();
         // Walk right-to-left: skip trusted proxies, return the first untrusted client IP.
-        for ip in hops.into_iter().rev() {
+        // If every hop is trusted, the last one is what our own proxy saw. X-Real-IP is no
+        // alternative here, because a proxy that writes X-Forwarded-For may pass it on unchecked.
+        let mut nearest_hop = None;
+        for hop in xff.rsplit(',') {
+            let Ok(ip) = hop.trim().parse::<IpAddr>() else {
+                break;
+            };
             if !is_trusted(ip) {
                 return ip;
             }
+            nearest_hop.get_or_insert(ip);
         }
+        return nearest_hop.unwrap_or(peer_ip);
     }
 
     if let Some(real) = x_real_ip {
@@ -80,6 +84,26 @@ mod tests {
             &proxies,
         );
         assert_eq!(ip, "203.0.113.42".parse::<IpAddr>().unwrap());
+    }
+
+    #[test]
+    fn client_headers_never_replace_what_the_proxy_saw() {
+        let proxies = vec!["172.16.0.0/12".parse().unwrap()];
+        let peer: IpAddr = "172.18.0.5".parse().unwrap();
+        let client_ip = |xff, real| extract_client_ip(peer, xff, real, &proxies).to_string();
+        // Docker shows IPv6 visitors as the bridge gateway, which is a trusted address
+        assert_eq!(
+            client_ip(Some("172.18.0.1"), Some("198.51.100.9")),
+            "172.18.0.1"
+        );
+        assert_eq!(
+            client_ip(Some("172.30.1.1, 172.18.0.1"), None),
+            "172.18.0.1"
+        );
+        // An entry that is not an address must not uncover the client's own ones
+        assert_eq!(client_ip(Some("198.51.100.9, unknown"), None), "172.18.0.5");
+        // A proxy that only sets X-Real-IP keeps working
+        assert_eq!(client_ip(None, Some("198.51.100.9")), "198.51.100.9");
     }
 
     #[test]
