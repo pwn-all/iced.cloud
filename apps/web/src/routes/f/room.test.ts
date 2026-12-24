@@ -496,6 +496,54 @@ describe('host connection to the server', () => {
 		expect(FakeSocket.all.length).toBe(2);
 	});
 
+	/** The server names the receivers that are in the room right behind its welcome. */
+	async function reconnected(...present: string[]) {
+		alive().close();
+		await vi.advanceTimersByTimeAsync(1500);
+		alive().open();
+		await alive().receive(
+			{ type: 'authenticated', role: 'host', room_id: HOST.roomId, peer_id: HOST.hostPeerId },
+			...present.map((id) => joined(id, 'awaiting_host_approval'))
+		);
+	}
+	const rows = () => [...document.querySelectorAll('.peer-row')].map((row) =>
+		`${row.querySelector('strong')!.textContent}: ${row.querySelector('.badge')!.textContent}`);
+
+	it('drops the receivers that left while it was gone, and only those', async () => {
+		const ws = await openHost();
+		await ws.receive(joined('handshake'));
+		for (const id of ['left', 'stays', 'refused']) await authenticate(ws, id);
+		[...document.querySelectorAll('button')].filter((b) => b.textContent!.trim() === 'Reject').at(-1)!.click();
+		await settle();
+		await reconnected('stays', 'new');
+		expect(rows()).toEqual([
+			'Name handshake: disconnected', 'Name left: disconnected', 'Name stays: awaiting host approval',
+			'Name refused: rejected', 'Name new: authenticating'
+		]);
+		await click('Send files to Name stays');
+		expect(FakePeerConnection.rooms).toHaveLength(1);
+	});
+
+	it('waits for the end of the list before it drops a receiver', async () => {
+		const ws = await openHost();
+		await authenticate(ws, 'left');
+		ws.close();
+		await vi.advanceTimersByTimeAsync(1500);
+		alive().dead = true;
+		alive().open();
+		await alive().receive({ type: 'authenticated', role: 'host', room_id: HOST.roomId, peer_id: HOST.hostPeerId });
+		expect(rows()).toEqual(['Name left: awaiting host approval']);
+		await alive().receive({ type: 'pong' });
+		expect(rows()).toEqual(['Name left: disconnected']);
+	});
+
+	it('goes on sending to a receiver that lost only its server connection', async () => {
+		const { dc } = await sending();
+		await reconnected();
+		expect(dc.readyState).toBe('open');
+		expect(rows()).toEqual(['Name p1: approved']);
+	});
+
 	async function refused(code: string, message: string) {
 		alive().open();
 		await alive().receive({ type: 'error', code, message });

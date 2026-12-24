@@ -912,14 +912,7 @@
 			hostPingTimer = keepAlive(ws);
 		};
 
-		ws.onmessage = (ev) => {
-			if (hostWs !== ws) return;
-			let parsed: Record<string, unknown>;
-			try {
-				parsed = JSON.parse(String(ev.data)) as Record<string, unknown>;
-			} catch {
-				return;
-			}
+		const handle = (parsed: Record<string, unknown>) => {
 			// Serialize per peer (not globally across all peers) and self-prune settled tails
 			const queueKey = String(parsed.from_peer_id ?? parsed.peer_id ?? '__room__');
 			const prev = hostPeerQueues.get(queueKey) ?? Promise.resolve();
@@ -934,6 +927,32 @@
 				}
 			});
 			hostPeerQueues.set(queueKey, tail);
+		};
+
+		// Nobody reports a receiver that left while the host was away. The server lists those who are
+		// in the room right after "authenticated", and it answers a ping only behind that list.
+		let present: Set<string> | null = null;
+		ws.onmessage = (ev) => {
+			if (hostWs !== ws) return;
+			let parsed: Record<string, unknown>;
+			try {
+				parsed = JSON.parse(String(ev.data)) as Record<string, unknown>;
+			} catch {
+				return;
+			}
+			if (parsed.type === 'authenticated' && peers.length > 0) {
+				present = new Set();
+				ws.send(JSON.stringify({ type: 'ping' }));
+			} else if (parsed.type === 'peer_joined') {
+				present?.add(String(parsed.peer_id));
+			} else if (parsed.type === 'pong' && present) {
+				for (const { peerId, stage } of peers) {
+					if (stage === 'rejected' || present.has(peerId)) continue;
+					handle({ type: 'peer_disconnected', peer_id: peerId });
+				}
+				present = null;
+			}
+			handle(parsed);
 		};
 
 		ws.onclose = () => {
