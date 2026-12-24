@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# The stubs are written unexpanded, and the checks call their functions by name:
+# shellcheck disable=SC2016,SC2329
 set -euo pipefail
 
 # Runs install.sh several times in a throwaway container, with stubs for everything that would
@@ -51,7 +53,7 @@ has() { grep -qxF -- "$1" "${APP}/.env"; }
 value() { sed -n "s/^$1=//p" "${APP}/.env"; }
 fresh() {
   rm -rf "${APP}"; mkdir -p "${APP}/scripts"
-  cp -r /repo/docker-compose.yml /repo/Cargo.toml /repo/infrastructure "${APP}/"
+  cp -R /repo/docker-compose.yml /repo/Cargo.toml /repo/infrastructure "${APP}/"
   mkdir "${APP}/crates"; cp /repo/scripts/update-geoip.sh "${APP}/scripts/"
 }
 
