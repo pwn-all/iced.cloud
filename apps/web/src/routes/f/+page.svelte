@@ -1911,6 +1911,7 @@
 						},
 						{
 							resumeTicket: ticket,
+							roomId,
 							expectResumeRequest: expectResume,
 							rejectResume,
 							createSha256: () => crypto.createSha256(),
@@ -2034,6 +2035,9 @@
 			setPendingHostRoom(hostData);
 			roomId = res.new_room_id;
 			window.history.replaceState(null, '', appPath(`/f#${res.new_room_id}`));
+			for (const { ticket, peerId } of hostResumeTickets.values()) {
+				void hostSenders.get(peerId)?.sendResumeTicket(ticket, roomId).catch(() => {});
+			}
 			// Nobody who guessed at the old link knows the new one.
 			hostPakeBudget.unlock();
 			frozenBanner = null;
@@ -3002,8 +3006,12 @@
 				? activeReceiverSaver
 				: new ReceiverFileSaver(receiverDirHandle, {
 						createSha256: () => crypto.createSha256(),
-						onResumeTicket: (ticket) => {
+						onResumeTicket: (ticket, currentRoomId) => {
 							receiverResumeTicket = ticket;
+							if (!currentRoomId || currentRoomId === roomId) return;
+							// The host changed the invitation. Only the new ID leads back to the room.
+							roomId = currentRoomId;
+							window.history.replaceState(null, '', appPath(`/f#${roomId}`));
 						},
 						onRelayOffer: (offer) => {
 							void handleReceiverRelayLane(offer, crypto);

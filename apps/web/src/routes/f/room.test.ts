@@ -420,6 +420,18 @@ describe('failed PIN attempts', () => {
 	});
 });
 
+async function sending() {
+	const ws = await openHost();
+	await authenticate(ws);
+	await click('Send files');
+	const dc = FakePeerConnection.rooms[0].main;
+	dc.open();
+	await settle();
+	await dc.receive(control({ type: 'manifest_ready' }));
+	expect(dc.log()).toContain('manifest');
+	return { ws, dc };
+}
+
 describe('host connection to the server', () => {
 	const alive = () => FakeSocket.all.at(-1)!;
 
@@ -484,18 +496,6 @@ describe('host connection to the server', () => {
 		expect(FakeSocket.all).toEqual([]);
 	});
 
-	async function sending() {
-		const ws = await openHost();
-		await authenticate(ws);
-		await click('Send files');
-		const dc = FakePeerConnection.rooms[0].main;
-		dc.open();
-		await settle();
-		await dc.receive(control({ type: 'manifest_ready' }));
-		expect(dc.log()).toContain('manifest');
-		return { ws, dc };
-	}
-
 	it('lets a running transfer finish when the room ends', async () => {
 		const { ws, dc } = await sending();
 		await ws.receive({ type: 'room_closed', reason: 'Room expired.' });
@@ -505,6 +505,18 @@ describe('host connection to the server', () => {
 		expect(text()).toContain('File Room');
 		await vi.advanceTimersByTimeAsync(5_000);
 		expect(FakeSocket.all.length).toBe(1);
+	});
+});
+
+describe('rotated invitation', () => {
+	it('tells connected receivers the new room ID over the encrypted channel', async () => {
+		const { ws, dc } = await sending();
+		const { ticket, room_id } = dc.frames.find((f) => f.body?.type === 'resume_ticket')!.body!;
+		expect(room_id).toBe(HOST.roomId);
+		fetchMock.mockResolvedValue(json({ new_room_id: 'hijkmnp', new_share_url: 'https://one.example/f#hijkmnp' }));
+		await click(/^ ?Rotate/);
+		expect(dc.frames.at(-1)!.body).toEqual({ type: 'resume_ticket', ticket, room_id: 'hijkmnp' });
+		expect(JSON.stringify(ws.sent)).not.toContain('hijkmnp');
 	});
 });
 
@@ -684,6 +696,23 @@ describe('receiver resume', () => {
 		}
 		const dc = await connect(await handshake());
 		expect(dc.log()).toContain('resume_request');
+	});
+
+	it('returns to the room under its new ID after the invitation was rotated', async () => {
+		const { dc } = await receiving();
+		await dc.receive(control({ type: 'resume_ticket', ticket: TICKET, room_id: 'hijkmnp' }));
+		dc.close();
+		await vi.advanceTimersByTimeAsync(1200);
+		expect(JSON.parse(String(fetchMock.mock.calls.at(-1)![1]!.body))).toEqual({ room_id: 'hijkmnp' });
+		expect(window.location.hash).toBe('#hijkmnp');
+	});
+
+	it.each([undefined, 'not a room', 7])('keeps the known room ID when the host sends %s', async (room_id) => {
+		const { dc } = await receiving();
+		await dc.receive(control({ type: 'resume_ticket', ticket: TICKET, room_id }));
+		dc.close();
+		await vi.advanceTimersByTimeAsync(1200);
+		expect(JSON.parse(String(fetchMock.mock.calls.at(-1)![1]!.body))).toEqual({ room_id: HOST.roomId });
 	});
 
 	it('starts a new attempt when nobody answers', async () => {

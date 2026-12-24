@@ -394,6 +394,8 @@ export interface HostSendOptions {
 	rttChannel?: RTCDataChannel | null;
 	/** Fresh single-use 256-bit resume ticket delivered inside the PQ-encrypted DataChannel. */
 	resumeTicket?: string;
+	/** Room ID that a receiver needs to come back with this ticket. */
+	roomId?: string;
 	/** True when Host already verified a fresh PQ session + crypto_resume_proof for this peer. */
 	expectResumeRequest?: boolean;
 	/** The receiver holds a checkpoint that cannot be verified. Tell it to start over. */

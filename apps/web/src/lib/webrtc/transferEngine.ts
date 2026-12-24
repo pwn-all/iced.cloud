@@ -7,6 +7,7 @@
 // - Streaming `file.stream()`, File System Access API / OPFS disk writes, and verified SHA-256 resume
 
 import type { AsyncSha256Handle, AsyncTransferSession } from '@lib/crypto/cryptoWorkerClient';
+import { isValidPublicId } from '@lib/crypto/p2pCrypto';
 import { delayedRelayLimit, relayPressure, updateRelayWindow, type RelayWindowState } from './relayWindow';
 import { isRelayOffer, type RelayOffer } from './relayLane';
 import { holdTempFile } from './opfsTemp';
@@ -1193,10 +1194,19 @@ export class HostFileSender {
 
 	/** Tell the receiver over the encrypted control lane how to join a relay lane. */
 	async sendRelayOffer(offer: { lane: number; incarnation: number; ticket: string }): Promise<boolean> {
+		return this.sendControlJson({ type: 'relay_offer', ...offer });
+	}
+
+	/** Sent again when the invitation changes. Older receivers ignore the room ID. */
+	async sendResumeTicket(ticket: string, roomId?: string): Promise<boolean> {
+		return this.sendControlJson({ type: 'resume_ticket', ticket, room_id: roomId });
+	}
+
+	private async sendControlJson(message: object): Promise<boolean> {
 		const dc = this.controlDc;
 		const session = this.controlSession;
 		if (!dc || !session || dc.readyState !== 'open' || this.cancelled) return false;
-		const payload = new TextEncoder().encode(JSON.stringify({ type: 'relay_offer', ...offer }));
+		const payload = new TextEncoder().encode(JSON.stringify(message));
 		const wire = await session.sealFrame(FRAME_CONTROL, 0, 0n, 0, payload);
 		if (dc.readyState !== 'open' || this.cancelled) return false;
 		dc.send(wire as unknown as ArrayBufferView<ArrayBuffer>);
@@ -3112,13 +3122,9 @@ export class HostFileSender {
 		this.negotiatedPayloadBytes = chunkPayloadBytes;
 
 		// Deliver fresh single-use resume ticket inside the PQ-encrypted channel
-		if (options?.resumeTicket && dc.readyState === 'open') {
-			const ticketPayload = new TextEncoder().encode(
-				JSON.stringify({ type: 'resume_ticket', ticket: options.resumeTicket })
-			);
-			const ticketWire = await session.sealFrame(FRAME_CONTROL, 0, 0n, 0, ticketPayload);
+		if (options?.resumeTicket) {
+			await this.sendResumeTicket(options.resumeTicket, options.roomId);
 			if (this.cancelled) return;
-			dc.send(ticketWire as unknown as ArrayBufferView<ArrayBuffer>);
 		}
 
 		// Optional verified resume negotiation (Spec §11.5: only after fresh PQ rekeying + SHA-256 prefix check)
@@ -4352,7 +4358,7 @@ export class ReceiverFileSaver {
 	private suspended = false;
 	private fileHasher: AsyncSha256Handle | null = null;
 	private createSha256?: () => Promise<AsyncSha256Handle>;
-	private onResumeTicket?: (ticket: string) => void;
+	private onResumeTicket?: (ticket: string, roomId: string | null) => void;
 	private onResumeState?: (accepted: boolean, checkpoint: ResumeCheckpoint | null) => void;
 	private onRelayOffer?: (offer: RelayOffer) => void;
 	private relayLimits = false;
@@ -4361,7 +4367,7 @@ export class ReceiverFileSaver {
 		dirHandle: FileSystemDirectoryHandle | null,
 		opts?: {
 			createSha256?: () => Promise<AsyncSha256Handle>;
-			onResumeTicket?: (ticket: string) => void;
+			onResumeTicket?: (ticket: string, roomId: string | null) => void;
 			onResumeState?: (accepted: boolean, checkpoint: ResumeCheckpoint | null) => void;
 			/** Join a bulk lane over the server's WebSocket relay (relayLane.ts). */
 			onRelayOffer?: (offer: RelayOffer) => void;
@@ -5035,9 +5041,11 @@ export class ReceiverFileSaver {
 			const msg = JSON.parse(new TextDecoder().decode(plaintext)) as {
 				type?: string;
 				ticket?: string;
+				room_id?: unknown;
 			};
 			if (msg.type === 'resume_ticket' && typeof msg.ticket === 'string' && msg.ticket.length >= 32) {
-				this.onResumeTicket?.(msg.ticket);
+				const roomId = typeof msg.room_id === 'string' && isValidPublicId(msg.room_id) ? msg.room_id : null;
+				this.onResumeTicket?.(msg.ticket, roomId);
 			} else if (msg.type === 'relay_offer') {
 				if (isRelayOffer(msg)) this.onRelayOffer?.({ lane: msg.lane, incarnation: msg.incarnation, ticket: msg.ticket });
 			} else if (msg.type === 'resume_accepted') {
