@@ -879,6 +879,16 @@ describe('receiver during a transfer', () => {
 		expect(dc.log()).toContain('transfer_complete_ack');
 	});
 
+	it('shows its code when it comes back, for a host that has to approve it again', async () => {
+		await interrupted();
+		expect(text()).not.toContain('Session SAS');
+		const ws = await handshake();
+		expect(ws.last('crypto_resume_proof')).toBeDefined();
+		expect(text()).toContain('Session SAS');
+		await connect(ws, 2);
+		expect(text()).not.toContain('Session SAS');
+	});
+
 	it('goes on when only the server ended its place in the room, and can still resume later', async () => {
 		const { ws, dc } = await receiving();
 		await ws.receive({ type: 'peer_rejected', peer_id: 'me' });
@@ -1576,6 +1586,27 @@ describe('resume ticket of the host', () => {
 		await authenticate(ws, 'p4');
 		await ws.receive(proof('p4', dc.frames[0].body!.ticket));
 		expect(ws.last('host_approve_peer')).toMatchObject({ peer_id: 'p3' });
+	});
+
+	it('can be ended by the host after the connection broke', async () => {
+		const { ws, dc } = await sending();
+		const { ticket } = dc.frames.find((f) => f.body?.type === 'resume_ticket')!.body!;
+		expect(button('End Transfer')).toBeUndefined();
+		dc.close();
+		await settle();
+		await ws.receive({ type: 'peer_disconnected', peer_id: 'p1' });
+		await click('End Transfer');
+		expect(button('End Transfer')).toBeUndefined();
+		await authenticate(ws, 'p2');
+		await ws.receive(proof('p2', ticket));
+		expect(ws.last('host_approve_peer')).toMatchObject({ peer_id: 'p1' });
+		expect(button('Send files to Name p2')).toBeDefined();
+	});
+
+	it('offers no end for a transfer that already goes on elsewhere', async () => {
+		await resuming();
+		await settle();
+		expect(button('End Transfer')).toBeUndefined();
 	});
 
 	it('is worthless after the host declined the receiver', async () => {

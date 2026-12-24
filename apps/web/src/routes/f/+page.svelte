@@ -220,6 +220,8 @@
 		| 'rejected' = 'enter_pin';
 	let receiverPeerName = '';
 	let receiverSas = '';
+	// The proof is on its way. If the host cannot verify it, its user has to compare the code again.
+	let receiverProofSent = false;
 	let receiverConnStage: ConnectionStage | null = null;
 	let receiverFailedStages: ConnectionStage[] = [];
 	let receiverConnectedStage: ConnectionStage | null = null;
@@ -818,6 +820,7 @@
 	function closeReceiverPc(preserveAttemptId?: number, preserveSaver = false) {
 		// A late error of the closed connection must not touch the next attempt.
 		receiverSessionGen += 1;
+		receiverProofSent = false;
 		clearReceiverStallTimer();
 		closeReceiverLanes();
 		if (receiverPrimaryDc) {
@@ -1209,13 +1212,13 @@
 					matchedEntry.peerId = fromPeer;
 					hostResumeTickets.set(matchedTicket, matchedEntry);
 					cleanupPeer(previous);
-					updatePeer(previous, { stage: 'disconnected' });
+					updatePeer(previous, { stage: 'disconnected', mayReturn: false });
 					hostPeerResumeExpected.add(fromPeer);
 					noticeMsg = 'Reconnected peer verified with fresh post-quantum keys — resuming from checkpoint.';
 					await approveAndSendToPeer(fromPeer);
 				} else {
 					hostPeerResumeUnknown.add(fromPeer);
-					noticeMsg = 'A receiver wants to continue an interrupted transfer that this page cannot verify. Send starts it again from the beginning.';
+					noticeMsg = 'A receiver wants to continue an interrupted transfer that this page cannot verify. Compare the SAS code first. Send starts it again from the beginning.';
 				}
 				break;
 			}
@@ -2069,6 +2072,7 @@
 					}
 				} finally {
 					ticketEntry.expiresAt = Date.now() + RESUME_TICKET_TTL_MS;
+					updatePeer(peerId, { mayReturn: hostResumeTickets.get(ticket)?.peerId === peerId });
 					// A prior transfer can finish unwinding after a new attempt.
 					if (hostPcs.get(peerId) === pc) closeHostLanes(peerId);
 				}
@@ -2109,7 +2113,7 @@
 			hostWs.send(JSON.stringify({ type: 'host_reject_peer', peer_id: peerId }));
 		}
 		cleanupPeer(peerId);
-		updatePeer(peerId, { stage: 'rejected' });
+		updatePeer(peerId, { stage: 'rejected', mayReturn: false });
 	}
 
 	async function unlockRoom() {
@@ -2594,7 +2598,9 @@
 									receiverResumeTicket,
 									receiverSession.sessionIdHex
 								);
-								if (current()) ws.send(JSON.stringify({ type: 'crypto_resume_proof', proof }));
+								if (!current()) return;
+								receiverProofSent = true;
+								ws.send(JSON.stringify({ type: 'crypto_resume_proof', proof }));
 							} else {
 								receiverStage = 'awaiting_approval';
 							}
@@ -3711,6 +3717,17 @@
 												Cancel &amp; Disconnect
 											</button>
 										</div>
+									{:else if peer.mayReturn}
+										<div class="row">
+											<span class="muted">The connection broke. This receiver can continue for 10 minutes without asking again.</span>
+											<button
+												type="button"
+												class="btn btn-danger btn-sm"
+												on:click={() => rejectPeer(peer.peerId)}
+											>
+												End Transfer
+											</button>
+										</div>
 									{/if}
 								</div>
 							{/if}
@@ -3817,6 +3834,10 @@
 				{/if}
 				...
 			</div>
+			{#if receiverProofSent}
+				<span class="badge badge-pq mono-id">Session SAS: {receiverSas}</span>
+				<p class="muted">If the Host has to approve your device again, compare this SAS code first.</p>
+			{/if}
 			{#if receiverConnStage}
 				<ConnectionStageTracker
 					currentStage={receiverConnStage}

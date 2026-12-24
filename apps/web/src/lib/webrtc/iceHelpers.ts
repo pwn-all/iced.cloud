@@ -86,6 +86,8 @@ export interface PeerRow {
 	iceDiag?: IceDiagSummary;
 	scalerDiag?: string;
 	telemetry: TransferTelemetry | null;
+	/** The connection broke, and the receiver still holds a valid resume ticket. */
+	mayReturn?: boolean;
 }
 
 export function formatRouteBadge(tel: TransferTelemetry): string {
