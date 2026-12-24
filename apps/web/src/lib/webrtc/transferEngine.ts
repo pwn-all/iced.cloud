@@ -4311,6 +4311,8 @@ export class ReceiverFileSaver {
 	private currentOpfsName: string | null = null;
 	private releaseOpfsFile: (() => void) | null = null;
 	// The empty file that reserves a name in the chosen folder until close() fills it.
+	/** The name in the chosen folder of every folder of this transfer. */
+	private readonly folderNames = new Map<string, string>();
 	private placeholder: { dir: FileSystemDirectoryHandle; file: FileSystemFileHandle; name: string } | null = null;
 	private currentWriter: FileSystemWritableFileStream | null = null;
 	private diskBatch: Uint8Array[] = [];
@@ -4813,21 +4815,24 @@ export class ReceiverFileSaver {
 			await this.opfsRoot.removeEntry(name).catch(() => {});
 			release?.();
 		}
-		if (this.placeholder) {
-			const { dir, file, name } = this.placeholder;
-			this.placeholder = null;
-			try {
-				// Another program may have written to it since. Only our empty file goes.
-				if ((await file.getFile()).size === 0) await dir.removeEntry(name);
-			} catch {
-				// Already gone, or the folder is no longer writable.
-			}
-		}
+		await this.removePlaceholder();
 		this.diskBatch = [];
 		this.diskBatchBytes = 0;
 		this.memoryChunks = [];
 		this.memoryParts = [];
 		this.memoryChunkBytes = 0;
+	}
+
+	private async removePlaceholder(): Promise<void> {
+		if (!this.placeholder) return;
+		const { dir, file, name } = this.placeholder;
+		this.placeholder = null;
+		try {
+			// Another program may have written to it since. Only our empty file goes.
+			if ((await file.getFile()).size === 0) await dir.removeEntry(name);
+		} catch {
+			// Already gone, or the folder is no longer writable.
+		}
 	}
 
 	/** Raise the in-flight limits once a relay lane carries data (see RELAY_MAX_REORDER_BYTES). */
@@ -5365,14 +5370,31 @@ export class ReceiverFileSaver {
 			this.fileHasher = await this.createSha256();
 		}
 		if (this.dirHandle) {
-			const parts = entry.relative_path.split('/').map(savableName);
+			const folders = entry.relative_path.split('/');
+			const fileName = savableName(folders.pop()!);
 			let dir = this.dirHandle;
-			for (let i = 0; i < parts.length - 1; i++) {
-				dir = await dir.getDirectoryHandle(parts[i], { create: true });
+			let path = '';
+			let saved = '';
+			for (const folder of folders) {
+				path += `${folder}/`;
+				const opened = await openFolder(dir, this.folderNames.get(path) ?? savableName(folder));
+				this.folderNames.set(path, opened.name);
+				saved += `${opened.name}/`;
+				dir = opened.dir;
 			}
-			this.placeholder = await reserveFileName(dir, parts[parts.length - 1]);
-			this.currentWriter = await this.placeholder.file.createWritable();
-			const saved = [...parts.slice(0, -1), this.placeholder.name].join('/');
+			const create = async (name: string) => {
+				this.placeholder = await reserveFileName(dir, name);
+				this.currentWriter = await this.placeholder.file.createWritable();
+				saved += this.placeholder.name;
+			};
+			try {
+				await create(fileName);
+			} catch (err) {
+				const short = shortName(fileName);
+				if (short === fileName) throw err;
+				await this.removePlaceholder();
+				await create(short);
+			}
 			if (saved !== entry.relative_path) this.onRenamed?.(entry.relative_path, saved);
 		} else if (this.opfsRoot) {
 			// Earlier downloads may still be using quota until their object URLs expire.
@@ -5499,6 +5521,33 @@ function savableName(name: string): string {
 		.replace(/^\.\./, '._')
 		.replace(/[\s.~]$/, '_') || '_';
 	return /\.(lnk|url|scf|\{.*\})$|^(desktop\.ini|thumbs\.db)$/i.test(safe) ? `${safe}_` : safe;
+}
+
+/**
+ * Linux allows 255 bytes in a name, Windows and macOS 255 characters. That must also hold with the
+ * ".crswap" that Chromium adds while it writes, and with the prefix of a name that was taken.
+ */
+function shortName(name: string): string {
+	const size = (text: string) => new TextEncoder().encode(text).byteLength;
+	if (size(name) <= 220) return name;
+	const ending = /\.[^.]{1,15}$/.exec(name)?.[0] ?? '';
+	const stem = Array.from(name.slice(0, name.length - ending.length));
+	while (size(stem.join('') + ending) > 220) stem.pop();
+	return savableName(stem.join('') + ending);
+}
+
+/** Open or create a folder, under another name when a file has this one or it is too long. */
+async function openFolder(parent: FileSystemDirectoryHandle, wanted: string) {
+	const short = shortName(wanted);
+	let failure: unknown;
+	for (const name of new Set([wanted, short, `iced_${Date.now()}_${short}`])) {
+		try {
+			return { name, dir: await parent.getDirectoryHandle(name, { create: true }) };
+		} catch (err) {
+			failure = err;
+		}
+	}
+	throw failure;
 }
 
 /**

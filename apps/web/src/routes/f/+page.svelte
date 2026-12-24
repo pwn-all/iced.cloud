@@ -3888,7 +3888,7 @@
 			{#if receiverRenamed.length > 0}
 				<p class="muted" style="font-size:0.78rem;overflow-wrap:anywhere">
 					{receiverRenamed.length === 1 ? '1 file has' : `${receiverRenamed.length} files have`} another name in your
-					folder, because the browser refused the original one or it was taken. "{receiverRenamed[0].original}" is
+					folder, because the original one was taken, too long or refused by the browser. "{receiverRenamed[0].original}" is
 					saved as "{receiverRenamed[0].saved}".
 				</p>
 			{/if}

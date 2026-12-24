@@ -18,6 +18,11 @@ const refused = [
 	/\.(lnk|url|scf|\{.*\})$|^(desktop\.ini|thumbs\.db)$/i
 ];
 
+const bytes = (name: string) => new TextEncoder().encode(name).byteLength;
+const taken = () => new DOMException('Is another kind of entry', 'TypeMismatchError');
+/** The disk allows 255 bytes in a name, and Chromium adds ".crswap" to it while it writes. */
+const tooLong = () => new DOMException('The state had changed', 'InvalidStateError');
+
 /** A directory with the browser's rules: a handle creates an empty file, close() commits its data. */
 class FakeDirectory {
 	files = new Map<string, string>();
@@ -26,8 +31,10 @@ class FakeDirectory {
 
 	async getDirectoryHandle(name: string, opts?: { create?: boolean }) {
 		if (refused.some((rule) => rule.test(name))) throw new TypeError('Name is not allowed.');
+		if (this.files.has(name)) throw taken();
 		if (!this.dirs.has(name)) {
 			if (!opts?.create) throw notFound();
+			if (bytes(name) > 255) throw tooLong();
 			this.dirs.set(name, new FakeDirectory());
 		}
 		return this.dirs.get(name)!;
@@ -37,14 +44,16 @@ class FakeDirectory {
 		await new Promise((resolve) => setTimeout(resolve, 0));
 		if (this.denied) throw new DOMException('Permission revoked', 'NotAllowedError');
 		if (refused.some((rule) => rule.test(name))) throw new TypeError('Name is not allowed.');
-		if (this.dirs.has(name)) throw new DOMException('Is a directory', 'TypeMismatchError');
+		if (this.dirs.has(name)) throw taken();
 		if (!this.files.has(name)) {
 			if (!opts?.create) throw notFound();
+			if (bytes(name) > 255) throw tooLong();
 			this.files.set(name, '');
 		}
 		return {
 			getFile: async () => new File([this.files.get(name)!], name),
 			createWritable: async () => {
+				if (bytes(name) > 248) throw tooLong();
 				let data = '';
 				return {
 					write: async (part: Uint8Array) => { data += new TextDecoder().decode(part); },
@@ -203,6 +212,69 @@ describe('saving into a chosen folder', () => {
 			'a_.txt': '1', 'iced_1001_a_.txt': '2', '.hidden': '3', 'a ~ b.txt': '4', 'a.lnk.txt': '5'
 		});
 		expect(onRenamed.mock.calls).toEqual([['a?.txt', 'a_.txt'], ['a*.txt', 'iced_1001_a_.txt']]);
+	});
+
+	/** Everything in the folder by its path. */
+	const content = (dir: FakeDirectory, path = ''): Record<string, string> => Object.assign(
+		Object.fromEntries([...dir.files].map(([name, data]) => [path + name, data])),
+		...[...dir.dirs].map(([name, sub]) => content(sub, `${path}${name}/`))
+	);
+	async function save(dir: FakeDirectory, files: Record<string, string>) {
+		let now = 1000;
+		vi.spyOn(Date, 'now').mockImplementation(() => now++);
+		const onRenamed = vi.fn();
+		const rx = receiver(dir, files, { onRenamed });
+		await rx.start();
+		for (let id = 1; id <= Object.keys(files).length; id++) {
+			await rx.chunk(id);
+			await rx.finish(id);
+		}
+		return Object.fromEntries(onRenamed.mock.calls);
+	}
+
+	it('uses one other name for a shared folder whose name a file has already', async () => {
+		const dir = new FakeDirectory();
+		dir.files.set('backup', 'mine');
+		const renamed = await save(dir, { 'backup/a': '1', 'b': '2', 'backup/sub/c': '3', 'backup/d': '4' });
+		const [name] = dir.dirs.keys();
+		expect(name).toMatch(/^iced_\d+_backup$/);
+		expect(content(dir)).toEqual({ backup: 'mine', b: '2', [`${name}/a`]: '1', [`${name}/sub/c`]: '3', [`${name}/d`]: '4' });
+		expect(renamed).toEqual({ 'backup/a': `${name}/a`, 'backup/sub/c': `${name}/sub/c`, 'backup/d': `${name}/d` });
+	});
+
+	it('does the same when only the savable name of the folder is taken', async () => {
+		const dir = new FakeDirectory();
+		await save(dir, { 'a*': '1', 'a?/x': '2', 'a?/y': '3' });
+		const [name] = dir.dirs.keys();
+		expect(content(dir)).toEqual({ a_: '1', [`${name}/x`]: '2', [`${name}/y`]: '3' });
+	});
+
+	it('shortens names that are too long for the disk, and keeps the file type', async () => {
+		const dir = new FakeDirectory();
+		const long = '\u{1F9CA}'.repeat(70);
+		const files = { [`${long}/${long}1.jpeg`]: '1', [`${long}/${long}2.jpeg`]: '2' };
+		const renamed = await save(dir, files);
+		const [folder] = dir.dirs.keys();
+		expect(folder).toBe('\u{1F9CA}'.repeat(55));
+		const [one, two] = dir.dirs.get(folder)!.files.keys();
+		expect(one).toBe(`${'\u{1F9CA}'.repeat(53)}.jpeg`);
+		expect(two).toMatch(/^iced_\d+_\u{1F9CA}{53}\.jpeg$/u);
+		expect(content(dir)).toEqual({ [`${folder}/${one}`]: '1', [`${folder}/${two}`]: '2' });
+		expect(Object.keys(renamed)).toEqual(Object.keys(files));
+	});
+
+	it('shortens a name that fits only until the browser writes, and leaves no empty file', async () => {
+		const dir = new FakeDirectory();
+		await save(dir, { [`${'x'.repeat(250)}.txt`]: '1', [`${'y'.repeat(240)}.txt`]: '2' });
+		expect(content(dir)).toEqual({ [`${'x'.repeat(216)}.txt`]: '1', [`${'y'.repeat(240)}.txt`]: '2' });
+	});
+
+	it('finds a free name for a long folder name that a file has', async () => {
+		const dir = new FakeDirectory();
+		dir.files.set('x'.repeat(250), 'mine');
+		dir.files.set('x'.repeat(220), 'mine too');
+		await save(dir, { [`${'x'.repeat(250)}/a`]: '1' });
+		expect([...dir.dirs.keys()][0]).toMatch(/^iced_\d+_x{220}$/);
 	});
 
 	it('reports a folder it may no longer read instead of treating the name as free', async () => {
