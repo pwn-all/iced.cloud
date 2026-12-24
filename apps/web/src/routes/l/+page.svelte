@@ -5,6 +5,7 @@
 		apiRequest,
 		ApiClientError,
 		formatDuration,
+		getApiBaseUrl,
 		OS_PLATFORMS,
 		type PowChallenge,
 		type PowSolution
@@ -121,7 +122,7 @@
 	let copiedPublic = false;
 
 	$: publicShareUrl =
-		typeof window !== 'undefined' && info ? `${window.location.origin}/l#${info.id}` : '';
+		typeof window !== 'undefined' && info ? window.location.origin + appPath(`/l#${info.id}`) : '';
 
 	// Editable policies
 	let editGeoAllow: string[] = [];
@@ -136,8 +137,28 @@
 	let powNextNonce = 0;
 	let clientSessionId = '';
 	let analyticsReqGen = 0;
+	// The range the user asked for last. chartRange follows once its figures are here.
+	let wantedRange: ChartRange = chartRange;
 
-	onMount(async () => {
+	// Leaving the page or opening another link ends all work for the current one.
+	let visit = new AbortController();
+	// Tokens stay with the backend that issued them, also when the user selects another one.
+	const apiBase = getApiBaseUrl();
+	const request: typeof apiRequest = (path, options) =>
+		apiRequest(path, { base: apiBase, signal: visit.signal, ...options });
+
+	onMount(() => {
+		void openLink();
+		window.addEventListener('hashchange', openLink);
+		return () => {
+			window.removeEventListener('hashchange', openLink);
+			visit.abort();
+		};
+	});
+
+	async function openLink() {
+		visit.abort();
+		visit = new AbortController();
 		const parsed = parseLinkFragment(window.location.hash);
 		if (!parsed) {
 			view = 'melted';
@@ -153,9 +174,10 @@
 		} else {
 			await initPublicResolve(parsed.id);
 		}
-	});
+	}
 
 	async function initPublicResolve(id: string) {
+		const { signal } = visit;
 		view = 'loading';
 		statusMessage = 'Running anti-bot & safety checks...';
 
@@ -164,7 +186,7 @@
 		clientSessionId = Array.from(rnd, (b) => b.toString(16).padStart(2, '0')).join('');
 
 		try {
-			const challenge = await apiRequest<PowChallenge>('/api/v1/links/challenge', {
+			const challenge = await request<PowChallenge>('/api/v1/links/challenge', {
 				method: 'POST',
 				body: { id, client_session: clientSessionId }
 			});
@@ -173,6 +195,7 @@
 			const solution = await solvePowInWorker(challenge);
 			await submitResolve(id, solution);
 		} catch (err) {
+			if (signal.aborted) return;
 			if (err instanceof Error && err.message === 'POW_TIMEOUT') {
 				view = 'pow_fallback';
 				return;
@@ -189,10 +212,16 @@
 		if (typeof Worker === 'undefined') {
 			throw new Error('POW_TIMEOUT');
 		}
+		const { signal } = visit;
+		signal.throwIfAborted();
 		const worker = new Worker(new URL('@lib/workers/pow.worker.ts', import.meta.url), {
 			type: 'module'
 		});
 		return new Promise((resolve, reject) => {
+			signal.addEventListener('abort', () => {
+				worker.terminate();
+				reject(signal.reason);
+			}, { once: true });
 			worker.onmessage = (e: MessageEvent) => {
 				worker.terminate();
 				if (typeof e.data?.nextNonce === 'number') {
@@ -214,13 +243,14 @@
 
 	async function handleAccessibleConfirmFallback() {
 		if (!pendingChallenge) return;
+		const { signal } = visit;
 		view = 'loading';
 		statusMessage = 'Completing verification...';
 		try {
 			// If challenge expired while waiting for user interaction, request a fresh challenge
 			if (pendingChallenge.expires_at_unix * 1000 <= Date.now()) {
 				powNextNonce = 0;
-				pendingChallenge = await apiRequest<PowChallenge>('/api/v1/links/challenge', {
+				pendingChallenge = await request<PowChallenge>('/api/v1/links/challenge', {
 					method: 'POST',
 					body: { id: linkId, client_session: clientSessionId }
 				});
@@ -228,6 +258,7 @@
 			const solution = await solvePowInWorker(pendingChallenge, 25000, powNextNonce);
 			await submitResolve(linkId, solution);
 		} catch (err) {
+			if (signal.aborted) return;
 			handleResolveError(err);
 		}
 	}
@@ -239,7 +270,8 @@
 			attribution[k] = v;
 		});
 
-		const res = await apiRequest<{
+		const { signal } = visit;
+		const res = await request<{
 			destination_url: string;
 			warning_http: boolean;
 			warning_suspicious?: boolean;
@@ -259,6 +291,7 @@
 			}
 		);
 
+		signal.throwIfAborted();
 		let parsedTarget: URL;
 		try {
 			parsedTarget = new URL(res.destination_url);
@@ -318,16 +351,17 @@
 	}
 
 	async function initManagementMode(id: string, adminSecret: string) {
+		const { signal } = visit;
 		view = 'loading';
 		statusMessage = 'Authorizing private link management...';
 		try {
-			const auth = await apiRequest<{ csrf_token: string }>('/api/v1/manage/session', {
+			const auth = await request<{ csrf_token: string }>('/api/v1/manage/session', {
 				method: 'POST',
 				body: { id, admin_secret: adminSecret }
 			});
 			csrfToken = auth.csrf_token;
 			try {
-				window.sessionStorage.setItem(`iced_mgmt_csrf_${id}`, csrfToken);
+				window.sessionStorage.setItem(csrfKey(id), csrfToken);
 			} catch {
 				// ignore
 			}
@@ -338,23 +372,30 @@
 			await refreshManagementData(id);
 			view = 'manage';
 		} catch (err) {
+			if (signal.aborted) return;
 			errorDetail = err instanceof ApiClientError ? err.message : 'Authorization failed.';
 			view = 'unavailable';
 		}
 	}
 
+	function csrfKey(id: string): string {
+		return `iced_mgmt_csrf_${apiBase}${id}`;
+	}
+
 	async function restoreManagementSession(id: string) {
+		const { signal } = visit;
 		view = 'loading';
 		statusMessage = 'Restoring private link management session...';
 		try {
 			try {
-				csrfToken = window.sessionStorage.getItem(`iced_mgmt_csrf_${id}`) || '';
+				csrfToken = window.sessionStorage.getItem(csrfKey(id)) || '';
 			} catch {
 				csrfToken = '';
 			}
 			await refreshManagementData(id);
 			view = 'manage';
 		} catch (err) {
+			if (signal.aborted) return;
 			errorDetail =
 				err instanceof ApiClientError
 					? `${err.message} Re-open your private management link (!ADMIN_SECRET) to authenticate again.`
@@ -367,14 +408,33 @@
 		return CHART_RANGES.find((r) => r.id === range)?.granularity ?? 'hour';
 	}
 
+	/** Load the figures for a range. Only the newest request may change the chart. */
+	async function loadAnalytics(id: string, range: ChartRange) {
+		const reqId = ++analyticsReqGen;
+		wantedRange = range;
+		chartLoading = true;
+		try {
+			const res = await request<AnalyticsSummary>(
+				`/api/v1/manage/links/${id}/analytics?granularity=${granularityForRange(range)}`
+			);
+			if (reqId !== analyticsReqGen) return;
+			analytics = res;
+			chartRange = range;
+		} catch (err) {
+			if (reqId !== analyticsReqGen) return;
+			wantedRange = chartRange;
+			throw err;
+		} finally {
+			if (reqId === analyticsReqGen) chartLoading = false;
+		}
+	}
+
 	async function refreshManagementData(id: string, initDraft = true) {
-		const gran = granularityForRange(chartRange);
-		const [linkRes, statsRes] = await Promise.all([
-			apiRequest<LinkInfo>(`/api/v1/manage/links/${id}`),
-			apiRequest<AnalyticsSummary>(`/api/v1/manage/links/${id}/analytics?granularity=${gran}`)
+		const [linkRes] = await Promise.all([
+			request<LinkInfo>(`/api/v1/manage/links/${id}`),
+			loadAnalytics(id, wantedRange)
 		]);
 		info = linkRes;
-		analytics = statsRes;
 		if (initDraft) {
 			editGeoAllow = [...linkRes.geo_allow_countries];
 			editGeoBlock = [...linkRes.geo_block_countries];
@@ -386,41 +446,26 @@
 
 	async function selectChartRange(range: ChartRange) {
 		if (!info) return;
-		const prevGran = granularityForRange(chartRange);
-		const nextGran = granularityForRange(range);
-		chartRange = range;
-		if (prevGran === nextGran && analytics) {
+		if (analytics && granularityForRange(chartRange) === granularityForRange(range)) {
+			// The figures are already here. Drop a request for another range.
+			analyticsReqGen += 1;
+			chartLoading = false;
+			chartRange = wantedRange = range;
 			return;
 		}
-		const reqId = ++analyticsReqGen;
-		chartLoading = true;
 		try {
-			const res = await apiRequest<AnalyticsSummary>(
-				`/api/v1/manage/links/${info.id}/analytics?granularity=${nextGran}`
-			);
-			if (reqId === analyticsReqGen) {
-				analytics = res;
-			}
+			await loadAnalytics(info.id, range);
 		} catch (err) {
-			if (reqId === analyticsReqGen) {
-				mgmtError = err instanceof ApiClientError ? err.message : 'Failed to load analytics.';
-			}
-		} finally {
-			if (reqId === analyticsReqGen) {
-				chartLoading = false;
-			}
+			mgmtError = err instanceof ApiClientError ? err.message : 'Failed to load analytics.';
 		}
 	}
 
 	async function refreshAnalyticsOnly() {
 		if (!info) return;
-		chartLoading = true;
 		try {
 			await refreshManagementData(info.id, false);
 		} catch (err) {
 			mgmtError = err instanceof ApiClientError ? err.message : 'Failed to refresh analytics.';
-		} finally {
-			chartLoading = false;
 		}
 	}
 
@@ -605,7 +650,7 @@
 		mgmtError = '';
 		mgmtNotice = '';
 		try {
-			info = await apiRequest<LinkInfo>(`/api/v1/manage/links/${info.id}`, {
+			info = await request<LinkInfo>(`/api/v1/manage/links/${info.id}`, {
 				method: 'PATCH',
 				csrfToken,
 				body: {
@@ -628,7 +673,7 @@
 		if (!info) return;
 		const nextStatus = info.status === 'active' ? 'paused' : 'active';
 		try {
-			info = await apiRequest<LinkInfo>(`/api/v1/manage/links/${info.id}`, {
+			info = await request<LinkInfo>(`/api/v1/manage/links/${info.id}`, {
 				method: 'PATCH',
 				csrfToken,
 				body: { status: nextStatus }
@@ -642,7 +687,7 @@
 	async function rotateAdminKey() {
 		if (!info) return;
 		try {
-			const res = await apiRequest<{ admin_url: string; admin_secret: string }>(
+			const res = await request<{ admin_url: string; admin_secret: string }>(
 				`/api/v1/manage/links/${info.id}/rotate-key`,
 				{ method: 'POST', csrfToken }
 			);
@@ -657,7 +702,7 @@
 		if (!info) return;
 		if (!confirm('Permanently delete this link, its destination URL, and all analytics?')) return;
 		try {
-			await apiRequest(`/api/v1/manage/links/${info.id}`, {
+			await request(`/api/v1/manage/links/${info.id}`, {
 				method: 'DELETE',
 				csrfToken
 			});
