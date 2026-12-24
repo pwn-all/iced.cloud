@@ -555,7 +555,15 @@ if [[ "${DEPLOY_MODE}" == "docker" ]]; then
   ensure_docker
 fi
 
+checkout_is_release() {
+  grep -qx "${RELEASE_TAG}" <<<"$(git -c safe.directory='*' -C "${INSTALL_DIR}" tag --points-at HEAD 2>/dev/null)"
+}
+checkout_name() {
+  git -c safe.directory='*' -C "${INSTALL_DIR}" describe --tags --always --dirty 2>/dev/null || echo "local checkout"
+}
+
 # 2. Clone repository if not already in a checkout
+OTHER_FILES=""
 if [[ ! -f "${INSTALL_DIR}/docker-compose.yml" ]]; then
   log "Cloning iced.cloud into ${INSTALL_DIR}..."
   if [[ "${RELEASE_TAG}" != "latest" ]]; then
@@ -564,14 +572,17 @@ if [[ ! -f "${INSTALL_DIR}/docker-compose.yml" ]]; then
   else
     git clone --depth 1 "${REPO_URL}" "${INSTALL_DIR}"
   fi
+elif [[ "${FORCE_BUILD}" -eq 0 && "${RELEASE_TAG}" != "latest" ]] && ! checkout_is_release; then
+  # Not updated here: an operator may have changed these files
+  OTHER_FILES="$(checkout_name)"
+  warn "${INSTALL_DIR} (${OTHER_FILES}) is not a checkout of ${RELEASE_TAG}. Its docker-compose.yml, Caddyfile and update scripts stay as they are. They may not fit this release, and new settings may have no effect. See \"Updating\" in docs/deployment/INSTALL.md."
 fi
 cd "${INSTALL_DIR}"
 ok "Working directory: ${INSTALL_DIR}"
 
 # Building from source may replace a missing download only if the checkout is the requested release
 fall_back_to_build() {
-  if [[ "${RELEASE_TAG}" != "latest" ]] \
-    && ! grep -qx "${RELEASE_TAG}" <<<"$(git -c safe.directory='*' -C "${INSTALL_DIR}" tag --points-at HEAD 2>/dev/null)"; then
+  if [[ "${RELEASE_TAG}" != "latest" ]] && ! checkout_is_release; then
     err "$1, and ${INSTALL_DIR} is not a checkout of ${RELEASE_TAG}. Pass --build to build what is there."
   fi
   warn "$1; building from source instead."
@@ -581,7 +592,7 @@ fall_back_to_build() {
 # A build contains what is checked out, whatever version was asked for
 use_local_build() {
   SOURCE="local source build"
-  INSTALLED="$(git -c safe.directory='*' -C "${INSTALL_DIR}" describe --tags --always --dirty 2>/dev/null || echo "local checkout")"
+  INSTALLED="$(checkout_name)"
 }
 INSTALLED="${RELEASE_TAG}"
 
@@ -1249,6 +1260,9 @@ fi
 echo -e "  Mode / Source:           ${DEPLOY_MODE} (${SOURCE})"
 echo -e "  Adaptive profile:        ${DETECTED_PROFILE} (${HOST_CPUS} vCPU / ${HOST_RAM_MB} MiB RAM)"
 echo -e "  Install directory:       ${INSTALL_DIR}"
+if [[ -n "${OTHER_FILES}" ]]; then
+  echo -e "  Deployment files:        ${YELLOW}${OTHER_FILES}, not ${RELEASE_TAG}${NC}. See \"Updating\" in docs/deployment/INSTALL.md"
+fi
 if [[ "${DEPLOY_MODE}" == "docker" ]]; then
   echo -e "  View logs:               cd ${INSTALL_DIR} && docker compose logs -f"
 else

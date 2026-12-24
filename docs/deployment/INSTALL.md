@@ -73,6 +73,30 @@ In native mode the installer replaces `/etc/caddy/Caddyfile` only if nobody chan
 
 The command ends with an error if a requested release does not exist or if the site does not work. In the first case nothing that runs is touched. The site works if `/readyz` reports `ready`, the start page is the web client and the API refuses a link to an `.exe` file, all over HTTPS at the public address. Otherwise the services keep running, and the output names the failed check and shows their state.
 
+### Updating
+
+The installer brings the API and the web client of the requested release. It does not touch the other files in the installation directory, such as `docker-compose.yml`, the Caddyfile and the update scripts, because you may have changed them. It warns if they are not from that release. Update them first, then run the installer:
+
+```bash
+cd /opt/iced-cloud
+VERSION=1.1.0
+sudo git fetch --depth 1 origin tag "v${VERSION}"
+sudo git checkout "v${VERSION}"
+sudo ./scripts/install.sh --version "${VERSION}"
+sudo docker compose restart caddy # Docker only: a running Caddy does not notice a new Caddyfile
+```
+
+`.env` and the data stay. `git checkout` keeps files you changed and stops if the release changed the same file. In that case put your changes aside and apply them again afterwards:
+
+```bash
+sudo git diff | sudo tee /root/iced-changes.patch
+sudo git checkout -- .
+sudo git checkout "v${VERSION}"
+sudo git apply --3way /root/iced-changes.patch
+```
+
+With an older `docker-compose.yml`, new settings have no effect. An example is `ICED_DOCKER_IPV6`: without it, all IPv6 visitors share one address and its limits.
+
 <details>
 <summary><strong>All Installer Options</strong></summary>
 

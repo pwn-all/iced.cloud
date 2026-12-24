@@ -181,6 +181,14 @@ check "and does not stop the containers" eval '! called "compose down"'
 NOT_READY=1 check "an unreachable site is an error" fails
 WRONG_PAGE=1 check "another site at this address is an error" fails
 PREVIEW_CODE=200 check "a site without link checks is an error" fails
+# The images of a release beside the Compose file of another one
+outdated="is not a checkout of v1.1.0"
+CHECKOUT_TAG=v1.0.0 check "an older checkout does not stop an update" run
+check "but is named at the start" says "${outdated}"
+check "and at the end" says "v1.1.0-3-gabcdef, not v1.1.0"
+check "its files stay" cmp -s /repo/docker-compose.yml "${APP}/docker-compose.yml"
+CHECKOUT_TAG=v1.1.0 check "the checkout of the release is fine" eval 'run && ! says "${outdated}" && ! says "not v1.1.0"'
+check "so is a build of what is there" eval 'run --build && ! says "${outdated}" && ! says "not v1.1.0"'
 NO_IMAGES=1 CHECKOUT_TAG=v1.0.0 check "missing images do not build another version" fails
 NO_IMAGES=1 CHECKOUT_TAG=v1.1.0 check "missing images are built from the same version" run
 check "the summary names the source" eval 'says "local source build" && says "(v1.1.0-3-gabcdef)"'
