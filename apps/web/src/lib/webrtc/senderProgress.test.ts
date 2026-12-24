@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { AsyncTransferSession } from '@lib/crypto/cryptoWorkerClient';
 import { encodeReceivedBitmap } from './protocolFrames';
-import { FRAME_CONTROL, FRAME_FILE_CHUNK, HostFileSender } from './transferEngine';
+import { FRAME_CONTROL, FRAME_FILE_CHUNK, FRAME_FILE_COMPLETE, HostFileSender } from './transferEngine';
 
 const pc = { connectionState: 'connected', getStats: async () => new Map() } as unknown as RTCPeerConnection;
 const session = {
@@ -212,6 +212,104 @@ describe('sender delivery watchdog', () => {
 		await feedback(sender, { type: 'progress', lane_auth_bytes: { 1: 16384 } });
 		expect(lane.health).toBe('healthy');
 	});
+});
+
+describe('receiver limits', () => {
+	beforeEach(() => { vi.useFakeTimers(); });
+	afterEach(() => { vi.useRealTimers(); });
+
+	const items = (sizes: number[]) => sizes.map((size, i) => ({
+		fileId: i + 1, relativePath: `f${i}`, size, mimeType: '',
+		file: {
+			stream: () => new ReadableStream<Uint8Array>({
+				start(controller) {
+					if (size) controller.enqueue(new Uint8Array(size));
+					controller.close();
+				}
+			})
+		} as File
+	}));
+	const sent = (dc: ReturnType<typeof channel>, type: number) =>
+		dc.send.mock.calls.filter(([[t]]) => t === type).length;
+
+	it('sends no file data until the receiver is ready, and gives up after 45 s', async () => {
+		const sender = new HostFileSender();
+		const dc = channel();
+		const check = expect(sender.sendFiles(pc, dc as unknown as RTCDataChannel, session, items([1]), () => {}))
+			.rejects.toThrow(/receiver.*not ready/i);
+		await vi.advanceTimersByTimeAsync(44_000);
+		expect(sent(dc, FRAME_FILE_CHUNK)).toBe(0);
+		await vi.advanceTimersByTimeAsync(2_000);
+		await check;
+		expect(sent(dc, FRAME_FILE_CHUNK)).toBe(0);
+		expect(vi.getTimerCount()).toBe(0);
+	});
+
+	it('starts late when the receiver needs more than a few seconds to prepare', async () => {
+		const sender = new HostFileSender();
+		const dc = channel();
+		const done = sender.sendFiles(pc, dc as unknown as RTCDataChannel, session, items([1]), () => {});
+		await vi.advanceTimersByTimeAsync(20_000);
+		expect(sent(dc, FRAME_FILE_CHUNK)).toBe(0);
+		await feedback(sender, { type: 'manifest_ready' });
+		await vi.advanceTimersByTimeAsync(200);
+		expect(sent(dc, FRAME_FILE_CHUNK)).toBe(1);
+		await feedback(sender, { type: 'transfer_complete_ack', files: 1, bytes: 1 });
+		await done;
+	});
+
+	it('keeps thousands of small files below the frame limit of the receiver queue', async () => {
+		const sender = new HostFileSender();
+		const dc = channel();
+		const total = 3000;
+		await feedback(sender, { type: 'manifest_ready' });
+		const done = sender.sendFiles(pc, dc as unknown as RTCDataChannel, session,
+			items(Array.from({ length: total }, () => 0)), () => {});
+		await vi.advanceTimersByTimeAsync(1_000);
+		// MAX_QUEUED_RECEIVER_FRAMES in the receiver
+		expect(dc.send.mock.calls.length).toBeLessThan(4096);
+		const first = sent(dc, FRAME_FILE_COMPLETE);
+		expect(first).toBeGreaterThan(500);
+		// One acknowledgment makes room for one file, without waiting for the rest.
+		await feedback(sender, { type: 'file_complete_ack', file_id: 1 });
+		await vi.advanceTimersByTimeAsync(10);
+		expect(sent(dc, FRAME_FILE_COMPLETE)).toBe(first + 1);
+		for (let id = 2; id <= total; id++) await feedback(sender, { type: 'file_complete_ack', file_id: id });
+		await vi.advanceTimersByTimeAsync(1_000);
+		expect(sent(dc, FRAME_FILE_COMPLETE)).toBe(total);
+		await feedback(sender, { type: 'transfer_complete_ack', files: total, bytes: 0 });
+		await done;
+	});
+
+	it('ignores feedback about lanes and files that do not exist', async () => {
+		const sender = new HostFileSender();
+		const dc = channel();
+		await feedback(sender, { type: 'manifest_ready' });
+		const done = sender.sendFiles(pc, dc as unknown as RTCDataChannel, session, items([1]), () => {});
+		await vi.advanceTimersByTimeAsync(200);
+		const lanes = Object.fromEntries(Array.from({ length: 50 }, (_, i) => [i - 5, 100 + i]));
+		await feedback(sender, { type: 'progress', lane_auth_bytes: { ...lanes, 1e9: 5 } });
+		expect([...sender['lastObservedLaneAuthBytes'].keys()]).toEqual([0, 1, 2, 3, 4, 5, 6, 7, 8]);
+		// JSON turns 1e999 into Infinity.
+		await sender.handleReceiverControlFrame(session,
+			new TextEncoder().encode('{"type":"progress","lane_auth_bytes":{"3":1e999}}'));
+		expect(sender['lastObservedLaneAuthBytes'].get(3)).toBe(108);
+		for (const file_id of [2, -1, 1.5, 1e9]) await feedback(sender, { type: 'file_complete_ack', file_id });
+		expect(sender['completedFileAckSet'].size).toBe(0);
+		await feedback(sender, { type: 'file_complete_ack', file_id: 1 });
+		expect(sender['completedFileAckSet'].size).toBe(1);
+		await feedback(sender, { type: 'transfer_complete_ack', files: 1, bytes: 1 });
+		await done;
+	});
+
+	it.each([[0, 1, true], [0, 0, true], [0, 2, false], [5, 1, false], [5, 0, true]])(
+		'checks a resume at offset 0 of a %i byte file with chunk index %i', async (size, index, ok) => {
+			const plan = await new HostFileSender()['validateResumeRequest'](
+				{ completed_file_ids: [], current_file_id: 1, byte_offset: 0, expected_chunk_index: index, prefix_sha256_hex: '' },
+				items([size]), 1000);
+			expect(plan?.resumeChunkIndex).toBe(ok ? index : undefined);
+		}
+	);
 });
 
 describe('TURN TCP frontier recovery', () => {

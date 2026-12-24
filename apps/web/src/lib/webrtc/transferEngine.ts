@@ -16,7 +16,7 @@ import {
 	relayFileReader, tcpFeedbackDelay, tcpQueueCeiling
 } from './relayFlow';
 import {
-	DIRECT_RATE_MAX_RTT_MS, SHORT_DIRECT_RTT_MS, type LaneHealthMetric, type LaneScalingSnapshot
+	DIRECT_RATE_MAX_RTT_MS, MAX_SECONDARY_LANE_ID, SHORT_DIRECT_RTT_MS, type LaneHealthMetric, type LaneScalingSnapshot
 } from './adaptiveLanes';
 import { DirectRateController, type DirectSendStamp } from './directRate';
 import {
@@ -188,6 +188,7 @@ const MAX_WIRE_FRAME_BYTES = 256 * 1024; // Hard receiver cap per incoming wire 
 const MAX_QUEUED_RECEIVER_FRAMES = 4096; // Hard receiver cap on total queued encrypted/pending frames
 const QUEUED_WIRE_HEADROOM_BYTES = 512 * 1024; // Extra headroom over credit window + manifest cap
 
+const MAX_UNACKED_FILES = 1024; // Empty files cost no credit, but two frames each in the receiver's queue
 const NO_PROGRESS_WATCHDOG_MS = 45_000; // Adaptive completion watchdog (never kills slow transfers making progress)
 const TELEMETRY_INTERVAL_MS = 250;
 const SPEED_WINDOW_MS = 3000; // 3-second smoothed goodput window for low/medium RTT links
@@ -343,6 +344,7 @@ export class HostFileSender {
 	private lastAuthAdvanceAt = 0;
 	private ackResolver: ((ack: { files: number; bytes: number }) => void) | null = null;
 	private ackRejecter: ((err: Error) => void) | null = null;
+	private fileIds = new Set<number>();
 	private completedFileAckSet = new Set<number>();
 	private fileAckWaiters = new Map<number, Array<() => void>>();
 	private pendingResumeRequest: ResumeRequestPayload | null = null;
@@ -1720,7 +1722,8 @@ export class HostFileSender {
 			if (msg.lane_auth_bytes && typeof msg.lane_auth_bytes === 'object') {
 				for (const [lidStr, rawBytes] of Object.entries(msg.lane_auth_bytes)) {
 					const lid = Number(lidStr);
-					if (!Number.isInteger(lid) || typeof rawBytes !== 'number' || rawBytes < 0) continue;
+					if (!Number.isInteger(lid) || lid < 0 || lid > MAX_SECONDARY_LANE_ID ||
+						!Number.isSafeInteger(rawBytes) || rawBytes < 0) continue;
 					const prevObserved = this.lastObservedLaneAuthBytes.get(lid) ?? 0;
 					if (rawBytes > prevObserved) {
 						this.lastObservedLaneAuthBytes.set(lid, rawBytes);
@@ -1809,7 +1812,7 @@ export class HostFileSender {
 			}
 			this.wakeAll();
 		} else if (msg.type === 'file_complete_ack' && typeof msg.file_id === 'number') {
-			if (this.completedFileAckSet.has(msg.file_id)) return;
+			if (!this.fileIds.has(msg.file_id) || this.completedFileAckSet.has(msg.file_id)) return;
 			this.completedFileAckSet.add(msg.file_id);
 			this.lastUniqueAuthAt = now;
 			this.lastContiguousAt = now;
@@ -2731,11 +2734,9 @@ export class HostFileSender {
 		if (req.byte_offset < activeFile.size && req.byte_offset % chunkPayloadBytes !== 0) {
 			return null;
 		}
-		const expectedChunkIdx = Math.ceil(req.byte_offset / chunkPayloadBytes);
-		if (
-			!Number.isSafeInteger(req.expected_chunk_index) ||
-			req.expected_chunk_index !== expectedChunkIdx
-		) {
+		// An empty file still has one chunk, which the receiver may already have.
+		const gotEmptyChunk = activeFile.size === 0 && req.expected_chunk_index === 1;
+		if (!gotEmptyChunk && req.expected_chunk_index !== Math.ceil(req.byte_offset / chunkPayloadBytes)) {
 			return null;
 		}
 
@@ -2751,8 +2752,6 @@ export class HostFileSender {
 			if (expectedHex.toLowerCase() !== req.prefix_sha256_hex.toLowerCase()) {
 				return null;
 			}
-		} else if (req.expected_chunk_index !== 0) {
-			return null;
 		}
 
 		alreadyTransferredBytes += req.byte_offset;
@@ -2989,14 +2988,16 @@ export class HostFileSender {
 		}
 	}
 
-	private async waitForManifestReady(primaryDc: RTCDataChannel, timeoutMs = 4_000): Promise<void> {
-		const deadline = performance.now() + timeoutMs;
-		while (!this.manifestReady && !this.cancelled && performance.now() < deadline) {
+	private async waitForManifestReady(primaryDc: RTCDataChannel): Promise<void> {
+		const since = performance.now();
+		while (!this.manifestReady && !this.cancelled) {
 			if (primaryDc.readyState !== 'open') {
 				throw new Error('Primary DataChannel closed while waiting for receiver readiness.');
 			}
-			const rem = Math.max(20, Math.min(100, deadline - performance.now()));
-			await this.waitForWake(primaryDc, rem);
+			if (this.receiverProgressTimedOut(performance.now(), since)) {
+				throw new Error('The receiver is not ready to save files (no answer for 45s).');
+			}
+			await this.waitForWake(primaryDc, 100);
 		}
 	}
 
@@ -3031,6 +3032,7 @@ export class HostFileSender {
 		this.progressCb = onProgress;
 		const totalBytes = files.reduce((acc, f) => acc + f.size, 0);
 		this.currentTotalBytes = totalBytes;
+		this.fileIds = new Set(files.map((f) => f.fileId));
 		// Cancellation can race getStats, manifest delivery or resume negotiation.
 		this.lastTelemetry = {
 			state: 'idle', transferredBytes: 0, totalBytes, progressPercent: 0,
@@ -3191,7 +3193,7 @@ export class HostFileSender {
 				mIdx += 1n;
 			} while (mOffset < manifestBytes.byteLength);
 			// Wait for Receiver's authenticated `manifest_ready` (after OPFS/disk sink probe finishes)
-			await this.waitForManifestReady(dc, 4_000);
+			await this.waitForManifestReady(dc);
 			if (this.cancelled) return;
 		}
 
@@ -3965,6 +3967,7 @@ export class HostFileSender {
 				return true;
 			};
 
+			const unackedFiles: number[] = [];
 			for (const item of files) {
 				if (this.cancelled) break;
 				if (resumePlan?.completedSet.has(item.fileId)) {
@@ -4016,17 +4019,13 @@ export class HostFileSender {
 
 						while (pendingBuf.byteLength - pendingOffset >= chunkPayloadBytes) {
 							if (this.cancelled) break;
-							const isFirstChunk = chunkIndex === 0;
-							// Keep chunk 0 on healthy bulk lanes when dedicated control plane is active;
-							// never pin chunk 0 to L0 (which would defeat control/data separation!)
-							const pinToPrimary = isFirstChunk && !this.manifestReady;
 							if (blockRemaining <= 0) currentBlockLane = null;
 							const chosen = await waitForSchedulerCapacity(
 								item.fileId,
 								chunkIndex,
 								chunkPayloadBytes,
-								pinToPrimary ? primaryLane : currentBlockLane,
-								!pinToPrimary,
+								currentBlockLane,
+								true,
 								usedMultiLaneOnFile
 							);
 
@@ -4220,6 +4219,8 @@ export class HostFileSender {
 						this.outstandingChunks.size > 0
 					) {
 						await this.waitForFileCompleteAck(dc, item.fileId, watermarks.high, watermarks.low);
+					} else if (unackedFiles.push(item.fileId) >= MAX_UNACKED_FILES) {
+						await this.waitForFileCompleteAck(dc, unackedFiles.shift()!, watermarks.high, watermarks.low);
 					}
 					this.fileTransitionActive = false;
 					filesCompleted += 1;
