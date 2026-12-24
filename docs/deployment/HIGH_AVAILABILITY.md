@@ -85,4 +85,4 @@ Configure `ICED_METRICS_TOKEN` on every replica and scrape `/metrics` with [infr
 - `increase(iced_cluster_bus_events_total{event="reconnect"}[5m]) > 3` — Valkey Pub/Sub instability.
 - `rate(iced_http_requests_total{status_class="5xx"}[5m]) > 0.01` — backend errors.
 - `increase(iced_cleanup_runs_total{outcome="success"}[10m]) == 0` — no replica completes the expiration cleanup.
-- `increase(iced_cleanup_runs_total{outcome="failed"}[10m]) > 0` — cleanup runs, but something could not be deleted.
+- `increase(iced_cleanup_runs_total{outcome="failed"}[10m]) > 0` — something could not be deleted, or a replica could not ask for the cleanup lock.

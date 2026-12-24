@@ -6,7 +6,7 @@
 
 ## 1. Uniform Error Envelope
 
-Every error response uses:
+Every error response of an endpoint uses:
 ```json
 {
   "error": {
@@ -16,6 +16,8 @@ Every error response uses:
   }
 }
 ```
+
+A request body that is not JSON (400, or 415 without the JSON content type) or lacks a required field (422) is refused before that, with a reason in plain text.
 
 ### Standard Error Codes
 `INVALID_URL`, `LINK_UNAVAILABLE`, `GEO_BLOCKED`, `VPN_BLOCKED`, `TOR_BLOCKED`, `DEVICE_BLOCKED`, `UNSAFE_DESTINATION`, `REPUTATION_CHECK_UNAVAILABLE`, `POW_REQUIRED`, `POW_INVALID`, `RATE_LIMITED`, `ROOM_UNAVAILABLE`, `ROOM_FROZEN`, `AUTHENTICATION_FAILED`, `PEER_REJECTED`, `P2P_UNAVAILABLE`, `CRYPTO_NEGOTIATION_FAILED`, `UNSUPPORTED_BROWSER`, `TRACKING_POLICY_CONFLICT`, `POLICY_CONFLICT`, `UNAUTHORIZED`, `FORBIDDEN`, `BAD_REQUEST`, `NOT_FOUND`, `SERVICE_UNAVAILABLE`, `INTERNAL_ERROR`.
@@ -32,7 +34,7 @@ Opening a link always needs a proof of work. Creating a link and reporting abuse
 1. Choose a `client_session` of 1–64 letters, digits, `-` or `_`, and request a challenge with it.
 2. `/links/create-challenge` and `/abuse/challenge` answer `{ "required": true, "challenge": {…} }`, or `{ "required": false }` when no proof is needed. `/links/challenge` answers with the challenge itself: `{ challenge_id, operation, resource_id, client_session, salt_hex, difficulty_bits, expires_at_unix, signature_hex }`.
 3. Find a decimal `nonce` for which `SHA-256("iced-pow-v1:" + challenge_id + ":" + resource_id + ":" + salt_hex + ":" + nonce)` starts with `difficulty_bits` zero bits.
-4. Send `"pow": { "challenge": <the unchanged challenge>, "nonce": <number> }` and the same `client_session` with the request. A challenge works once and only until `expires_at_unix`. A missing or wrong proof returns `POW_INVALID` (400).
+4. Send `"pow": { "challenge": <the unchanged challenge>, "nonce": <number> }` and the same `client_session` with the request. A challenge works once and only until `expires_at_unix`. A wrong proof returns `POW_INVALID` (400), and so does a missing one for creating or reporting. Opening without `pow` lacks a required field (422).
 
 ## 2. Endpoints
 

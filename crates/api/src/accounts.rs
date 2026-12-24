@@ -543,7 +543,11 @@ impl AccountService {
             .await
             .map_err(|_| ApiError::new(ErrorCode::InternalError, "Account lookup failed."))?
             .ok_or_else(|| ApiError::new(ErrorCode::Unauthorized, "Account no longer exists."))?;
-        let passkeys = self.repo.list_passkeys(user.id).await.unwrap_or_default();
+        let passkeys = self
+            .repo
+            .list_passkeys(user.id)
+            .await
+            .map_err(|_| ApiError::new(ErrorCode::InternalError, "Account lookup failed."))?;
 
         Ok(AccountMeResponse {
             user_id: user.id,

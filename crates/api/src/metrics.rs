@@ -314,7 +314,7 @@ impl AppMetrics {
         ));
 
         out.push_str(
-            "# HELP iced_cleanup_runs_total Finished background cleanup cycles by outcome.\n",
+            "# HELP iced_cleanup_runs_total Background cleanup cycles by outcome; failed ones include those that could not ask for their lock.\n",
         );
         out.push_str("# TYPE iced_cleanup_runs_total counter\n");
         out.push_str(&format!(

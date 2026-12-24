@@ -244,23 +244,35 @@ impl AppState {
                 &lock_val,
                 CLEANUP_LEADER_LOCK_TTL_SECS,
             )
-            .await
-            .unwrap_or(false);
-        if !acquired {
-            self.metrics.record_cleanup_leader(false);
-            return false;
+            .await;
+        match acquired {
+            Ok(true) => {}
+            Ok(false) => {
+                self.metrics.record_cleanup_leader(false);
+                return false;
+            }
+            Err(e) => {
+                tracing::error!(error = %e, "Cleanup cannot take its Valkey lock");
+                self.metrics.record_cleanup_run(false);
+                return false;
+            }
         }
 
         // Resource-level PostgreSQL session advisory lock ensures mutual exclusion for cleanup SQL
         // even if Valkey lock renewal fails mid-cycle.
         let pg_lock = match self.link_repo.try_acquire_cleanup_advisory_lock().await {
             Ok(Some(guard)) => guard,
-            Ok(None) | Err(_) => {
+            other => {
                 let _ = self
                     .ephemeral
                     .compare_and_del(CLEANUP_LEADER_LOCK_KEY, &lock_val)
                     .await;
-                self.metrics.record_cleanup_leader(false);
+                if let Err(e) = other {
+                    tracing::error!(error = %e, "Cleanup cannot take its PostgreSQL lock");
+                    self.metrics.record_cleanup_run(false);
+                } else {
+                    self.metrics.record_cleanup_leader(false);
+                }
                 return false;
             }
         };
@@ -501,6 +513,58 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::CREATED);
+    }
+
+    #[tokio::test]
+    async fn an_outage_is_not_a_lost_login_to_a_link() {
+        let (app, state, _admin_repo) = test_app_with(
+            Arc::new(iced_storage::PgLinkRepository::new(unreachable_pg())),
+            Arc::new(MemoryAccountRepository::new()),
+        );
+        let session = iced_links::service::ManagementSessionData {
+            link_id: "ahJ2bG3".into(),
+            admin_key_version: 1,
+            csrf_token: "csrf".into(),
+        };
+        let key = iced_security::session_store_key("mgmt", "valid");
+        let session = serde_json::to_string(&session).unwrap();
+        state.ephemeral.set_ex(&key, &session, 60).await.unwrap();
+        for (cookie, lost) in [("valid", false), ("long-gone", true)] {
+            let request = Request::builder()
+                .uri("/api/v1/manage/links/ahJ2bG3")
+                .header(header::COOKIE, format!("iced_mgmt_session={cookie}"))
+                .body(Body::empty())
+                .unwrap();
+            let status = app
+                .clone()
+                .oneshot(with_peer(request))
+                .await
+                .unwrap()
+                .status();
+            assert_eq!(
+                status == StatusCode::UNAUTHORIZED,
+                lost,
+                "{cookie}: {status}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_cleanup_that_cannot_ask_for_its_lock_has_failed() {
+        let (_app, state, _admin_repo) = test_app_with(
+            Arc::new(iced_storage::PgLinkRepository::new(unreachable_pg())),
+            Arc::new(MemoryAccountRepository::new()),
+        );
+        assert!(!state.run_cleanup_cycle_as_leader(1).await);
+        // Another replica is at work: nothing is wrong
+        let lock = crate::CLEANUP_LEADER_LOCK_KEY;
+        state.ephemeral.set_ex(lock, "other", 60).await.unwrap();
+        assert!(!state.run_cleanup_cycle_as_leader(2).await);
+        let metrics = state
+            .metrics
+            .render_prometheus(&state.signaling.metrics_snapshot().await, 0);
+        assert!(metrics.contains("iced_cleanup_runs_total{outcome=\"failed\"} 1"));
+        assert!(metrics.contains("iced_cleanup_leader_total{outcome=\"skipped\"} 1"));
     }
 
     #[tokio::test]

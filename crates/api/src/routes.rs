@@ -417,12 +417,14 @@ async fn authorize_link_manager(
 
     // 1. Check capability management session cookie
     if let Some(cookie) = jar.get(MGMT_COOKIE_NAME) {
-        if let Ok(link) = state
+        match state
             .links
             .validate_management_session(cookie.value(), link_id, csrf)
             .await
         {
-            return Ok(link);
+            Err(e) if matches!(e.code, ErrorCode::Unauthorized | ErrorCode::Forbidden) => {}
+            // An outage is not a lost login
+            other => return other,
         }
     }
 
