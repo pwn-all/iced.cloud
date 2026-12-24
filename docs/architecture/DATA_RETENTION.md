@@ -27,7 +27,7 @@ The administrator can set both link lifetimes between 1 and 3,650 days in the ad
 - **Application & Reverse Proxy Logs:**
   - Structured JSON logs retain only error codes, HTTP status, latency, route templates (never fragments or secrets), and aggregate metrics.
   - Explicit redaction filters strip Authorization headers, cookies, `admin_secret`, `pin`, `password`, destination URLs, SDP/ICE payloads, and filenames.
-  - Visitor IPs, full URIs and referrers are removed from the access log of the bundled Caddy configuration; the bundled Nginx configuration writes none.
+  - Visitor IPs, URIs and request headers are left out of the logs of the bundled Caddy configurations, also when a request fails; the bundled Nginx configuration writes no access or error log for this site.
   - Docker keeps at most 30 MB of logs per container. That limits their size, not their age: an operator who promises a period, for example 7 days, must delete older logs with their own tooling.
 - **Database Backups:**
   - `iced.cloud` creates no backups. Operators who back up PostgreSQL should encrypt the dumps and keep them for at most **7 days** (rolling).

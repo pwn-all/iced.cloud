@@ -438,8 +438,19 @@ if is_tty && [[ "${FORCE_BUILD}" -eq 0 ]]; then
 fi
 
 render_caddyfile() { # site address
+  # Entries about a failed request hold the visitor IP and the full URI
   cat <<CADDY
 {
+    log default {
+        exclude http.log.error
+        format filter {
+            wrap json
+            fields {
+                request delete
+                error regexp "->[^ ]+" "->"
+            }
+        }
+    }
     servers {
         protocols h1 h2 h3
     }
@@ -479,8 +490,9 @@ caddyfile_is_unchanged() {
   local sum
   sum="$(tail -n +2 "${CADDYFILE}" | sha256sum | cut -d ' ' -f 1)"
   [[ "$(head -n 1 "${CADDYFILE}")" == "${CADDYFILE_MARK} ${sum}" ]] && return
-  # Earlier versions of this installer wrote no checksum
-  cmp -s <(render_caddyfile SITE) <(sed -E 's/^[^[:space:]{}].* \{$/SITE {/' "${CADDYFILE}") && return
+  # Up to 1.1.0 this installer wrote no checksum. This is the one of its text around the site address
+  sum="$(sed -E 's/^[^[:space:]{}].* \{$/SITE {/' "${CADDYFILE}" | sha256sum | cut -d ' ' -f 1)"
+  [[ "${sum}" == 3d907e7efc7663463546d5003991449fdea1a361588bbdc3c3ffabc9b8183bc8 ]] && return
   grep -qF "${CADDYFILE} $(md5sum < "${CADDYFILE}" | cut -d ' ' -f 1)" \
     <<<"$(dpkg-query -W -f='${Conffiles}\n' caddy 2>/dev/null)"
 }

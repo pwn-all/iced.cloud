@@ -103,7 +103,7 @@ curl -fsS https://<your-domain>/readyz
 - `postgres` and `valkey` live exclusively on an `internal: true` Docker network with zero public exposure.
 - `valkey` runs with `save ""` and `appendonly no` so ephemeral rooms, PoW challenges, sessions, and rate-limit hashes never write to disk.
 - Docker keeps at most 30 MB of logs per container (`logging` in `docker-compose.yml`).
-- Caddy redacts client IPs, full URIs/query strings, `Cookie`, `Authorization`, `X-Csrf-Token`, and `Referer` from access logs, and intentionally delegates `Content-Security-Policy` to SvelteKit (per-request nonce) and `iced-api`.
+- Caddy leaves client IPs, URIs/query strings and all request headers out of its access log. It does not log failed requests a second time, because that entry would contain them. Caddy intentionally delegates `Content-Security-Policy` to SvelteKit (per-request nonce) and `iced-api`.
 - All base images use pinned versions (no floating `latest` tags).
 
 ---

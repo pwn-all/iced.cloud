@@ -244,7 +244,9 @@ check "and restarts the store" called "restart redis-server"
 
 check "an unchanged Caddyfile follows the domain" run --domain two.example
 check "with the new site" grep -qx "two.example {" "${caddyfile}"
-tail -n +2 "${caddyfile}" > /tmp/legacy; cp /tmp/legacy "${caddyfile}"
+check "its logs leave out who asked for what" eval 'grep -qF "exclude http.log.error" "${caddyfile}" && grep -qF "request delete" "${caddyfile}"'
+# As released up to 1.1.0
+sed -i '1d; /^    log default {/,/^    }/d' "${caddyfile}"
 check "one from an earlier installer does too" run --domain one.example
 check "again with the new site" grep -qx "one.example {" "${caddyfile}"
 echo '# mine' >> "${caddyfile}"

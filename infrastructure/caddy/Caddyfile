@@ -4,6 +4,18 @@
 # so Caddy intentionally does NOT overwrite CSP headers.
 
 {
+    # A failed request, for example during a restart of the API, is logged here a second time, with
+    # visitor IP and full URI. The access log below has its status; other entries stay without these.
+    log default {
+        exclude http.log.error
+        format filter {
+            wrap json
+            fields {
+                request delete
+                error regexp "->[^ ]+" "->"
+            }
+        }
+    }
     servers {
         protocols h1 h2 h3
     }
@@ -21,7 +33,8 @@
         -Server
     }
 
-    # Privacy-preserving access logging: redact IP, full URI/query, cookies, auth, CSRF, and referer
+    # Privacy-preserving access logging: no IP, URI/query or request header (an outer proxy may put
+    # the visitor IP into several of them)
     log {
         output stdout
         format filter {
@@ -30,10 +43,7 @@
                 request>remote_ip delete
                 request>client_ip delete
                 request>uri delete
-                request>headers>Cookie delete
-                request>headers>Authorization delete
-                request>headers>X-Csrf-Token delete
-                request>headers>Referer delete
+                request>headers delete
             }
         }
     }
