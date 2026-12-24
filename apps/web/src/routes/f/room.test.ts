@@ -175,28 +175,22 @@ const control = (body: object) => encodeFrame(FRAME_CONTROL, new TextEncoder().e
 let sessions = 0;
 let openLaneFrame = async (wire: Uint8Array) => decodeFrame(wire);
 
-function fakeSession(): AsyncTransferSession {
+function fakeSession(open = async (wire: Uint8Array) => decodeFrame(wire)): AsyncTransferSession {
 	const id = ++sessions;
+	let freed = false;
 	return {
 		sasCode: `SAS-${id}`,
 		sessionIdHex: `session-${id}`,
 		getTxDataSeq: () => 0n,
 		getTxControlSeq: () => 0n,
-		deriveLane: async () => {
-			let freed = false;
-			return {
-				...fakeSession(),
-				openFrame: async (wire: Uint8Array) => {
-					if (freed) throw new Error('Session handle not found.');
-					return openLaneFrame(wire);
-				},
-				free: async () => { freed = true; }
-			};
-		},
+		deriveLane: async () => fakeSession((wire) => openLaneFrame(wire)),
 		sealFrame: async (type: number, file: number, chunk: bigint, flags: number, plaintext: Uint8Array) =>
 			encodeFrame(type, plaintext, file, Number(chunk), flags),
-		openFrame: async (wire: Uint8Array) => decodeFrame(wire),
-		free: vi.fn(async () => {})
+		openFrame: async (wire: Uint8Array) => {
+			if (freed) throw new Error('Session handle not found.');
+			return open(wire);
+		},
+		free: async () => { freed = true; }
 	} as unknown as AsyncTransferSession;
 }
 
@@ -793,6 +787,7 @@ describe('receiver during a transfer', () => {
 		'says that the host declined when the channel closes %s the message', async (_order, channelFirst) => {
 			const { ws, dc } = await receiving();
 			if (channelFirst) dc.close();
+			await settle();
 			await ws.receive({ type: 'peer_rejected', peer_id: 'me' });
 			if (!channelFirst) dc.close();
 			await vi.advanceTimersByTimeAsync(10_000);
@@ -938,6 +933,78 @@ describe('receiver resume', () => {
 		await vi.advanceTimersByTimeAsync(8_000);
 		expect(text()).toContain('Connection interrupted');
 		expect(lastSocket()).not.toBe(ws);
+	});
+
+	const accepted = () => control({ type: 'resume_accepted' });
+	/** The rest of the file only completes a partial file that is still there. */
+	async function finish(dc: FakeChannel) {
+		expect(dc.log()).toEqual(['resume_request']);
+		await dc.receive(accepted(), chunkFrame(1, true), encodeFrame(FRAME_FILE_COMPLETE, new Uint8Array(), 1));
+		expect(alertText()).toBe('');
+		expect(dc.log()).toContain('transfer_complete_ack');
+	}
+
+	it.each<[string, (ws: FakeSocket) => void]>([
+		['the network reports a change', () => window.dispatchEvent(new Event('online'))],
+		['the page becomes visible', () => document.dispatchEvent(new Event('visibilitychange'))],
+		['the server connection ends', (ws) => ws.close()],
+		['the server reports an error', (ws) => void ws.receive({ type: 'error', code: 'INTERNAL_ERROR', message: 'Oops.' })]
+	])('keeps an open channel while the host checks the partial file and %s', async (_name, disturb) => {
+		await interrupted();
+		const ws = await handshake();
+		const dc = await connect(ws);
+		disturb(ws);
+		await vi.advanceTimersByTimeAsync(20_000);
+		expect(lastSocket()).toBe(ws);
+		await finish(dc);
+	});
+
+	it('leaves the old connection when the user retries, and keeps the partial file', async () => {
+		await interrupted();
+		const old = await connect(await handshake());
+		await click('Retry now');
+		await handshake();
+		await old.receive(accepted());
+		expect(old.readyState).toBe('closed');
+		expect(text()).toContain('Connection interrupted');
+		await finish(await connect(lastSocket(), 2));
+	});
+
+	it('runs one attempt at a time', async () => {
+		await interrupted();
+		const first = lastSocket();
+		first.open();
+		window.dispatchEvent(new Event('online'));
+		await settle();
+		expect(lastSocket()).toBe(first);
+		await click('Retry now');
+		expect(first.readyState).toBe(FakeSocket.CLOSED);
+		await vi.advanceTimersByTimeAsync(10_000);
+		expect(FakeSocket.all.filter((ws) => ws.readyState !== FakeSocket.CLOSED)).toEqual([lastSocket()]);
+		await finish(await connect(await handshake()));
+	});
+
+	it('starts a new attempt when the connection fails while its channel still looks open', async () => {
+		await interrupted();
+		const ws = await handshake();
+		await connect(ws);
+		lastRoom().connectionState = 'failed';
+		lastRoom().onconnectionstatechange!();
+		await vi.advanceTimersByTimeAsync(8_000);
+		expect(lastSocket()).not.toBe(ws);
+		await finish(await connect(await handshake()));
+	});
+
+	it('starts a new attempt when the channel closes right behind the answer of the host', async () => {
+		await interrupted();
+		const ws = await handshake();
+		const dc = await connect(ws);
+		const answered = dc.receive(accepted());
+		dc.close();
+		await answered;
+		await vi.advanceTimersByTimeAsync(8_000);
+		expect(lastSocket()).not.toBe(ws);
+		await finish(await connect(await handshake()));
 	});
 
 	it('gives up when the host refuses the PIN, so that retries do not block this network', async () => {
