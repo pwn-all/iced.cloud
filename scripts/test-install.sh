@@ -273,6 +273,19 @@ check "and no running service was touched" test ! -s /tmp/calls.log
 check "another profile succeeds" run --profile large
 check "and restarts the store" called "restart redis-server"
 
+mkdir -p "${APP}/apps/web"; touch "${APP}/apps/web/package.json" "${APP}/scripts/build-web-crypto.sh"
+stub cargo 'mkdir -p target/release && touch target/release/iced-api'
+for name in rustup wasm-bindgen; do stub "${name}" 'exit 0'; done
+stub pnpm '
+case "$*" in
+  install*) mkdir -p node_modules/qrcode node_modules/vite ;;
+  "run build") mkdir -p build && touch build/index.js ;;
+  "prune --prod") rm -r node_modules/vite ;;
+esac'
+OLD_LIBC=1 check "a native build from source succeeds" run --build
+check "with the packages that the web service loads" test -f "${APP}/web/build/index.js" -a -d "${APP}/web/node_modules/qrcode"
+check "and without the build tools" test ! -e "${APP}/web/node_modules/vite"
+
 check "an unchanged Caddyfile follows the domain" run --domain two.example
 check "with the new site" grep -qx "two.example {" "${caddyfile}"
 check "its logs leave out who asked for what" eval 'grep -qF "exclude http.log.error" "${caddyfile}" && grep -qF "request delete" "${caddyfile}"'

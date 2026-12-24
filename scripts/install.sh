@@ -1092,13 +1092,13 @@ stage_local_build() {
     cd "${INSTALL_DIR}"
     cargo build --release --locked --bin iced-api
     sh scripts/build-web-crypto.sh
-    (cd apps/web && pnpm install --frozen-lockfile && pnpm run build)
+    (cd apps/web && pnpm install --frozen-lockfile && pnpm run build && pnpm prune --prod)
   )
 
   rm -rf "${NEW_RELEASE}"
   mkdir -p "${NEW_RELEASE}/bin" "${NEW_RELEASE}/web"
   cp -a "${INSTALL_DIR}/target/release/iced-api" "${NEW_RELEASE}/bin/iced-api"
-  cp -a "${INSTALL_DIR}/apps/web/build" "${INSTALL_DIR}/apps/web/package.json" "${NEW_RELEASE}/web/"
+  cp -a "${INSTALL_DIR}"/apps/web/{build,package.json,node_modules} "${NEW_RELEASE}/web/"
 }
 
 deploy_binary() {
