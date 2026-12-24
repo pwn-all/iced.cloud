@@ -4,6 +4,7 @@ pub mod metrics;
 pub mod middleware;
 pub mod relay;
 pub mod routes;
+mod sockets;
 pub mod ws;
 
 use accounts::AccountService;
@@ -14,7 +15,7 @@ use iced_geoip::{GeoIpProvider, IpIntelligenceProvider};
 use iced_links::LinkService;
 use iced_reputation::ReputationEngine;
 use iced_rooms::RoomService;
-use iced_signaling::SignalingHub;
+use iced_signaling::{ClusterEnvelope, SignalingHub};
 use iced_storage::{
     AccountRepository, AdminRepository, BusEvent, ClusterBus, EphemeralStore, LinkRepository,
     MemoryClusterBus, RateLimiter, RuntimePowSettings, CLUSTER_BROADCAST_CHANNEL,
@@ -151,7 +152,8 @@ impl AppState {
 
     /// Start distributed cluster subscribers on this replica:
     /// 1. `SignalingHub` unicast inbox (`iced:node:{node_id}`) + room lifecycle broadcast listener.
-    /// 2. `RuntimePowSettings` monotonic cross-replica invalidation listener (with reconnect PG resync).
+    /// 2. `RuntimePowSettings` monotonic cross-replica invalidation listener (with reconnect PG resync),
+    ///    which also ends the relay pairs of closed rooms.
     pub async fn start_cluster_workers(self: &Arc<Self>) -> Result<(), iced_common::ApiError> {
         self.signaling.start_cluster_listener().await?;
 
@@ -171,6 +173,12 @@ impl AppState {
             while let Some(ev) = pow_sub.recv().await {
                 match ev {
                     BusEvent::Message { payload, .. } => {
+                        // The room may be closed on a replica other than the one relaying for it
+                        if let Ok(ClusterEnvelope::RoomClosed { room_uid, .. }) =
+                            serde_json::from_str(&payload)
+                        {
+                            relay::close_room(&room_uid);
+                        }
                         if let Ok(msg) = serde_json::from_str::<PowSettingsBroadcast>(&payload) {
                             if msg.kind == POW_SETTINGS_BROADCAST_KIND
                                 && state
@@ -546,6 +554,43 @@ mod tests {
             routes::client_ip_from(&state, proxy, &headers).to_string(),
             "203.0.113.7"
         );
+    }
+
+    #[tokio::test]
+    async fn one_client_cannot_open_signaling_sockets_without_end() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (app, _state, _admin_repo) = test_app();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let service = app.into_make_service_with_connect_info::<SocketAddr>();
+        tokio::spawn(async move { axum::serve(listener, service).await });
+
+        let open = || async {
+            let mut socket = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let request = "GET /api/v1/signaling HTTP/1.1\r\nHost: localhost\r\n\
+                Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\n\
+                Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n";
+            socket.write_all(request.as_bytes()).await.unwrap();
+            let mut status = [0u8; 12];
+            socket.read_exact(&mut status).await.unwrap();
+            (String::from_utf8_lossy(&status[9..]).into_owned(), socket)
+        };
+        let mut held = Vec::new();
+        for _ in 0..128 {
+            let (status, socket) = open().await;
+            assert_eq!(status, "101");
+            held.push(socket);
+        }
+        assert_eq!(open().await.0, "429");
+
+        held.clear();
+        for _ in 0..50 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            if open().await.0 == "101" {
+                return;
+            }
+        }
+        panic!("closed sockets must free their places");
     }
 
     #[tokio::test]

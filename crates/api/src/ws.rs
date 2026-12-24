@@ -1,4 +1,5 @@
 use crate::routes::client_ip_from;
+use crate::sockets::{ip_prefix, MessageBudget, SocketGuard, SocketLimit};
 use crate::AppState;
 use axum::{
     extract::{
@@ -14,8 +15,8 @@ use iced_common::{error::ApiErrorEnvelope, ApiError, ErrorCode};
 use iced_rooms::HostLease;
 use iced_signaling::{ClientSignal, ServerSignal, MAX_SIGNALING_MSG_BYTES};
 use std::net::{IpAddr, SocketAddr};
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, LazyLock};
+use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
 const WS_AUTH_TIMEOUT: Duration = Duration::from_secs(15);
@@ -24,6 +25,13 @@ const WS_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
 const WS_PING_INTERVAL: Duration = Duration::from_secs(15);
 /// Per-frame outbound WebSocket write deadline so stalled readers cannot block heartbeat/cleanup.
 const WS_SEND_DEADLINE: Duration = Duration::from_secs(5);
+/// Below the smallest file descriptor limit we ship (65,536), so HTTP requests still get through.
+const WS_MAX_SOCKETS: usize = 50_000;
+/// Per IPv4 address or IPv6 /64. Many people can share one address behind a carrier or an office.
+const WS_MAX_SOCKETS_PER_PREFIX: usize = 128;
+
+static SOCKETS: LazyLock<SocketLimit> =
+    LazyLock::new(|| SocketLimit::new(WS_MAX_SOCKETS, WS_MAX_SOCKETS_PER_PREFIX));
 
 pub async fn signaling_ws_handler(
     ws: WebSocketUpgrade,
@@ -48,13 +56,21 @@ pub async fn signaling_ws_handler(
     }
 
     let client_ip = client_ip_from(&state, addr, &headers);
+    let Some(guard) = SOCKETS.acquire(ip_prefix(client_ip)) else {
+        let err = ApiError::new(ErrorCode::RateLimited, "Too many open connections.");
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(ApiErrorEnvelope::from(err)),
+        )
+            .into_response();
+    };
 
     ws.max_message_size(MAX_SIGNALING_MSG_BYTES)
         .max_frame_size(MAX_SIGNALING_MSG_BYTES)
         .read_buffer_size(8 * 1024)
         .write_buffer_size(8 * 1024)
         .max_write_buffer_size(64 * 1024)
-        .on_upgrade(move |socket| handle_signaling_socket(socket, state, client_ip))
+        .on_upgrade(move |socket| handle_signaling_socket(socket, guard, state, client_ip))
 }
 
 #[derive(Clone)]
@@ -63,7 +79,12 @@ enum WsRole {
     Peer { room_uid: String, peer_id: String },
 }
 
-async fn handle_signaling_socket(socket: WebSocket, state: Arc<AppState>, client_ip: IpAddr) {
+async fn handle_signaling_socket(
+    socket: WebSocket,
+    _guard: SocketGuard,
+    state: Arc<AppState>,
+    client_ip: IpAddr,
+) {
     let (mut ws_tx, mut ws_rx) = socket.split();
     let (out_tx, mut out_rx) = mpsc::channel::<ServerSignal>(64);
 
@@ -250,6 +271,7 @@ async fn handle_signaling_socket(socket: WebSocket, state: Arc<AppState>, client
 
     // Inbound loop with writer supervision, idle timeout, & per-message size enforcement
     let mut writer_finished = false;
+    let mut budget = MessageBudget::new(Instant::now());
     loop {
         let frame = tokio::select! {
             _ = &mut writer => {
@@ -263,6 +285,12 @@ async fn handle_signaling_socket(socket: WebSocket, state: Arc<AppState>, client
                 }
             }
         };
+
+        // Every message costs several round trips to the store all rooms share
+        let wait = budget.take(Instant::now());
+        if !wait.is_zero() {
+            tokio::time::sleep(wait).await;
+        }
 
         match frame {
             Message::Text(txt) => {

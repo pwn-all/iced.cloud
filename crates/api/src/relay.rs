@@ -13,6 +13,7 @@
 //! receiver over the encrypted control lane. Sockets pair on that ticket.
 
 use crate::routes::client_ip_from;
+use crate::sockets::{ip_prefix, SocketGuard, SocketLimit};
 use crate::AppState;
 use axum::{
     extract::{
@@ -26,11 +27,11 @@ use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
 use std::collections::HashMap;
-use std::net::{IpAddr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
 
 /// Largest relayed message: one sealed wire frame with headroom.
 pub const RELAY_MAX_MSG_BYTES: usize = 256 * 1024;
@@ -75,6 +76,19 @@ enum Side {
     Peer,
 }
 
+/// The room a host proved to own. A pair must not outlive it.
+#[derive(Clone)]
+struct RelayRoom {
+    uid: String,
+    expires: Instant,
+}
+
+/// Pairs of one room. Removing the entry drops the sender, which ends them.
+struct RoomPairs {
+    count: usize,
+    closed: watch::Sender<()>,
+}
+
 /// A paired socket travels with its own socket count and the pair slot.
 type Handoff = (WebSocket, SocketGuard, PairGuard);
 
@@ -82,7 +96,7 @@ struct Pending {
     id: u64,
     side: Side,
     prefix: IpAddr,
-    room_uid: Option<String>,
+    room: Option<RelayRoom>,
     since: Instant,
     tx: oneshot::Sender<Handoff>,
 }
@@ -92,12 +106,13 @@ struct Registry {
     next_id: u64,
     pending: HashMap<[u8; 32], Pending>,
     pairs: usize,
-    pairs_per_room: HashMap<String, usize>,
-    sockets: usize,
-    sockets_per_prefix: HashMap<IpAddr, usize>,
+    pairs_per_room: HashMap<String, RoomPairs>,
 }
 
 static REGISTRY: LazyLock<Mutex<Registry>> = LazyLock::new(|| Mutex::new(Registry::default()));
+
+static SOCKETS: LazyLock<SocketLimit> =
+    LazyLock::new(|| SocketLimit::new(RELAY_MAX_SOCKETS, RELAY_MAX_SOCKETS_PER_PREFIX));
 
 static RELAY_DISABLED: LazyLock<bool> = LazyLock::new(|| {
     std::env::var("ICED_RELAY_DISABLED").is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
@@ -105,21 +120,6 @@ static RELAY_DISABLED: LazyLock<bool> = LazyLock::new(|| {
 
 fn registry() -> std::sync::MutexGuard<'static, Registry> {
     REGISTRY.lock().unwrap_or_else(|e| e.into_inner())
-}
-
-/// One address per IPv4 host and per IPv6 /64, the smallest common customer
-/// allocation.
-fn ip_prefix(ip: IpAddr) -> IpAddr {
-    match ip {
-        IpAddr::V4(_) => ip,
-        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
-            Some(v4) => IpAddr::V4(v4),
-            None => {
-                let s = v6.segments();
-                IpAddr::V6(Ipv6Addr::new(s[0], s[1], s[2], s[3], 0, 0, 0, 0))
-            }
-        },
-    }
 }
 
 fn parse_ticket(hex_ticket: &str) -> Option<[u8; 32]> {
@@ -131,54 +131,42 @@ fn parse_ticket(hex_ticket: &str) -> Option<[u8; 32]> {
     Some(out)
 }
 
-/// Counts a relay socket from upgrade to close.
-struct SocketGuard {
-    prefix: IpAddr,
-}
-
-impl SocketGuard {
-    fn acquire(prefix: IpAddr) -> Option<Self> {
-        let mut reg = registry();
-        let from_prefix = reg.sockets_per_prefix.get(&prefix).copied().unwrap_or(0);
-        if reg.sockets >= RELAY_MAX_SOCKETS || from_prefix >= RELAY_MAX_SOCKETS_PER_PREFIX {
-            return None;
-        }
-        reg.sockets += 1;
-        *reg.sockets_per_prefix.entry(prefix).or_insert(0) += 1;
-        Some(Self { prefix })
-    }
-}
-
-impl Drop for SocketGuard {
-    fn drop(&mut self) {
-        let mut reg = registry();
-        reg.sockets = reg.sockets.saturating_sub(1);
-        if let Some(n) = reg.sockets_per_prefix.get_mut(&self.prefix) {
-            *n = n.saturating_sub(1);
-            if *n == 0 {
-                reg.sockets_per_prefix.remove(&self.prefix);
-            }
-        }
-    }
-}
-
 /// Holds one pair slot until dropped, on every path including a handoff
 /// that the waiting side never receives.
 struct PairGuard {
-    room: String,
+    room: RelayRoom,
+    closed: watch::Receiver<()>,
+}
+
+impl PairGuard {
+    /// Completes when the room expires or its host closes it.
+    async fn room_ended(&mut self) {
+        tokio::select! {
+            _ = self.closed.changed() => {}
+            _ = tokio::time::sleep_until(self.room.expires.into()) => {}
+        }
+    }
 }
 
 impl Drop for PairGuard {
     fn drop(&mut self) {
         let mut reg = registry();
         reg.pairs = reg.pairs.saturating_sub(1);
-        if let Some(n) = reg.pairs_per_room.get_mut(&self.room) {
-            *n = n.saturating_sub(1);
-            if *n == 0 {
-                reg.pairs_per_room.remove(&self.room);
+        if let Some(pairs) = reg.pairs_per_room.get_mut(&self.room.uid) {
+            pairs.count = pairs.count.saturating_sub(1);
+            if pairs.count == 0 {
+                reg.pairs_per_room.remove(&self.room.uid);
             }
         }
     }
+}
+
+/// End every pair of a closed room, and stop waiting for new ones.
+pub(crate) fn close_room(room_uid: &str) {
+    let mut reg = registry();
+    reg.pairs_per_room.remove(room_uid);
+    reg.pending
+        .retain(|_, p| p.room.as_ref().is_none_or(|r| r.uid != room_uid));
 }
 
 pub async fn relay_ws_handler(
@@ -202,16 +190,15 @@ pub async fn relay_ws_handler(
     }
     let client_ip = client_ip_from(&state, addr, &headers);
     let prefix = ip_prefix(client_ip);
-    let Some(guard) = SocketGuard::acquire(prefix) else {
+    let Some(guard) = SOCKETS.acquire(prefix) else {
         return StatusCode::TOO_MANY_REQUESTS.into_response();
     };
-    let max_life = Duration::from_secs(state.config.max_room_lifetime_secs.max(60));
     ws.max_message_size(RELAY_MAX_MSG_BYTES)
         .max_frame_size(RELAY_MAX_MSG_BYTES)
         .read_buffer_size(64 * 1024)
         .write_buffer_size(64 * 1024)
         .max_write_buffer_size(RELAY_MAX_MSG_BYTES * 4)
-        .on_upgrade(move |socket| handle_relay_socket(socket, guard, state, prefix, max_life))
+        .on_upgrade(move |socket| handle_relay_socket(socket, guard, state, prefix))
 }
 
 async fn reject(mut socket: WebSocket, reason: &'static str) {
@@ -228,7 +215,6 @@ async fn handle_relay_socket(
     socket_guard: SocketGuard,
     state: Arc<AppState>,
     prefix: IpAddr,
-    max_life: Duration,
 ) {
     let hello = match tokio::time::timeout(RELAY_HELLO_TIMEOUT, socket.next()).await {
         Ok(Some(Ok(Message::Text(txt)))) if txt.len() <= RELAY_HELLO_MAX_BYTES => txt,
@@ -237,14 +223,23 @@ async fn handle_relay_socket(
     let Ok(hello) = serde_json::from_str::<RelayHello>(&hello) else {
         return reject(socket, "bad_hello").await;
     };
-    let (side, ticket, room_uid) = match hello {
+    let (side, ticket, room) = match hello {
         RelayHello::Host {
             room_id,
             host_token,
             ticket,
         } => match state.rooms.verify_host(&room_id, &host_token).await {
             // Only rooms that accepted the hosted relays may carry data here.
-            Ok(room) if room.explicit_relay_consent => (Side::Host, ticket, Some(room.room_uid)),
+            Ok(room) if room.explicit_relay_consent => {
+                let left = (room.expires_at - state.clock.now())
+                    .to_std()
+                    .unwrap_or_default();
+                let room = RelayRoom {
+                    uid: room.room_uid,
+                    expires: Instant::now() + left,
+                };
+                (Side::Host, ticket, Some(room))
+            }
             Ok(_) => return reject(socket, "relay_not_allowed").await,
             Err(_) => return reject(socket, "unauthorized").await,
         },
@@ -254,7 +249,7 @@ async fn handle_relay_socket(
         return reject(socket, "bad_ticket").await;
     };
 
-    match join(key, side, prefix, room_uid) {
+    match join(key, side, prefix, room) {
         Join::Reject(reason) => reject(socket, reason).await,
         // Second arrival: hand this socket to the waiting task, which then
         // owns its guards. If that task is gone, free the slot before replying.
@@ -292,8 +287,8 @@ async fn handle_relay_socket(
             rx.close();
             let outcome = outcome.or_else(|| rx.try_recv().ok());
             match outcome {
-                Some((other, other_guard, pair_guard)) if alive => {
-                    pipe(socket, other, max_life).await;
+                Some((other, other_guard, mut pair_guard)) if alive => {
+                    pipe(socket, other, &mut pair_guard).await;
                     drop(pair_guard);
                     drop(other_guard);
                 }
@@ -322,7 +317,7 @@ fn forget_pending(key: &[u8; 32], id: u64) {
     }
 }
 
-fn join(key: [u8; 32], side: Side, prefix: IpAddr, room_uid: Option<String>) -> Join {
+fn join(key: [u8; 32], side: Side, prefix: IpAddr, room: Option<RelayRoom>) -> Join {
     let mut reg = registry();
     let now = Instant::now();
     reg.pending
@@ -333,10 +328,10 @@ fn join(key: [u8; 32], side: Side, prefix: IpAddr, room_uid: Option<String>) -> 
             reg.pending.remove(&key);
             return Join::Reject("ticket_conflict");
         }
-        let Some(room) = room_uid.or_else(|| other.room_uid.clone()) else {
+        let Some(room) = room.or_else(|| other.room.clone()) else {
             return Join::Reject("ticket_conflict");
         };
-        let in_room = reg.pairs_per_room.get(&room).copied().unwrap_or(0);
+        let in_room = reg.pairs_per_room.get(&room.uid).map_or(0, |p| p.count);
         if reg.pairs >= RELAY_MAX_PAIRS || in_room >= RELAY_MAX_PAIRS_PER_ROOM {
             return Join::Reject("relay_busy");
         }
@@ -344,8 +339,16 @@ fn join(key: [u8; 32], side: Side, prefix: IpAddr, room_uid: Option<String>) -> 
             return Join::Reject("ticket_conflict");
         };
         reg.pairs += 1;
-        *reg.pairs_per_room.entry(room.clone()).or_insert(0) += 1;
-        return Join::Handoff(other.tx, PairGuard { room });
+        let pairs = reg
+            .pairs_per_room
+            .entry(room.uid.clone())
+            .or_insert_with(|| RoomPairs {
+                count: 0,
+                closed: watch::Sender::new(()),
+            });
+        pairs.count += 1;
+        let closed = pairs.closed.subscribe();
+        return Join::Handoff(other.tx, PairGuard { room, closed });
     }
     let from_prefix = reg.pending.values().filter(|p| p.prefix == prefix).count();
     let peers = reg
@@ -368,7 +371,7 @@ fn join(key: [u8; 32], side: Side, prefix: IpAddr, room_uid: Option<String>) -> 
             id,
             side,
             prefix,
-            room_uid,
+            room,
             since: now,
             tx,
         },
@@ -377,9 +380,9 @@ fn join(key: [u8; 32], side: Side, prefix: IpAddr, room_uid: Option<String>) -> 
 }
 
 /// Forward binary messages both ways until either side closes, the pair goes
-/// idle, it outlives a room, or a side sends anything else. A slow reader
+/// idle, the room ends, or a side sends anything else. A slow reader
 /// backs up into the sender's TCP window.
-async fn pipe(a: WebSocket, b: WebSocket, max_life: Duration) {
+async fn pipe(a: WebSocket, b: WebSocket, pair: &mut PairGuard) {
     let (mut a_tx, a_rx) = a.split();
     let (mut b_tx, b_rx) = b.split();
     let paired = Message::Text("{\"paired\":true}".into());
@@ -435,7 +438,7 @@ async fn pipe(a: WebSocket, b: WebSocket, max_life: Duration) {
     tokio::select! {
         _ = forward(a_rx, b_tx) => {}
         _ = forward(b_rx, a_tx) => {}
-        _ = tokio::time::sleep(max_life) => {}
+        _ = pair.room_ended() => {}
     }
 }
 
@@ -451,6 +454,17 @@ mod tests {
         k
     }
 
+    fn room_for(uid: &str, life: Duration) -> RelayRoom {
+        RelayRoom {
+            uid: uid.into(),
+            expires: Instant::now() + life,
+        }
+    }
+
+    fn room(uid: &str) -> RelayRoom {
+        room_for(uid, Duration::from_secs(3600))
+    }
+
     fn v4(last: u8) -> IpAddr {
         IpAddr::V4(Ipv4Addr::new(192, 0, 2, last))
     }
@@ -464,32 +478,21 @@ mod tests {
     }
 
     #[test]
-    fn groups_ipv6_by_64_and_unmaps_ipv4() {
-        let a: IpAddr = "2001:db8:1:2:aaaa::1".parse().unwrap();
-        let b: IpAddr = "2001:db8:1:2:bbbb::9".parse().unwrap();
-        let c: IpAddr = "2001:db8:1:3::1".parse().unwrap();
-        assert_eq!(ip_prefix(a), ip_prefix(b));
-        assert_ne!(ip_prefix(a), ip_prefix(c));
-        let mapped: IpAddr = "::ffff:192.0.2.7".parse().unwrap();
-        assert_eq!(ip_prefix(mapped), v4(7));
-    }
-
-    #[test]
     fn pairs_one_host_with_one_peer_and_frees_the_slot() {
         let Join::Wait(_, _rx) = join(key(1), Side::Peer, v4(1), None) else {
             panic!("first arrival waits");
         };
-        let guard = match join(key(1), Side::Host, v4(1), Some("room-a".into())) {
+        let guard = match join(key(1), Side::Host, v4(1), Some(room("room-a"))) {
             Join::Handoff(_, guard) => guard,
             _ => panic!("host pairs with the waiting peer"),
         };
-        assert_eq!(guard.room, "room-a");
-        assert_eq!(registry().pairs_per_room.get("room-a"), Some(&1));
+        assert_eq!(guard.room.uid, "room-a");
+        assert_eq!(registry().pairs_per_room["room-a"].count, 1);
         drop(guard);
-        assert_eq!(registry().pairs_per_room.get("room-a"), None);
+        assert!(!registry().pairs_per_room.contains_key("room-a"));
         // The ticket is spent once paired.
         assert!(matches!(
-            join(key(1), Side::Host, v4(1), Some("room-a".into())),
+            join(key(1), Side::Host, v4(1), Some(room("room-a"))),
             Join::Wait(..)
         ));
     }
@@ -505,7 +508,7 @@ mod tests {
         ));
         // Both peers are gone, so a host now waits alone.
         assert!(matches!(
-            join(key(2), Side::Host, v4(2), Some("r".into())),
+            join(key(2), Side::Host, v4(2), Some(room("r"))),
             Join::Wait(..)
         ));
     }
@@ -534,11 +537,11 @@ mod tests {
 
     #[test]
     fn a_timed_out_waiter_removes_only_its_own_entry() {
-        let Join::Wait(old, rx) = join(key(3), Side::Host, v4(4), Some("r3".into())) else {
+        let Join::Wait(old, rx) = join(key(3), Side::Host, v4(4), Some(room("r3"))) else {
             panic!("first arrival waits");
         };
         drop(rx);
-        let Join::Wait(new, _rx) = join(key(3), Side::Host, v4(4), Some("r3".into())) else {
+        let Join::Wait(new, _rx) = join(key(3), Side::Host, v4(4), Some(room("r3"))) else {
             panic!("a closed waiter is replaced");
         };
         forget_pending(&key(3), old);
@@ -547,14 +550,38 @@ mod tests {
         assert!(!registry().pending.contains_key(&key(3)));
     }
 
-    #[test]
-    fn counts_sockets_per_prefix() {
-        let ip = v4(5);
-        let guards: Vec<_> = (0..RELAY_MAX_SOCKETS_PER_PREFIX)
-            .map(|_| SocketGuard::acquire(ip).expect("under the limit"))
-            .collect();
-        assert!(SocketGuard::acquire(ip).is_none());
-        drop(guards);
-        assert!(SocketGuard::acquire(ip).is_some());
+    #[tokio::test]
+    async fn a_pair_ends_with_its_room_whoever_came_first() {
+        let soon = Duration::from_millis(50);
+        for (n, first, second) in [(10, Side::Host, Side::Peer), (11, Side::Peer, Side::Host)] {
+            let of = |side| (side == Side::Host).then(|| room_for("short", soon));
+            let Join::Wait(_, _rx) = join(key(n), first, v4(6), of(first)) else {
+                panic!("first arrival waits");
+            };
+            let Join::Handoff(_, mut pair) = join(key(n), second, v4(6), of(second)) else {
+                panic!("second arrival pairs");
+            };
+            tokio::time::timeout(Duration::from_secs(2), pair.room_ended())
+                .await
+                .expect("an expired room ends its pair");
+        }
+
+        let of = |uid| Some(room(uid));
+        let Join::Wait(_, _rx) = join(key(12), Side::Peer, v4(6), None) else {
+            panic!("first arrival waits");
+        };
+        let Join::Handoff(_, mut pair) = join(key(12), Side::Host, v4(6), of("closing")) else {
+            panic!("second arrival pairs");
+        };
+        let Join::Wait(_, waiting) = join(key(13), Side::Host, v4(6), of("closing")) else {
+            panic!("first arrival waits");
+        };
+        close_room("another");
+        assert!(tokio::time::timeout(soon, pair.room_ended()).await.is_err());
+        close_room("closing");
+        tokio::time::timeout(Duration::from_secs(2), pair.room_ended())
+            .await
+            .expect("a closed room ends its pair");
+        assert!(waiting.await.is_err(), "nobody may join a closed room");
     }
 }
