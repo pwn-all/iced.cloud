@@ -5,6 +5,7 @@
 	import {
 		apiRequest,
 		ApiClientError,
+		CAN_CHOOSE_BACKEND,
 		formatBytes,
 		formatDuration,
 		getApiBaseUrl,
@@ -3385,6 +3386,14 @@
 				String (SAS) out-of-band for sensitive files.
 			</p>
 
+			{#if CAN_CHOOSE_BACKEND}
+				<p class="muted">
+					The invitation link opens the page of the server that manages this room. A receiver who
+					should not have to trust that server can open <code class="mono-id">/f#{hostData.roomId}</code>
+					in their own copy of this client, connected to the same backend.
+				</p>
+			{/if}
+
 			{#if peers.length === 0}
 				<div class="empty-peers">
 					<p class="muted">
@@ -3690,6 +3699,12 @@
 			</div>
 			{#if receiverManifest}
 				<p class="muted file-cur">Current: {receiverTelemetry.currentFileName || 'Completed'}</p>
+			{/if}
+			{#if receiverStage === 'completed' && !receiverDirHandle}
+				<p class="muted" style="font-size:0.78rem">
+					Check your browser's download folder. If a file is missing there, the browser blocked or cancelled
+					its download: allow downloads for this page and ask the sender to send it again.
+				</p>
 			{/if}
 			{#if receiverTelemetry.diagDetail || receiverIceDiag}
 				<details class="ice-diag-details" style="width:100%;text-align:left">

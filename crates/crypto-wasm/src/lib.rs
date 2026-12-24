@@ -258,7 +258,7 @@ impl WasmHostHandshake {
     }
 }
 
-/// Incremental streaming SHA-256 hasher backed by the audited `sha2` crate for O(1)-RAM
+/// Incremental streaming SHA-256 hasher backed by the `sha2` crate for O(1)-RAM
 /// partial-file prefix verification during secure PQ-rekeyed transfer resume.
 #[wasm_bindgen]
 pub struct WasmSha256 {

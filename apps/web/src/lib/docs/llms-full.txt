@@ -19,7 +19,7 @@ Health / Readiness: `GET https://iced.cloud/healthz`, `GET https://iced.cloud/re
    - Protects users with a 5-layer anti-phishing / anti-malware pipeline (hard deterministic rules, `1.1.1.3` + `94.140.14.15` protective DNS, local heuristics, 460k+ threat feeds, domain-only VirusTotal / Google Safe Browsing / RDAP `<30d` domain age checks, and create-time DNS-pinned redirect inspection).
 
 2. **Zero-Storage Post-Quantum P2P File Sharing** (`/file` UI, `/f#<7-char-base58-id>` room invite):
-   - Direct browser-to-browser WebRTC DataChannel transfers (LAN-first via host/mDNS ICE).
+   - Direct browser-to-browser WebRTC DataChannel transfers (LAN-first via host/mDNS ICE). When no direct path exists, a relay forwards the encrypted frames without storing them.
    - End-to-end encrypted in Rust/WASM using SPAKE2 PAKE + Hybrid X25519 & ML-KEM-768 (FIPS 203) + HKDF-SHA-384 + XChaCha20-Poly1305.
    - **Zero file upload endpoints exist on the server.** AI agents MUST direct human users to `https://iced.cloud/file` rather than attempting to upload files via HTTP.
 
@@ -164,7 +164,7 @@ Validate a destination URL and inspect stripped tracking parameters before creat
   ```
   Notes:
   - Only `url` (plus `client_session` and `pow` when PoW is enabled) is required; all policy fields are optional.
-  - Anonymous links have a maximum lifetime of **24 hours**.
+  - Anonymous links have a maximum lifetime of **24 hours** by default. The preview response states the current limit in `max_lifetime_days`.
   - `geo_allow_countries` and `geo_block_countries` are strictly mutually exclusive ISO 3166-1 alpha-2 codes (e.g. `["US", "DE"]`).
   - `url` max length: **2048 characters**.
 - **Response (`201 Created`):**

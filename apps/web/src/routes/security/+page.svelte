@@ -1,3 +1,7 @@
+<script lang="ts">
+	import { MAX_HOST_PAKE_ATTEMPTS } from '@lib/webrtc/admissionGuards';
+</script>
+
 <section class="page-shell">
 	<header class="page-head">
 		<div class="page-identity">
@@ -75,8 +79,10 @@
 			<span class="muted-tag">Threat model</span>
 		</div>
 		<p>
-			A 6-digit PIN is protected online by single-use admission tokens, IP rate limits, and
-			automatic room freezing after 3 failed attempts, but has limited entropy (~20 bits). For
+			A 6-digit PIN is protected online by single-use admission tokens, IP rate limits, and the
+			host's browser: after {MAX_HOST_PAKE_ATTEMPTS} failed or unfinished handshakes it admits
+			nobody until the host unlocks the room or rotates the invitation. The server also freezes a
+			room after 3 failures that the host reports. A PIN still has limited entropy (~20 bits). For
 			highly sensitive transfers, use a passphrase of 12+ characters and compare the Short
 			Authentication String (SAS) out of band.
 		</p>
@@ -88,7 +94,9 @@
 				standalone static frontend + Rust/WASM bundle (<code>iced-web-static-&lt;tag&gt;.zip</code>
 				with <code>SHA256SUMS</code> and SLSA provenance from GitHub Releases, or build from source),
 				run it locally, and connect it to any self-hosted or public P2P signaling server via the
-				<strong>Backend</strong> selector in the footer.
+				<strong>Backend</strong> selector in the footer of that bundle. This protects your side only:
+				an invitation link opens the page of the server that manages the room. The other person
+				needs a trusted copy too and opens the room there by its ID (<code>/f#ROOM_ID</code>).
 			</li>
 			<li>
 				<strong>IP Visibility in Direct P2P:</strong> Direct LAN or Internet P2P connections expose
@@ -97,7 +105,8 @@
 			<li>
 				<strong>STUN and TURN</strong> are enabled by default on iced.cloud. Both services can see
 				your IP address during connection setup. A selected TURN relay, or the WebSocket relay used
-				on networks without UDP, also sees traffic timing and volume. To prevent relay use, turn off
+				on networks without UDP, also sees traffic timing and volume. The WebSocket relay can also
+				tell how many files you send and how large they are. To prevent relay use, turn off
 				<strong>Fallback to TURN / STUN</strong> in File Sharing Settings before creating a room, or
 				choose your own TURN server. STUN can still help establish a direct connection.
 			</li>

@@ -647,6 +647,14 @@ describe('receiver during a transfer', () => {
 		expect(text()).toContain('Connection interrupted');
 	});
 
+	it('says what to do when the browser did not save a file', async () => {
+		const { dc } = await receiving();
+		expect(text()).not.toContain('is missing');
+		await dc.receive(chunkFrame(1, true), encodeFrame(FRAME_FILE_COMPLETE, new Uint8Array(), 1));
+		expect(dc.log()).toContain('transfer_complete_ack');
+		expect(text()).toMatch(/download folder.*is missing.*ask the sender/);
+	});
+
 	it('finishes over the open channel after the room was closed', async () => {
 		const { ws, dc } = await receiving();
 		await ws.receive({ type: 'room_closed', reason: 'Room expired.' });

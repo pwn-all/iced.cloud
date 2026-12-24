@@ -33,7 +33,8 @@
 			<strong>No Guarantee on Third-Party Links or Encrypted Files:</strong> Automated domain and
 			reputation screening is provided strictly on a best-effort basis and cannot detect every
 			malicious, fraudulent, or illegal resource. For end-to-end encrypted P2P file sharing, files
-			are transmitted directly between peers and encrypted client-side; the operator has no
+			are encrypted in the sender's browser and sent to the other peer directly or, when no direct
+			path exists, through a relay that forwards only encrypted data; the operator has no
 			technical ability to view, decrypt, inspect, or moderate transferred file contents.
 		</p>
 		<p>
