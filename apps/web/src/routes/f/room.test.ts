@@ -624,9 +624,12 @@ describe('rotation whose answer got lost', () => {
 		await vi.advanceTimersByTimeAsync(15_000);
 	}
 
-	it('asks again and goes on under the new room ID', async () => {
+	it.each([
+		['the network fails', async () => { throw new TypeError('Failed to fetch'); }],
+		['the server is busy', async () => json({ error: { code: 'RATE_LIMITED', message: 'Too many requests.' } }, 429)]
+	])('asks again when %s and goes on under the new room ID', async (_name, answer) => {
 		const ws = await reconnectWithOldId();
-		fetchMock.mockRejectedValueOnce(new TypeError('Failed to fetch')).mockResolvedValueOnce(rotated);
+		fetchMock.mockImplementationOnce(answer).mockResolvedValueOnce(rotated.clone());
 		await unavailable(ws);
 		await unavailable(lastSocket());
 		expect(fetchMock.mock.calls.map(([, init]) => JSON.parse(String(init!.body)).room_id))

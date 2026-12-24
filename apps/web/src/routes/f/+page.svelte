@@ -2055,7 +2055,7 @@
 		}
 	}
 
-	/** False only when the server refused. Without an answer the room may already have its new ID. */
+	/** False only when the server refused for good. Without an answer the room may already have its new ID. */
 	async function rotateInvitation(): Promise<boolean> {
 		if (!hostData) return false;
 		errorMsg = '';
@@ -2085,7 +2085,7 @@
 			return true;
 		} catch (err) {
 			errorMsg = err instanceof ApiClientError ? err.message : 'Failed to rotate invitation.';
-			return !(err instanceof ApiClientError) || err.status >= 500;
+			return !(err instanceof ApiClientError) || err.status === 429 || err.status >= 500;
 		}
 	}
 
