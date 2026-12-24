@@ -196,6 +196,7 @@
 	let hostReconnectTimer: ReturnType<typeof setTimeout> | null = null;
 	let hostReconnectAttempts = 0;
 	let hostRefusedUntil = 0;
+	let hostRotationUnconfirmed = false;
 	let hostAuthenticated = false;
 	let hostExplicitlyClosed = false;
 	const hostPakeBudget = new HostPakeBudget(MAX_HOST_PAKE_ATTEMPTS); // Independent host-side online PAKE cap (C-01)
@@ -1261,6 +1262,9 @@
 					// Some servers answer a short outage like a takeover. Try once more after they hang up.
 					hostRefusedUntil = performance.now() + 60_000;
 				} else if (msg.code === 'UNAUTHORIZED' || (msg.code === 'ROOM_UNAVAILABLE' && !hostAuthenticated)) {
+					// The room may have a new ID although the answer to the rotation got lost.
+					// The server repeats that answer when it is asked with the old ID.
+					if (msg.code === 'ROOM_UNAVAILABLE' && hostRotationUnconfirmed && (await rotateInvitation())) break;
 					handleHostRoomEnded(reason);
 				} else {
 					errorMsg = reason;
@@ -2040,8 +2044,11 @@
 		}
 	}
 
-	async function rotateInvitation() {
-		if (!hostData) return;
+	/** False only when the server refused. Without an answer the room may already have its new ID. */
+	async function rotateInvitation(): Promise<boolean> {
+		if (!hostData) return false;
+		errorMsg = '';
+		hostRotationUnconfirmed = true;
 		try {
 			const res = await apiRequest<{ new_room_id: string; new_share_url: string }>(
 				'/api/v1/rooms/rotate',
@@ -2051,6 +2058,7 @@
 					body: { room_id: hostData.roomId, host_token: hostData.hostToken }
 				}
 			);
+			hostRotationUnconfirmed = false;
 			hostData = { ...hostData, roomId: res.new_room_id, shareUrl: res.new_share_url };
 			clearPendingHostRoom(roomId);
 			setPendingHostRoom(hostData);
@@ -2063,8 +2071,10 @@
 			hostPakeBudget.unlock();
 			frozenBanner = null;
 			noticeMsg = 'Invitation rotated. Old link can no longer accept new joins.';
+			return true;
 		} catch (err) {
 			errorMsg = err instanceof ApiClientError ? err.message : 'Failed to rotate invitation.';
+			return !(err instanceof ApiClientError) || err.status >= 500;
 		}
 	}
 

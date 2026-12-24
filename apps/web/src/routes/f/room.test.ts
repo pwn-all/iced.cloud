@@ -576,6 +576,48 @@ describe('rotated invitation', () => {
 	});
 });
 
+describe('rotation whose answer got lost', () => {
+	const rotated = json({ new_room_id: 'hijkmnp', new_share_url: 'https://one.example/f#hijkmnp' });
+
+	async function reconnectWithOldId() {
+		const ws = await openHost();
+		fetchMock.mockRejectedValueOnce(new TypeError('Failed to fetch'));
+		await click(/^ ?Rotate/);
+		expect(alertText()).toContain('Failed to rotate');
+		ws.close();
+		await vi.advanceTimersByTimeAsync(1500);
+		return lastSocket();
+	}
+	async function unavailable(ws: FakeSocket) {
+		ws.open();
+		await ws.receive({ type: 'error', code: 'ROOM_UNAVAILABLE', message: 'This file room is unavailable or has expired.' });
+		ws.close();
+		await vi.advanceTimersByTimeAsync(15_000);
+	}
+
+	it('asks again and goes on under the new room ID', async () => {
+		const ws = await reconnectWithOldId();
+		fetchMock.mockRejectedValueOnce(new TypeError('Failed to fetch')).mockResolvedValueOnce(rotated);
+		await unavailable(ws);
+		await unavailable(lastSocket());
+		expect(fetchMock.mock.calls.map(([, init]) => JSON.parse(String(init!.body)).room_id))
+			.toEqual(Array(3).fill(HOST.roomId));
+		lastSocket().open();
+		expect(lastSocket().last('auth_host')).toMatchObject({ room_id: 'hijkmnp', host_token: 'host-token' });
+		expect(window.location.hash).toBe('#hijkmnp');
+		expect(text()).toContain('File Room');
+		expect(alertText()).toBe('');
+	});
+
+	it('ends when the room is really gone', async () => {
+		const ws = await reconnectWithOldId();
+		fetchMock.mockResolvedValueOnce(json({ error: { code: 'ROOM_UNAVAILABLE', message: 'Gone.' } }, 404));
+		await unavailable(ws);
+		expect(lastSocket()).toBe(ws);
+		expect(text()).toContain('Room Unavailable');
+	});
+});
+
 describe('host page after a reload', () => {
 	async function resumed() {
 		fetchMock.mockResolvedValue(json({ ice_servers: [] }));
