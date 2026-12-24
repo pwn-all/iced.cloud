@@ -14,6 +14,7 @@
 		setPendingHostRoom,
 		type SelectedFileItem
 	} from '@lib/webrtc/transferEngine';
+	import { hasTurnServer } from '@lib/webrtc/iceHelpers';
 	import FreezeOverlay from './FreezeOverlay.svelte';
 	import MaterialIcons from './MaterialIcons.svelte';
 	import SettingsModal from './SettingsModal.svelte';
@@ -149,6 +150,11 @@
 			customIce = parseCustomIceServers();
 			if (!customIce) {
 				errorMsg = 'Enter a valid STUN/TURN URL starting with stun:, stuns:, turn:, or turns:';
+				return;
+			}
+			// Browsers refuse such a server, and with it every connection of the room.
+			if (hasTurnServer(customIce) && !(customIceUsername.trim() && customIceCredential.trim())) {
+				errorMsg = 'A TURN server needs a username and a credential. Enter both, or use only a STUN URL.';
 				return;
 			}
 		}
@@ -287,14 +293,14 @@
 							type="text"
 							class="field-input"
 							bind:value={customIceUsername}
-							placeholder="TURN username (optional)"
+							placeholder="TURN username"
 							autocomplete="off"
 						/>
 						<input
 							type="password"
 							class="field-input"
 							bind:value={customIceCredential}
-							placeholder="TURN credential (optional)"
+							placeholder="TURN credential"
 							autocomplete="off"
 						/>
 					</div>
