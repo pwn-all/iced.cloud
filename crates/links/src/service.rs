@@ -598,9 +598,21 @@ impl LinkService {
         url: &Url,
         allow_external_scan_of_sensitive_url: bool,
     ) -> Result<(), ApiError> {
+        let dns_signals = if self.config.production_mode {
+            verify_dns_dual_public(url).await.map_err(|e| {
+                // The submitted address itself is valid
+                if e.code == ErrorCode::InvalidUrl {
+                    ApiError::new(ErrorCode::UnsafeDestination, e.message)
+                } else {
+                    e
+                }
+            })?
+        } else {
+            iced_reputation::DnsThreatSignals::default()
+        };
         let found = self
             .reputation
-            .assess(url, allow_external_scan_of_sensitive_url)
+            .assess_with_dns(url, allow_external_scan_of_sensitive_url, dns_signals)
             .await
             .map_err(|_| {
                 ApiError::new(
@@ -1833,7 +1845,11 @@ mod tests {
     }
 
     fn build_fixture() -> TestFixture {
-        let config = Arc::new(AppConfig::for_testing());
+        build_fixture_with(AppConfig::for_testing())
+    }
+
+    fn build_fixture_with(config: AppConfig) -> TestFixture {
+        let config = Arc::new(config);
         let fixed_start = chrono::DateTime::parse_from_rfc3339("2026-06-15T12:10:00Z")
             .unwrap()
             .with_timezone(&Utc);
@@ -2149,6 +2165,23 @@ mod tests {
                 .unwrap();
             assert_eq!(rep.verdict, verdict, "{host}");
         }
+    }
+
+    #[tokio::test]
+    async fn redirect_destinations_pass_the_protective_dns_check() {
+        let f = build_fixture_with(AppConfig {
+            production_mode: true,
+            ..AppConfig::for_testing()
+        });
+        // The DNS check refuses an address without a name before it asks a resolver
+        let page = Url::parse("https://93.184.215.14/").unwrap();
+        let mut rep = f.service.reputation.assess(&page, false).await.unwrap();
+        let err = f
+            .service
+            .add_redirect_destination(&mut rep, &page, false)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::UnsafeDestination);
     }
 
     #[tokio::test]
