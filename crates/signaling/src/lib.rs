@@ -1,3 +1,4 @@
+use futures_util::StreamExt;
 use iced_common::{generate_token, ApiError, ErrorCode, RoomState};
 use iced_rooms::{
     room_admit_key, room_host_lease_key, room_peer_data_hash_key, room_peers_zset_key,
@@ -14,7 +15,7 @@ use std::net::IpAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::{mpsc, RwLock};
+use tokio::sync::{mpsc, Notify, RwLock};
 
 /// Strict maximum WebSocket signaling message size (32 KiB).
 /// Large enough for ML-KEM-768 keys & SDP, strictly prevents abuse or file tunneling via signaling.
@@ -37,6 +38,7 @@ const OUTBOX_CLAIM_BATCH_SIZE: usize = 64;
 const DEDUP_TTL: Duration = Duration::from_secs(60);
 const DEDUP_MAX_ENTRIES: usize = 16_384;
 const RECONCILE_INTERVAL: Duration = Duration::from_secs(15);
+const RECONCILE_CONCURRENCY: usize = 16;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -239,6 +241,9 @@ struct DistributedPeerRecord {
     stage: PeerAuthStage,
     sas_code: Option<String>,
     sent_hello: bool,
+    /// Host connection that got the ClientHello. No other one can finish this handshake.
+    #[serde(default)]
+    hello_generation: u64,
     /// The ServerHello lets the peer check one PIN guess, so from here on leaving counts as a failure.
     #[serde(default)]
     received_server_hello: bool,
@@ -249,6 +254,13 @@ struct DistributedPeerRecord {
 impl DistributedPeerRecord {
     fn has_unproven_guess(&self) -> bool {
         self.received_server_hello && self.stage == PeerAuthStage::Authenticating
+    }
+
+    /// The handshake needs messages that only an earlier host connection may have got.
+    fn is_stranded(&self, host_generation: Option<u64>) -> bool {
+        self.sent_hello
+            && self.stage == PeerAuthStage::Authenticating
+            && host_generation != Some(self.hello_generation)
     }
 }
 
@@ -366,11 +378,15 @@ struct DeduplicationCache {
 impl DeduplicationCache {
     fn is_seen(&self, id: &str) -> bool {
         let now = std::time::Instant::now();
-        let guard = self.seen.lock().unwrap_or_else(|e| e.into_inner());
-        guard
-            .get(id)
-            .map(|ts| now.saturating_duration_since(*ts) <= DEDUP_TTL)
-            .unwrap_or(false)
+        let mut guard = self.seen.lock().unwrap_or_else(|e| e.into_inner());
+        match guard.get_mut(id) {
+            Some(ts) if now.saturating_duration_since(*ts) <= DEDUP_TTL => {
+                // A message whose ACK keeps failing is retried for longer than the TTL
+                *ts = now;
+                true
+            }
+            _ => false,
+        }
     }
 
     fn mark_seen(&self, id: &str) {
@@ -506,6 +522,25 @@ impl SignalingHub {
             ApiError::new(ErrorCode::ServiceUnavailable, "Cluster bus unavailable.")
         })?;
 
+        // One round trip or more per room, so not in the task that delivers messages
+        let resync = Arc::new(Notify::new());
+        let reconciler = tokio::spawn({
+            let (hub, resync) = (Arc::clone(self), resync.clone());
+            async move {
+                let mut tick = tokio::time::interval(RECONCILE_INTERVAL);
+                tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                tick.tick().await;
+                loop {
+                    // The timer heals a dropped broadcast even without a reconnect event
+                    tokio::select! {
+                        _ = tick.tick() => {}
+                        _ = resync.notified() => {}
+                    }
+                    hub.reconcile_local_rooms().await;
+                }
+            }
+        });
+
         let hub = Arc::clone(self);
         // Non-destructively claim & deliver any pending outbox frames before subscriber became active
         hub.claim_and_deliver_outbox(true).await;
@@ -517,9 +552,6 @@ impl SignalingHub {
             let mut mailbox_tick = tokio::time::interval(MAILBOX_DRAIN_INTERVAL);
             mailbox_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             mailbox_tick.tick().await;
-            let mut reconcile_tick = tokio::time::interval(RECONCILE_INTERVAL);
-            reconcile_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            reconcile_tick.tick().await;
             loop {
                 tokio::select! {
                     ev = sub.recv() => {
@@ -534,7 +566,7 @@ impl SignalingHub {
                                 hub.bus_resyncs.fetch_add(1, Ordering::Relaxed);
                                 hub.claim_and_deliver_outbox(true).await;
                                 hub.drain_node_mailbox().await;
-                                hub.reconcile_local_rooms().await;
+                                resync.notify_one();
                             }
                         }
                     }
@@ -549,22 +581,16 @@ impl SignalingHub {
                             hub.drain_node_mailbox().await;
                         }
                     }
-                    _ = reconcile_tick.tick() => {
-                        // Independent periodic lifecycle reconciliation so a dropped Pub/Sub broadcast
-                        // is healed even without a Pub/Sub disconnect/reconnect event.
-                        if !hub.local_rooms.read().await.is_empty() {
-                            hub.reconcile_local_rooms().await;
-                        }
-                    }
                 }
             }
+            reconciler.abort();
         });
         Ok(())
     }
 
     /// Non-destructively claim due messages from this replica's durable outbox, deliver them to local
     /// WebSocket queues with per-ID deduplication, and explicitly ACK ONLY after confirmed delivery.
-    pub async fn claim_and_deliver_outbox(&self, force_all: bool) {
+    pub async fn claim_and_deliver_outbox(self: &Arc<Self>, force_all: bool) {
         let data_key = node_outbox_data_key(&self.node_id);
         let pending_key = node_outbox_pending_key(&self.node_id);
         let Ok(items) = self
@@ -620,7 +646,7 @@ impl SignalingHub {
 
     /// Atomically drain any signaling frames buffered in `iced:mailbox:{node_id}` while this
     /// replica's Pub/Sub subscription was temporarily disconnected.
-    pub async fn drain_node_mailbox(&self) {
+    pub async fn drain_node_mailbox(self: &Arc<Self>) {
         let key = node_mailbox_key(&self.node_id);
         let Ok(items) = self.room_service.ephemeral().mailbox_drain(&key).await else {
             return;
@@ -661,7 +687,7 @@ impl SignalingHub {
         }
     }
 
-    async fn handle_cluster_envelope(&self, env: ClusterEnvelope) {
+    async fn handle_cluster_envelope(self: &Arc<Self>, env: ClusterEnvelope) {
         match env {
             ClusterEnvelope::ToHost {
                 room_uid,
@@ -699,7 +725,15 @@ impl SignalingHub {
                             }
                         }
                         Ok(Err(_)) => {} // The socket is gone already
-                        Err(_) => self.disconnect_host(&room_uid, &lease).await,
+                        Err(_) => {
+                            // Off the list at once, so it cannot hold up the listener again. The
+                            // rest waits for the store.
+                            self.remove_local_host(&room_uid, &lease).await;
+                            let hub = Arc::clone(self);
+                            tokio::spawn(
+                                async move { hub.disconnect_host(&room_uid, &lease).await },
+                            );
+                        }
                     }
                 }
                 // Delivered, or nobody left to deliver to: either way a retry is pointless.
@@ -725,14 +759,27 @@ impl SignalingHub {
                         .map(|p| p.tx.clone())
                 };
                 if let Some(tx) = tx {
+                    let is_server_hello = matches!(signal, ServerSignal::CryptoServerHello { .. });
                     match tokio::time::timeout(CLUSTER_SEND_TIMEOUT, tx.send(signal)).await {
                         Ok(Ok(())) => {
                             if let Some(ref id) = msg_id {
                                 self.dedup.mark_seen(id);
                             }
                         }
-                        Ok(Err(_)) => {} // The socket is gone already
-                        Err(_) => self.disconnect_peer(&room_uid, &peer_id).await,
+                        Ok(Err(_)) if !is_server_hello => {} // The socket is gone already
+                        _ => {
+                            // Off the list at once, so it cannot hold up the listener again. The
+                            // rest waits for the store and the host.
+                            self.remove_local_peer(&room_uid, &peer_id).await;
+                            let hub = Arc::clone(self);
+                            tokio::spawn(async move {
+                                if is_server_hello {
+                                    hub.abandon_admission(&room_uid, &peer_id).await;
+                                } else {
+                                    hub.disconnect_peer(&room_uid, &peer_id).await;
+                                }
+                            });
+                        }
                     }
                 }
                 self.ack_outbox_msg(msg_id.as_deref()).await;
@@ -802,117 +849,130 @@ impl SignalingHub {
                 .collect()
         };
 
-        for (uid, observed_host_lease, observed_peer_ids) in snapshots {
-            let room = match self.room_service.load_active_room_by_uid(&uid).await {
-                Ok(room) => room,
-                Err(e) if e.code == ErrorCode::RoomUnavailable => {
-                    // Authoritatively closed or expired -> close only handles observed prior to I/O
-                    // (or entire room since the room UID itself no longer exists).
-                    self.deliver_local_room_closed(&uid, "Room closed or expired.")
-                        .await;
-                    continue;
-                }
-                Err(_) => {
-                    // Transient Valkey/backend error: preserve local sockets and retry next tick!
-                    continue;
-                }
-            };
+        futures_util::stream::iter(snapshots)
+            .for_each_concurrent(RECONCILE_CONCURRENCY, |(uid, lease, peer_ids)| {
+                self.reconcile_local_room(uid, lease, peer_ids)
+            })
+            .await;
+    }
 
-            // Sync public invitation ID if rotation_epoch/version advanced
-            let needs_rotation_sync = {
-                let map = self.local_rooms.read().await;
-                if let Some(local) = map.get(&uid) {
-                    room.rotation_epoch > local.rotation_epoch
-                        || local.host.as_ref().is_some_and(|h| {
-                            h.active_room_id
-                                .try_read()
-                                .is_ok_and(|id| *id != room.room_id)
-                        })
-                } else {
-                    false
-                }
-            };
-            if needs_rotation_sync {
-                self.apply_local_room_rotated(&uid).await;
-            }
-
-            if room.state == RoomState::Frozen {
-                self.deliver_local_room_frozen(&uid, room.failed_auth_attempts)
+    async fn reconcile_local_room(
+        &self,
+        uid: String,
+        observed_host_lease: Option<HostLease>,
+        observed_peer_ids: Vec<String>,
+    ) {
+        let room = match self.room_service.load_active_room_by_uid(&uid).await {
+            Ok(room) => room,
+            Err(e) if e.code == ErrorCode::RoomUnavailable => {
+                // Authoritatively closed or expired -> close only handles observed prior to I/O
+                // (or entire room since the room UID itself no longer exists).
+                self.deliver_local_room_closed(&uid, "Room closed or expired.")
                     .await;
+                return;
             }
+            Err(_) => {
+                // Transient Valkey/backend error: preserve local sockets and retry next tick!
+                return;
+            }
+        };
 
-            // Reconcile local Host lease ownership (skip on transient error; evict ONLY exact observed lease!)
-            if let Some(expected_lease) = observed_host_lease {
-                if let Ok(live_lease) = self.room_service.get_host_lease(&uid).await {
-                    if live_lease.as_ref() != Some(&expected_lease) {
-                        let superseded_host_tx = {
-                            let mut map = self.local_rooms.write().await;
-                            let mut out = None;
-                            if let Some(local) = map.get_mut(&uid) {
-                                if local
-                                    .host
-                                    .as_ref()
-                                    .map(|h| h.lease == expected_lease)
-                                    .unwrap_or(false)
-                                {
-                                    out = local.host.take().map(|x| x.tx);
-                                }
-                                if local.host.is_none() && local.peers.is_empty() {
-                                    map.remove(&uid);
-                                }
+        // Sync public invitation ID if rotation_epoch/version advanced
+        let needs_rotation_sync = {
+            let map = self.local_rooms.read().await;
+            if let Some(local) = map.get(&uid) {
+                room.rotation_epoch > local.rotation_epoch
+                    || local.host.as_ref().is_some_and(|h| {
+                        h.active_room_id
+                            .try_read()
+                            .is_ok_and(|id| *id != room.room_id)
+                    })
+            } else {
+                false
+            }
+        };
+        if needs_rotation_sync {
+            self.apply_local_room_rotated(&uid).await;
+        }
+
+        if room.state == RoomState::Frozen {
+            self.deliver_local_room_frozen(&uid, room.failed_auth_attempts)
+                .await;
+        }
+
+        // Reconcile local Host lease ownership (skip on transient error; evict ONLY exact observed lease!)
+        if let Some(expected_lease) = observed_host_lease {
+            if let Ok(live_lease) = self.room_service.get_host_lease(&uid).await {
+                if live_lease.as_ref() != Some(&expected_lease) {
+                    let superseded_host_tx = {
+                        let mut map = self.local_rooms.write().await;
+                        let mut out = None;
+                        if let Some(local) = map.get_mut(&uid) {
+                            if local
+                                .host
+                                .as_ref()
+                                .map(|h| h.lease == expected_lease)
+                                .unwrap_or(false)
+                            {
+                                out = local.host.take().map(|x| x.tx);
                             }
-                            out
-                        };
-                        if let Some(tx) = superseded_host_tx {
-                            send_notice(
-                                &tx,
-                                ServerSignal::Error {
-                                    code: ErrorCode::Unauthorized,
-                                    message: "Host lease expired or superseded.".into(),
-                                },
-                            );
+                            if local.host.is_none() && local.peers.is_empty() {
+                                map.remove(&uid);
+                            }
                         }
+                        out
+                    };
+                    if let Some(tx) = superseded_host_tx {
+                        send_notice(
+                            &tx,
+                            ServerSignal::Error {
+                                code: ErrorCode::Unauthorized,
+                                message: "Host lease expired or superseded.".into(),
+                            },
+                        );
                     }
                 }
             }
+        }
 
-            // Reconcile local Peers against authoritative live Valkey roster
-            // (skip on transient error; ONLY evict candidates that existed prior to I/O!)
-            if !observed_peer_ids.is_empty() {
-                let Ok(live_peers) = self
-                    .room_service
-                    .ephemeral()
-                    .list_live_peers(&room_peers_zset_key(&uid), &room_peer_data_hash_key(&uid))
-                    .await
-                else {
-                    continue;
-                };
-                let live_ids: std::collections::HashSet<String> =
-                    live_peers.into_iter().map(|(pid, _)| pid).collect();
-                let candidate_set: std::collections::HashSet<String> =
-                    observed_peer_ids.into_iter().collect();
+        // Reconcile local Peers against authoritative live Valkey roster
+        // (skip on transient error; ONLY evict candidates that existed prior to I/O!)
+        if !observed_peer_ids.is_empty() {
+            let Ok(live_peers) = self
+                .room_service
+                .ephemeral()
+                .list_live_peers(&room_peers_zset_key(&uid), &room_peer_data_hash_key(&uid))
+                .await
+            else {
+                return;
+            };
+            let candidate_set: std::collections::HashSet<String> =
+                observed_peer_ids.into_iter().collect();
+            self.abandon_stranded_admissions(&uid, &live_peers, &candidate_set)
+                .await;
+            let live_ids: std::collections::HashSet<String> =
+                live_peers.into_iter().map(|(pid, _)| pid).collect();
 
-                let evicted_peer_txs = {
-                    let mut map = self.local_rooms.write().await;
-                    let mut evicted = Vec::new();
-                    if let Some(local) = map.get_mut(&uid) {
-                        local.peers.retain(|pid, handle| {
-                            if !candidate_set.contains(pid) || live_ids.contains(pid) {
-                                true
-                            } else {
-                                evicted.push((pid.clone(), handle.tx.clone()));
-                                false
-                            }
-                        });
-                        if local.host.is_none() && local.peers.is_empty() {
-                            map.remove(&uid);
+            let evicted_peer_txs = {
+                let mut map = self.local_rooms.write().await;
+                let mut evicted = Vec::new();
+                if let Some(local) = map.get_mut(&uid) {
+                    local.peers.retain(|pid, handle| {
+                        if !candidate_set.contains(pid) || live_ids.contains(pid) {
+                            true
+                        } else {
+                            evicted.push((pid.clone(), handle.tx.clone()));
+                            false
                         }
+                    });
+                    if local.host.is_none() && local.peers.is_empty() {
+                        map.remove(&uid);
                     }
-                    evicted
-                };
-                for (pid, tx) in evicted_peer_txs {
-                    send_notice(&tx, ServerSignal::PeerRejected { peer_id: pid });
                 }
+                evicted
+            };
+            for (pid, tx) in evicted_peer_txs {
+                send_notice(&tx, ServerSignal::PeerRejected { peer_id: pid });
             }
         }
     }
@@ -1404,13 +1464,24 @@ impl SignalingHub {
                 &room_peers_zset_key(&room_uid),
                 &room_peer_data_hash_key(&room_uid),
             )
-            .await
-            .unwrap_or_default();
+            .await;
+        let Ok(live_peers) = live_peers else {
+            // An empty list would hide receivers that are waiting. The host connects again.
+            self.disconnect_host(&room_uid, &lease).await;
+            return Err(ApiError::new(
+                ErrorCode::ServiceUnavailable,
+                "Room store unavailable.",
+            ));
+        };
 
         for (_, peer_json) in live_peers {
             let Ok(p) = serde_json::from_str::<DistributedPeerRecord>(&peer_json) else {
                 continue;
             };
+            if p.is_stranded(Some(lease.generation)) {
+                self.abandon_admission(&room_uid, &p.peer_id).await;
+                continue;
+            }
             let _ = deliver_local(
                 &tx,
                 ServerSignal::PeerJoined {
@@ -1745,15 +1816,20 @@ impl SignalingHub {
                         Ok(())
                     })
                     .await?;
-                self.route_to_peer(
-                    room_uid,
-                    &peer,
-                    ServerSignal::CryptoServerHello {
-                        from_peer_id: lease.host_peer_id,
-                        payload,
-                    },
-                )
-                .await
+                let sent = self
+                    .route_to_peer(
+                        room_uid,
+                        &peer,
+                        ServerSignal::CryptoServerHello {
+                            from_peer_id: lease.host_peer_id,
+                            payload,
+                        },
+                    )
+                    .await;
+                if sent.is_err() {
+                    self.abandon_admission(room_uid, &to_peer_id).await;
+                }
+                sent
             }
             ClientSignal::HostAuthOutcome {
                 peer_id,
@@ -2022,6 +2098,7 @@ impl SignalingHub {
                             ));
                         }
                         p.sent_hello = true;
+                        p.hello_generation = host_lease.generation;
                         Ok(())
                     })
                     .await?;
@@ -2036,12 +2113,7 @@ impl SignalingHub {
                     )
                     .await
                 {
-                    self.cleanup_failed_peer_admission(
-                        room_uid,
-                        peer_id,
-                        "Handshake delivery failed; obtain a fresh admission and retry.",
-                    )
-                    .await;
+                    self.abandon_admission(room_uid, peer_id).await;
                     return Err(err);
                 }
                 Ok(())
@@ -2073,12 +2145,7 @@ impl SignalingHub {
                     )
                     .await
                 {
-                    self.cleanup_failed_peer_admission(
-                        room_uid,
-                        peer_id,
-                        "Handshake confirmation delivery failed; obtain a fresh admission and retry.",
-                    )
-                    .await;
+                    self.abandon_admission(room_uid, peer_id).await;
                     return Err(err);
                 }
                 Ok(())
@@ -2113,12 +2180,7 @@ impl SignalingHub {
                     )
                     .await
                 {
-                    self.cleanup_failed_peer_admission(
-                        room_uid,
-                        peer_id,
-                        "Resume proof delivery failed; obtain a fresh admission and retry.",
-                    )
-                    .await;
+                    self.abandon_admission(room_uid, peer_id).await;
                     return Err(err);
                 }
                 Ok(())
@@ -2348,6 +2410,22 @@ impl SignalingHub {
         }
     }
 
+    async fn remove_local_host(&self, room_uid: &str, lease: &HostLease) {
+        let mut map = self.local_rooms.write().await;
+        if let Some(local) = map.get_mut(room_uid) {
+            if local
+                .host
+                .as_ref()
+                .is_some_and(|h| h.lease.generation == lease.generation)
+            {
+                local.host = None;
+            }
+            if local.host.is_none() && local.peers.is_empty() {
+                map.remove(room_uid);
+            }
+        }
+    }
+
     async fn remove_local_peer(
         &self,
         room_uid: &str,
@@ -2364,8 +2442,10 @@ impl SignalingHub {
         removed_tx
     }
 
-    async fn cleanup_failed_peer_admission(&self, room_uid: &str, peer_id: &str, reason: &str) {
-        let _ = self
+    /// End an admission whose handshake cannot finish because a message got lost on our side. The
+    /// receiver connects again with a new one, and nobody is blamed for a wrong PIN.
+    async fn abandon_admission(&self, room_uid: &str, peer_id: &str) {
+        let removed = self
             .room_service
             .ephemeral()
             .remove_peer(
@@ -2375,14 +2455,46 @@ impl SignalingHub {
                 None,
             )
             .await;
+        let gone = ServerSignal::PeerDisconnected {
+            peer_id: peer_id.to_string(),
+        };
         if let Some(tx) = self.remove_local_peer(room_uid, peer_id).await {
-            let _ = deliver_local(
-                &tx,
-                ServerSignal::RoomClosed {
-                    reason: reason.to_string(),
-                },
-            )
-            .await;
+            send_notice(&tx, gone.clone());
+        } else if let Ok(PeerRemoveOutcome::Removed(Some(raw))) = &removed {
+            if let Ok(peer) = serde_json::from_str::<DistributedPeerRecord>(raw) {
+                let _ = self
+                    .route_to_peer_inner(room_uid, &peer, gone.clone(), false)
+                    .await;
+            }
+        }
+        if let Ok(Some(lease)) = self.room_service.get_host_lease(room_uid).await {
+            let _ = self.route_to_host(room_uid, &lease, gone).await;
+        }
+    }
+
+    /// End handshakes of local receivers whose host connection crashed or was replaced.
+    async fn abandon_stranded_admissions(
+        &self,
+        room_uid: &str,
+        live_peers: &[(String, String)],
+        local_ids: &std::collections::HashSet<String>,
+    ) {
+        let handshakes: Vec<DistributedPeerRecord> = live_peers
+            .iter()
+            .filter(|(pid, _)| local_ids.contains(pid))
+            .filter_map(|(_, json)| serde_json::from_str(json).ok())
+            .filter(|p: &DistributedPeerRecord| p.is_stranded(None))
+            .collect();
+        if handshakes.is_empty() {
+            return;
+        }
+        let Ok(lease) = self.room_service.get_host_lease(room_uid).await else {
+            return;
+        };
+        for peer in handshakes {
+            if peer.is_stranded(lease.as_ref().map(|l| l.generation)) {
+                self.abandon_admission(room_uid, &peer.peer_id).await;
+            }
         }
     }
 
@@ -2419,37 +2531,14 @@ impl SignalingHub {
     /// Fenced Host disconnect: removes local handle only if generation matches AND calls
     /// fenced `release_host_lease` in Valkey so a superseded socket NEVER clears a newer Host!
     pub async fn disconnect_host(&self, room_uid: &str, lease: &HostLease) {
-        {
-            let mut map = self.local_rooms.write().await;
-            if let Some(local) = map.get_mut(room_uid) {
-                if local
-                    .host
-                    .as_ref()
-                    .map(|h| h.lease.generation == lease.generation)
-                    .unwrap_or(false)
-                {
-                    local.host = None;
-                }
-                if local.host.is_none() && local.peers.is_empty() {
-                    map.remove(room_uid);
-                }
-            }
-        }
+        self.remove_local_host(room_uid, lease).await;
         let _ = self.room_service.release_host_lease(room_uid, lease).await;
     }
 
     /// Disconnect Peer: removes local handle, removes peer from Valkey roster, and notifies Host
     /// even if Host is connected to a DIFFERENT replica!
     pub async fn disconnect_peer(&self, room_uid: &str, peer_id: &str) {
-        {
-            let mut map = self.local_rooms.write().await;
-            if let Some(local) = map.get_mut(room_uid) {
-                local.peers.remove(peer_id);
-                if local.host.is_none() && local.peers.is_empty() {
-                    map.remove(room_uid);
-                }
-            }
-        }
+        self.remove_local_peer(room_uid, peer_id).await;
 
         let removed = self
             .room_service
@@ -3300,6 +3389,7 @@ mod tests {
 
     struct HostedRoom {
         room_id: String,
+        host_token: String,
         uid: String,
         generation: u64,
         host_rx: mpsc::Receiver<ServerSignal>,
@@ -3350,6 +3440,7 @@ mod tests {
                 .unwrap();
             HostedRoom {
                 room_id: room.room_id,
+                host_token: room.host_token,
                 uid: reg.room_uid,
                 generation: reg.generation,
                 host_rx,
@@ -3363,6 +3454,16 @@ mod tests {
             ip: &str,
             queue: usize,
         ) -> (String, mpsc::Receiver<ServerSignal>) {
+            self.join_on(&self.peer_hub, room, ip, queue).await
+        }
+
+        async fn join_on(
+            &self,
+            hub: &SignalingHub,
+            room: &HostedRoom,
+            ip: &str,
+            queue: usize,
+        ) -> (String, mpsc::Receiver<ServerSignal>) {
             let ip: IpAddr = ip.parse().unwrap();
             let adm = self
                 .rooms
@@ -3370,12 +3471,21 @@ mod tests {
                 .await
                 .unwrap();
             let (tx, rx) = mpsc::channel(queue);
-            let reg = self
-                .peer_hub
+            let reg = hub
                 .register_peer(&room.room_id, &adm.admission_token, ip, tx)
                 .await
                 .unwrap();
             (reg.peer_id, rx)
+        }
+
+        async fn peer_says_hello(&self, room: &HostedRoom, peer_id: &str) {
+            let hello = ClientSignal::CryptoClientHello {
+                payload: "hello".into(),
+            };
+            self.peer_hub
+                .handle_peer_signal(&room.uid, peer_id, hello)
+                .await
+                .unwrap();
         }
 
         async fn host_sends(
@@ -3405,6 +3515,24 @@ mod tests {
         }
     }
 
+    fn server_hello(peer_id: &str) -> ClientSignal {
+        ClientSignal::CryptoServerHello {
+            to_peer_id: peer_id.into(),
+            payload: "server-hello".into(),
+        }
+    }
+
+    async fn next(rx: &mut mpsc::Receiver<ServerSignal>) -> ServerSignal {
+        tokio::time::timeout(Duration::from_secs(3), rx.recv())
+            .await
+            .expect("a message arrives in time")
+            .expect("the hub still holds this socket")
+    }
+
+    fn is_farewell(signal: &ServerSignal, id: &str) -> bool {
+        matches!(signal, ServerSignal::PeerDisconnected { peer_id } if peer_id == id)
+    }
+
     fn candidate(peer_id: &str) -> ClientSignal {
         ClientSignal::RtcIceCandidate {
             to_peer_id: peer_id.into(),
@@ -3419,25 +3547,12 @@ mod tests {
     async fn only_peers_that_could_test_the_pin_use_up_an_attempt() {
         let cluster = TwoReplicas::start().await;
         let room = cluster.host_room().await;
-        let hello = || ClientSignal::CryptoClientHello {
-            payload: "hello".into(),
-        };
 
         // The ServerHello tells a guesser whether the PIN was right, so leaving after it counts
         let (guesser, _rx) = cluster.join(&room, "198.51.100.10", 8).await;
+        cluster.peer_says_hello(&room, &guesser).await;
         cluster
-            .peer_hub
-            .handle_peer_signal(&room.uid, &guesser, hello())
-            .await
-            .unwrap();
-        cluster
-            .host_sends(
-                &room,
-                ClientSignal::CryptoServerHello {
-                    to_peer_id: guesser.clone(),
-                    payload: "server-hello".into(),
-                },
-            )
+            .host_sends(&room, server_hello(&guesser))
             .await
             .unwrap();
         cluster.peer_hub.disconnect_peer(&room.uid, &guesser).await;
@@ -3445,11 +3560,7 @@ mod tests {
 
         // A host out of attempts turns newcomers away without having checked their PIN
         let (newcomer, _rx) = cluster.join(&room, "198.51.100.11", 8).await;
-        cluster
-            .peer_hub
-            .handle_peer_signal(&room.uid, &newcomer, hello())
-            .await
-            .unwrap();
+        cluster.peer_says_hello(&room, &newcomer).await;
         cluster
             .host_sends(&room, auth_outcome(&newcomer, false))
             .await
@@ -3460,6 +3571,178 @@ mod tests {
         let (visitor, _rx) = cluster.join(&room, "198.51.100.12", 8).await;
         cluster.peer_hub.disconnect_peer(&room.uid, &visitor).await;
         assert_eq!(cluster.strikes(&room).await, 1);
+    }
+
+    #[tokio::test]
+    async fn a_new_host_connection_ends_handshakes_it_cannot_continue() {
+        let cluster = TwoReplicas::start().await;
+        let mut room = cluster.host_room().await;
+        let (cut_off, mut cut_off_rx) = cluster.join(&room, "198.51.100.10", 8).await;
+        let (early, mut early_rx) = cluster.join(&room, "198.51.100.11", 8).await;
+        let (waiting, _waiting_rx) = cluster.join(&room, "198.51.100.12", 8).await;
+        cluster
+            .host_sends(&room, auth_outcome(&waiting, true))
+            .await
+            .unwrap();
+        // The socket of the host breaks with the ClientHello still in its queue. The answer to an
+        // earlier one makes sure that this does not count as a wrong PIN.
+        cluster.peer_says_hello(&room, &cut_off).await;
+        cluster
+            .host_sends(&room, server_hello(&cut_off))
+            .await
+            .unwrap();
+        while !matches!(
+            next(&mut cut_off_rx).await,
+            ServerSignal::CryptoServerHello { .. }
+        ) {}
+
+        let (host_tx, mut host_rx) = mpsc::channel(64);
+        let host = cluster
+            .host_hub
+            .register_host(&room.room_id, &room.host_token, host_tx)
+            .await
+            .unwrap();
+        room.generation = host.generation;
+        assert!(is_farewell(&next(&mut cut_off_rx).await, &cut_off));
+        let mut told = vec![];
+        while let Ok(signal) = host_rx.try_recv() {
+            told.push(signal);
+        }
+        assert!(told.iter().any(|m| is_farewell(m, &cut_off)), "{told:?}");
+        let joined: Vec<&String> = told
+            .iter()
+            .filter_map(|m| match m {
+                ServerSignal::PeerJoined { peer_id, .. } => Some(peer_id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(joined.len(), 2);
+        assert!(joined.contains(&&early) && joined.contains(&&waiting));
+        assert_eq!(cluster.strikes(&room).await, 0);
+
+        // Who had not started yet does so with the new connection
+        cluster.peer_says_hello(&room, &early).await;
+        cluster
+            .host_sends(&room, server_hello(&early))
+            .await
+            .unwrap();
+        assert!(matches!(
+            next(&mut early_rx).await,
+            ServerSignal::CryptoServerHello { .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_host_that_is_gone_does_not_keep_receivers_in_a_handshake() {
+        let cluster = TwoReplicas::start().await;
+        let room = cluster.host_room().await;
+        let (cut_off, mut cut_off_rx) = cluster.join(&room, "198.51.100.10", 8).await;
+        let (approved, mut approved_rx) = cluster.join(&room, "198.51.100.11", 8).await;
+        cluster.peer_says_hello(&room, &cut_off).await;
+        cluster
+            .host_sends(&room, auth_outcome(&approved, true))
+            .await
+            .unwrap();
+        next(&mut approved_rx).await;
+        cluster.peer_hub.reconcile_local_rooms().await;
+        assert!(cut_off_rx.try_recv().is_err(), "the host is still there");
+
+        let lease = cluster.rooms.get_host_lease(&room.uid).await.unwrap();
+        cluster
+            .host_hub
+            .disconnect_host(&room.uid, &lease.unwrap())
+            .await;
+        cluster.peer_hub.reconcile_local_rooms().await;
+        assert!(is_farewell(&next(&mut cut_off_rx).await, &cut_off));
+        assert!(approved_rx.try_recv().is_err(), "transfers may go on");
+    }
+
+    #[tokio::test]
+    async fn an_answer_that_never_arrived_is_not_a_wrong_pin() {
+        let cluster = TwoReplicas::start().await;
+        let mut room = cluster.host_room().await;
+
+        // The receiver takes no more messages
+        let (stalled, _stalled_rx) = cluster.join(&room, "198.51.100.10", 1).await;
+        cluster.peer_says_hello(&room, &stalled).await;
+        let tx = cluster.peer_hub.local_rooms.read().await[&room.uid].peers[&stalled]
+            .tx
+            .clone();
+        tx.try_send(ServerSignal::Pong).unwrap();
+        cluster
+            .host_sends(&room, server_hello(&stalled))
+            .await
+            .unwrap();
+        while !is_farewell(&next(&mut room.host_rx).await, &stalled) {}
+        cluster.peer_hub.disconnect_peer(&room.uid, &stalled).await;
+        assert_eq!(cluster.strikes(&room).await, 0);
+
+        // Its replica takes no more messages
+        let (unlucky, _unlucky_rx) = cluster.join(&room, "198.51.100.11", 8).await;
+        cluster.peer_says_hello(&room, &unlucky).await;
+        let (data, pending) = (
+            node_outbox_data_key("node-peer"),
+            node_outbox_pending_key("node-peer"),
+        );
+        for n in 0..NODE_MAILBOX_MAX_LEN {
+            let id = format!("filler-{n}");
+            cluster
+                .rooms
+                .ephemeral()
+                .outbox_enqueue(&data, &pending, &id, "{}", usize::MAX, 60, 3_600_000)
+                .await
+                .unwrap();
+        }
+        let err = cluster
+            .host_sends(&room, server_hello(&unlucky))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::ServiceUnavailable);
+        cluster.peer_hub.disconnect_peer(&room.uid, &unlucky).await;
+        assert_eq!(cluster.strikes(&room).await, 0);
+        while !is_farewell(&next(&mut room.host_rx).await, &unlucky) {}
+    }
+
+    #[tokio::test]
+    async fn dropping_a_stalled_socket_does_not_wait_for_a_stalled_host() {
+        let cluster = TwoReplicas::start().await;
+        let room = cluster.host_room().await;
+        let hub = &cluster.host_hub;
+        let (peer, _peer_rx) = cluster.join_on(hub, &room, "198.51.100.10", 1).await;
+        {
+            let rooms = hub.local_rooms.read().await;
+            let sockets = &rooms[&room.uid];
+            let host = &sockets.host.as_ref().unwrap().tx;
+            for tx in [host, &sockets.peers[&peer].tx] {
+                while tx.try_send(ServerSignal::Pong).is_ok() {}
+            }
+        }
+        let message = ClusterEnvelope::ToPeer {
+            room_uid: room.uid.clone(),
+            peer_id: peer,
+            msg_id: None,
+            signal: ServerSignal::Pong,
+        };
+        tokio::time::timeout(
+            Duration::from_millis(500),
+            hub.handle_cluster_envelope(message),
+        )
+        .await
+        .expect("the listener goes on with the next message");
+        assert_eq!(hub.metrics_snapshot().await.active_local_peers, 0);
+    }
+
+    #[tokio::test]
+    async fn a_message_stays_known_while_it_is_retried() {
+        let cache = DeduplicationCache::default();
+        let nearly_forgotten = std::time::Instant::now() - DEDUP_TTL + Duration::from_secs(1);
+        cache
+            .seen
+            .lock()
+            .unwrap()
+            .insert("id".into(), nearly_forgotten);
+        assert!(cache.is_seen("id"));
+        assert!(cache.seen.lock().unwrap()["id"].elapsed() < Duration::from_secs(1));
     }
 
     #[tokio::test]

@@ -778,6 +778,44 @@ async fn real_valkey_postgres_multi_replica_a_b_c_signaling_cas_rotation_pow_syn
 }
 
 #[tokio::test]
+async fn real_valkey_unreadable_roster_does_not_look_empty_to_the_host() {
+    let Some((_serial, _pool, valkey)) = connect_real_stack().await else {
+        return;
+    };
+    let config = Arc::new(AppConfig::for_testing());
+    let limiter = iced_storage::RateLimiter::new(valkey.clone(), config.rate_limit_pepper);
+    let rooms = Arc::new(iced_rooms::RoomService::new(
+        config,
+        Arc::new(SystemClock),
+        Arc::new(iced_storage::MemoryLinkRepository::new()),
+        valkey.clone(),
+        Arc::new(limiter),
+    ));
+    let hub = iced_signaling::SignalingHub::new(rooms.clone());
+    let request = iced_rooms::CreateRoomRequest {
+        connection_mode: iced_common::ConnectionMode::LocalNetworkOnly,
+        explicit_relay_consent: false,
+        ttl_seconds: None,
+    };
+    let ip = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 90));
+    let room = rooms.create_room(request, ip).await.unwrap();
+    let uid = rooms.resolve_room_uid(&room.room_id).await.unwrap();
+    // A key of the wrong type makes only this read fail
+    let roster = iced_rooms::room_peers_zset_key(&uid);
+    valkey.set_ex(&roster, "x", 60).await.unwrap();
+
+    let connect = || async {
+        let (tx, _rx) = tokio::sync::mpsc::channel(8);
+        hub.register_host(&room.room_id, &room.host_token, tx).await
+    };
+    let failed = connect().await.err().expect("the host has to try again");
+    assert_eq!(failed.code, iced_common::ErrorCode::ServiceUnavailable);
+    assert!(rooms.get_host_lease(&uid).await.unwrap().is_none());
+    valkey.del(&roster).await.unwrap();
+    assert!(connect().await.is_ok());
+}
+
+#[tokio::test]
 async fn real_postgres_failing_cleanup_is_reported_although_the_leader_lock_works() {
     let Some((_serial, pool, _valkey)) = connect_real_stack().await else {
         return;

@@ -690,10 +690,7 @@ mod tests {
     async fn one_client_cannot_open_signaling_sockets_without_end() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let (app, _state, _admin_repo) = test_app();
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let service = app.into_make_service_with_connect_info::<SocketAddr>();
-        tokio::spawn(async move { axum::serve(listener, service).await });
+        let addr = serve(app).await;
 
         let open = || async {
             let mut socket = tokio::net::TcpStream::connect(addr).await.unwrap();
@@ -723,35 +720,102 @@ mod tests {
         panic!("closed sockets must free their places");
     }
 
-    #[tokio::test]
-    async fn a_relay_pair_does_not_outlive_its_room() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let _serial = relay::PAIR_TESTS.lock().await;
-        let (app, state, _admin_repo) = test_app();
+    async fn serve(app: axum::Router) -> SocketAddr {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let service = app.into_make_service_with_connect_info::<SocketAddr>();
         tokio::spawn(async move { axum::serve(listener, service).await });
+        addr
+    }
 
-        let join = |hello: serde_json::Value| async move {
-            let mut socket = tokio::net::TcpStream::connect(addr).await.unwrap();
-            let request = "GET /api/v1/relay HTTP/1.1\r\nHost: localhost\r\n\
-                Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\n\
-                Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n";
-            socket.write_all(request.as_bytes()).await.unwrap();
-            let mut head = Vec::new();
-            while !head.ends_with(b"\r\n\r\n") {
-                head.push(socket.read_u8().await.unwrap());
-            }
-            // One text frame, with a mask of zeros
-            let hello = hello.to_string();
-            let mut frame = vec![0x81, 0x80 | 126];
-            frame.extend((hello.len() as u16).to_be_bytes());
-            frame.extend([0; 4]);
-            frame.extend(hello.as_bytes());
-            socket.write_all(&frame).await.unwrap();
-            socket
+    /// Address of the clients behind `open_websocket`. Another test uses up the limit of 127.0.0.1.
+    const WS_CLIENT: &str = "198.51.100.77";
+
+    /// Open a WebSocket and send its first message.
+    async fn open_websocket(
+        addr: SocketAddr,
+        path: &str,
+        hello: serde_json::Value,
+    ) -> tokio::net::TcpStream {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut socket = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let request = format!(
+            "GET {path} HTTP/1.1\r\nHost: localhost\r\nX-Forwarded-For: {WS_CLIENT}\r\n\
+             Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\n\
+             Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+        );
+        socket.write_all(request.as_bytes()).await.unwrap();
+        let mut head = Vec::new();
+        while !head.ends_with(b"\r\n\r\n") {
+            head.push(socket.read_u8().await.unwrap());
+        }
+        send_text(&mut socket, hello).await;
+        socket
+    }
+
+    /// Send one text frame of 126 bytes or more, with a mask of zeros.
+    async fn send_text(socket: &mut tokio::net::TcpStream, message: serde_json::Value) {
+        use tokio::io::AsyncWriteExt;
+        let text = format!("{:<126}", message.to_string());
+        let mut frame = vec![0x81, 0x80 | 126];
+        frame.extend((text.len() as u16).to_be_bytes());
+        frame.extend([0; 4]);
+        frame.extend(text.as_bytes());
+        socket.write_all(&frame).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_receiver_cut_off_in_its_handshake_can_start_over_at_once() {
+        use tokio::io::AsyncReadExt;
+        let (app, state, _admin_repo) = test_app();
+        let addr = serve(app).await;
+        let ip = WS_CLIENT.parse().unwrap();
+        let request = iced_rooms::CreateRoomRequest {
+            connection_mode: iced_common::ConnectionMode::LocalNetworkOnly,
+            explicit_relay_consent: false,
+            ttl_seconds: None,
         };
+        let room = state.rooms.create_room(request, ip).await.unwrap();
+        let connect = |hello| open_websocket(addr, "/api/v1/signaling", hello);
+        let auth_host = serde_json::json!({
+            "type": "auth_host", "room_id": room.room_id, "host_token": room.host_token,
+        });
+        let mut host = connect(auth_host.clone()).await;
+        host.read_u8().await.unwrap(); // Authenticated
+        let admission = state
+            .rooms
+            .request_admission(&room.room_id, ip, "Firefox".into(), "Linux".into())
+            .await
+            .unwrap();
+        let mut receiver = connect(serde_json::json!({
+            "type": "auth_peer", "room_id": room.room_id, "admission_token": admission.admission_token,
+        }))
+        .await;
+        send_text(
+            &mut receiver,
+            serde_json::json!({ "type": "crypto_client_hello", "payload": "hello" }),
+        )
+        .await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        // The page of the host connects again. The next lease check is 15 seconds away.
+        let _host = connect(auth_host).await;
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            receiver.read_to_end(&mut Vec::new()),
+        )
+        .await
+        .expect("the server closes the socket")
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_relay_pair_does_not_outlive_its_room() {
+        use tokio::io::AsyncReadExt;
+        let _serial = relay::PAIR_TESTS.lock().await;
+        let (app, state, _admin_repo) = test_app();
+        let addr = serve(app).await;
+        let join = |hello| open_websocket(addr, "/api/v1/relay", hello);
         let mut rooms = Vec::new();
         for ticket in ["ab".repeat(32), "cd".repeat(32)] {
             let room = state

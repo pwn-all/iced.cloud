@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+futures-util = { workspace = true }
 iced-common = { workspace = true }
 iced-rooms = { workspace = true }
 iced-storage = { workspace = true }

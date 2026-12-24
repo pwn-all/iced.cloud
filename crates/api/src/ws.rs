@@ -217,7 +217,8 @@ async fn handle_signaling_socket(
                         ServerSignal::RoomClosed { .. }
                             | ServerSignal::PeerRejected { .. }
                             | ServerSignal::Error { code: ErrorCode::Unauthorized, .. }
-                    );
+                    ) || (matches!(writer_role, WsRole::Peer { .. })
+                        && matches!(msg, ServerSignal::PeerDisconnected { .. }));
                     if send_signal(&mut ws_tx, &msg).await.is_err() {
                         break;
                     }
