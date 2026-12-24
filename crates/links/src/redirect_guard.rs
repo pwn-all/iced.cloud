@@ -4,7 +4,6 @@ use crate::url_validator::{
 };
 use iced_common::{ApiError, ErrorCode};
 use reqwest::header::{CONTENT_DISPOSITION, CONTENT_TYPE, LOCATION};
-use std::collections::HashSet;
 use std::future::Future;
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
@@ -33,7 +32,9 @@ const ATTACHMENT_ONLY_EXTENSIONS: &[&str] = &[".com", ".js"];
 
 #[derive(Debug, Clone)]
 pub struct RedirectInspectResult {
-    pub final_url: Url,
+    /// Where a visitor may end up: the last URL, or every URL of a loop. A loop usually waits for a
+    /// cookie, which a browser keeps and this probe does not.
+    pub destinations: Vec<Url>,
     pub hop_count: usize,
     pub crossed_host: bool,
 }
@@ -46,7 +47,7 @@ pub struct RedirectInspectResult {
 /// - Re-runs `validate_destination_url` and `resolve_public_socket_addrs` on EVERY hop.
 /// - Pins the validated public `SocketAddr` via `ClientBuilder::resolve` to defeat DNS rebinding.
 /// - Sends `HEAD` (falls back to `GET` with `Range: bytes=0-0` on 405/501) and never downloads body bytes.
-/// - Detects redirect loops, redirects to private IPs / dangerous schemes / nested shorteners,
+/// - Detects redirects to private IPs / dangerous schemes / nested shorteners,
 ///   and executable `Content-Type` / `Content-Disposition` downloads.
 pub async fn inspect_redirect_chain(
     initial_url: &Url,
@@ -82,8 +83,8 @@ where
 
     let initial_host = initial_url.host_str().unwrap_or("").to_ascii_lowercase();
     let mut current = initial_url.clone();
-    let mut visited = HashSet::new();
-    visited.insert(current.as_str().to_string());
+    let mut visited = vec![current.clone()];
+    let mut loop_start = None;
 
     let mut hops = 0usize;
 
@@ -172,15 +173,14 @@ where
                 )
             })?;
 
-            if !visited.insert(next_url.as_str().to_string()) {
-                return Err(ApiError::new(
-                    ErrorCode::UnsafeDestination,
-                    "Destination URL contains a redirect loop.",
-                ));
+            loop_start = visited.iter().position(|url| *url == next_url);
+            if loop_start.is_some() {
+                break;
             }
 
             hops += 1;
             current = next_url;
+            visited.push(current.clone());
             if hops > max_hops {
                 return Err(ApiError::new(
                     ErrorCode::UnsafeDestination,
@@ -195,11 +195,15 @@ where
         break;
     }
 
-    let final_host = current.host_str().unwrap_or("").to_ascii_lowercase();
+    let destinations = visited.split_off(loop_start.unwrap_or(visited.len() - 1));
+    let crossed_host = destinations
+        .iter()
+        .filter_map(|url| url.host_str())
+        .any(|host| !host.eq_ignore_ascii_case(&initial_host));
     Ok(RedirectInspectResult {
-        final_url: current,
+        destinations,
         hop_count: hops,
-        crossed_host: !final_host.is_empty() && final_host != initial_host,
+        crossed_host,
     })
 }
 
@@ -263,6 +267,7 @@ mod tests {
     use reqwest::header::{HeaderMap, HeaderValue};
 
     /// Answers `/r/N` with a redirect to `/r/N-1`, and `/slow` after a second (405 for HEAD).
+    /// `/start`, `/page` and `/check` need a cookie that the probe does not send.
     async fn redirect_server() -> SocketAddr {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -277,6 +282,10 @@ mod tests {
                     let head = match path.strip_prefix("/r/").and_then(|n| n.parse::<u32>().ok()) {
                         Some(n) if n > 0 => format!("302 Found\r\nLocation: /r/{}", n - 1),
                         Some(_) => "200 OK".into(),
+                        None if path == "/self" => "302 Found\r\nLocation: /self".into(),
+                        None if path == "/start" => "302 Found\r\nLocation: /page".into(),
+                        None if path == "/page" => "302 Found\r\nLocation: /check".into(),
+                        None if path == "/check" => "302 Found\r\nLocation: /page".into(),
                         None => {
                             tokio::time::sleep(Duration::from_millis(1200)).await;
                             if request.starts_with("HEAD") {
@@ -343,6 +352,31 @@ mod tests {
         let half = Duration::from_millis(500);
         let (_, took) = follow("/r/5", 5, half, Duration::from_millis(400)).await;
         assert!(took < Duration::from_millis(700), "{took:?}");
+    }
+
+    /// A browser keeps the cookie and stops at one of these pages, so all of them need a check.
+    #[tokio::test]
+    async fn a_loop_ends_the_probe_with_every_page_of_the_loop() {
+        let addr = redirect_server().await;
+        for (path, pages) in [
+            ("/self", vec!["/self"]),
+            ("/page", vec!["/page", "/check"]),
+            ("/start", vec!["/page", "/check"]),
+        ] {
+            let url = Url::parse(&format!("http://hop.example{path}")).unwrap();
+            let total = Duration::from_secs(5);
+            let res = follow_redirects(
+                &url,
+                "iced.cloud",
+                5,
+                total,
+                |_| async move { Ok(vec![addr]) },
+            )
+            .await
+            .unwrap();
+            let found: Vec<_> = res.destinations.iter().map(|u| u.path()).collect();
+            assert_eq!(found, pages, "{path}");
+        }
     }
 
     #[test]

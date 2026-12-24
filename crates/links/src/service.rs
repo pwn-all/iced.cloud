@@ -8,7 +8,7 @@ use iced_common::{
 };
 use iced_core::{AppConfig, Clock};
 use iced_geoip::{GeoIpProvider, IpIntelligenceProvider};
-use iced_reputation::ReputationEngine;
+use iced_reputation::{ReputationAssessment, ReputationEngine};
 use iced_security::{
     compute_admin_verifier, normalize_referrer_host, sanitize_attribution_label,
     sanitize_attribution_params, session_store_key, validate_abuse_category,
@@ -486,41 +486,20 @@ impl LinkService {
             )
             .await?;
 
-            if inspected.final_url.as_str() != sanitized.cleaned_url.as_str() {
-                let final_rep = self
-                    .reputation
-                    .assess(
-                        &inspected.final_url,
-                        req.allow_external_scan_of_sensitive_url,
-                    )
-                    .await
-                    .map_err(|_| {
-                        ApiError::new(
-                            ErrorCode::ReputationCheckUnavailable,
-                            "Redirect destination safety verification is temporarily unavailable.",
-                        )
-                    })?;
-
-                rep.verdict = match (rep.verdict, final_rep.verdict) {
-                    (ReputationVerdict::Malicious, _) | (_, ReputationVerdict::Malicious) => {
-                        ReputationVerdict::Malicious
-                    }
-                    (ReputationVerdict::Suspicious, _) | (_, ReputationVerdict::Suspicious) => {
-                        ReputationVerdict::Suspicious
-                    }
-                    (ReputationVerdict::Unknown, _) | (_, ReputationVerdict::Unknown) => {
-                        ReputationVerdict::Unknown
-                    }
-                    _ => ReputationVerdict::Safe,
-                };
-                rep.heuristic_score = rep.heuristic_score.max(final_rep.heuristic_score);
-                rep.reasons.extend(final_rep.reasons);
-                if inspected.crossed_host {
-                    validated.warnings.push(
-                        "This URL redirects to another domain. Visitors should verify the destination."
-                            .to_string(),
-                    );
-                }
+            let elsewhere = inspected.destinations.iter();
+            for url in elsewhere.filter(|url| **url != sanitized.cleaned_url) {
+                self.add_redirect_destination(
+                    &mut rep,
+                    url,
+                    req.allow_external_scan_of_sensitive_url,
+                )
+                .await?;
+            }
+            if inspected.crossed_host {
+                validated.warnings.push(
+                    "This URL redirects to another domain. Visitors should verify the destination."
+                        .to_string(),
+                );
             }
         }
 
@@ -611,6 +590,40 @@ impl LinkService {
             max_opens: req.max_opens,
             warnings: validated.warnings,
         })
+    }
+
+    /// Scan a page that the destination redirects to. The worse of both verdicts counts.
+    async fn add_redirect_destination(
+        &self,
+        rep: &mut ReputationAssessment,
+        url: &Url,
+        allow_external_scan_of_sensitive_url: bool,
+    ) -> Result<(), ApiError> {
+        let found = self
+            .reputation
+            .assess(url, allow_external_scan_of_sensitive_url)
+            .await
+            .map_err(|_| {
+                ApiError::new(
+                    ErrorCode::ReputationCheckUnavailable,
+                    "Redirect destination safety verification is temporarily unavailable.",
+                )
+            })?;
+        rep.verdict = match (rep.verdict, found.verdict) {
+            (ReputationVerdict::Malicious, _) | (_, ReputationVerdict::Malicious) => {
+                ReputationVerdict::Malicious
+            }
+            (ReputationVerdict::Suspicious, _) | (_, ReputationVerdict::Suspicious) => {
+                ReputationVerdict::Suspicious
+            }
+            (ReputationVerdict::Unknown, _) | (_, ReputationVerdict::Unknown) => {
+                ReputationVerdict::Unknown
+            }
+            _ => ReputationVerdict::Safe,
+        };
+        rep.heuristic_score = rep.heuristic_score.max(found.heuristic_score);
+        rep.reasons.extend(found.reasons);
+        Ok(())
     }
 
     pub async fn issue_pow_challenge(
@@ -2061,6 +2074,30 @@ mod tests {
             .authorize_management(&created.id, &created.admin_secret, elsewhere)
             .await
             .is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_bad_page_among_the_redirect_destinations_counts() {
+        let f = build_fixture();
+        f.feeds.add_blocked_domain("bad.example");
+        let page = |host: &str| Url::parse(&format!("https://{host}/")).unwrap();
+        let mut rep = f
+            .service
+            .reputation
+            .assess(&page("start.example"), false)
+            .await
+            .unwrap();
+        for (host, verdict) in [
+            ("check.example", ReputationVerdict::Safe),
+            ("bad.example", ReputationVerdict::Malicious),
+            ("start.example", ReputationVerdict::Malicious),
+        ] {
+            f.service
+                .add_redirect_destination(&mut rep, &page(host), false)
+                .await
+                .unwrap();
+            assert_eq!(rep.verdict, verdict, "{host}");
+        }
     }
 
     #[tokio::test]
