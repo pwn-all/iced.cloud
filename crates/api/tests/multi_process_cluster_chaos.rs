@@ -433,10 +433,15 @@ async fn real_three_process_cluster_ws_sigkill_chaos_and_load_burst() {
     let ice = host_ws.recv_json_timeout(t_ws).await;
     assert_eq!(ice["type"], "rtc_ice_candidate");
 
-    assert!(
-        cross_replica_relays(&http, &proc_b).await > relays_before,
-        "Process B counts the candidate it relayed to Process A"
-    );
+    // Process B counts after Valkey has answered, which can be later than the delivery to the host.
+    let counted = async {
+        while cross_replica_relays(&http, &proc_b).await <= relays_before {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    tokio::time::timeout(t_ws, counted)
+        .await
+        .expect("Process B counts the candidate it relayed to Process A");
 
     // Close room via HTTP on Process C -> BOTH Process A and Process B receive room_closed!
     let close_resp = http
