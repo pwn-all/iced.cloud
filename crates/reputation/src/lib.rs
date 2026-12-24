@@ -21,12 +21,13 @@ pub use providers::{
     VirusTotalProvider, VtDomainReport,
 };
 pub use rdap::RdapClient;
+use rdap::RDAP_TIMEOUT;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use futures_util::future::join_all;
 use hmac::{Hmac, KeyInit, Mac};
-use iced_common::ReputationVerdict;
+use iced_common::{generate_token, ReputationVerdict};
 use iced_storage::{
     is_record_fresh, DomainReputationRecord, DomainReputationStore, EphemeralStore,
 };
@@ -417,14 +418,10 @@ impl ReputationEngine {
         format!("rep:v3:domain:{tag}")
     }
 
-    /// Domain facts from an earlier scan that are still fresh.
-    async fn cached_domain(
-        &self,
-        target: &UrlCheckTarget,
-        now: DateTime<Utc>,
-    ) -> Option<DomainReputationRecord> {
-        let record = match self.domain_store {
-            Some(ref store) => store.get_domain(&target.host).await.ok()??,
+    /// Domain facts from an earlier scan, possibly an outdated one.
+    async fn known_domain(&self, target: &UrlCheckTarget) -> Option<DomainReputationRecord> {
+        match self.domain_store {
+            Some(ref store) => store.get_domain(&target.host).await.ok()?,
             // Valkey when no PostgreSQL domain_store is configured (e.g. unit tests)
             None => {
                 let raw = self
@@ -432,10 +429,9 @@ impl ReputationEngine {
                     .get(&self.remote_cache_key(target))
                     .await
                     .ok()??;
-                serde_json::from_str(&raw).ok()?
+                serde_json::from_str(&raw).ok()
             }
-        };
-        is_record_fresh(&record, now, self.domain_cache_ttl_hours).then_some(record)
+        }
     }
 
     /// Verdict for one URL from the facts about its domain. Fresh scans and cache hits both come
@@ -627,17 +623,26 @@ impl ReputationEngine {
         // Single-flight Valkey lease: others wait for the running scan instead of repeating it
         // (VirusTotal allows 4 requests per minute). Scanning twice beats waiting forever.
         let lock_key = format!("rep:scanlock:{}", target.host);
-        let give_up = tokio::time::Instant::now() + self.external_timeout + Duration::from_secs(1);
+        let lock_owner = generate_token();
+        let give_up = tokio::time::Instant::now()
+            + self.external_timeout
+            + RDAP_TIMEOUT
+            + Duration::from_secs(1);
         let mut acquired_scan_lease = false;
-        loop {
-            if let Some(cached) = self.cached_domain(&target, now).await {
+        let mut waited = false;
+        let known = loop {
+            let known = self.known_domain(&target).await;
+            if let Some(cached) = known
+                .as_ref()
+                .filter(|r| is_record_fresh(r, now, self.domain_cache_ttl_hours))
+            {
                 if acquired_scan_lease {
-                    let _ = self.cache.del(&lock_key).await;
+                    let _ = self.cache.compare_and_del(&lock_key, &lock_owner).await;
                 }
                 checked_providers.push("domain_db_cache_24h".into());
                 reasons.extend(cached.reasons.iter().cloned());
                 let (verdict, age_days, is_young) =
-                    self.judge_domain(&cached, heuristic.score, now, &mut reasons);
+                    self.judge_domain(cached, heuristic.score, now, &mut reasons);
                 return Ok(ReputationAssessment {
                     verdict: combine_verdicts(worst_verdict, verdict),
                     reasons,
@@ -649,16 +654,34 @@ impl ReputationEngine {
                 });
             }
             if acquired_scan_lease || tokio::time::Instant::now() >= give_up {
-                break;
+                break known;
             }
             acquired_scan_lease = self
                 .cache
-                .set_nx_ex(&lock_key, "1", 15)
+                .set_nx_ex(&lock_key, &lock_owner, 15)
                 .await
                 .unwrap_or(true);
             if !acquired_scan_lease {
+                waited = true;
                 tokio::time::sleep(Duration::from_millis(250)).await;
             }
+        };
+        if waited && acquired_scan_lease {
+            // The scan we waited for ended without a result, and another one now would do the same
+            let _ = self.cache.compare_and_del(&lock_key, &lock_owner).await;
+            let required = |i: &usize| self.remote_providers[*i].required;
+            return Ok(ReputationAssessment {
+                verdict: self.without_required_providers(
+                    worst_verdict,
+                    eligible_indices.iter().any(required),
+                )?,
+                reasons,
+                checked_providers,
+                had_provider_error: true,
+                heuristic_score: heuristic.score,
+                domain_age_days: None,
+                is_young_domain: false,
+            });
         }
 
         // Stage 3: Execute domain-only external checks (VT domain, GSB v4 domain, extra providers) in parallel!
@@ -838,16 +861,24 @@ impl ReputationEngine {
         // Stage 3b: RDAP fallback when VT didn't supply creation_date (skip on shared hosting)
         if registered_at.is_none() && !is_shared && !has_sensitive_subdomain(&target.host) {
             if let Some(ref rdap) = self.rdap {
-                if let Some(dt) = rdap
+                match rdap
                     .lookup_registration_date(&target.registrable_domain)
                     .await
                 {
-                    registered_at = Some(dt);
-                    checked_providers.push("rdap".into());
-                    remote_completed += 1;
+                    Ok(date) => {
+                        registered_at = date;
+                        checked_providers.push("rdap".into());
+                        remote_completed += 1;
+                    }
+                    Err(e) => {
+                        tracing::warn!(provider = "rdap", error = %e, "Domain age lookup failed");
+                        had_any_error = true;
+                    }
                 }
             }
         }
+        // The store keeps a known date, so the first request has to see it like all later ones
+        let registered_at = registered_at.or(known.and_then(|r| r.registered_at));
 
         // Stage 4: Judge this URL by the domain facts, exactly like a later request will from the cache
         let ttl = ChronoDuration::hours(self.domain_cache_ttl_hours);
@@ -887,24 +918,11 @@ impl ReputationEngine {
         }
 
         if acquired_scan_lease {
-            let _ = self.cache.del(&lock_key).await;
-        }
-
-        // Fail closed ONLY if a required provider failed and we didn't already confirm Malicious
-        if worst_verdict != ReputationVerdict::Malicious && had_required_error {
-            if self.fail_closed_on_required_error {
-                return Err(ReputationError::ProviderUnavailable(
-                    "One or more required URL reputation providers are temporarily unavailable"
-                        .into(),
-                ));
-            }
-            if worst_verdict == ReputationVerdict::Safe {
-                worst_verdict = ReputationVerdict::Unknown;
-            }
+            let _ = self.cache.compare_and_del(&lock_key, &lock_owner).await;
         }
 
         Ok(ReputationAssessment {
-            verdict: worst_verdict,
+            verdict: self.without_required_providers(worst_verdict, had_required_error)?,
             reasons,
             checked_providers,
             had_provider_error: had_any_error,
@@ -912,6 +930,23 @@ impl ReputationEngine {
             domain_age_days,
             is_young_domain,
         })
+    }
+
+    /// Fail closed ONLY if a required provider failed and we didn't already confirm Malicious.
+    fn without_required_providers(
+        &self,
+        verdict: ReputationVerdict,
+        had_required_error: bool,
+    ) -> Result<ReputationVerdict, ReputationError> {
+        if verdict == ReputationVerdict::Malicious || !had_required_error {
+            return Ok(verdict);
+        }
+        if self.fail_closed_on_required_error {
+            return Err(ReputationError::ProviderUnavailable(
+                "One or more required URL reputation providers are temporarily unavailable".into(),
+            ));
+        }
+        Ok(combine_verdicts(verdict, ReputationVerdict::Unknown))
     }
 }
 
@@ -1088,6 +1123,7 @@ mod tests {
             "https://team.com/",
             "https://strike.me/account",
             "https://www.finance.gov.au/",
+            "https://stripe.co/docs",
         ] {
             let r = evaluate_url_heuristics(&Url::parse(ok).unwrap());
             assert_eq!(r.verdict, ReputationVerdict::Safe, "{ok}: {:?}", r.reasons);
@@ -1095,6 +1131,9 @@ mod tests {
         for (bad, expected) in [
             ("https://gooogle.com/", ReputationVerdict::Suspicious),
             ("https://paypal.online/login", ReputationVerdict::Suspicious),
+            ("https://paypal.cc/login", ReputationVerdict::Suspicious),
+            ("https://binance.io/verify", ReputationVerdict::Suspicious),
+            ("https://gosuslugi.me/login", ReputationVerdict::Suspicious),
             ("https://paypal.top/login", ReputationVerdict::Malicious),
             ("https://iced-login.com/", ReputationVerdict::Malicious),
             ("https://micros0ft.com/", ReputationVerdict::Malicious),
@@ -1125,7 +1164,7 @@ mod tests {
             self.hits.fetch_add(1, Ordering::SeqCst);
             tokio::time::sleep(Duration::from_secs(1)).await;
             if self.fail {
-                return Err(ReputationError::RateLimited("quota".into()));
+                return Err(ReputationError::ProviderUnavailable("down".into()));
             }
             Ok((ReputationVerdict::Safe, None))
         }
@@ -1216,24 +1255,125 @@ mod tests {
 
     /// An RDAP server that says every domain was registered ten days ago.
     async fn young_domain_rdap() -> String {
+        let date = (Utc::now() - ChronoDuration::days(10)).to_rfc3339();
+        let body =
+            format!(r#"{{"events":[{{"eventAction":"registration","eventDate":"{date}"}}]}}"#);
+        rdap_server("200 OK", body, Duration::ZERO).await.0
+    }
+
+    /// Returns the address and the number of requests so far.
+    async fn rdap_server(
+        status: &'static str,
+        body: String,
+        delay: Duration,
+    ) -> (String, Arc<AtomicUsize>) {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let counter = hits.clone();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move {
             while let Ok((mut socket, _)) = listener.accept().await {
                 let mut buf = [0u8; 4096];
                 let _ = socket.read(&mut buf).await;
-                let date = (Utc::now() - ChronoDuration::days(10)).to_rfc3339();
-                let body = format!(
-                    r#"{{"events":[{{"eventAction":"registration","eventDate":"{date}"}}]}}"#
-                );
+                counter.fetch_add(1, Ordering::SeqCst);
+                tokio::time::sleep(delay).await;
                 let resp = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                     body.len()
                 );
                 let _ = socket.write_all(resp.as_bytes()).await;
             }
         });
-        format!("http://{addr}")
+        (format!("http://{addr}"), hits)
+    }
+
+    #[tokio::test]
+    async fn a_failed_age_lookup_does_not_hide_a_known_young_domain() {
+        let db = Arc::new(MemoryDomainReputationStore::new());
+        let young = ReputationEngine::builder(memory_cache())
+            .with_domain_store(db.clone())
+            .with_domain_age_policy(30, 24)
+            .with_rdap(Arc::new(RdapClient::new(young_domain_rdap().await)))
+            .build();
+        let url = Url::parse("https://young.example/").unwrap();
+        young.assess(&url, false).await.unwrap();
+        let mut outdated = db.get_domain("young.example").await.unwrap().unwrap();
+        outdated.last_scanned_at -= ChronoDuration::hours(25);
+        db.upsert_domain(&outdated).await.unwrap();
+
+        let (broken, _) = rdap_server("503 Busy", String::new(), Duration::ZERO).await;
+        let engine = ReputationEngine::builder(memory_cache())
+            .with_domain_store(db.clone())
+            .with_domain_age_policy(30, 24)
+            .with_remote_provider(Arc::new(CleanRemoteProvider), false)
+            .with_rdap(Arc::new(RdapClient::new(broken)))
+            .build();
+        for _ in 0..2 {
+            let got = engine.assess(&url, false).await.unwrap();
+            assert_eq!(got.verdict, ReputationVerdict::Suspicious);
+        }
+        let row = db.get_domain("young.example").await.unwrap().unwrap();
+        let later = Utc::now() + ChronoDuration::minutes(11);
+        assert!(!is_record_fresh(&row, later, 24), "asked again soon");
+    }
+
+    #[tokio::test]
+    async fn a_scan_without_a_result_is_shared_too() {
+        async fn verdicts(engine: &ReputationEngine) -> Vec<Result<(), ReputationError>> {
+            let url = Url::parse("https://example.org/").unwrap();
+            join_all((0..4).map(|_| engine.assess(&url, false)))
+                .await
+                .into_iter()
+                .map(|r| r.map(|_| ()))
+                .collect()
+        }
+
+        // The registry has no date, which is an answer
+        let (no_date, lookups) = rdap_server("404 Not Found", String::new(), Duration::ZERO).await;
+        let engine = ReputationEngine::builder(memory_cache())
+            .with_rdap(Arc::new(RdapClient::new(no_date)))
+            .build();
+        for _ in 0..2 {
+            assert!(verdicts(&engine).await.iter().all(|r| r.is_ok()));
+        }
+        assert_eq!(lookups.load(Ordering::SeqCst), 1);
+
+        // An outage, which each request has to notice if the provider is required
+        for required in [false, true] {
+            let down = Arc::new(SlowProvider {
+                hits: AtomicUsize::new(0),
+                fail: true,
+            });
+            let engine = ReputationEngine::builder(memory_cache())
+                .with_remote_provider(down.clone(), required)
+                .with_fail_closed_on_required_error(true)
+                .build();
+            let results = verdicts(&engine).await;
+            assert!(
+                results.iter().all(|r| r.is_err() == required),
+                "{results:?}"
+            );
+            assert_eq!(down.hits.load(Ordering::SeqCst), 1);
+        }
+
+        // Providers and the age lookup one after the other, both within their limits
+        let slow = Arc::new(SlowProvider {
+            hits: AtomicUsize::new(0),
+            fail: false,
+        });
+        let delay = Duration::from_millis(1500);
+        let (rdap, _) = rdap_server("404 Not Found", String::new(), delay).await;
+        let engine = ReputationEngine::builder(memory_cache())
+            .with_remote_provider(slow.clone(), false)
+            .with_external_timeout(Duration::from_millis(1200))
+            .with_rdap(Arc::new(RdapClient::new(rdap)))
+            .build();
+        assert!(verdicts(&engine).await.iter().all(|r| r.is_ok()));
+        assert_eq!(slow.hits.load(Ordering::SeqCst), 1);
+    }
+
+    fn memory_cache() -> Arc<MemoryEphemeralStore> {
+        Arc::new(MemoryEphemeralStore::new(Arc::new(SystemClock)))
     }
 
     #[tokio::test]

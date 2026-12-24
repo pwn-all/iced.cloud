@@ -216,12 +216,18 @@ async fn query_a_and_aaaa(
                 RCODE_NOERROR
             } else if a.rcode == RCODE_NXDOMAIN || aaaa.rcode == RCODE_NXDOMAIN {
                 RCODE_NXDOMAIN
-            } else if a.rcode == RCODE_SERVFAIL && aaaa.rcode == RCODE_SERVFAIL {
-                RCODE_SERVFAIL
+            } else if a.rcode == RCODE_NOERROR && aaaa.rcode == RCODE_NOERROR {
+                RCODE_NOERROR
             } else {
-                a.rcode
+                RCODE_SERVFAIL // One failed query is enough: the address may be behind it
             };
             Ok(ResolverAnswer { rcode, ips })
+        }
+        // An empty answer for one address family says nothing about the other
+        (Ok(one), Err(e)) | (Err(e), Ok(one))
+            if one.ips.is_empty() && one.rcode != RCODE_NXDOMAIN =>
+        {
+            Err(e)
         }
         (Ok(one), Err(_)) | (Err(_), Ok(one)) => Ok(one),
         (Err(e1), Err(_)) => Err(e1),
@@ -444,6 +450,46 @@ mod tests {
             parsed.ips,
             vec![IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))]
         );
+    }
+
+    /// A resolver that answers without addresses, with one RCODE per address family. `None` stays
+    /// silent.
+    async fn empty_resolver(a: Option<u8>, aaaa: Option<u8>) -> String {
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = socket.local_addr().unwrap().to_string();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            while let Ok((len, from)) = socket.recv_from(&mut buf).await {
+                let qtype = u16::from_be_bytes([buf[len - 4], buf[len - 3]]);
+                if let Some(rcode) = if qtype == QTYPE_A { a } else { aaaa } {
+                    buf[2] = 0x81;
+                    buf[3] = 0x80 | rcode;
+                    let _ = socket.send_to(&buf[..len], from).await;
+                }
+            }
+        });
+        addr
+    }
+
+    #[tokio::test]
+    async fn a_failed_query_does_not_prove_that_a_domain_has_no_address() {
+        let (none, failed) = (Some(RCODE_NOERROR), Some(RCODE_SERVFAIL));
+        for (a, aaaa, expected) in [
+            (None, none, None),
+            (none, None, None),
+            (failed, None, None),
+            (failed, none, failed),
+            (none, failed, failed),
+            (none, Some(5), failed),
+            (none, none, none),
+            (None, Some(RCODE_NXDOMAIN), Some(RCODE_NXDOMAIN)),
+        ] {
+            let resolver = empty_resolver(a, aaaa).await;
+            let timeout = Duration::from_millis(100);
+            let answer = query_a_and_aaaa(&resolver, "example.org", timeout).await;
+            let rcode = answer.ok().map(|r| r.rcode);
+            assert_eq!(rcode, expected, "A: {a:?}, AAAA: {aaaa:?}");
+        }
     }
 
     #[test]
