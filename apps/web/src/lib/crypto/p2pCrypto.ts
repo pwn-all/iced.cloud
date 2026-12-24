@@ -122,7 +122,7 @@ export function validatePinOrPassword(value: string, kind: 'pin' | 'password'): 
 	};
 }
 
-/** Generate a CSPRNG 256-bit single-use resume ticket (hex-encoded, never logged or persisted). */
+/** Generate a CSPRNG 256-bit resume ticket (hex-encoded, never logged or persisted). */
 export function generateResumeTicket(): string {
 	const bytes = new Uint8Array(32);
 	crypto.getRandomValues(bytes);

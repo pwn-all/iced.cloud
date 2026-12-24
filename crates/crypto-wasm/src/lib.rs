@@ -294,8 +294,8 @@ impl Default for WasmSha256 {
     }
 }
 
-/// Computes a session-bound, domain-separated SHA-256 proof binding a single-use
-/// encrypted-channel resume ticket to the fresh post-quantum `session_id_hex`.
+/// Computes a session-bound, domain-separated SHA-256 proof binding a
+/// resume ticket from the encrypted channel to the fresh post-quantum `session_id_hex`.
 #[wasm_bindgen]
 pub fn wasm_compute_resume_proof(ticket: &str, session_id_hex: &str) -> String {
     let mut h = Sha256::new();

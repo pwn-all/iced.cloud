@@ -1125,6 +1125,65 @@ describe('restoring a room', () => {
 	});
 });
 
+describe('resume ticket of the host', () => {
+	const proof = (from_peer_id: string, ticket: unknown) =>
+		({ type: 'crypto_resume_proof', from_peer_id, proof: `${ticket}/session` });
+	const connections = () => FakePeerConnection.rooms.map((pc) => pc.main);
+
+	/** The receiver of a broken transfer comes back as `p2` and proves its ticket. */
+	async function resuming() {
+		const { ws, dc } = await sending();
+		const { ticket } = dc.frames.find((f) => f.body?.type === 'resume_ticket')!.body!;
+		dc.close();
+		await authenticate(ws, 'p2');
+		await ws.receive(proof('p2', ticket));
+		expect(ws.last('host_approve_peer')).toMatchObject({ peer_id: 'p2' });
+		return { ws, ticket };
+	}
+
+	it('still works when the connection it was used for never came up', async () => {
+		const { ws, ticket } = await resuming();
+		await ws.receive({ type: 'peer_disconnected', peer_id: 'p2' });
+		await authenticate(ws, 'p3');
+		await ws.receive(proof('p3', ticket));
+		expect(ws.last('host_approve_peer')).toMatchObject({ peer_id: 'p3' });
+		const dc = connections().at(-1)!;
+		dc.open();
+		await settle();
+		// Only a fresh start sends the file list before the receiver names its checkpoint.
+		expect(dc.log()).toEqual(['resume_ticket']);
+	});
+
+	it('serves one connection at a time', async () => {
+		const { ws, ticket } = await resuming();
+		connections().at(-1)!.open();
+		await settle();
+		await authenticate(ws, 'p3');
+		await ws.receive(proof('p3', ticket));
+		expect(connections().map((dc) => dc.readyState)).toEqual(['closed', 'closed', 'connecting']);
+		connections().at(-1)!.open();
+		await settle();
+		expect(connections().at(-1)!.log()).toEqual(['resume_ticket']);
+	});
+
+	it('is worthless after the host declined the receiver', async () => {
+		const { ws, ticket } = await resuming();
+		const dc = connections().at(-1)!;
+		dc.open();
+		await settle();
+		await dc.receive(control({
+			type: 'resume_request', completed_file_ids: [], current_file_id: 1,
+			byte_offset: 0, expected_chunk_index: 0, prefix_sha256_hex: ''
+		}));
+		expect(dc.log()).toContain('resume_accepted');
+		await click('Cancel & Disconnect');
+		await authenticate(ws, 'p3');
+		for (const known of [ticket, dc.frames[0].body!.ticket]) await ws.receive(proof('p3', known));
+		expect(ws.last('host_approve_peer')).toMatchObject({ peer_id: 'p2' });
+		expect(button('Send files to Name p3')).toBeDefined();
+	});
+});
+
 describe('connection deadline of the host', () => {
 	it('says so when no other route can be tried because the server is unreachable', async () => {
 		const ws = await openHost({

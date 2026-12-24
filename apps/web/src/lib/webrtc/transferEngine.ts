@@ -3138,7 +3138,7 @@ export class HostFileSender {
 		let chunkPayloadBytes = this.computeSafeChunkPayloadBytes(pc);
 		this.negotiatedPayloadBytes = chunkPayloadBytes;
 
-		// Deliver fresh single-use resume ticket inside the PQ-encrypted channel
+		// Deliver a fresh resume ticket inside the PQ-encrypted channel
 		if (options?.resumeTicket) {
 			await this.sendResumeTicket(options.resumeTicket, options.roomId);
 			if (this.cancelled) return;

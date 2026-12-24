@@ -393,7 +393,7 @@ export function decodeRttProbe(data: unknown): number | null {
 export interface HostSendOptions {
 	/** Round-trip probe channel on the control connection (see `openRttChannel`). */
 	rttChannel?: RTCDataChannel | null;
-	/** Fresh single-use 256-bit resume ticket delivered inside the PQ-encrypted DataChannel. */
+	/** Fresh 256-bit resume ticket delivered inside the PQ-encrypted DataChannel. */
 	resumeTicket?: string;
 	/** Room ID that a receiver needs to come back with this ticket. */
 	roomId?: string;

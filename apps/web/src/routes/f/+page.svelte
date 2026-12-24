@@ -741,6 +741,7 @@
 		closeHostPc(peerId);
 		hostActiveAttempt.delete(peerId);
 		hostPeerQueues.delete(peerId);
+		hostPeerResumeExpected.delete(peerId);
 		hostPeerResumeUnknown.delete(peerId);
 		const hsEntry = hostHandshakes.get(peerId);
 		if (hsEntry) {
@@ -1123,16 +1124,25 @@
 						break;
 					}
 				}
-				// Atomic synchronous recheck + delete (prevents concurrent double-redemption!)
+				// No await from this check to the hand-over: a ticket never serves two connections.
 				if (
 					matchedTicket &&
 					matchedEntry &&
 					hostResumeTickets.get(matchedTicket) === matchedEntry &&
-					matchedEntry.expiresAt > Date.now() &&
-					hostResumeTickets.delete(matchedTicket)
+					matchedEntry.expiresAt > Date.now()
 				) {
+					const previous = matchedEntry.peerId;
+					if (previous === fromPeer) break;
+					// The receiver uses this ticket until a new connection delivers the next
+					// one, so it stays valid. Any other ticket of the transfer is void.
+					revokeHostTicketsForPeer(previous);
+					matchedEntry.peerId = fromPeer;
+					hostResumeTickets.set(matchedTicket, matchedEntry);
+					cleanupPeer(previous);
+					updatePeer(previous, { stage: 'disconnected' });
+					hostPeerResumeExpected.add(fromPeer);
 					noticeMsg = 'Reconnected peer verified with fresh post-quantum keys — resuming from checkpoint.';
-					await approveAndSendToPeer(fromPeer, true);
+					await approveAndSendToPeer(fromPeer);
 				} else {
 					hostPeerResumeUnknown.add(fromPeer);
 					noticeMsg = 'A receiver wants to continue an interrupted transfer that this page cannot verify. Send starts it again from the beginning.';
@@ -1294,7 +1304,7 @@
 		}
 	}
 
-	async function approveAndSendToPeer(peerId: string, isResume = false) {
+	async function approveAndSendToPeer(peerId: string) {
 		const session = hostSessions.get(peerId);
 		if (!hostData || !session) return;
 		if (hostWs?.readyState !== WebSocket.OPEN) {
@@ -1307,14 +1317,8 @@
 		void wakeLock?.setActive(true);
 
 		// Best-effort local-only prewarm from explicit user click (never prompts mic/cam)
-		if (!isResume) {
+		if (!hostPeerResumeExpected.has(peerId)) {
 			void prewarmLocalNetworkAccess();
-		}
-
-		if (isResume) {
-			hostPeerResumeExpected.add(peerId);
-		} else {
-			hostPeerResumeExpected.delete(peerId);
 		}
 
 		// Explicitly authorize this single peer on signaling server -> unlocks SDP/ICE!
@@ -1986,9 +1990,9 @@
 							}
 						}
 					);
-					// Only revoke ticket on clean completion or explicit user cancel — NEVER on transport loss!
+					// Only revoke tickets on clean completion or explicit user cancel — NEVER on transport loss!
 					if (!sender.wasTransportLost()) {
-						hostResumeTickets.delete(ticket);
+						revokeHostTicketsForPeer(peerId);
 					}
 				} catch (err) {
 					if (hostDcs.get(peerId) === dc) {
@@ -2033,7 +2037,6 @@
 
 	function rejectPeer(peerId: string) {
 		revokeHostTicketsForPeer(peerId);
-		hostPeerResumeExpected.delete(peerId);
 		if (hostWs?.readyState === WebSocket.OPEN) {
 			hostWs.send(JSON.stringify({ type: 'host_reject_peer', peer_id: peerId }));
 		}
