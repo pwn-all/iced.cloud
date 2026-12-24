@@ -173,6 +173,8 @@ function decodeFrame(wire: Uint8Array) {
 const control = (body: object) => encodeFrame(FRAME_CONTROL, new TextEncoder().encode(JSON.stringify(body)));
 
 let sessions = 0;
+let openLaneFrame = async (wire: Uint8Array) => decodeFrame(wire);
+
 function fakeSession(): AsyncTransferSession {
 	const id = ++sessions;
 	return {
@@ -180,7 +182,7 @@ function fakeSession(): AsyncTransferSession {
 		sessionIdHex: `session-${id}`,
 		getTxDataSeq: () => 0n,
 		getTxControlSeq: () => 0n,
-		deriveLane: async () => fakeSession(),
+		deriveLane: async () => ({ ...fakeSession(), openFrame: (wire: Uint8Array) => openLaneFrame(wire) }),
 		sealFrame: async (type: number, file: number, chunk: bigint, flags: number, plaintext: Uint8Array) =>
 			encodeFrame(type, plaintext, file, Number(chunk), flags),
 		openFrame: async (wire: Uint8Array) => decodeFrame(wire),
@@ -311,6 +313,7 @@ beforeEach(() => {
 	vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
 	FakePeerConnection.all = [];
 	sessions = 0;
+	openLaneFrame = async (wire) => decodeFrame(wire);
 	crypto.load.mockResolvedValue(engine);
 	engine.hostHandshakeRespond.mockClear();
 });
@@ -686,6 +689,31 @@ describe('receiver during a transfer', () => {
 		await dc.receive(encodeFrame(FRAME_FILE_CHUNK, new Uint8Array(4), 9, 0));
 		expect(atForm()).toBe(true);
 		expect(alertText()).toContain('Unknown file_id 9');
+	});
+});
+
+describe('receiver after a failed transfer', () => {
+	it('keeps the reason and the next attempt when a frame of an old lane fails later', async () => {
+		const { ws, dc } = await receiving();
+		await ws.receive({
+			type: 'rtc_offer', from_peer_id: HOST.hostPeerId, sdp: 'v=0', stage: 'auto',
+			attempt_id: 1, lane_id: 1, lane_incarnation: 1
+		});
+		const lane = new FakeChannel('iced-lane-1');
+		lastRoom().ondatachannel!({ channel: lane });
+		lane.open();
+		let fail = (_err: unknown) => {};
+		openLaneFrame = () => new Promise((_, reject) => (fail = reject));
+		await lane.receive(chunkFrame(1));
+		await dc.receive(encodeFrame(FRAME_FILE_CHUNK, new Uint8Array(4), 9, 0));
+		expect(alertText()).toContain('Unknown file_id 9');
+		await submitPin();
+		expect(atForm()).toBe(false);
+
+		fail(undefined);
+		await settle();
+		expect(atForm()).toBe(false);
+		expect(text()).not.toContain('tag verification failed');
 	});
 });
 

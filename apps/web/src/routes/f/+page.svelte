@@ -759,6 +759,8 @@
 	}
 
 	function closeReceiverPc(preserveAttemptId?: number, preserveSaver = false) {
+		// A late error of the closed connection must not touch the next attempt.
+		receiverSessionGen += 1;
 		clearReceiverStallTimer();
 		closeReceiverLanes();
 		if (receiverPrimaryDc) {
@@ -2970,7 +2972,6 @@
 			: SIMULTANEOUS_ICE_TIMEOUT_MS;
 		const isResumingTransfer = Boolean(activeReceiverSaver?.isSuspended());
 		closeReceiverPc(attemptId, isResumingTransfer);
-		receiverSessionGen += 1;
 		receiverLaneIncarnations.clear();
 		receiverActiveAttempt = attemptId;
 		if (!isResumingTransfer) {
