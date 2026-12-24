@@ -308,17 +308,17 @@ try {
 	]);
 	const routeMatched = [hostPairs, peerPairs].every((pairs) => pairs.length > 0 && pairs.every(Boolean));
 	const verified = (await stat(file)).size === bytes && await digest(file) === expected;
-	const ok = verified && measuredBytes === bytes &&
+	const bulk = last - first;
+	const ok = verified && routeMatched && bulk > 0 && measuredBytes === bytes &&
 		(!holdMs || arrivals.hold?.recoveredMs !== undefined) &&
 		(!secondHoldMs || arrivals.secondHold?.recoveredMs !== undefined);
-	const bulk = last - first;
 	console.log(JSON.stringify({
 		startWall: new Date(start).toISOString(), version: browser.version(), bytes, ok, maxWire,
 		...(direct ? { direct: routeMatched } : { relay: routeMatched }), verified, measuredBytes, duplicateBytes,
 		counts: hostPairs.length + peerPairs.length, total: done - start, fromApproval: done - approved,
 		toFirst: first - approved, bulk, tail: done - last, dataSeals, arrivals, logs: samples
 	}));
-	if (!ok || !routeMatched || !(bulk > 0)) process.exitCode = 1;
+	if (!ok) process.exitCode = 1;
 } finally {
 	clearInterval(ticker);
 	await Promise.all([browser.close(), second?.close()]);
