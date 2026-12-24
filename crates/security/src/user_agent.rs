@@ -51,7 +51,9 @@ impl UserAgentAnalyzer {
         if let Some(h) = hint_os {
             // `navigator.platform` of a browser on Android names the kernel, such as "Linux armv8l"
             let android = ua_os == OsPlatform::Android && h == OsPlatform::Linux;
-            if ua_os != OsPlatform::Other && h != ua_os && !android {
+            // A platform without a name here, such as "FreeBSD amd64", contradicts nothing
+            let known = ua_os != OsPlatform::Other && h != OsPlatform::Other;
+            if known && h != ua_os && !android {
                 consistency_risk_score = consistency_risk_score.saturating_add(35);
             }
         }
@@ -227,10 +229,13 @@ mod tests {
     }
 
     #[test]
-    fn a_linux_hint_fits_android_only() {
+    fn a_hint_counts_only_when_it_contradicts_the_browser() {
         let android = "Mozilla/5.0 (Linux; Android 16; Pixel 9) AppleWebKit/537.36 Chrome/143.0.0.0 Mobile Safari/537.36";
         let windows = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/143.0.0.0 Safari/537.36";
+        let bsd = "Mozilla/5.0 (X11; FreeBSD amd64; rv:146.0) Gecko/20100101 Firefox/146.0";
         for (ua, hint, consistent) in [
+            (bsd, "FreeBSD amd64", true),
+            (bsd, "Win32", false),
             (android, "Linux armv8l", true),
             (android, "Linux aarch64", true),
             (android, "Win32", false),
