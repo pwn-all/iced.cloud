@@ -832,6 +832,21 @@
 		return resolveSignalingWsUrl(roomApiBase);
 	}
 
+	/** Ping the server. After a network change a dead connection can look open, but nothing answers. */
+	function keepAlive(ws: WebSocket) {
+		let heard = true;
+		ws.addEventListener('message', () => (heard = true));
+		return setInterval(() => {
+			if (ws.readyState !== WebSocket.OPEN) return;
+			if (!heard) {
+				ws.close();
+				return;
+			}
+			heard = false;
+			ws.send(JSON.stringify({ type: 'ping' }));
+		}, 25_000);
+	}
+
 	async function ensureCrypto(): Promise<AsyncCryptoEngine> {
 		// The shared loader invalidates failed workers between attempts.
 		cryptoEngine = await loadAsyncCryptoEngine();
@@ -873,11 +888,7 @@
 				})
 			);
 			clearHostPingTimer();
-			hostPingTimer = setInterval(() => {
-				if (hostWs === ws && ws.readyState === WebSocket.OPEN) {
-					ws.send(JSON.stringify({ type: 'ping' }));
-				}
-			}, 25_000);
+			hostPingTimer = keepAlive(ws);
 		};
 
 		ws.onmessage = (ev) => {
@@ -2406,11 +2417,7 @@
 					})
 				);
 				clearReceiverPingTimer();
-				receiverPingTimer = setInterval(() => {
-					if (receiverWs === ws && ws.readyState === WebSocket.OPEN) {
-						ws.send(JSON.stringify({ type: 'ping' }));
-					}
-				}, 25_000);
+				receiverPingTimer = keepAlive(ws);
 			};
 
 			const disconnected = () => {

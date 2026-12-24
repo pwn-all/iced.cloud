@@ -26,6 +26,8 @@ class FakeSocket extends EventTarget {
 	static all: FakeSocket[] = [];
 	readyState = 0;
 	bufferedAmount = 0;
+	/** Like after a network change that nobody told the browser about. */
+	dead = false;
 	sent: Array<Record<string, unknown>> = [];
 	onopen: (() => void) | null = null;
 	onclose: (() => void) | null = null;
@@ -37,7 +39,14 @@ class FakeSocket extends EventTarget {
 	}
 	send(data: string) {
 		if (this.readyState !== 1) throw new Error('Socket is not open.');
-		this.sent.push(JSON.parse(data));
+		const message = JSON.parse(data);
+		this.sent.push(message);
+		if (message.type === 'ping' && !this.dead) queueMicrotask(() => this.deliver({ type: 'pong' }));
+	}
+	private deliver(message: object) {
+		const data = JSON.stringify(message);
+		this.onmessage?.({ data });
+		this.dispatchEvent(new MessageEvent('message', { data }));
 	}
 	open() {
 		this.readyState = 1;
@@ -51,7 +60,7 @@ class FakeSocket extends EventTarget {
 		this.dispatchEvent(new Event('close'));
 	}
 	async receive(...messages: object[]) {
-		for (const message of messages) this.onmessage?.({ data: JSON.stringify(message) });
+		for (const message of messages) this.deliver(message);
 		await settle();
 	}
 	types() {
@@ -473,6 +482,16 @@ describe('host connection to the server', () => {
 		await settle();
 		expect(FakeSocket.all.length).toBe(2);
 		await vi.advanceTimersByTimeAsync(60_000);
+		expect(FakeSocket.all.length).toBe(2);
+	});
+
+	it('notices a connection that died silently', async () => {
+		const ws = await openHost();
+		await vi.advanceTimersByTimeAsync(120_000);
+		expect(FakeSocket.all.length).toBe(1);
+		ws.dead = true;
+		await vi.advanceTimersByTimeAsync(55_000);
+		expect(ws.readyState).toBe(FakeSocket.CLOSED);
 		expect(FakeSocket.all.length).toBe(2);
 	});
 
