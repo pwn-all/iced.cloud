@@ -79,7 +79,9 @@ fi
 if [[ -n "${ICED_PHISHTANK_KEY:-}" ]]; then
   tmp_gz="${FEED_DIR}/.phishtank.csv.gz.tmp.$$"
   tmp_csv="${FEED_DIR}/.phishtank.csv.tmp.$$"
-  if curl "${CURL_OPTS[@]}" -o "${tmp_gz}" "https://data.phishtank.com/data/${ICED_PHISHTANK_KEY}/online-valid.csv.gz"; then
+  # The address contains the key, and every local user can read the arguments of a process
+  if printf 'url = "https://data.phishtank.com/data/%s/online-valid.csv.gz"\n' "${ICED_PHISHTANK_KEY}" \
+    | curl "${CURL_OPTS[@]}" -o "${tmp_gz}" --config -; then
     if gzip -dc "${tmp_gz}" > "${tmp_csv}"; then
       store_feed "${tmp_csv}" "phishtank.csv" "${CSV_ENTRY}" || true
     else

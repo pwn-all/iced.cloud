@@ -57,7 +57,8 @@ esac'
 stub curl '
 out=/dev/stdout; url=""; format=""; fail=0; insecure=0; code=200; body=""
 while [[ $# -gt 0 ]]; do case "$1" in
-  -o) out="$2"; shift ;; -w) format="$2"; shift ;; -k) insecure=1 ;; -d|-H|-X) shift ;; -f*) fail=1 ;; http*) url="$1" ;;
+  -o) out="$2"; shift ;; -w) format="$2"; shift ;; -k) insecure=1 ;; -d|-H|-X) shift ;;
+  --config) url="$(sed -n "s/^url = \"\(.*\)\"$/\1/p")"; shift ;; -f*) fail=1 ;; http*) url="$1" ;;
 esac; shift; done
 case "${url}" in
   */SHA256SUMS) [[ -z "${NO_RELEASE:-}" ]] || exit 22
