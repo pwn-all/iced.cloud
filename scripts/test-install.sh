@@ -60,7 +60,8 @@ case "${url}" in
   */SHA256SUMS) [[ -z "${NO_RELEASE:-}" ]] || exit 22
     (cd "$(dirname "${out}")" && cp /release/* . && sha256sum *.tar.gz > SHA256SUMS); exit ;;
   */releases/download/*) exit 0 ;;
-  */online-valid.csv.gz) echo "${url}" > /tmp/phishtank; exit 22 ;;
+  */online-valid.csv.gz) echo "${url}" > /tmp/phishtank; [[ -e /tmp/feed.csv ]] || exit 22; gzip -c /tmp/feed.csv > "${out}"; exit ;;
+  */urlhaus-filter-domains-online.txt) [[ -e /tmp/feed ]] || exit 22; body="$(cat /tmp/feed)" ;;
   */readyz) body="{\"status\":\"ready\"}"; [[ -z "${NOT_READY:-}" ]] || { code=503; body="{\"status\":\"degraded\"}"; } ;;
   */torbulkexitlist) [[ -e /tmp/tor ]] || exit 22; body="$(cat /tmp/tor)" ;;
   */api/v1/links/preview) code="${PREVIEW_CODE:-403}" ;;
@@ -199,8 +200,27 @@ check "a missing release is an error" eval '! missing_release'
 check "no other version is installed instead" test ! -e "${APP}/.env"
 
 echo 'export ICED_PHISHTANK_KEY="abc123" # feed' > /tmp/feeds.env
-ICED_REPUTATION_FEED_DIR=/tmp/feeds ICED_ENV_FILE=/tmp/feeds.env bash /repo/infrastructure/reputation/update-feeds.sh >/dev/null 2>&1
+refresh_feeds() { ICED_REPUTATION_FEED_DIR=/tmp/feeds ICED_ENV_FILE=/tmp/feeds.env bash /repo/infrastructure/reputation/update-feeds.sh > /tmp/out.log 2>&1; }
+stored() { cmp -s /tmp/feed "/tmp/feeds/urlhaus-domains.txt"; }
+refresh_feeds
 check "the feed update reads a quoted key" grep -q "/data/abc123/online-valid" /tmp/phishtank
+header='# Title: Online Malicious Domains'
+for list in "${header}"$'\n1.example.org\n2.example.org\n::ffff:b2a2:ecde' "0.0.0.0 bad.example.org"$'\r' '||bad.example.org^' \
+  'https://bad.example.org/login?a=1' "${header}"; do
+  echo "${list}" > /tmp/feed
+  check "a feed is stored: ${list##*$'\n'}" eval 'refresh_feeds && stored'
+done
+printf '%s\n' "${header}" {1..50}.example.org > /tmp/feed; refresh_feeds; cp /tmp/feed /tmp/feed.good
+for bad in $'<!doctype html>\n<title>Maintenance</title>\n<p>\nback soon' '404: Not Found' '{"error":"rate limit"}' ''; do
+  echo "${bad}" > /tmp/feed
+  check "a page instead of a feed is not an error" refresh_feeds
+  check "but the good feed stays" cmp -s /tmp/feed.good /tmp/feeds/urlhaus-domains.txt
+done
+printf '%s\n' phish_id,url,phish_detail_url '1,"https://bad.example.org/",x' > /tmp/feed.csv; refresh_feeds; cp /tmp/feed.csv /tmp/feed.good
+echo '<html>' > /tmp/feed.csv
+check "a page instead of the PhishTank list is not an error" refresh_feeds
+check "but the good list stays" cmp -s /tmp/feed.good /tmp/feeds/phishtank.csv
+rm /tmp/feed /tmp/feed.csv
 
 # --dir wins over the checkout this runs in, also as a relative path
 fresh

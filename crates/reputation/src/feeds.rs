@@ -280,6 +280,8 @@ impl ThreatFeedStore {
                             None => *mtime,
                         });
                         tracing::info!(feed = name.as_str(), entries = count, "Loaded threat feed");
+                    } else {
+                        tracing::warn!(feed = name.as_str(), "Threat feed has no usable entries");
                     }
                 }
                 Err(e) => {

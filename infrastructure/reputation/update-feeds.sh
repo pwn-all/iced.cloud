@@ -20,23 +20,34 @@ CURL_OPTS=(
 
 mkdir -p "${FEED_DIR}"
 
+# Domains (also as hosts or adblock lines), IPv6 addresses and URLs
+FEED_ENTRY='^(((0\.0\.0\.0|127\.0\.0\.1|::1?)[[:space:]]+)?(\|\||\*\.)?[[:alnum:]_-]+(\.[[:alnum:]_-]+)+\.?\^?|[0-9A-Fa-f:]*:[0-9A-Fa-f:]+|https?://[^[:space:]<>"]+)[[:space:]]*$'
+CSV_ENTRY='^(phish_id|[0-9]+),'
+
+# An error page would replace the last good copy, as with the Tor list in update-geoip.sh. Feeds may
+# be short, or empty but for their header, and real ones have a few odd lines: most must be entries.
+store_feed() { # file, name, pattern of an entry
+  local file="$1" name="$2" entries others
+  entries="$(LC_ALL=C grep -acE "$3" "${file}" || true)"
+  others="$(LC_ALL=C grep -avE "$3" "${file}" | LC_ALL=C grep -acvE '^[[:space:]]*([#!;].*)?$' || true)"
+  if grep -aq '[^[:space:]]' "${file}" && ((entries > others || others == 0)); then
+    chmod 0644 "${file}" # Public data, and the API runs as another user
+    mv -f "${file}" "${FEED_DIR}/${name}"
+    echo "[ok] updated ${name} (${entries} entries)"
+  else
+    rm -f "${file}"
+    echo "[warn] ${name} is damaged; keeping previous snapshot" >&2
+    return 1
+  fi
+}
+
 fetch_atomic() {
   local name="$1"
   local url="$2"
-  local target="${FEED_DIR}/${name}"
   local tmp="${FEED_DIR}/.${name}.tmp.$$"
 
   if curl "${CURL_OPTS[@]}" -o "${tmp}" "${url}"; then
-    if [[ -s "${tmp}" ]]; then
-      chmod 0644 "${tmp}"
-      mv -f "${tmp}" "${target}"
-      echo "[ok] updated ${name} ($(wc -l < "${target}") lines)"
-      return 0
-    else
-      rm -f "${tmp}"
-      echo "[warn] empty response for ${name}, keeping previous snapshot" >&2
-      return 1
-    fi
+    store_feed "${tmp}" "${name}" "${FEED_ENTRY}"
   else
     rm -f "${tmp}"
     echo "[warn] failed to fetch ${name} from ${url}, keeping previous snapshot" >&2
@@ -69,10 +80,8 @@ if [[ -n "${ICED_PHISHTANK_KEY:-}" ]]; then
   tmp_gz="${FEED_DIR}/.phishtank.csv.gz.tmp.$$"
   tmp_csv="${FEED_DIR}/.phishtank.csv.tmp.$$"
   if curl "${CURL_OPTS[@]}" -o "${tmp_gz}" "https://data.phishtank.com/data/${ICED_PHISHTANK_KEY}/online-valid.csv.gz"; then
-    if gzip -dc "${tmp_gz}" > "${tmp_csv}" && [[ -s "${tmp_csv}" ]]; then
-      chmod 0644 "${tmp_csv}" # Public data, and the API runs as another user
-      mv -f "${tmp_csv}" "${FEED_DIR}/phishtank.csv"
-      echo "[ok] updated phishtank.csv ($(wc -l < "${FEED_DIR}/phishtank.csv") lines)"
+    if gzip -dc "${tmp_gz}" > "${tmp_csv}"; then
+      store_feed "${tmp_csv}" "phishtank.csv" "${CSV_ENTRY}" || true
     else
       rm -f "${tmp_csv}"
       echo "[warn] failed to decompress phishtank.csv.gz" >&2

@@ -92,7 +92,7 @@ curl -fsS https://<your-domain>/readyz
 ## 3. Keeping Threat Feeds & GeoIP Fresh
 
 `install.sh` automatically configures `/etc/cron.d/iced-cloud-feeds`:
-- **Local Anti-Phishing & Anti-Malware Feeds** (`./infrastructure/reputation/update-feeds.sh`) — refreshed every **30 minutes** into `./data/reputation` (`iced-api` atomically reloads changed files every 60s via `ArcSwap` with zero downtime).
+- **Local Anti-Phishing & Anti-Malware Feeds** (`./infrastructure/reputation/update-feeds.sh`) — refreshed every **30 minutes** into `./data/reputation` (`iced-api` atomically reloads changed files every 60s via `ArcSwap` with zero downtime). A download that is not a list, such as an error page, does not replace the last good copy; `/var/log/iced-feeds.log` names the feed.
 - **Tor Exit List & MaxMind GeoLite2** (`./scripts/update-geoip.sh`) — refreshed daily using `.maxmind.env` (`chmod 600`). The API loads changed files within a minute.
 
 ---
