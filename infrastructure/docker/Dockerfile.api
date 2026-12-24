@@ -1,7 +1,7 @@
 # Hardened, reproducible multi-stage production Dockerfile for iced-api (Rust)
 # Runs as non-root user, minimal attack surface, digest-pinned base images.
 
-FROM rust:1.100.1-slim-trixie@sha256:391b75c3f92c9be38199a8c5b93a4e05394f1b33e288aac99f327706f918a578 AS builder
+FROM rust:1.100.1-slim-trixie@sha256:ad7ede69a91f2774ba938f9beeb7971568f056854f269b7be7b27cfb4d72062e AS builder
 WORKDIR /src
 
 ENV CARGO_INCREMENTAL=0 \
@@ -18,7 +18,7 @@ COPY migrations ./migrations
 
 RUN cargo build --locked --release --bin iced-api
 
-FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0 AS runtime
+FROM debian:trixie-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979 AS runtime
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates curl libssl3t64 \
     && rm -rf /var/lib/apt/lists/* \
