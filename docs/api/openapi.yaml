@@ -125,7 +125,7 @@ paths:
                 platform_hint: { type: string }
       responses:
         "200": { description: Destination URL }
-        "400": { description: Missing or wrong proof of work (POW_INVALID) }
+        "400": { description: Wrong proof of work (POW_INVALID) }
         "403": { description: Geo, Tor, VPN, OS, or malicious destination block }
         "404": { description: Link expired, melted, or unavailable }
         "429": { description: Too many requests from this address }
