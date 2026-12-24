@@ -30,7 +30,6 @@ use iced_common::ReputationVerdict;
 use iced_storage::{
     is_record_fresh, DomainReputationRecord, DomainReputationStore, EphemeralStore,
 };
-use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -39,6 +38,9 @@ use thiserror::Error;
 use url::Url;
 
 type HmacSha256 = Hmac<Sha256>;
+
+/// How long a scan counts when a provider failed or was over its quota.
+const INCOMPLETE_SCAN_TTL_MINUTES: i64 = 10;
 
 #[derive(Debug, Error)]
 pub enum ReputationError {
@@ -189,13 +191,6 @@ struct ManagedProvider {
     provider: Arc<dyn ReputationProvider>,
     breaker: CircuitBreaker,
     required: bool,
-}
-
-#[derive(Serialize, Deserialize)]
-struct CachedRemoteVerdict {
-    verdict: ReputationVerdict,
-    #[serde(default)]
-    reasons: Vec<String>,
 }
 
 /// Builder for configuring `ReputationEngine` with local feeds, heuristics, domain-only VirusTotal v3,
@@ -422,6 +417,65 @@ impl ReputationEngine {
         format!("rep:v3:domain:{tag}")
     }
 
+    /// Domain facts from an earlier scan that are still fresh.
+    async fn cached_domain(
+        &self,
+        target: &UrlCheckTarget,
+        now: DateTime<Utc>,
+    ) -> Option<DomainReputationRecord> {
+        let record = match self.domain_store {
+            Some(ref store) => store.get_domain(&target.host).await.ok()??,
+            // Valkey when no PostgreSQL domain_store is configured (e.g. unit tests)
+            None => {
+                let raw = self
+                    .cache
+                    .get(&self.remote_cache_key(target))
+                    .await
+                    .ok()??;
+                serde_json::from_str(&raw).ok()?
+            }
+        };
+        is_record_fresh(&record, now, self.domain_cache_ttl_hours).then_some(record)
+    }
+
+    /// Verdict for one URL from the facts about its domain. Fresh scans and cache hits both come
+    /// through here, so the order of requests cannot change a verdict.
+    /// Returns `(verdict, domain_age_days, is_young_domain)`.
+    fn judge_domain(
+        &self,
+        domain: &DomainReputationRecord,
+        heuristic_score: u8,
+        now: DateTime<Utc>,
+        reasons: &mut Vec<String>,
+    ) -> (ReputationVerdict, Option<i32>, bool) {
+        let age_days = domain
+            .registered_at
+            .map(|dt| (now - dt).num_days().max(0) as i32)
+            .or(domain.domain_age_days);
+        let Some(days) = age_days.filter(|&d| i64::from(d) < self.domain_min_age_days) else {
+            return (domain.verdict, age_days, false);
+        };
+        reasons.push(format!(
+            "Domain was registered recently ({days} days ago, under {}-day threshold)",
+            self.domain_min_age_days
+        ));
+        // A new domain is suspicious, and malicious together with ANY secondary risk signal
+        let has_secondary_risk = heuristic_score >= 20
+            || domain.vt_malicious.unwrap_or(0) >= 1
+            || domain.vt_suspicious.unwrap_or(0) >= 1
+            || domain.gsb_flagged;
+        let age_verdict = if has_secondary_risk {
+            ReputationVerdict::Malicious
+        } else {
+            ReputationVerdict::Suspicious
+        };
+        (
+            combine_verdicts(domain.verdict, age_verdict),
+            age_days,
+            true,
+        )
+    }
+
     /// Ultra-fast zero-network local assessment (local threat feeds + heuristics).
     pub async fn assess_local(&self, url: &Url) -> ReputationAssessment {
         let target = UrlCheckTarget::from_url(url, false);
@@ -570,93 +624,40 @@ impl ReputationEngine {
         }
 
         // Stage 2: Persistent PostgreSQL 24h per-domain cache check (skip re-scanning same domain within 24h!)
-        if let Some(ref store) = self.domain_store {
-            if let Ok(Some(cached_dom)) = store.get_domain(&target.host).await {
-                if is_record_fresh(&cached_dom, now, self.domain_cache_ttl_hours) {
-                    checked_providers.push("domain_db_cache_24h".into());
-                    let age_days = cached_dom
-                        .registered_at
-                        .map(|reg| (now - reg).num_days().max(0) as i32)
-                        .or(cached_dom.domain_age_days);
-                    let is_young = age_days
-                        .map(|d| (d as i64) < self.domain_min_age_days)
-                        .unwrap_or(false);
-
-                    let mut combined = combine_verdicts(worst_verdict, cached_dom.verdict);
-                    reasons.extend(cached_dom.reasons);
-                    if is_young
-                        && (heuristic.score >= 20
-                            || dns_signals.adguard_blocked
-                            || dns_signals.cf_malware_blocked
-                            || cached_dom.vt_malicious.unwrap_or(0) >= 1)
-                    {
-                        combined = ReputationVerdict::Malicious;
-                    }
-                    return Ok(ReputationAssessment {
-                        verdict: combined,
-                        reasons,
-                        checked_providers,
-                        had_provider_error: false,
-                        heuristic_score: heuristic.score,
-                        domain_age_days: age_days,
-                        is_young_domain: is_young,
-                    });
-                }
-            }
-        } else {
-            // Fallback to Valkey ephemeral cache when no PostgreSQL domain_store is configured (e.g. unit tests)
-            let cache_key = self.remote_cache_key(&target);
-            if let Ok(Some(cached)) = self.cache.get(&cache_key).await {
-                if let Ok(entry) = serde_json::from_str::<CachedRemoteVerdict>(&cached) {
-                    worst_verdict = combine_verdicts(worst_verdict, entry.verdict);
-                    reasons.extend(entry.reasons);
-                    checked_providers.push("remote_cache".into());
-                    return Ok(ReputationAssessment {
-                        verdict: worst_verdict,
-                        reasons,
-                        checked_providers,
-                        had_provider_error: false,
-                        heuristic_score: heuristic.score,
-                        domain_age_days: None,
-                        is_young_domain: false,
-                    });
-                }
-            }
-        }
-
-        // Single-flight Valkey lease for domain scan (prevents concurrent bursts burning VT's 4 req/min quota)
+        // Single-flight Valkey lease: others wait for the running scan instead of repeating it
+        // (VirusTotal allows 4 requests per minute). Scanning twice beats waiting forever.
         let lock_key = format!("rep:scanlock:{}", target.host);
-        let acquired_scan_lease = self
-            .cache
-            .set_nx_ex(&lock_key, "1", 15)
-            .await
-            .unwrap_or(true);
-        if !acquired_scan_lease && self.domain_store.is_some() {
-            // Another worker is currently scanning this exact domain; wait briefly and re-read DB cache
-            tokio::time::sleep(Duration::from_millis(350)).await;
-            if let Some(ref store) = self.domain_store {
-                if let Ok(Some(cached_dom)) = store.get_domain(&target.host).await {
-                    if is_record_fresh(&cached_dom, Utc::now(), self.domain_cache_ttl_hours) {
-                        let age_days = cached_dom
-                            .registered_at
-                            .map(|reg| (Utc::now() - reg).num_days().max(0) as i32)
-                            .or(cached_dom.domain_age_days);
-                        let is_young = age_days
-                            .map(|d| (d as i64) < self.domain_min_age_days)
-                            .unwrap_or(false);
-                        checked_providers.push("domain_db_cache_24h".into());
-                        reasons.extend(cached_dom.reasons);
-                        return Ok(ReputationAssessment {
-                            verdict: combine_verdicts(worst_verdict, cached_dom.verdict),
-                            reasons,
-                            checked_providers,
-                            had_provider_error: false,
-                            heuristic_score: heuristic.score,
-                            domain_age_days: age_days,
-                            is_young_domain: is_young,
-                        });
-                    }
+        let give_up = tokio::time::Instant::now() + self.external_timeout + Duration::from_secs(1);
+        let mut acquired_scan_lease = false;
+        loop {
+            if let Some(cached) = self.cached_domain(&target, now).await {
+                if acquired_scan_lease {
+                    let _ = self.cache.del(&lock_key).await;
                 }
+                checked_providers.push("domain_db_cache_24h".into());
+                reasons.extend(cached.reasons.iter().cloned());
+                let (verdict, age_days, is_young) =
+                    self.judge_domain(&cached, heuristic.score, now, &mut reasons);
+                return Ok(ReputationAssessment {
+                    verdict: combine_verdicts(worst_verdict, verdict),
+                    reasons,
+                    checked_providers,
+                    had_provider_error: false,
+                    heuristic_score: heuristic.score,
+                    domain_age_days: age_days,
+                    is_young_domain: is_young,
+                });
+            }
+            if acquired_scan_lease || tokio::time::Instant::now() >= give_up {
+                break;
+            }
+            acquired_scan_lease = self
+                .cache
+                .set_nx_ex(&lock_key, "1", 15)
+                .await
+                .unwrap_or(true);
+            if !acquired_scan_lease {
+                tokio::time::sleep(Duration::from_millis(250)).await;
             }
         }
 
@@ -848,48 +849,45 @@ impl ReputationEngine {
             }
         }
 
-        // Stage 4: Evaluate newly registered domain (< 30 days) rule
-        let domain_age_days = registered_at.map(|dt| (now - dt).num_days().max(0) as i32);
-        let is_young_domain = domain_age_days
-            .map(|days| (days as i64) < self.domain_min_age_days)
-            .unwrap_or(false);
-
-        if is_young_domain {
-            let days = domain_age_days.unwrap_or(0);
-            let msg = format!(
-                "Domain was registered recently ({days} days ago, under {}-day threshold)",
-                self.domain_min_age_days
-            );
-            domain_reasons.push(msg.clone());
-            reasons.push(msg);
-
-            // Escalate newly registered domain to Malicious if combined with ANY secondary risk signal,
-            // otherwise flag as Suspicious!
-            let has_secondary_risk = heuristic.score >= 20
-                || dns_signals.adguard_blocked
-                || dns_signals.cf_malware_blocked
-                || vt_malicious.unwrap_or(0) >= 1
-                || vt_suspicious.unwrap_or(0) >= 1
-                || gsb_flagged;
-
-            let age_verdict = if has_secondary_risk {
-                ReputationVerdict::Malicious
+        // Stage 4: Judge this URL by the domain facts, exactly like a later request will from the cache
+        let ttl = ChronoDuration::hours(self.domain_cache_ttl_hours);
+        let record = DomainReputationRecord {
+            host: target.host.clone(),
+            registrable_domain: target.registrable_domain.clone(),
+            verdict: domain_verdict,
+            reasons: domain_reasons,
+            registered_at,
+            domain_age_days: registered_at.map(|dt| (now - dt).num_days().max(0) as i32),
+            vt_malicious,
+            vt_suspicious,
+            gsb_flagged,
+            quad9_blocked: false,
+            cf_malware_blocked: false,
+            // An incomplete scan is dated back, so that it expires after a few minutes
+            last_scanned_at: if had_any_error {
+                now - ttl + ChronoDuration::minutes(INCOMPLETE_SCAN_TTL_MINUTES)
             } else {
-                ReputationVerdict::Suspicious
-            };
-            domain_verdict = combine_verdicts(domain_verdict, age_verdict);
-            worst_verdict = combine_verdicts(worst_verdict, age_verdict);
+                now
+            },
+        };
+        let (verdict, domain_age_days, is_young_domain) =
+            self.judge_domain(&record, heuristic.score, now, &mut reasons);
+        worst_verdict = combine_verdicts(worst_verdict, verdict);
+
+        // Stage 5: Persist per-domain scan result to PostgreSQL (24h dedup cache!) or Valkey fallback
+        if remote_completed > 0 && !had_required_error {
+            if let Some(ref store) = self.domain_store {
+                if let Err(e) = store.upsert_domain(&record).await {
+                    tracing::warn!(error = %e, "Failed to persist domain reputation cache row");
+                }
+            } else if let Ok(serialized) = serde_json::to_string(&record) {
+                let cache_key = self.remote_cache_key(&target);
+                let _ = self.cache.set_ex(&cache_key, &serialized, 600).await;
+            }
         }
 
-        // Include protective DNS blocks in stored domain verdict
-        if !is_shared && (dns_signals.adguard_blocked || dns_signals.cf_malware_blocked) {
-            domain_verdict = combine_verdicts(domain_verdict, ReputationVerdict::Malicious);
-            if dns_signals.adguard_blocked {
-                domain_reasons.push("Blocked by AdGuard Family (94.140.14.15) DNS".into());
-            }
-            if dns_signals.cf_malware_blocked {
-                domain_reasons.push("Blocked by Cloudflare Family (1.1.1.3) DNS".into());
-            }
+        if acquired_scan_lease {
+            let _ = self.cache.del(&lock_key).await;
         }
 
         // Fail closed ONLY if a required provider failed and we didn't already confirm Malicious
@@ -903,52 +901,6 @@ impl ReputationEngine {
             if worst_verdict == ReputationVerdict::Safe {
                 worst_verdict = ReputationVerdict::Unknown;
             }
-        }
-
-        // Stage 5: Persist per-domain scan result to PostgreSQL (24h dedup cache!) or Valkey fallback
-        if remote_completed > 0 && !had_required_error {
-            if let Some(ref store) = self.domain_store {
-                let rec = DomainReputationRecord {
-                    host: target.host.clone(),
-                    registrable_domain: target.registrable_domain.clone(),
-                    verdict: domain_verdict,
-                    reasons: domain_reasons,
-                    registered_at,
-                    domain_age_days,
-                    vt_malicious,
-                    vt_suspicious,
-                    gsb_flagged,
-                    quad9_blocked: dns_signals.adguard_blocked,
-                    cf_malware_blocked: dns_signals.cf_malware_blocked,
-                    last_scanned_at: now,
-                };
-                if let Err(e) = store.upsert_domain(&rec).await {
-                    tracing::warn!(error = %e, "Failed to persist domain reputation cache row");
-                }
-            } else if matches!(
-                domain_verdict,
-                ReputationVerdict::Safe
-                    | ReputationVerdict::Suspicious
-                    | ReputationVerdict::Malicious
-            ) {
-                let ttl = match domain_verdict {
-                    ReputationVerdict::Malicious => 3600,
-                    ReputationVerdict::Suspicious => 900,
-                    _ => 600,
-                };
-                let entry = CachedRemoteVerdict {
-                    verdict: domain_verdict,
-                    reasons: domain_reasons,
-                };
-                if let Ok(serialized) = serde_json::to_string(&entry) {
-                    let cache_key = self.remote_cache_key(&target);
-                    let _ = self.cache.set_ex(&cache_key, &serialized, ttl).await;
-                }
-            }
-        }
-
-        if acquired_scan_lease {
-            let _ = self.cache.del(&lock_key).await;
         }
 
         Ok(ReputationAssessment {
@@ -1117,6 +1069,207 @@ mod tests {
                 ReputationVerdict::Malicious,
                 "Expected Malicious for {mal}"
             );
+        }
+    }
+
+    #[test]
+    fn heuristics_accept_real_brand_sites_and_similar_ordinary_names() {
+        for ok in [
+            "https://www.google.fr/search?q=iced",
+            "https://www.google.co.th/maps",
+            "https://www.amazon.it/ap/signin",
+            "https://github.blog/security/advisory",
+            "https://stripe.dev/docs",
+            "https://www.dhl.fr/fr/home/tracking.html",
+            "https://iced.rs/",
+            "https://spiced-tea.com/shop",
+            "https://cloud.com/login",
+            "https://stream.com/",
+            "https://team.com/",
+            "https://strike.me/account",
+            "https://www.finance.gov.au/",
+        ] {
+            let r = evaluate_url_heuristics(&Url::parse(ok).unwrap());
+            assert_eq!(r.verdict, ReputationVerdict::Safe, "{ok}: {:?}", r.reasons);
+        }
+        for (bad, expected) in [
+            ("https://gooogle.com/", ReputationVerdict::Suspicious),
+            ("https://paypal.online/login", ReputationVerdict::Suspicious),
+            ("https://paypal.top/login", ReputationVerdict::Malicious),
+            ("https://iced-login.com/", ReputationVerdict::Malicious),
+            ("https://micros0ft.com/", ReputationVerdict::Malicious),
+        ] {
+            let r = evaluate_url_heuristics(&Url::parse(bad).unwrap());
+            assert_eq!(r.verdict, expected, "{bad}: {:?}", r.reasons);
+        }
+    }
+
+    /// Domain-only provider with a fixed answer that counts how often it is asked.
+    struct SlowProvider {
+        hits: AtomicUsize,
+        fail: bool,
+    }
+
+    #[async_trait]
+    impl ReputationProvider for SlowProvider {
+        fn name(&self) -> &'static str {
+            "slow_remote"
+        }
+        fn safe_for_sensitive_urls(&self) -> bool {
+            true
+        }
+        async fn check(
+            &self,
+            _: &UrlCheckTarget,
+        ) -> Result<(ReputationVerdict, Option<String>), ReputationError> {
+            self.hits.fetch_add(1, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            if self.fail {
+                return Err(ReputationError::RateLimited("quota".into()));
+            }
+            Ok((ReputationVerdict::Safe, None))
+        }
+    }
+
+    #[tokio::test]
+    async fn concurrent_requests_for_a_new_domain_share_one_scan() {
+        let slow = Arc::new(SlowProvider {
+            hits: AtomicUsize::new(0),
+            fail: false,
+        });
+        let engine = Arc::new(
+            ReputationEngine::builder(Arc::new(MemoryEphemeralStore::new(Arc::new(SystemClock))))
+                .with_domain_store(Arc::new(MemoryDomainReputationStore::new()))
+                .with_remote_provider(slow.clone(), false)
+                .build(),
+        );
+        let scans: Vec<_> = (0..4)
+            .map(|i| {
+                let engine = engine.clone();
+                tokio::spawn(async move {
+                    let url = Url::parse(&format!("https://example.org/page-{i}")).unwrap();
+                    engine.assess(&url, false).await.unwrap().verdict
+                })
+            })
+            .collect();
+        for scan in scans {
+            assert_eq!(scan.await.unwrap(), ReputationVerdict::Safe);
+        }
+        assert_eq!(slow.hits.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn incomplete_scans_are_repeated_within_minutes() {
+        let db = Arc::new(MemoryDomainReputationStore::new());
+        let engine =
+            ReputationEngine::builder(Arc::new(MemoryEphemeralStore::new(Arc::new(SystemClock))))
+                .with_domain_store(db.clone())
+                .with_domain_age_policy(30, 24)
+                .with_remote_provider(Arc::new(CleanRemoteProvider), false)
+                .with_remote_provider(
+                    Arc::new(SlowProvider {
+                        hits: AtomicUsize::new(0),
+                        fail: true,
+                    }),
+                    false,
+                )
+                .build();
+        engine
+            .assess(&Url::parse("https://example.org/").unwrap(), false)
+            .await
+            .unwrap();
+        let row = db.get_domain("example.org").await.unwrap().unwrap();
+        assert!(is_record_fresh(&row, Utc::now(), 24));
+        assert!(!is_record_fresh(
+            &row,
+            Utc::now() + ChronoDuration::minutes(11),
+            24
+        ));
+    }
+
+    /// The verdict for a URL on a young domain depends on that URL, not on what was asked before.
+    #[tokio::test]
+    async fn url_specific_signals_do_not_stick_to_the_domain() {
+        let clean = Url::parse("https://young.example/about").unwrap();
+        let archive = Url::parse("https://young.example/release.zip").unwrap();
+        for first in [&clean, &archive] {
+            let db = Arc::new(MemoryDomainReputationStore::new());
+            let engine = ReputationEngine::builder(Arc::new(MemoryEphemeralStore::new(Arc::new(
+                SystemClock,
+            ))))
+            .with_local_provider(Arc::new(HeuristicProvider))
+            .with_domain_store(db.clone())
+            .with_domain_age_policy(30, 24)
+            .with_rdap(Arc::new(RdapClient::new(young_domain_rdap().await)))
+            .build();
+            engine.assess(first, false).await.unwrap();
+            for (url, expected) in [
+                (&clean, ReputationVerdict::Suspicious),
+                (&archive, ReputationVerdict::Malicious),
+            ] {
+                let got = engine.assess(url, false).await.unwrap();
+                assert!(got.is_young_domain);
+                assert_eq!(got.verdict, expected, "{url} after {first}");
+            }
+        }
+    }
+
+    /// An RDAP server that says every domain was registered ten days ago.
+    async fn young_domain_rdap() -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let _ = socket.read(&mut buf).await;
+                let date = (Utc::now() - ChronoDuration::days(10)).to_rfc3339();
+                let body = format!(
+                    r#"{{"events":[{{"eventAction":"registration","eventDate":"{date}"}}]}}"#
+                );
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    #[tokio::test]
+    async fn listed_tenants_of_shared_platforms_are_blocked_but_the_platform_is_not() {
+        let dir = std::env::temp_dir().join(format!("iced-feeds-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("domains.txt"),
+            "evil.pages.dev\npages.dev\ngithub.com\nwww.dropbox.com\nplain.example\n",
+        )
+        .unwrap();
+        let store = Arc::new(ThreatFeedStore::from_dir(Some(dir.clone())));
+        std::fs::remove_dir_all(&dir).unwrap();
+        store.add_blocked_url("https://trailing.example/dropper");
+        let engine =
+            ReputationEngine::builder(Arc::new(MemoryEphemeralStore::new(Arc::new(SystemClock))))
+                .with_feed_store(store)
+                .build();
+        for (url, expected) in [
+            ("https://evil.pages.dev/x", ReputationVerdict::Malicious),
+            (
+                "https://build1.evil.pages.dev/",
+                ReputationVerdict::Malicious,
+            ),
+            ("https://good.pages.dev/", ReputationVerdict::Safe),
+            ("https://pages.dev/", ReputationVerdict::Safe),
+            ("https://github.com/rust-lang/rust", ReputationVerdict::Safe),
+            ("https://www.dropbox.com/s/abc", ReputationVerdict::Safe),
+            ("https://plain.example/", ReputationVerdict::Malicious),
+            (
+                "https://trailing.example./dropper",
+                ReputationVerdict::Malicious,
+            ),
+        ] {
+            let got = engine.assess_local(&Url::parse(url).unwrap()).await;
+            assert_eq!(got.verdict, expected, "{url}");
         }
     }
 

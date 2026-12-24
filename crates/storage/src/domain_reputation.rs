@@ -1,13 +1,16 @@
 use async_trait::async_trait;
 use chrono::{DateTime, Duration, Utc};
 use iced_common::ReputationVerdict;
+use serde::{Deserialize, Serialize};
 use sqlx::{PgPool, Row};
 use std::collections::HashMap;
 use tokio::sync::Mutex;
 
 use crate::StorageError;
 
-#[derive(Debug, Clone)]
+/// What is known about a host itself. Signals of a single URL must not end up here: the record is
+/// shared by all URLs of the host.
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DomainReputationRecord {
     pub host: String,
     pub registrable_domain: String,

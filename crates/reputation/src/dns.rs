@@ -235,7 +235,9 @@ async fn udp_dns_query(
     timeout: Duration,
 ) -> Result<ResolverAnswer, String> {
     let server: SocketAddr = resolver.parse().map_err(|_| "invalid resolver addr")?;
-    let tx_id: u16 = rand_tx_id(host, qtype);
+    let mut tx_id = [0u8; 2];
+    getrandom::fill(&mut tx_id).map_err(|e| format!("rng: {e}"))?;
+    let tx_id = u16::from_be_bytes(tx_id);
     let packet = build_dns_query(tx_id, host, qtype)?;
 
     let sock = UdpSocket::bind("0.0.0.0:0")
@@ -256,19 +258,6 @@ async fn udp_dns_query(
         .map_err(|e| format!("udp recv: {e}"))?;
 
     parse_dns_response(&buf[..len], tx_id)
-}
-
-fn rand_tx_id(host: &str, qtype: u16) -> u16 {
-    use std::time::{SystemTime, UNIX_EPOCH};
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.subsec_nanos())
-        .unwrap_or(1);
-    let mut acc: u16 = (nanos as u16) ^ ((nanos >> 16) as u16) ^ qtype.wrapping_mul(257);
-    for b in host.bytes() {
-        acc = acc.rotate_left(5) ^ (b as u16);
-    }
-    acc
 }
 
 fn build_dns_query(tx_id: u16, host: &str, qtype: u16) -> Result<Vec<u8>, String> {

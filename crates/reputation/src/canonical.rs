@@ -1,11 +1,19 @@
 use sha2::{Digest, Sha256};
 use url::Url;
 
+/// `evil.example.` and `evil.example` are the same host.
+fn canonical_host(url: &Url) -> String {
+    url.host_str()
+        .unwrap_or("")
+        .trim_end_matches('.')
+        .to_ascii_lowercase()
+}
+
 /// Canonicalize a URL consistently across feed ingestion and runtime lookups
 /// so minor formatting variations (case, default port, fragment, query ordering) cannot bypass exact matching.
 pub fn canonicalize_url(url: &Url) -> String {
     let scheme = url.scheme().to_ascii_lowercase();
-    let host = url.host_str().unwrap_or("").to_ascii_lowercase();
+    let host = canonical_host(url);
     let port_part = match (scheme.as_str(), url.port()) {
         ("http", Some(80)) | ("https", Some(443)) | (_, None) => String::new(),
         (_, Some(p)) => format!(":{p}"),
@@ -49,7 +57,7 @@ pub fn canonicalize_url(url: &Url) -> String {
 /// Canonicalize URL without query string or fragment (used for privacy-preserving local lookups on sensitive URLs).
 pub fn canonicalize_url_without_query(url: &Url) -> String {
     let scheme = url.scheme().to_ascii_lowercase();
-    let host = url.host_str().unwrap_or("").to_ascii_lowercase();
+    let host = canonical_host(url);
     let port_part = match (scheme.as_str(), url.port()) {
         ("http", Some(80)) | ("https", Some(443)) | (_, None) => String::new(),
         (_, Some(p)) => format!(":{p}"),
@@ -65,7 +73,7 @@ pub fn canonicalize_url_without_query(url: &Url) -> String {
 /// Canonical origin (`scheme://host[:non_default_port]`).
 pub fn canonical_origin(url: &Url) -> String {
     let scheme = url.scheme().to_ascii_lowercase();
-    let host = url.host_str().unwrap_or("").to_ascii_lowercase();
+    let host = canonical_host(url);
     let port_part = match (scheme.as_str(), url.port()) {
         ("http", Some(80)) | ("https", Some(443)) | (_, None) => String::new(),
         (_, Some(p)) => format!(":{p}"),
@@ -153,6 +161,7 @@ pub fn extract_registrable_domain(host: &str) -> &str {
     let suffix_len = if TWO_PART_SUFFIXES
         .iter()
         .any(|&(a, b)| labels[n - 2] == a && labels[n - 1] == b)
+        || (matches!(labels[n - 2], "co" | "com") && labels[n - 1].len() == 2)
     {
         3
     } else {
@@ -174,6 +183,7 @@ pub fn extract_registrable_domain(host: &str) -> &str {
 /// Multi-tenant / shared-hosting domains where blocking the whole domain because of one
 /// user-uploaded malicious URL would cause massive collateral damage.
 /// For these hosts, local feeds only match exact canonical URL hashes, never whole-domain blocks.
+/// A customer's own subdomain (`name.pages.dev`) is not shared.
 pub fn is_shared_hosting_domain(host: &str) -> bool {
     const SHARED_HOSTS: &[&str] = &[
         "docs.google.com",
@@ -182,39 +192,18 @@ pub fn is_shared_hosting_domain(host: &str) -> bool {
         "forms.gle",
         "storage.googleapis.com",
         "firebasestorage.googleapis.com",
-        "firebaseapp.com",
-        "web.app",
         "github.com",
         "raw.githubusercontent.com",
         "gist.github.com",
-        "github.io",
         "gitlab.com",
-        "gitlab.io",
         "bitbucket.org",
-        "cloudfront.net",
         "amazonaws.com",
-        "s3.amazonaws.com",
-        "blob.core.windows.net",
-        "azurewebsites.net",
-        "sharepoint.com",
         "onedrive.live.com",
         "1drv.ms",
         "dropbox.com",
         "dl.dropboxusercontent.com",
         "box.com",
-        "notion.site",
         "notion.so",
-        "pages.dev",
-        "workers.dev",
-        "r2.dev",
-        "vercel.app",
-        "netlify.app",
-        "herokuapp.com",
-        "onrender.com",
-        "fly.dev",
-        "surge.sh",
-        "glitch.me",
-        "replit.app",
         "discord.com",
         "cdn.discordapp.com",
         "media.discordapp.net",
@@ -228,6 +217,34 @@ pub fn is_shared_hosting_domain(host: &str) -> bool {
         "pastebin.com",
         "telegra.ph",
         "medium.com",
+        "linktr.ee",
+        "forms.office.com",
+        "sway.office.com",
+    ];
+
+    // Every subdomain here belongs to one customer, so it is judged like a domain of its own
+    const TENANT_PLATFORMS: &[&str] = &[
+        "firebaseapp.com",
+        "web.app",
+        "github.io",
+        "gitlab.io",
+        "cloudfront.net",
+        "s3.amazonaws.com",
+        "blob.core.windows.net",
+        "azurewebsites.net",
+        "sharepoint.com",
+        "notion.site",
+        "pages.dev",
+        "workers.dev",
+        "r2.dev",
+        "vercel.app",
+        "netlify.app",
+        "herokuapp.com",
+        "onrender.com",
+        "fly.dev",
+        "surge.sh",
+        "glitch.me",
+        "replit.app",
         "substack.com",
         "wordpress.com",
         "blogspot.com",
@@ -235,12 +252,18 @@ pub fn is_shared_hosting_domain(host: &str) -> bool {
         "webflow.io",
         "squarespace.com",
         "canva.site",
-        "linktr.ee",
-        "forms.office.com",
-        "sway.office.com",
     ];
 
     let h = host.trim_end_matches('.').to_ascii_lowercase();
+    if TENANT_PLATFORMS.contains(&h.strip_prefix("www.").unwrap_or(&h)) {
+        return true;
+    }
+    if TENANT_PLATFORMS
+        .iter()
+        .any(|&platform| h.ends_with(&format!(".{platform}")))
+    {
+        return false;
+    }
     SHARED_HOSTS
         .iter()
         .any(|&shared| h == shared || h.ends_with(&format!(".{shared}")))

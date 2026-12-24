@@ -117,6 +117,8 @@ const PROTECTED_BRANDS: &[ProtectedBrand] = &[
             "githubusercontent.com",
             "github.io",
             "githubassets.com",
+            "github.blog",
+            "github.dev",
         ],
     },
     ProtectedBrand {
@@ -129,7 +131,7 @@ const PROTECTED_BRANDS: &[ProtectedBrand] = &[
     },
     ProtectedBrand {
         brand: "stripe",
-        official_domains: &["stripe.com", "stripe.network"],
+        official_domains: &["stripe.com", "stripe.network", "stripe.dev"],
     },
     ProtectedBrand {
         brand: "revolut",
@@ -147,6 +149,12 @@ const PROTECTED_BRANDS: &[ProtectedBrand] = &[
         brand: "iced",
         official_domains: &["iced.cloud"],
     },
+];
+
+/// Names of real sites that are one typo away from a protected brand.
+const ORDINARY_NAMES: &[&str] = &[
+    "cloud", "team", "stream", "strike", "strip", "stripes", "apply", "apples", "ample", "goggle",
+    "finance", "revolt", "paypay",
 ];
 
 const HIGH_RISK_TLDS: &[&str] = &[
@@ -272,7 +280,24 @@ pub fn evaluate_url_heuristics(url: &Url) -> HeuristicReport {
             continue;
         }
 
-        // Exact confusable/leet skeleton match on registrable domain label (e.g., paypa1.com, micros0ft.com)
+        // The brand's own name under another ending. Brands hold their country domains, so only
+        // endings that anybody can register count.
+        if reg_label == pb.brand {
+            let tld = host.rsplit('.').next().unwrap_or("");
+            let pts = match (HIGH_RISK_TLDS.contains(&tld), has_auth_lure) {
+                (true, true) => 80,
+                (true, false) => 40,
+                (false, true) if tld.len() > 2 => 40,
+                _ => 0,
+            };
+            if pts > 0 {
+                brand_score = brand_score.max(pts);
+                reasons.push(format!("Brand name on an unofficial domain ({})", pb.brand));
+            }
+            break;
+        }
+
+        // Confusable/leet skeleton match on registrable domain label (e.g., paypa1.com, micros0ft.com)
         if unicode_reg_label == pb.brand {
             brand_score = brand_score.max(80);
             reasons.push(format!("Brand confusable impersonation ({})", pb.brand));
@@ -280,8 +305,7 @@ pub fn evaluate_url_heuristics(url: &Url) -> HeuristicReport {
         }
 
         // Brand combined with lure/hyphen in registrable label (e.g., paypal-verify.com, apple-support-id.net)
-        if pb.brand.len() >= 4
-            && unicode_reg_label.contains(pb.brand)
+        if mentions_brand(reg_label, &unicode_reg_label, pb.brand)
             && (has_auth_lure || reg_label.contains('-'))
         {
             let pts = if has_auth_lure { 80 } else { 50 };
@@ -292,10 +316,11 @@ pub fn evaluate_url_heuristics(url: &Url) -> HeuristicReport {
 
         // Damerau-Levenshtein distance 1 typosquatting for brands >= 5 chars (e.g., payapl.com, gogle.com)
         if pb.brand.len() >= 5
+            && !ORDINARY_NAMES.contains(&reg_label)
             && unicode_reg_label.len().abs_diff(pb.brand.len()) <= 1
             && damerau_levenshtein(&unicode_reg_label, pb.brand) == 1
         {
-            brand_score = brand_score.max(80);
+            brand_score = brand_score.max(if has_auth_lure { 80 } else { 40 });
             reasons.push(format!("Brand typosquatting domain ({})", pb.brand));
             break;
         }
@@ -303,7 +328,7 @@ pub fn evaluate_url_heuristics(url: &Url) -> HeuristicReport {
         // Brand token inside subdomain of an unrelated host (e.g., paypal.com.evil.xyz)
         if !subdomain_part.is_empty() {
             let sub_skeleton = decode_label_to_skeleton(subdomain_part);
-            if pb.brand.len() >= 4 && sub_skeleton.contains(pb.brand) {
+            if mentions_brand(subdomain_part, &sub_skeleton, pb.brand) {
                 let pts = if has_auth_lure { 65 } else { 40 };
                 brand_score = brand_score.max(pts);
                 reasons.push(format!("Brand impersonation in subdomain ({})", pb.brand));
@@ -447,6 +472,15 @@ pub fn evaluate_url_heuristics(url: &Url) -> HeuristicReport {
         score: total_score,
         verdict,
         reasons,
+    }
+}
+
+/// Four-letter brands count only as a whole word: "iced" is also part of "spiced" and "serviced".
+fn mentions_brand(raw: &str, skeleton: &str, brand: &str) -> bool {
+    match brand.len() {
+        0..=3 => false,
+        4 => raw.split(['-', '.']).any(|word| word == brand),
+        _ => skeleton.contains(brand),
     }
 }
 
