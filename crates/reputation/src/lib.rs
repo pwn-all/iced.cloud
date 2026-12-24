@@ -1223,6 +1223,11 @@ mod tests {
             ("https://binance.io/verify", ReputationVerdict::Suspicious),
             ("https://gosuslugi.me/login", ReputationVerdict::Suspicious),
             ("https://paypal.top/login", ReputationVerdict::Malicious),
+            ("https://paypal.top./login", ReputationVerdict::Malicious),
+            (
+                "https://paypal.online./login",
+                ReputationVerdict::Suspicious,
+            ),
             ("https://iced-login.com/", ReputationVerdict::Malicious),
             ("https://micros0ft.com/", ReputationVerdict::Malicious),
             // A login word at the edge of a word, or a brand in it

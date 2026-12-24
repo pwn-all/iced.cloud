@@ -254,7 +254,12 @@ const RAW_FILE_HOSTS: &[&str] = &[
 
 /// Evaluate deterministic local risk heuristics (zero network calls, safe for sensitive URLs).
 pub fn evaluate_url_heuristics(url: &Url) -> HeuristicReport {
-    let host = url.host_str().unwrap_or("").to_ascii_lowercase();
+    // Browsers open "paypal.top." like "paypal.top"
+    let host = url
+        .host_str()
+        .unwrap_or("")
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
     let reg_domain = extract_registrable_domain(&host);
     let reg_label = reg_domain.split('.').next().unwrap_or(reg_domain);
     let subdomain_part = if host.len() > reg_domain.len() + 1 {
