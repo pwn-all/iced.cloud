@@ -182,7 +182,17 @@ function fakeSession(): AsyncTransferSession {
 		sessionIdHex: `session-${id}`,
 		getTxDataSeq: () => 0n,
 		getTxControlSeq: () => 0n,
-		deriveLane: async () => ({ ...fakeSession(), openFrame: (wire: Uint8Array) => openLaneFrame(wire) }),
+		deriveLane: async () => {
+			let freed = false;
+			return {
+				...fakeSession(),
+				openFrame: async (wire: Uint8Array) => {
+					if (freed) throw new Error('Session handle not found.');
+					return openLaneFrame(wire);
+				},
+				free: async () => { freed = true; }
+			};
+		},
 		sealFrame: async (type: number, file: number, chunk: bigint, flags: number, plaintext: Uint8Array) =>
 			encodeFrame(type, plaintext, file, Number(chunk), flags),
 		openFrame: async (wire: Uint8Array) => decodeFrame(wire),
@@ -689,6 +699,33 @@ describe('receiver during a transfer', () => {
 		await dc.receive(encodeFrame(FRAME_FILE_CHUNK, new Uint8Array(4), 9, 0));
 		expect(atForm()).toBe(true);
 		expect(alertText()).toContain('Unknown file_id 9');
+	});
+});
+
+describe('receiver lanes', () => {
+	const laneOffer = (lane_incarnation: number) => ({
+		type: 'rtc_offer', from_peer_id: HOST.hostPeerId, sdp: 'v=0', stage: 'auto',
+		attempt_id: 1, lane_id: 1, lane_incarnation
+	});
+
+	it('drops late frames of a relay lane that a WebRTC lane replaced', async () => {
+		const { ws, dc } = await receiving();
+		await dc.receive(control({ type: 'relay_offer', lane: 1, incarnation: 1, ticket: 'ab'.repeat(32) }));
+		const relay = lastSocket();
+		expect(relay.url).toContain('/relay');
+		relay.open();
+		relay.dispatchEvent(new MessageEvent('message', { data: '{"paired":true}' }));
+		await settle();
+		const late = () => new MessageEvent('message', { data: chunkFrame(1).slice().buffer });
+		relay.dispatchEvent(late());
+		await settle();
+		await ws.receive(laneOffer(2));
+		expect(ws.last('rtc_answer')).toMatchObject({ lane_id: 1, lane_incarnation: 2 });
+		relay.dispatchEvent(late());
+		await settle();
+		expect(alertText()).toBe('');
+		expect(dc.readyState).toBe('open');
+		expect(relay.readyState).toBe(FakeSocket.CLOSED);
 	});
 });
 

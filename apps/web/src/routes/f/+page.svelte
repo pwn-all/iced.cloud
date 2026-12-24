@@ -2774,16 +2774,27 @@
 			}
 			const existingPc = receiverLanePcs.get(laneId);
 			if (existingPc) {
+				receiverLanePcs.delete(laneId);
 				existingPc.onicecandidate = null;
 				existingPc.ondatachannel = null;
 				existingPc.onconnectionstatechange = null;
 				existingPc.close();
+			}
+			// Its late frames would reach the session that is freed below.
+			const previousRelay = receiverRelayLanes.get(laneId);
+			if (previousRelay) {
+				receiverRelayLanes.delete(laneId);
+				previousRelay.close();
 			}
 			const existingSess = receiverLaneSessions.get(laneId);
 			if (existingSess) {
 				receiverLaneSessions.delete(laneId);
 				await mySaver.waitForLaneDecryptIdle(laneId);
 				await existingSess.free();
+			}
+			if (myGen !== receiverSessionGen || receiverLaneIncarnations.get(laneId) !== laneIncarnation) {
+				await laneSession.free();
+				return;
 			}
 
 			const rtcCfg = buildRtcConfiguration(allIceServers, receiverTurnAvailable, includeTcpTurn);
