@@ -4,8 +4,11 @@ import type { AsyncTransferSession } from '@lib/crypto/cryptoWorkerClient';
 import { resetApiBaseUrl, setApiBaseUrl } from '@lib/api';
 import {
 	clearPendingHostRoom,
+	CHUNK_PAYLOAD_BYTES,
 	FLAG_FINAL_CHUNK,
 	FRAME_CONTROL,
+	FRAME_FILE_CHUNK,
+	FRAME_FILE_COMPLETE,
 	FRAME_MANIFEST,
 	setPendingHostRoom,
 	type PendingHostRoomHandoff
@@ -299,9 +302,13 @@ beforeEach(() => {
 	vi.stubGlobal('fetch', fetchMock);
 	FakeSocket.all = [];
 	resetApiBaseUrl();
+	clearPendingHostRoom();
 	window.sessionStorage.clear();
 	vi.stubGlobal('WebSocket', FakeSocket);
 	vi.stubGlobal('RTCPeerConnection', FakePeerConnection);
+	URL.createObjectURL = () => 'blob:test';
+	URL.revokeObjectURL = () => {};
+	vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
 	FakePeerConnection.all = [];
 	sessions = 0;
 	crypto.load.mockResolvedValue(engine);
@@ -313,6 +320,7 @@ afterEach(async () => {
 	app = null;
 	document.body.innerHTML = '';
 	vi.useRealTimers();
+	vi.restoreAllMocks();
 	vi.unstubAllGlobals();
 });
 
@@ -535,5 +543,243 @@ describe('host page after a reload', () => {
 		const log = dc.log();
 		expect(log).toContain('resume_rejected');
 		expect(log.indexOf('resume_rejected')).toBeLessThan(log.indexOf('manifest'));
+	});
+});
+
+const ADMISSION = {
+	room_id: HOST.roomId, admission_token: 'admission', peer_id: 'me', peer_name: 'Blue Fox',
+	host_peer_id: HOST.hostPeerId, ice_servers: [{ urls: 'stun:stun.example' }]
+};
+const FILE_SIZE = 2 * CHUNK_PAYLOAD_BYTES;
+const manifestFrame = (size = FILE_SIZE) => encodeFrame(FRAME_MANIFEST, new TextEncoder().encode(JSON.stringify({
+	protocol_version: 1, total_files: 1, total_bytes: size,
+	entries: [{ file_id: 1, relative_path: 'a.bin', size, mime_type: null, sha256_hex: null }]
+})));
+const chunkFrame = (index: number, last = false) =>
+	encodeFrame(FRAME_FILE_CHUNK, new Uint8Array(CHUNK_PAYLOAD_BYTES), 1, index, last ? FLAG_FINAL_CHUNK : 0);
+const TICKET = 't'.repeat(43);
+
+const lastSocket = () => FakeSocket.all.at(-1)!;
+const lastRoom = () => FakePeerConnection.rooms.at(-1)!;
+const alertText = () => document.querySelector('.alert-error')?.textContent ?? '';
+const atForm = () => Boolean(button('Authenticate & Request Access'));
+
+async function submitPin() {
+	const field = document.querySelector<HTMLInputElement>('input[type=password]')!;
+	field.value = HOST.pinOrPassword;
+	field.dispatchEvent(new Event('input', { bubbles: true }));
+	await tick();
+	document.querySelector('form')!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+	await settle();
+}
+
+/** Run the handshake on the newest socket up to the host's approval. */
+async function handshake() {
+	const ws = lastSocket();
+	ws.open();
+	await ws.receive({ type: 'authenticated', role: 'peer', room_id: HOST.roomId, peer_id: 'me' });
+	await ws.receive({ type: 'crypto_server_hello', from_peer_id: HOST.hostPeerId, payload: '{}' });
+	await ws.receive({ type: 'peer_auth_updated', peer_id: 'me', stage: 'awaiting_host_approval' });
+	return ws;
+}
+
+async function connect(ws: FakeSocket, attempt = 1) {
+	await ws.receive({ type: 'peer_approved', peer_id: 'me' });
+	await ws.receive({
+		type: 'rtc_offer', from_peer_id: HOST.hostPeerId, sdp: 'v=0', stage: 'auto', attempt_id: attempt, lane_id: 0
+	});
+	const dc = new FakeChannel('iced-pq-transfer');
+	lastRoom().ondatachannel!({ channel: dc });
+	dc.open();
+	await settle();
+	return dc;
+}
+
+async function join() {
+	fetchMock.mockImplementation(async () => json(ADMISSION));
+	await open();
+	await submitPin();
+	return handshake();
+}
+
+async function receiving({ ticket = true } = {}) {
+	const ws = await join();
+	const dc = await connect(ws);
+	if (ticket) await dc.receive(control({ type: 'resume_ticket', ticket: TICKET }));
+	await dc.receive(manifestFrame(), chunkFrame(0));
+	expect(dc.log()).toContain('manifest_ready');
+	expect(text()).toContain('Screen awake');
+	return { ws, dc };
+}
+
+/** Lose the data channel and wait for the first new attempt. */
+async function interrupted() {
+	const { ws, dc } = await receiving();
+	dc.close();
+	await settle();
+	expect(text()).toContain('Connection interrupted');
+	const before = FakeSocket.all.length;
+	await vi.advanceTimersByTimeAsync(1200);
+	expect(FakeSocket.all.length).toBe(before + 1);
+	return { ws, dc };
+}
+
+describe('receiver during a transfer', () => {
+	it('keeps receiving when the server reports an error, and can still resume later', async () => {
+		const { ws, dc } = await receiving();
+		await ws.receive({ type: 'error', code: 'ROOM_UNAVAILABLE', message: 'Host offline.' });
+		expect(dc.readyState).toBe('open');
+		expect(text()).toContain('Screen awake');
+		dc.close();
+		await settle();
+		expect(text()).toContain('Connection interrupted');
+	});
+
+	it('finishes over the open channel after the room was closed', async () => {
+		const { ws, dc } = await receiving();
+		await ws.receive({ type: 'room_closed', reason: 'Room expired.' });
+		ws.close();
+		expect(dc.readyState).toBe('open');
+		await dc.receive(chunkFrame(1, true), encodeFrame(FRAME_FILE_COMPLETE, new Uint8Array(), 1));
+		expect(dc.log()).toContain('transfer_complete_ack');
+	});
+
+	it('says that the room is closed when the channel ends with it', async () => {
+		const { ws, dc } = await receiving();
+		await ws.receive({ type: 'room_closed', reason: 'Closed by host.' });
+		dc.close();
+		await settle();
+		expect(text()).toContain('Room Unavailable');
+		expect(text()).toContain('Closed by host.');
+	});
+
+	it('returns to the form when a lost transfer cannot be resumed', async () => {
+		const { dc } = await receiving({ ticket: false });
+		dc.close();
+		await settle();
+		expect(atForm()).toBe(true);
+		expect(alertText()).toMatch(/connection lost/i);
+	});
+
+	it('returns to the form when received data is invalid', async () => {
+		const { dc } = await receiving();
+		await dc.receive(encodeFrame(FRAME_FILE_CHUNK, new Uint8Array(4), 9, 0));
+		expect(atForm()).toBe(true);
+		expect(alertText()).toContain('Unknown file_id 9');
+	});
+});
+
+describe('receiver resume', () => {
+	it('retries while the host is offline', async () => {
+		await interrupted();
+		for (let i = 0; i < 3; i++) {
+			const ws = lastSocket();
+			ws.open();
+			await ws.receive({ type: 'error', code: 'ROOM_UNAVAILABLE', message: 'Host is not currently online in this room.' });
+			ws.close();
+			await settle();
+			expect(text()).toContain('Connection interrupted');
+			await vi.advanceTimersByTimeAsync(8_000);
+			expect(lastSocket()).not.toBe(ws);
+		}
+		const dc = await connect(await handshake());
+		expect(dc.log()).toContain('resume_request');
+	});
+
+	it('starts a new attempt when nobody answers', async () => {
+		await interrupted();
+		const silent = lastSocket();
+		silent.open();
+		await silent.receive({ type: 'authenticated', role: 'peer', room_id: HOST.roomId, peer_id: 'me' });
+		await vi.advanceTimersByTimeAsync(25_000);
+		expect(silent.readyState).toBe(FakeSocket.CLOSED);
+		expect(lastSocket()).not.toBe(silent);
+	});
+
+	it('starts a new attempt when the new channel dies before the checkpoint is accepted', async () => {
+		await interrupted();
+		const ws = await handshake();
+		const dc = await connect(ws);
+		dc.close();
+		await vi.advanceTimersByTimeAsync(8_000);
+		expect(text()).toContain('Connection interrupted');
+		expect(lastSocket()).not.toBe(ws);
+	});
+
+	it('gives up when the host refuses the PIN, so that retries do not block this network', async () => {
+		await interrupted();
+		const ws = lastSocket();
+		ws.open();
+		await ws.receive({ type: 'error', code: 'AUTHENTICATION_FAILED', message: 'PIN or password verification failed.' });
+		ws.close();
+		await vi.advanceTimersByTimeAsync(30_000);
+		expect(lastSocket()).toBe(ws);
+		expect(atForm()).toBe(true);
+	});
+
+	it('starts cleanly when the user joins again instead', async () => {
+		await interrupted();
+		await click('Cancel & discard');
+		await submitPin();
+		const dc = await connect(await handshake());
+		expect(dc.log()).not.toContain('resume_request');
+		await dc.receive(manifestFrame(), chunkFrame(0));
+		expect(dc.log()).toContain('manifest_ready');
+		expect(alertText()).toBe('');
+	});
+
+	it('discards the old partial file when a wrong PIN ended the resume', async () => {
+		await interrupted();
+		engine.receiverHandshakeStart.mockResolvedValueOnce({
+			clientHelloJson: 'client-hello',
+			finish: async () => { throw new Error('key confirmation failed'); },
+			free: async () => {}
+		});
+		const ws = lastSocket();
+		ws.open();
+		await ws.receive({ type: 'authenticated', role: 'peer', room_id: HOST.roomId, peer_id: 'me' });
+		await ws.receive({ type: 'crypto_server_hello', from_peer_id: HOST.hostPeerId, payload: '{}' });
+		expect(atForm()).toBe(true);
+		await submitPin();
+		const dc = await connect(await handshake());
+		await dc.receive(manifestFrame());
+		expect(dc.log()).toEqual(['manifest_ready']);
+	});
+});
+
+describe('receiver that hears nothing', () => {
+	it('returns to the form when the handshake is never answered', async () => {
+		fetchMock.mockImplementation(async () => json(ADMISSION));
+		await open();
+		await submitPin();
+		lastSocket().open();
+		await lastSocket().receive({ type: 'authenticated', role: 'peer', room_id: HOST.roomId, peer_id: 'me' });
+		await vi.advanceTimersByTimeAsync(60_000);
+		expect(atForm()).toBe(true);
+		expect(alertText()).not.toBe('');
+	});
+
+	it('waits for the host to approve as long as it takes', async () => {
+		await join();
+		await vi.advanceTimersByTimeAsync(600_000);
+		expect(text()).toContain('Ask the Host to approve');
+	});
+
+	it.each([['no offer arrives', false], ['the channel stays silent', true]])(
+		'returns to the form after approval when %s', async (_name, channel) => {
+			const ws = await join();
+			if (channel) await connect(ws);
+			else await ws.receive({ type: 'peer_approved', peer_id: 'me' });
+			await vi.advanceTimersByTimeAsync(90_000);
+			expect(atForm()).toBe(true);
+			expect(alertText()).not.toBe('');
+		}
+	);
+
+	it('returns to the form when the host hangs up before sending the file list', async () => {
+		const dc = await connect(await join());
+		dc.close();
+		await vi.advanceTimersByTimeAsync(5_000);
+		expect(atForm()).toBe(true);
 	});
 });

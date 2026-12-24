@@ -246,6 +246,9 @@
 	let receiverSuspending = false;
 	let receiverSessionGen = 0;
 	let receiverUserCancelled = false;
+	let receiverProgressTimer: ReturnType<typeof setTimeout> | null = null;
+	// The room ended while files were still arriving over the data channel.
+	let receiverRoomEnded = '';
 	let receiverJoin: AbortController | null = null;
 	let receiverIceDiag: IceDiagSummary | null = null;
 
@@ -477,7 +480,25 @@
 			clearTimeout(receiverGraceTimer);
 			receiverGraceTimer = null;
 		}
+		clearReceiverProgressTimer();
 		receiverReconnectInFlight = false;
+	}
+
+	function clearReceiverProgressTimer() {
+		if (receiverProgressTimer) {
+			clearTimeout(receiverProgressTimer);
+			receiverProgressTimer = null;
+		}
+	}
+
+	/** Never wait forever for the other side. A resume tries again, a first attempt returns to the form. */
+	function expectReceiverProgress(ms: number, message: string) {
+		clearReceiverProgressTimer();
+		receiverProgressTimer = setTimeout(() => {
+			receiverProgressTimer = null;
+			if (receiverStage === 'reconnecting') retryReceiverReconnect();
+			else endReceiverAttempt(receiverConnError || message);
+		}, ms);
 	}
 
 	function handleWakeOrOnline() {
@@ -2055,8 +2076,8 @@
 		return false;
 	}
 
-	async function cancelReceiverTransfer() {
-		receiverUserCancelled = true;
+	/** End the attempt, drop partial data and return to the form, where the user can try again. */
+	function endReceiverAttempt(message: string) {
 		receiverJoin?.abort();
 		clearReceiverPingTimer();
 		clearReceiverReconnectTimers();
@@ -2064,15 +2085,40 @@
 		receiverResumeCheckpoint = null;
 		receiverWs?.close();
 		receiverWs = null;
-		closeReceiverPc(undefined, false);
+		closeReceiverPc();
+		void receiverSession?.free();
+		receiverSession = null;
+		receiverSas = '';
+		receiverPeerName = '';
 		receiverStage = 'enter_pin';
 		noticeMsg = '';
-		errorMsg = 'Transfer cancelled and partial data discarded.';
+		errorMsg = message;
+	}
+
+	function cancelReceiverTransfer() {
+		receiverUserCancelled = true;
+		endReceiverAttempt('Transfer cancelled and partial data discarded.');
+	}
+
+	/** The transfer channel closed. Before the first file the host may still offer another route. */
+	function handleReceiverChannelClosed(pc: RTCPeerConnection) {
+		if (receiverPc !== pc || receiverSuspending) return;
+		if (receiverStage === 'transferring') {
+			void triggerReceiverReconnect(pc);
+		} else if (receiverStage === 'connected' || receiverStage === 'reconnecting') {
+			expectReceiverProgress(5_000, 'Connection lost before the transfer started. Please try again.');
+		}
 	}
 
 	async function triggerReceiverReconnect(failedPc: RTCPeerConnection) {
 		// P0 single-entry synchronous guard BEFORE any await (prevents concurrent pc/dc error races!)
 		if (receiverSuspending) return;
+		if (receiverRoomEnded && receiverPc === failedPc && receiverStage === 'transferring') {
+			closeReceiverPc();
+			mode = 'closed';
+			errorMsg = receiverRoomEnded;
+			return;
+		}
 		if (
 			receiverUserCancelled ||
 			receiverStage !== 'transferring' ||
@@ -2081,9 +2127,7 @@
 			!receiverResumeTicket
 		) {
 			if (receiverPc === failedPc && receiverStage === 'transferring') {
-				void activeReceiverSaver?.abort();
-				activeReceiverSaver = null;
-				errorMsg = 'Peer connection lost during transfer. Please restart the transfer.';
+				endReceiverAttempt('Peer connection lost during transfer. Please restart the transfer.');
 			}
 			return;
 		}
@@ -2096,10 +2140,7 @@
 			const checkpoint = await saver.suspendForReconnect();
 			if (!checkpoint || receiverUserCancelled) {
 				if (!receiverUserCancelled) {
-					void saver.abort();
-					activeReceiverSaver = null;
-					receiverStage = 'enter_pin';
-					errorMsg = 'Connection lost before transfer could be checkpointed. Please restart.';
+					endReceiverAttempt('Connection lost before transfer could be checkpointed. Please restart.');
 				}
 				return;
 			}
@@ -2118,35 +2159,36 @@
 			clearReceiverReconnectTimers();
 			receiverGraceTimer = setTimeout(() => {
 				if (receiverStage === 'reconnecting') {
-					receiverJoin?.abort();
-					receiverWs?.close();
-					receiverWs = null;
-					clearReceiverPingTimer();
-					clearReceiverReconnectTimers();
-					receiverResumeTicket = null;
-					receiverResumeCheckpoint = null;
-					closeReceiverPc(undefined, false);
-					receiverStage = 'enter_pin';
-					errorMsg = 'Reconnect window expired (3 minutes). Partial data was discarded — please restart the transfer.';
+					endReceiverAttempt('Reconnect window expired (3 minutes). Partial data was discarded — please restart the transfer.');
 				}
 			}, RECEIVER_RECONNECT_GRACE_MS);
 
 			scheduleReceiverReconnect(1200);
 		} catch (err) {
 			if (receiverUserCancelled || activeReceiverSaver !== saver) return;
-			clearReceiverPingTimer();
-			clearReceiverReconnectTimers();
-			receiverResumeTicket = null;
-			receiverResumeCheckpoint = null;
-			receiverWs?.close();
-			receiverWs = null;
-			closeReceiverPc();
-			receiverStage = 'enter_pin';
-			noticeMsg = '';
-			errorMsg = err instanceof Error ? err.message : 'Could not save transfer progress. Please restart.';
+			endReceiverAttempt(err instanceof Error ? err.message : 'Could not save transfer progress. Please restart.');
 		} finally {
 			receiverSuspending = false;
 		}
+	}
+
+	/** Drop this resume attempt, keep the partial file and try again shortly. */
+	function retryReceiverReconnect() {
+		if (!activeReceiverSaver?.isSuspended()) {
+			endReceiverAttempt('Peer connection lost during transfer. Please restart the transfer.');
+			return;
+		}
+		receiverJoin?.abort();
+		clearReceiverPingTimer();
+		clearReceiverProgressTimer();
+		receiverWs?.close();
+		receiverWs = null;
+		closeReceiverPc(undefined, true);
+		scheduleReceiverReconnect(receiverBackoffMs());
+	}
+
+	function receiverBackoffMs(): number {
+		return Math.min(8000, 1500 * Math.pow(1.6, Math.min(receiverReconnectAttempts, 5)));
 	}
 
 	function scheduleReceiverReconnect(delayMs: number) {
@@ -2184,8 +2226,11 @@
 	async function joinRoomAsReceiver(isReconnect = false) {
 		if (!isReconnect) {
 			receiverUserCancelled = false;
+			receiverRoomEnded = '';
 			roomApiBase = getApiBaseUrl();
 			clearReceiverReconnectTimers();
+			// A partial file of an earlier attempt must not turn this one into a resume.
+			closeReceiverPc();
 			receiverResumeTicket = null;
 			receiverResumeCheckpoint = null;
 			errorMsg = '';
@@ -2216,6 +2261,7 @@
 			const picked = await pickStreamingFolder();
 			if (signal.aborted) return;
 			if (!picked || !receiverDirHandle) {
+				void wakeLock?.setActive(false);
 				errorMsg = 'Please choose a folder to save incoming files directly to disk.';
 				return;
 			}
@@ -2225,6 +2271,9 @@
 			// Best-effort local-only prewarm after folder picker user activation
 			void prewarmLocalNetworkAccess();
 			receiverStage = 'authenticating';
+		} else {
+			// The server may still list a host whose connection is dead.
+			expectReceiverProgress(15_000, '');
 		}
 
 		try {
@@ -2257,6 +2306,7 @@
 			clearReceiverPingTimer();
 			receiverWs?.close();
 			receiverWs = ws;
+			if (!isReconnect) expectReceiverProgress(30_000, 'The host did not answer. Please try again.');
 			let hs: AsyncReceiverHandshake | null = null;
 			const current = () => !signal.aborted && receiverWs === ws;
 			const releaseHandshake = async () => {
@@ -2292,19 +2342,12 @@
 						mode === 'receiver' &&
 						(receiverStage === 'authenticating' || receiverStage === 'awaiting_approval')
 					) {
-						const waiting = receiverStage === 'awaiting_approval';
-						void receiverSession?.free().catch(() => {});
-						receiverSession = null;
-						receiverSas = '';
-						receiverPeerName = '';
-						receiverStage = 'enter_pin';
-						errorMsg = waiting
+						endReceiverAttempt(receiverStage === 'awaiting_approval'
 							? 'Signaling disconnected before host approval. Please retry.'
-							: 'Signaling disconnected during authentication. Please retry.';
+							: 'Signaling disconnected during authentication. Please retry.');
 					}
 					if (receiverStage === 'reconnecting' && !receiverUserCancelled) {
-						const backoff = Math.min(8000, 1500 * Math.pow(1.6, Math.min(receiverReconnectAttempts, 5)));
-						scheduleReceiverReconnect(backoff);
+						scheduleReceiverReconnect(receiverBackoffMs());
 					}
 				});
 			};
@@ -2356,15 +2399,14 @@
 							} catch {
 								await releaseHandshake();
 								if (!current()) return;
-								errorMsg = 'Authentication failed (incorrect PIN/password or tampered handshake).';
-								receiverPeerName = '';
-								receiverStage = 'enter_pin';
-								ws.close();
+								endReceiverAttempt('Authentication failed (incorrect PIN/password or tampered handshake).');
 							}
 						} else if (
 							msg.type === 'peer_auth_updated' &&
 							msg.stage === 'awaiting_host_approval'
 						) {
+							// The host answered. Its user may take any time to approve.
+							clearReceiverProgressTimer();
 							if (isReconnect && receiverResumeTicket && receiverSession) {
 								const proof = await crypto.computeResumeProof(
 									receiverResumeTicket,
@@ -2383,7 +2425,9 @@
 							receiverConnectedStage = null;
 							receiverTurnAttemptCount = 0;
 							receiverConnError = '';
+							expectReceiverProgress(60_000, 'The host did not start the transfer in time. Please try again.');
 						} else if (msg.type === 'peer_rejected') {
+							clearReceiverReconnectTimers();
 							closeReceiverPc();
 							receiverStage = 'rejected';
 							errorMsg = 'The host rejected your connection request.';
@@ -2479,15 +2523,36 @@
 								message: String(msg.message || t('room.frozenMessage'))
 							};
 						} else if (msg.type === 'room_closed') {
-							closeReceiverPc();
-							mode = 'closed';
-							errorMsg = String(msg.reason || 'Room closed by Host.');
+							const reason = String(msg.reason || 'Room closed by Host.');
+							if (receiverStage === 'transferring') {
+								receiverRoomEnded = reason;
+								noticeMsg = `${reason} The running transfer continues over the peer connection.`;
+							} else if (receiverStage !== 'completed') {
+								clearReceiverReconnectTimers();
+								closeReceiverPc();
+								mode = 'closed';
+								errorMsg = reason;
+							}
 						} else if (msg.type === 'error') {
-							errorMsg = String(msg.message || 'Signaling error');
-							if (msg.code === 'ROOM_FROZEN') mode = 'frozen';
-							else {
-								receiverPeerName = '';
-								receiverStage = 'enter_pin';
+							const reason = String(msg.message || 'Signaling error');
+							if (receiverStage === 'completed') {
+								return;
+							} else if (receiverStage === 'transferring') {
+								// The files arrive over the peer connection. The server cannot end them.
+								noticeMsg = `${reason} The running transfer continues over the peer connection.`;
+							} else if (receiverStage === 'connected') {
+								// The peers may already have all they need to connect.
+								expectReceiverProgress(15_000, reason);
+							} else if (msg.code === 'ROOM_FROZEN') {
+								clearReceiverReconnectTimers();
+								closeReceiverPc();
+								mode = 'frozen';
+							} else if (receiverStage === 'reconnecting' && msg.code !== 'AUTHENTICATION_FAILED') {
+								// The host may be back in a moment. A refused PIN is final:
+								// repeating it would block this network.
+								retryReceiverReconnect();
+							} else {
+								endReceiverAttempt(reason);
 							}
 						}
 					})
@@ -2512,11 +2577,10 @@
 				mode = 'closed';
 				errorMsg = err.message;
 			} else if (isReconnect && receiverStage === 'reconnecting' && !receiverUserCancelled) {
-				const backoff = Math.min(8000, 1500 * Math.pow(1.6, Math.min(receiverReconnectAttempts, 5)));
-				scheduleReceiverReconnect(backoff);
+				retryReceiverReconnect();
 			} else {
-				errorMsg = err instanceof ApiClientError ? err.message : 'Unable to join room. Check your connection and retry.';
-				receiverStage = 'enter_pin';
+				endReceiverAttempt(err instanceof ApiClientError
+					? err.message : 'Unable to join room. Check your connection and retry.');
 			}
 		}
 	}
@@ -2603,16 +2667,10 @@
 		};
 		channel.addEventListener('close', onClosed);
 		const abortLaneReceiver = (err: unknown) => {
-			if (myGen !== receiverSessionGen) return;
-			clearReceiverReconnectTimers();
-			receiverResumeTicket = null;
-			receiverResumeCheckpoint = null;
-			void mySaver.abort();
-			activeReceiverSaver = null;
-			errorMsg = err instanceof Error
+			if (myGen !== receiverSessionGen || receiverStage === 'completed') return;
+			endReceiverAttempt(err instanceof Error
 				? err.message
-				: 'Decryption or authentication tag verification failed on relay lane — transfer aborted.';
-			closeReceiverPc();
+				: 'Decryption or authentication tag verification failed on relay lane — transfer aborted.');
 		};
 		const dispatchLaneMsg = createOrderedDcMessageQueue(
 			(bytes) => {
@@ -2785,17 +2843,10 @@
 					cleanupReceiverLane();
 				};
 				const abortLaneReceiver = (err: unknown) => {
-					if (myGen !== receiverSessionGen) return;
-					clearReceiverReconnectTimers();
-					receiverResumeTicket = null;
-					receiverResumeCheckpoint = null;
-					void mySaver.abort();
-					activeReceiverSaver = null;
-					errorMsg =
-						err instanceof Error
-							? err.message
-							: 'Decryption or authentication tag verification failed on parallel lane — transfer aborted.';
-					closeReceiverPc();
+					if (myGen !== receiverSessionGen || receiverStage === 'completed') return;
+					endReceiverAttempt(err instanceof Error
+						? err.message
+						: 'Decryption or authentication tag verification failed on parallel lane — transfer aborted.');
 				};
 				const dispatchLaneMsg = createOrderedDcMessageQueue(
 					(bytes) => {
@@ -2902,6 +2953,7 @@
 		receiverConnectedStage = null;
 		receiverStageDeadlineMs = Date.now() + stageTimeoutMs;
 		receiverConnError = '';
+		expectReceiverProgress(60_000, 'The host did not start the transfer in time. Please try again.');
 		// A TCP retry means no UDP path: the host will offer relay lanes as soon
 		// as the control lane opens. Overlap their handshakes with its setup.
 		if (includeTcpTurn) preconnectRelay(relayUrl(signalingUrl()));
@@ -2943,6 +2995,7 @@
 									'Reconnected with fresh post-quantum keys — resumed from exact checkpoint.';
 							} else {
 								noticeMsg = 'Checkpoint could not be verified — restarting cleanly from 0%.';
+								expectReceiverProgress(60_000, '');
 							}
 						}
 					});
@@ -3017,6 +3070,10 @@
 			dc.onopen = async () => {
 				if (receiverPc !== pc) return;
 				clearReceiverStallTimer();
+				// To resume, the host first hashes its copy of the partial file, which
+				// takes a while for a large one. The three-minute window still applies.
+				if (saver.isSuspended()) clearReceiverProgressTimer();
+				else expectReceiverProgress(60_000, 'The host did not send its file list in time. Please try again.');
 				const details = await detectConnectionDetails(pc);
 				if (receiverPc !== pc || receiverActiveAttempt !== attemptId) return;
 				const winnerStage = mapConnTypeToStage(
@@ -3032,28 +3089,13 @@
 					await saver.sendResumeRequest(dc, receiverSession);
 				}
 			};
-			dc.onclose = () => {
-				if (receiverPc === pc && receiverStage === 'transferring') {
-					void triggerReceiverReconnect(pc);
-				}
-			};
-			dc.onerror = () => {
-				if (receiverPc === pc && receiverStage === 'transferring') {
-					void triggerReceiverReconnect(pc);
-				}
-			};
+			dc.onclose = () => handleReceiverChannelClosed(pc);
+			dc.onerror = () => handleReceiverChannelClosed(pc);
 			const abortPrimaryReceiver = (err: unknown) => {
-				if (receiverPc !== pc) return;
-				clearReceiverReconnectTimers();
-				receiverResumeTicket = null;
-				receiverResumeCheckpoint = null;
-				void saver.abort();
-				activeReceiverSaver = null;
-				errorMsg =
-					err instanceof Error
-						? err.message
-						: 'Decryption or authentication tag verification failed — transfer aborted.';
-				closeReceiverPc();
+				if (receiverPc !== pc || receiverStage === 'completed') return;
+				endReceiverAttempt(err instanceof Error
+					? err.message
+					: 'Decryption or authentication tag verification failed — transfer aborted.');
 			};
 			const dispatchPrimaryMsg = createOrderedDcMessageQueue(
 				(bytes) => {
