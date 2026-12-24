@@ -162,6 +162,12 @@ const HIGH_RISK_TLDS: &[&str] = &[
     "support", "loan", "racing", "rest", "cfd", "sbs", "icu", "cam", "monster", "quest", "beauty",
 ];
 
+/// Country endings that are sold to everybody and used like generic ones.
+const OPEN_COUNTRY_TLDS: &[&str] = &[
+    "ac", "ad", "ai", "as", "bz", "cc", "cd", "co", "dj", "fm", "gg", "im", "io", "la", "ly", "me",
+    "ms", "nu", "pw", "sc", "sh", "sr", "su", "to", "tv", "vc", "ws",
+];
+
 const AUTH_LURE_KEYWORDS: &[&str] = &[
     "login",
     "signin",
@@ -287,7 +293,7 @@ pub fn evaluate_url_heuristics(url: &Url) -> HeuristicReport {
             let pts = match (HIGH_RISK_TLDS.contains(&tld), has_auth_lure) {
                 (true, true) => 80,
                 (true, false) => 40,
-                (false, true) if tld.len() > 2 => 40,
+                (false, true) if tld.len() > 2 || OPEN_COUNTRY_TLDS.contains(&tld) => 40,
                 _ => 0,
             };
             if pts > 0 {
