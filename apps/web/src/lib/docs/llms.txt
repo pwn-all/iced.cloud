@@ -4,7 +4,7 @@
 
 iced.cloud provides two privacy-hardened, temporary-by-design tools with no third-party trackers and no account required:
 
-1. **Ephemeral URL Shortener (`/link`, `/l#<id>`)** - Envelope-encrypted destination URLs with automatic expiration (by default up to 24h anonymous, up to 1 month registered), optional max-open limits (including one-time links), server-side GeoIP / Tor / VPN / OS access policies, automatic tracking-parameter stripping, 5-layer anti-phishing & anti-malware screening, and capability-based private analytics (`/l#<id>!<admin_secret>`).
+1. **Ephemeral URL Shortener (`/link`, `/l#<id>`)** - Envelope-encrypted destination URLs with automatic expiration (by default up to 24h anonymous, up to 31 days registered), optional max-open limits (including one-time links), server-side GeoIP / Tor / VPN / OS access policies, automatic tracking-parameter stripping, 5-layer anti-phishing & anti-malware screening, and capability-based private analytics (`/l#<id>!<admin_secret>`).
 2. **Zero-Storage P2P File Sharing (`/file`, `/f#<id>`)** - Direct browser-to-browser / LAN-first WebRTC DataChannel file & folder transfer. When no direct path exists, a relay forwards the encrypted frames. iced.cloud servers never receive plaintext file contents, filenames or keys and store no file data. End-to-end encrypted in Rust/WASM using SPAKE2 PAKE + Hybrid X25519 & ML-KEM-768 (FIPS 203) + HKDF-SHA-384 + XChaCha20-Poly1305.
 
 ## AI Agent & Programmatic Usage

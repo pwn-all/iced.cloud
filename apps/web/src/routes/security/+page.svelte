@@ -79,12 +79,12 @@
 			<span class="muted-tag">Threat model</span>
 		</div>
 		<p>
-			A 6-digit PIN is protected online by single-use admission tokens, IP rate limits, and the
-			host's browser: after {MAX_HOST_PAKE_ATTEMPTS} failed or unfinished handshakes it admits
-			nobody until the host unlocks the room or rotates the invitation. The server also freezes a
-			room after 3 failures that the host reports. A PIN still has limited entropy (~20 bits). For
-			highly sensitive transfers, use a passphrase of 12+ characters and compare the Short
-			Authentication String (SAS) out of band.
+			A 6-digit PIN is protected online by single-use admission tokens, IP rate limits, and room
+			freezing after 3 failed or broken-off attempts. The host's browser does not rely on the
+			server for this: after {MAX_HOST_PAKE_ATTEMPTS} failed or unfinished handshakes it admits
+			nobody until the host unlocks the room or rotates the invitation. A PIN still has limited
+			entropy (~20 bits). For highly sensitive transfers, use a passphrase of 12+ characters and
+			compare the Short Authentication String (SAS) out of band.
 		</p>
 		<ul class="clean-list">
 			<li>
