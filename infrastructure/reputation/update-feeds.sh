@@ -48,7 +48,7 @@ fetch_atomic() {
 fetch_atomic "urlhaus-domains.txt" "https://malware-filter.gitlab.io/malware-filter/urlhaus-filter-domains-online.txt" || true
 
 # 2. Phishing.Database active phishing domains (MIT license)
-fetch_atomic "phishing-domains.txt" "https://raw.githubusercontent.com/Phishing-Database/Phishing.Database/master/phishing-domains-ACTIVE.txt" || true
+fetch_atomic "phishing-domains.txt" "https://phish.co.za/latest/phishing-domains-ACTIVE.txt" || true
 
 # 3. Phishing Army aggregated phishing blocklist
 fetch_atomic "phishing-army.txt" "https://phishing.army/download/phishing_army_blocklist.txt" || true
