@@ -10,7 +10,7 @@
 				<h1 class="page-title">Privacy Policy</h1>
 			</div>
 			<p class="page-sub">
-				<span>Effective 2026-12-12</span>
+				<span>Effective 2026-12-24</span>
 				<span class="sub-sep">·</span>
 				<span>https://iced.cloud</span>
 				<span class="sub-sep">·</span>
