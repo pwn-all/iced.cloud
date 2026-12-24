@@ -261,12 +261,12 @@ check "before any service changes" test ! -s /tmp/calls.log
 mv "${STUBS}/redis-server" /tmp/
 NO_RELEASE=1 check "a native install without its release fails" fails --mode binary --domain one.example
 check "after it installed Redis" test -f /etc/redis/redis.conf
-check "the next try runs to the end over the Caddyfile of the package" run --mode binary --domain one.example
+check "the next try runs to the end over the Caddyfile of the package" run --mode binary --domain one.example --profile small
 check "it reports success" says "is LIVE"
 for unit in iced-api iced-web; do
   check "${unit} does not run as root" grep -qx "DynamicUser=yes" "/etc/systemd/system/${unit}.service"
 done
-check "a native install stays native" run
+check "a native install stays native" run --profile small
 check "its database address stays local" grep -q "@127.0.0.1:5432/" "${APP}/.env"
 check "an unchanged store keeps running" eval '! called "restart redis-server"'
 NO_RELEASE=1 check "a missing download is an error" fails
