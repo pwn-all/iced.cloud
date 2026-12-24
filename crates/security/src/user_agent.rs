@@ -29,8 +29,10 @@ impl UserAgentAnalyzer {
         let is_known_bot = is_bot_ua(&ua_lower);
 
         let ua_os = detect_os_from_ua(&ua_lower);
-        let ch_os = sec_ch_ua_platform.and_then(detect_os_from_ch);
-        let hint_os = reported_platform_hint.and_then(detect_os_from_ch);
+        // A platform without a name here, such as "Chromium OS" or "FreeBSD amd64", contradicts nothing
+        let named = |raw| detect_os_from_ch(raw).filter(|os| *os != OsPlatform::Other);
+        let ch_os = sec_ch_ua_platform.and_then(named);
+        let hint_os = reported_platform_hint.and_then(named);
 
         let mut consistency_risk_score: u8 = 0;
 
@@ -51,21 +53,15 @@ impl UserAgentAnalyzer {
         if let Some(h) = hint_os {
             // `navigator.platform` of a browser on Android names the kernel, such as "Linux armv8l"
             let android = ua_os == OsPlatform::Android && h == OsPlatform::Linux;
-            // A platform without a name here, such as "FreeBSD amd64", contradicts nothing
-            let known = ua_os != OsPlatform::Other && h != OsPlatform::Other;
-            if known && h != ua_os && !android {
+            if ua_os != OsPlatform::Other && h != ua_os && !android {
                 consistency_risk_score = consistency_risk_score.saturating_add(35);
             }
         }
 
-        // Prefer Client Hints platform when present and non-Other; otherwise fall back to UA.
+        // Prefer the Client Hints platform when it is present; otherwise fall back to UA.
         // If conflicting, classify as Other if conflict is severe, or prefer server HTTP header.
         let os = match (ch_os, ua_os) {
-            (Some(ch), ua_p)
-                if ch != OsPlatform::Other && (ua_p == OsPlatform::Other || ch == ua_p) =>
-            {
-                ch
-            }
+            (Some(ch), ua_p) if ua_p == OsPlatform::Other || ch == ua_p => ch,
             (Some(_), _) => OsPlatform::Other, // Conflicting UA vs Sec-CH-UA-Platform -> untrusted/Other
             (None, ua_p) => ua_p,
         };
@@ -244,6 +240,12 @@ mod tests {
         ] {
             let env = UserAgentAnalyzer::analyze(Some(ua), None, None, Some(hint));
             assert_eq!(env.consistency_risk_score == 0, consistent, "{ua} {hint}");
+        }
+        let chrome_os = "Mozilla/5.0 (X11; CrOS x86_64 14541.0.0) Chrome/143.0.0.0 Safari/537.36";
+        for platform in ["\"Chromium OS\"", "\"Chrome OS\"", "\"Unknown\""] {
+            let env = UserAgentAnalyzer::analyze(Some(chrome_os), Some(platform), None, None);
+            assert_eq!(env.consistency_risk_score, 0, "{platform}");
+            assert_eq!(env.os, OsPlatform::Linux, "{platform}");
         }
     }
 }
