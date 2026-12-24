@@ -254,21 +254,12 @@ impl RawWsClient {
     }
 }
 
+mod support;
+
 #[tokio::test]
 async fn real_three_process_cluster_ws_sigkill_chaos_and_load_burst() {
-    let db_url = match std::env::var("DATABASE_URL") {
-        Ok(v) if !v.trim().is_empty() => v,
-        _ => {
-            eprintln!("Skipping multi_process_cluster_chaos: DATABASE_URL not set");
-            return;
-        }
-    };
-    let valkey_url = match std::env::var("VALKEY_URL") {
-        Ok(v) if !v.trim().is_empty() => v,
-        _ => {
-            eprintln!("Skipping multi_process_cluster_chaos: VALKEY_URL not set");
-            return;
-        }
+    let Some((db_url, valkey_url)) = support::stack_urls() else {
+        return;
     };
 
     // Spawn 3 independent OS processes sharing real PostgreSQL + real Valkey

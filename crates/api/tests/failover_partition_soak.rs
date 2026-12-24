@@ -113,14 +113,11 @@ fn rewrite_url_host_port(raw_url: &str, new_host_port: std::net::SocketAddr) -> 
     (format!("{orig_host}:{orig_port}"), parsed.to_string())
 }
 
+mod support;
+
 #[tokio::test]
 async fn real_valkey_partition_outbox_recovery_pg_advisory_fencing_and_soak() {
-    let Ok(database_url) = std::env::var("DATABASE_URL") else {
-        eprintln!("Skipping failover_partition_soak: DATABASE_URL not set");
-        return;
-    };
-    let Ok(valkey_url) = std::env::var("VALKEY_URL") else {
-        eprintln!("Skipping failover_partition_soak: VALKEY_URL not set");
+    let Some((database_url, valkey_url)) = support::stack_urls() else {
         return;
     };
 

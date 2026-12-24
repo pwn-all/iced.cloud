@@ -22,21 +22,22 @@ use sqlx::postgres::PgPoolOptions;
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
 
+mod support;
+
+#[test]
+fn an_installation_is_not_used_as_test_database() {
+    let installed = "postgres://iced:x@postgres:5432/iced_cloud";
+    assert!(support::names_an_installation(installed));
+    assert!(support::names_an_installation(&format!(
+        "{installed}?sslmode=require"
+    )));
+    assert!(!support::names_an_installation(&format!(
+        "{installed}_test"
+    )));
+}
+
 async fn connect_real_stack() -> Option<(sqlx::PgPool, Arc<ValkeyEphemeralStore>)> {
-    let db_url = match std::env::var("DATABASE_URL") {
-        Ok(v) if !v.trim().is_empty() => v,
-        _ => {
-            eprintln!("Skipping real_stack_integration: DATABASE_URL not set");
-            return None;
-        }
-    };
-    let valkey_url = match std::env::var("VALKEY_URL") {
-        Ok(v) if !v.trim().is_empty() => v,
-        _ => {
-            eprintln!("Skipping real_stack_integration: VALKEY_URL not set");
-            return None;
-        }
-    };
+    let (db_url, valkey_url) = support::stack_urls()?;
 
     let pool = PgPoolOptions::new()
         .max_connections(32)
