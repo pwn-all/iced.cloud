@@ -1,0 +1,47 @@
+import { flushSync, mount, unmount } from 'svelte';
+import { afterEach, expect, it, vi } from 'vitest';
+import LinksPage from './account/links/+page.svelte';
+
+const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status });
+const refusal = (status: number, message: string) => json({ error: { code: 'X', message } }, status);
+const link = { id: 'abcdefg', status: 'active', expires_at: '', remaining_seconds: 60, successful_opens: 0, max_opens: null };
+
+let app: Record<string, unknown>;
+async function open(...answers: Response[]) {
+	const queue = [...answers];
+	vi.stubGlobal('fetch', async () => queue.shift()!);
+	app = mount(LinksPage, { target: document.body });
+	await settle();
+}
+async function settle() {
+	await new Promise((resolve) => setTimeout(resolve, 5));
+	flushSync();
+}
+const alertText = () => document.querySelector('.alert-error')?.textContent ?? '';
+async function reissue() {
+	[...document.querySelectorAll('button')].find((b) => b.textContent!.includes('Reissue Key'))!.click();
+	await settle();
+}
+
+afterEach(async () => {
+	await unmount(app);
+	vi.unstubAllGlobals();
+});
+
+it('asks to sign in only when nobody is signed in', async () => {
+	await open(refusal(401, 'Authentication required.'));
+	expect(alertText()).toContain('sign in');
+	await unmount(app);
+	await open(refusal(429, 'Too many requests. Try again later.'));
+	expect(alertText()).toBe('Too many requests. Try again later.');
+});
+
+it('does not keep an old error beside a new management link', async () => {
+	await open(json({ csrf_token: 'c' }), json({ links: [link] }),
+		refusal(503, 'Try again.'), json({ admin_url: 'https://one.example/l#abcdefg!key' }));
+	await reissue();
+	expect(alertText()).toBe('Try again.');
+	await reissue();
+	expect(document.body.textContent).toContain('abcdefg!key');
+	expect(alertText()).toBe('');
+});

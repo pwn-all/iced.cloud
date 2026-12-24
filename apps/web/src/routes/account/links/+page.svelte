@@ -25,16 +25,18 @@
 			const res = await apiRequest<{ links: UserLink[] }>('/api/v1/accounts/links');
 			links = res.links;
 		} catch (err) {
-			errorMsg =
-				err instanceof ApiClientError
+			errorMsg = !(err instanceof ApiClientError)
+				? 'Failed to load links.'
+				: err.status === 401
 					? 'Please sign in at /account to view your link history.'
-					: 'Failed to load links.';
+					: err.message;
 		} finally {
 			loading = false;
 		}
 	});
 
 	async function rotateKey(id: string) {
+		errorMsg = '';
 		try {
 			const res = await apiRequest<{ admin_url: string }>(
 				`/api/v1/manage/links/${id}/rotate-key`,
@@ -48,6 +50,7 @@
 
 	async function removeLink(id: string) {
 		if (!confirm(`Delete link #${id} permanently?`)) return;
+		errorMsg = '';
 		try {
 			await apiRequest(`/api/v1/manage/links/${id}`, { method: 'DELETE', csrfToken });
 			links = links.filter((l) => l.id !== id);
