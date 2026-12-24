@@ -256,9 +256,26 @@ impl RawWsClient {
 
 mod support;
 
+async fn cross_replica_relays(http: &reqwest::Client, api: &ApiProcess) -> u64 {
+    let metrics = http
+        .get(format!("{}/metrics", api.base_url()))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    metrics
+        .lines()
+        .find_map(|l| l.strip_prefix("iced_signaling_relays_total{path=\"cross_replica\"} "))
+        .expect("the relay counter is exported")
+        .parse()
+        .unwrap()
+}
+
 #[tokio::test]
 async fn real_three_process_cluster_ws_sigkill_chaos_and_load_burst() {
-    let Some((db_url, valkey_url)) = support::stack_urls() else {
+    let Some((db_url, valkey_url)) = support::stack_urls().await else {
         return;
     };
 
@@ -404,6 +421,7 @@ async fn real_three_process_cluster_ws_sigkill_chaos_and_load_burst() {
         .unwrap();
     assert_eq!(old_admit.status(), reqwest::StatusCode::NOT_FOUND);
 
+    let relays_before = cross_replica_relays(&http, &proc_b).await;
     // Approved Peer on Process B still sends ICE to Host on Process A after rotation!
     peer_ws
         .send_json(&json!({
@@ -415,18 +433,9 @@ async fn real_three_process_cluster_ws_sigkill_chaos_and_load_burst() {
     let ice = host_ws.recv_json_timeout(t_ws).await;
     assert_eq!(ice["type"], "rtc_ice_candidate");
 
-    // Verify Prometheus /metrics on Process A reports real cross_replica relays > 0!
-    let metrics_a = http
-        .get(format!("{}/metrics", proc_a.base_url()))
-        .send()
-        .await
-        .unwrap()
-        .text()
-        .await
-        .unwrap();
     assert!(
-        metrics_a.contains("iced_signaling_relays_total{path=\"cross_replica\"}"),
-        "metrics must include cross_replica relay counter"
+        cross_replica_relays(&http, &proc_b).await > relays_before,
+        "Process B counts the candidate it relayed to Process A"
     );
 
     // Close room via HTTP on Process C -> BOTH Process A and Process B receive room_closed!

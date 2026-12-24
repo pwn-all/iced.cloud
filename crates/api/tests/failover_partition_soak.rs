@@ -117,7 +117,7 @@ mod support;
 
 #[tokio::test]
 async fn real_valkey_partition_outbox_recovery_pg_advisory_fencing_and_soak() {
-    let Some((database_url, valkey_url)) = support::stack_urls() else {
+    let Some((database_url, valkey_url)) = support::stack_urls().await else {
         return;
     };
 

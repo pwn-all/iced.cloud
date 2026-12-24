@@ -24,20 +24,57 @@ use std::sync::Arc;
 
 mod support;
 
-#[test]
-fn an_installation_is_not_used_as_test_database() {
-    let installed = "postgres://iced:x@postgres:5432/iced_cloud";
-    assert!(support::names_an_installation(installed));
-    assert!(support::names_an_installation(&format!(
-        "{installed}?sslmode=require"
-    )));
-    assert!(!support::names_an_installation(&format!(
-        "{installed}_test"
-    )));
+#[tokio::test]
+async fn a_database_with_foreign_tables_is_not_used_for_tests() {
+    let Some((_serial, pool, _valkey)) = connect_real_stack().await else {
+        return;
+    };
+    let name = format!("iced_guard_{}", std::process::id());
+    let sql = |text: String| sqlx::query(sqlx::AssertSqlSafe(text));
+    sql(format!("CREATE DATABASE {name}"))
+        .execute(&pool)
+        .await
+        .unwrap();
+    let other = PgPoolOptions::new()
+        .connect_with((*pool.connect_options()).clone().database(&name))
+        .await
+        .unwrap();
+
+    sql("CREATE TABLE links (id text)".into())
+        .execute(&other)
+        .await
+        .unwrap();
+    let foreign = support::claim_database(&other).await;
+    sql("DROP TABLE links".into())
+        .execute(&other)
+        .await
+        .unwrap();
+    let empty = support::claim_database(&other).await;
+    sql("CREATE TABLE links (id text)".into())
+        .execute(&other)
+        .await
+        .unwrap();
+    let used_before = support::claim_database(&other).await;
+
+    other.close().await;
+    sql(format!("DROP DATABASE {name}"))
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(foreign.is_err());
+    assert_eq!((empty, used_before), (Ok(()), Ok(())));
 }
 
-async fn connect_real_stack() -> Option<(sqlx::PgPool, Arc<ValkeyEphemeralStore>)> {
-    let (db_url, valkey_url) = support::stack_urls()?;
+/// These tests share one row of settings, one cleanup lock and the table of abuse reports.
+static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+async fn connect_real_stack() -> Option<(
+    tokio::sync::MutexGuard<'static, ()>,
+    sqlx::PgPool,
+    Arc<ValkeyEphemeralStore>,
+)> {
+    let serial = SERIAL.lock().await;
+    let (db_url, valkey_url) = support::stack_urls().await?;
 
     let pool = PgPoolOptions::new()
         .max_connections(32)
@@ -57,12 +94,12 @@ async fn connect_real_stack() -> Option<(sqlx::PgPool, Arc<ValkeyEphemeralStore>
     );
     valkey.ping().await.expect("ping real Valkey");
 
-    Some((pool, valkey))
+    Some((serial, pool, valkey))
 }
 
 #[tokio::test]
 async fn real_postgres_valkey_100_concurrent_one_time_opens_only_one_succeeds() {
-    let Some((pool, valkey)) = connect_real_stack().await else {
+    let Some((_serial, pool, valkey)) = connect_real_stack().await else {
         return;
     };
 
@@ -313,7 +350,7 @@ async fn real_postgres_valkey_100_concurrent_one_time_opens_only_one_succeeds() 
 
 #[tokio::test]
 async fn real_valkey_postgres_multi_replica_a_b_c_signaling_cas_rotation_pow_sync_and_chaos() {
-    let Some((pool, valkey)) = connect_real_stack().await else {
+    let Some((_serial, pool, valkey)) = connect_real_stack().await else {
         return;
     };
     let valkey_url = std::env::var("VALKEY_URL").unwrap();
@@ -692,21 +729,26 @@ async fn real_valkey_postgres_multi_replica_a_b_c_signaling_cas_rotation_pow_syn
     ));
 
     // 8. Real PostgreSQL + Valkey Pub/Sub cross-replica RuntimePowSettings sync
+    // Other values than the replicas started with, also in a database that was used before
     let mut new_pow = api_c.admin_panel.get_pow_settings();
-    new_pow.anonymous_link_lifetime_days = 19;
-    new_pow.create_link_pow_difficulty = 14;
+    new_pow.anonymous_link_lifetime_days ^= 1;
+    new_pow.create_link_pow_difficulty ^= 1;
+    let started_with = api_c.pow_settings.version();
     api_c
         .admin_panel
         .update_pow_settings(new_pow)
         .await
         .unwrap();
+    let written = api_c.pow_settings.version();
+    assert!(written > started_with);
 
     // Poll up to 2s for Pub/Sub convergence on API A and API B
     let mut converged = false;
     for _ in 0..40 {
-        if api_a.pow_settings.snapshot().anonymous_link_lifetime_days == 19
-            && api_b.pow_settings.snapshot().create_link_pow_difficulty == 14
-        {
+        if [&api_a, &api_b].iter().all(|api| {
+            let got = api.pow_settings.versioned_snapshot();
+            got.version == written && got.settings == new_pow
+        }) {
             converged = true;
             break;
         }
@@ -737,12 +779,16 @@ async fn real_valkey_postgres_multi_replica_a_b_c_signaling_cas_rotation_pow_syn
 
 #[tokio::test]
 async fn real_postgres_failing_cleanup_is_reported_although_the_leader_lock_works() {
-    let Some((pool, _valkey)) = connect_real_stack().await else {
+    let Some((_serial, pool, _valkey)) = connect_real_stack().await else {
         return;
     };
-    // The maintenance database has advisory locks, but none of the tables
+    // Without a schema the advisory lock works, but no table is found
     let empty = PgPoolOptions::new()
-        .connect_with((*pool.connect_options()).clone().database("postgres"))
+        .connect_with(
+            (*pool.connect_options())
+                .clone()
+                .options([("search_path", "no_such_schema")]),
+        )
         .await
         .unwrap();
     let clock = Arc::new(SystemClock);
@@ -811,7 +857,7 @@ async fn insert_link(repo: &PgLinkRepository, expires_in: chrono::Duration) -> S
 
 #[tokio::test]
 async fn real_postgres_policy_edits_respect_expiry_and_wipe_finished_links() {
-    let Some((pool, _valkey)) = connect_real_stack().await else {
+    let Some((_serial, pool, _valkey)) = connect_real_stack().await else {
         return;
     };
     let repo = PgLinkRepository::new(pool.clone());
@@ -855,7 +901,7 @@ async fn real_postgres_policy_edits_respect_expiry_and_wipe_finished_links() {
 
 #[tokio::test]
 async fn real_postgres_analytics_deduplicate_labels_and_cap_their_number() {
-    let Some((pool, _valkey)) = connect_real_stack().await else {
+    let Some((_serial, pool, _valkey)) = connect_real_stack().await else {
         return;
     };
     let repo = Arc::new(PgLinkRepository::new(pool.clone()));
@@ -925,7 +971,7 @@ async fn real_postgres_analytics_deduplicate_labels_and_cap_their_number() {
 
 #[tokio::test]
 async fn real_postgres_abuse_reports_expire_lose_the_reporter_and_share_one_cap() {
-    let Some((pool, _valkey)) = connect_real_stack().await else {
+    let Some((_serial, pool, _valkey)) = connect_real_stack().await else {
         return;
     };
     let repo = Arc::new(PgLinkRepository::new(pool.clone()));

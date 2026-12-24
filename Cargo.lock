@@ -1530,6 +1530,7 @@ dependencies = [
  "iced-security",
  "iced-signaling",
  "iced-storage",
+ "redis",
  "reqwest",
  "serde",
  "serde_json",
