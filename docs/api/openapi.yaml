@@ -9,6 +9,11 @@ info:
     POST, PATCH and DELETE requests need an Origin header that the server allows. Requests
     authorized by a session cookie also need the CSRF token of the session in X-CSRF-Token.
     The proof of work is described in API_SPECIFICATION.md.
+    Every request can also be answered with 500 or 503 when a store is down. A request that
+    changes something is answered with 403 without an allowed Origin or a valid CSRF token, and
+    a body that does not fit with 400 (not JSON), 413 (over 64 KiB), 415 (no JSON content type)
+    or 422 (missing or wrong field) in plain text. The routes below do not repeat these answers.
+    The account and moderation routes are only described in API_SPECIFICATION.md.
 servers:
   - url: https://iced.cloud/api/v1
 paths:
@@ -28,6 +33,7 @@ paths:
       responses:
         "200": { description: Cleaned URL preview and warnings }
         "400": { description: Invalid URL or tracking signature conflict }
+        "403": { description: The destination is blocked (UNSAFE_DESTINATION) }
   /links/create-challenge:
     post:
       summary: Issue a proof-of-work challenge for creating a link
@@ -46,6 +52,7 @@ paths:
           content:
             application/json:
               schema: { $ref: "#/components/schemas/PowChallengeEnvelope" }
+        "400": { description: Invalid client_session }
         "429": { description: Too many challenges from this address }
   /links:
     post:
@@ -76,7 +83,8 @@ paths:
         "201": { description: Created public URL and capability admin URL }
         "400": { description: "Validation or policy conflict, or a missing or wrong proof of work (POW_INVALID)" }
         "403": { description: Unsafe destination URL }
-        "503": { description: Required reputation provider unavailable }
+        "429": { description: Too many new links from this address }
+        "503": { description: The destination cannot be checked right now (REPUTATION_CHECK_UNAVAILABLE) }
   /links/challenge:
     post:
       summary: Issue single-use Mini PoW challenge for link resolution
@@ -96,6 +104,8 @@ paths:
           content:
             application/json:
               schema: { $ref: "#/components/schemas/PowChallenge" }
+        "404": { description: Malformed link ID }
+        "429": { description: Too many requests from this address }
   /links/resolve:
     post:
       summary: Verify PoW + access policies and atomically consume 1 open
@@ -115,8 +125,11 @@ paths:
                 platform_hint: { type: string }
       responses:
         "200": { description: Destination URL }
+        "400": { description: Missing or wrong proof of work (POW_INVALID) }
         "403": { description: Geo, Tor, VPN, OS, or malicious destination block }
         "404": { description: Link expired, melted, or unavailable }
+        "429": { description: Too many requests from this address }
+        "503": { description: The destination cannot be checked right now (REPUTATION_CHECK_UNAVAILABLE). No open is consumed. }
   /manage/session:
     post:
       summary: Exchange link ID and !ADMIN_SECRET for HttpOnly management session
@@ -144,6 +157,8 @@ paths:
           schema: { type: string, minLength: 7, maxLength: 7 }
       responses:
         "200": { description: Link metadata }
+        "401": { description: "No management session for this link, or it has expired" }
+        "404": { description: The link does not exist any more }
     patch:
       summary: Update policies or pause/resume link (cannot extend past max_expires_at)
       parameters:
@@ -176,6 +191,8 @@ paths:
       responses:
         "200": { description: Updated link metadata }
         "400": { description: "Invalid value, or the link has expired or used up its opens (POLICY_CONFLICT)" }
+        "401": { description: "No management session for this link, or it has expired" }
+        "404": { description: The link does not exist any more }
     delete:
       summary: Permanently delete link, policies, and analytics
       parameters:
@@ -185,6 +202,8 @@ paths:
           schema: { type: string }
       responses:
         "200": { description: Permanently deleted }
+        "401": { description: "No management session for this link, or it has expired" }
+        "404": { description: The link does not exist any more }
   /manage/links/{id}/analytics:
     get:
       summary: Retrieve aggregated privacy-preserving link analytics
@@ -203,6 +222,9 @@ paths:
             default: hour
       responses:
         "200": { description: Aggregated analytics summary }
+        "400": { description: Unknown granularity }
+        "401": { description: "No management session for this link, or it has expired" }
+        "404": { description: The link does not exist any more }
   /manage/links/{id}/rotate-key:
     post:
       summary: Rotate !ADMIN_SECRET and invalidate prior management sessions
@@ -213,6 +235,8 @@ paths:
           schema: { type: string }
       responses:
         "200": { description: New admin secret and URL }
+        "401": { description: "No management session for this link, or it has expired" }
+        "404": { description: The link does not exist any more }
   /rooms:
     post:
       summary: Create an ephemeral file-sharing room (zero file storage)
@@ -231,12 +255,17 @@ paths:
                 ttl_seconds: { type: integer }
       responses:
         "201": { description: Room ID, host capability token, and ICE config }
+        "400": { description: "The connection mode is not possible here (POLICY_CONFLICT, P2P_UNAVAILABLE)" }
+        "429": { description: Too many new rooms from this address }
   /rooms/ice:
     post:
       summary: Host-only action to get ICE servers with new TURN credentials
       requestBody: { $ref: "#/components/requestBodies/HostRoomAction" }
       responses:
         "200": { description: ICE servers }
+        "400": { description: "The room needs a relay and none is configured (P2P_UNAVAILABLE)" }
+        "401": { description: Wrong host token }
+        "404": { description: The room does not exist any more }
         "429": { description: More than 20 requests per minute from this address }
   /rooms/admission:
     post:
@@ -252,19 +281,26 @@ paths:
                 room_id: { $ref: "#/components/schemas/PublicId" }
       responses:
         "200": { description: Single-use admission token and anonymous peer identity }
+        "400": { description: "The room needs a relay and none is configured (P2P_UNAVAILABLE)" }
+        "404": { description: The room does not exist any more }
         "423": { description: Room temporarily frozen after 3 failed auth attempts }
+        "429": { description: Too many attempts from this address }
   /rooms/unlock:
     post:
       summary: Host-only action to unfreeze room (preserves offending IP ban)
       requestBody: { $ref: "#/components/requestBodies/HostRoomAction" }
       responses:
         "200": { description: Room unlocked }
+        "401": { description: Wrong host token }
+        "404": { description: The room does not exist any more }
   /rooms/rotate:
     post:
       summary: Host-only action to rotate 7-char room invitation ID
       requestBody: { $ref: "#/components/requestBodies/HostRoomAction" }
       responses:
         "200": { description: New invitation ID }
+        "401": { description: Wrong host token }
+        "404": { description: The room does not exist any more }
         "429": { description: More than 20 requests per minute from this address }
   /rooms/close:
     post:
@@ -272,6 +308,8 @@ paths:
       requestBody: { $ref: "#/components/requestBodies/HostRoomAction" }
       responses:
         "200": { description: Room closed }
+        "401": { description: Wrong host token }
+        "404": { description: The room does not exist any more }
   /abuse/challenge:
     post:
       summary: Issue a proof-of-work challenge for an abuse report
@@ -291,6 +329,8 @@ paths:
           content:
             application/json:
               schema: { $ref: "#/components/schemas/PowChallengeEnvelope" }
+        "400": { description: Invalid resource_id or client_session }
+        "429": { description: Too many challenges from this address }
   /abuse/report:
     post:
       summary: Report phishing, malware, or abusive link/room
@@ -318,6 +358,7 @@ paths:
       summary: WebSocket signaling upgrade (strictly gated on auth + host approval)
       responses:
         "101": { description: WebSocket Switching Protocols }
+        "403": { description: Origin not allowed }
         "429": { description: Too many signaling sockets from this address }
   /relay:
     get:
