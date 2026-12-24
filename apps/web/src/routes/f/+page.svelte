@@ -610,8 +610,17 @@
 		for (const [key, entry] of hostResumeTickets.entries()) {
 			if (entry.expiresAt <= now) {
 				hostResumeTickets.delete(key);
+				updatePeer(entry.peerId, { mayReturn: false });
 			}
 		}
+	}
+
+	/** For a connection that ended: its receiver gets back in without a click while a ticket names it. */
+	function showWhetherPeerMayReturn(peerId: string) {
+		pruneExpiredResumeTickets();
+		updatePeer(peerId, {
+			mayReturn: Array.from(hostResumeTickets.values()).some((entry) => entry.peerId === peerId)
+		});
 	}
 
 	function revokeHostTicketsForPeer(peerId: string) {
@@ -1369,6 +1378,7 @@
 				if (!alreadyCompleted) {
 					updatePeer(pid, { stage: 'disconnected' });
 				}
+				showWhetherPeerMayReturn(pid);
 				break;
 			}
 		}
@@ -1628,6 +1638,7 @@
 				stageDeadlineMs: null,
 				connError: 'Not connected to the server, so no other route could be tried. The receiver has to join again.'
 			});
+			showWhetherPeerMayReturn(peerId);
 			return;
 		}
 
@@ -1682,6 +1693,7 @@
 						? 'All connection routes (LAN, Direct P2P, UDP & TLS TURN) failed. Check firewall or custom TURN credentials.'
 						: 'Direct (LAN) and Direct P2P were blocked by NAT/firewall. Enable STUN/TURN fallback with a valid TURN server.'
 			});
+			showWhetherPeerMayReturn(peerId);
 		};
 
 		try {
@@ -2009,6 +2021,7 @@
 					expiresAt: Infinity
 				};
 				hostResumeTickets.set(ticket, ticketEntry);
+				updatePeer(peerId, { mayReturn: false });
 				try {
 					const crypto = await ensureCrypto();
 					// sendFiles binds the control lane before its first await.
@@ -2072,7 +2085,8 @@
 					}
 				} finally {
 					ticketEntry.expiresAt = Date.now() + RESUME_TICKET_TTL_MS;
-					updatePeer(peerId, { mayReturn: hostResumeTickets.get(ticket)?.peerId === peerId });
+					showWhetherPeerMayReturn(peerId);
+					setTimeout(pruneExpiredResumeTickets, RESUME_TICKET_TTL_MS);
 					// A prior transfer can finish unwinding after a new attempt.
 					if (hostPcs.get(peerId) === pc) closeHostLanes(peerId);
 				}
@@ -3717,18 +3731,16 @@
 												Cancel &amp; Disconnect
 											</button>
 										</div>
-									{:else if peer.mayReturn}
-										<div class="row">
-											<span class="muted">The connection broke. This receiver can continue for 10 minutes without asking again.</span>
-											<button
-												type="button"
-												class="btn btn-danger btn-sm"
-												on:click={() => rejectPeer(peer.peerId)}
-											>
-												End Transfer
-											</button>
-										</div>
 									{/if}
+								</div>
+							{/if}
+
+							{#if peer.mayReturn}
+								<div class="row">
+									<span class="muted">The connection broke. This receiver can continue for 10 minutes without asking again.</span>
+									<button type="button" class="btn btn-danger btn-sm" on:click={() => rejectPeer(peer.peerId)}>
+										End Transfer
+									</button>
 								</div>
 							{/if}
 						</div>

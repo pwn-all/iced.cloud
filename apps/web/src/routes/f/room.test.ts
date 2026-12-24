@@ -1603,9 +1603,24 @@ describe('resume ticket of the host', () => {
 		expect(button('Send files to Name p2')).toBeDefined();
 	});
 
-	it('offers no end for a transfer that already goes on elsewhere', async () => {
-		await resuming();
+	it('can be ended by the host as long as it is valid, also when the new connection never came up', async () => {
+		const { ws, ticket } = await resuming();
 		await settle();
+		expect(button('End Transfer')).toBeUndefined();
+		await ws.receive({ type: 'peer_disconnected', peer_id: 'p2' });
+		await click('End Transfer');
+		await authenticate(ws, 'p3');
+		await ws.receive(proof('p3', ticket));
+		expect(ws.last('host_approve_peer')).toMatchObject({ peer_id: 'p2' });
+		expect(button('Send files to Name p3')).toBeDefined();
+	});
+
+	it('offers no end once it has run out', async () => {
+		const { dc } = await sending();
+		dc.close();
+		await settle();
+		expect(button('End Transfer')).toBeDefined();
+		await vi.advanceTimersByTimeAsync(600_001);
 		expect(button('End Transfer')).toBeUndefined();
 	});
 
