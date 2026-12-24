@@ -6,6 +6,9 @@ info:
     Privacy-first ephemeral URL Shortener & Zero-Storage P2P File Sharing Signaling API.
     Note: File contents, filenames, directory trees, PINs, passwords, and encryption keys
     NEVER transit HTTP REST endpoints.
+    POST, PATCH and DELETE requests need an Origin header that the server allows. Requests
+    authorized by a session cookie also need the CSRF token of the session in X-CSRF-Token.
+    The proof of work is described in API_SPECIFICATION.md.
 servers:
   - url: https://iced.cloud/api/v1
 paths:
@@ -25,9 +28,29 @@ paths:
       responses:
         "200": { description: Cleaned URL preview and warnings }
         "400": { description: Invalid URL or tracking signature conflict }
+  /links/create-challenge:
+    post:
+      summary: Issue a proof-of-work challenge for creating a link
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [client_session]
+              properties:
+                client_session: { $ref: "#/components/schemas/ClientSession" }
+      responses:
+        "200":
+          description: The challenge, or that none is required
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/PowChallengeEnvelope" }
+        "429": { description: Too many challenges from this address }
   /links:
     post:
       summary: Create an expiring shortened link with access policies
+      description: pow and client_session are required unless create-challenge answers required=false.
       requestBody:
         required: true
         content:
@@ -46,19 +69,50 @@ paths:
                   items: { type: string, enum: [windows, macos, linux, android, ios, other] }
                 max_opens: { type: integer, minimum: 1 }
                 expires_at: { type: string, format: date-time }
+                allow_tracking_params: { type: boolean, default: false }
+                client_session: { $ref: "#/components/schemas/ClientSession" }
+                pow: { $ref: "#/components/schemas/PowSolution" }
       responses:
         "201": { description: Created public URL and capability admin URL }
-        "400": { description: Validation or policy conflict }
+        "400": { description: "Validation or policy conflict, or a missing or wrong proof of work (POW_INVALID)" }
         "403": { description: Unsafe destination URL }
         "503": { description: Required reputation provider unavailable }
   /links/challenge:
     post:
       summary: Issue single-use Mini PoW challenge for link resolution
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [id, client_session]
+              properties:
+                id: { $ref: "#/components/schemas/PublicId" }
+                client_session: { $ref: "#/components/schemas/ClientSession" }
       responses:
-        "200": { description: Signed PoW challenge }
+        "200":
+          description: Signed PoW challenge
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/PowChallenge" }
   /links/resolve:
     post:
       summary: Verify PoW + access policies and atomically consume 1 open
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [id, pow, client_session]
+              properties:
+                id: { $ref: "#/components/schemas/PublicId" }
+                pow: { $ref: "#/components/schemas/PowSolution" }
+                client_session: { $ref: "#/components/schemas/ClientSession" }
+                referrer: { type: string }
+                attribution: { type: object, additionalProperties: { type: string } }
+                platform_hint: { type: string }
       responses:
         "200": { description: Destination URL }
         "403": { description: Geo, Tor, VPN, OS, or malicious destination block }
@@ -66,6 +120,16 @@ paths:
   /manage/session:
     post:
       summary: Exchange link ID and !ADMIN_SECRET for HttpOnly management session
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [id, admin_secret]
+              properties:
+                id: { $ref: "#/components/schemas/PublicId" }
+                admin_secret: { type: string, minLength: 44, maxLength: 44 }
       responses:
         "200": { description: Management session cookie set + CSRF token }
         "401": { description: Uniform invalid credentials error }
@@ -87,8 +151,31 @@ paths:
           in: path
           required: true
           schema: { type: string }
+      requestBody:
+        required: true
+        description: Missing fields stay unchanged.
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                status: { type: string, enum: [active, paused] }
+                geo_allow_countries: { type: array, items: { type: string, pattern: "^[A-Z]{2}$" } }
+                geo_block_countries: { type: array, items: { type: string, pattern: "^[A-Z]{2}$" } }
+                block_tor: { type: boolean }
+                block_vpn: { type: boolean }
+                allowed_os:
+                  type: array
+                  items: { type: string, enum: [windows, macos, linux, android, ios, other] }
+                max_opens:
+                  type: [integer, "null"]
+                  minimum: 1
+                  description: null removes the limit.
+                expires_at: { type: string, format: date-time }
+                allowed_attribution_keys: { type: array, items: { type: string } }
       responses:
         "200": { description: Updated link metadata }
+        "400": { description: "Invalid value, or the link has expired or used up its opens (POLICY_CONFLICT)" }
     delete:
       summary: Permanently delete link, policies, and analytics
       parameters:
@@ -129,39 +216,109 @@ paths:
   /rooms:
     post:
       summary: Create an ephemeral file-sharing room (zero file storage)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                connection_mode:
+                  type: string
+                  enum: [automatic_direct, local_network_only, direct_p2p_only, secure_relay]
+                  default: automatic_direct
+                explicit_relay_consent: { type: boolean, default: false }
+                ttl_seconds: { type: integer }
       responses:
         "201": { description: Room ID, host capability token, and ICE config }
+  /rooms/ice:
+    post:
+      summary: Host-only action to get ICE servers with new TURN credentials
+      requestBody: { $ref: "#/components/requestBodies/HostRoomAction" }
+      responses:
+        "200": { description: ICE servers }
+        "429": { description: More than 20 requests per minute from this address }
   /rooms/admission:
     post:
       summary: Request single-use admission token for receiver authentication handshake
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [room_id]
+              properties:
+                room_id: { $ref: "#/components/schemas/PublicId" }
       responses:
         "200": { description: Single-use admission token and anonymous peer identity }
         "423": { description: Room temporarily frozen after 3 failed auth attempts }
   /rooms/unlock:
     post:
       summary: Host-only action to unfreeze room (preserves offending IP ban)
+      requestBody: { $ref: "#/components/requestBodies/HostRoomAction" }
       responses:
         "200": { description: Room unlocked }
   /rooms/rotate:
     post:
       summary: Host-only action to rotate 7-char room invitation ID
+      requestBody: { $ref: "#/components/requestBodies/HostRoomAction" }
       responses:
         "200": { description: New invitation ID }
+        "429": { description: More than 20 requests per minute from this address }
   /rooms/close:
     post:
       summary: Host-only action to destroy room immediately
+      requestBody: { $ref: "#/components/requestBodies/HostRoomAction" }
       responses:
         "200": { description: Room closed }
+  /abuse/challenge:
+    post:
+      summary: Issue a proof-of-work challenge for an abuse report
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [resource_id, client_session]
+              properties:
+                resource_id: { $ref: "#/components/schemas/PublicId" }
+                client_session: { $ref: "#/components/schemas/ClientSession" }
+      responses:
+        "200":
+          description: The challenge, or that none is required
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/PowChallengeEnvelope" }
   /abuse/report:
     post:
       summary: Report phishing, malware, or abusive link/room
+      description: pow and client_session are required unless the challenge answers required=false.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [resource_id, category]
+              properties:
+                resource_id: { $ref: "#/components/schemas/PublicId" }
+                resource_type: { type: string, enum: [link, room] }
+                category: { type: string, enum: [phishing, malware, scam, spam, illegal, other] }
+                details: { type: string, maxLength: 500 }
+                pow: { $ref: "#/components/schemas/PowSolution" }
+                client_session: { $ref: "#/components/schemas/ClientSession" }
       responses:
-        "201": { description: Abuse report recorded }
+        "202": { description: "Report received. The answer does not reveal whether the ID exists." }
+        "400": { description: "Invalid field, or a missing or wrong proof of work (POW_INVALID)" }
+        "429": { description: Too many reports from this address }
   /signaling:
     get:
       summary: WebSocket signaling upgrade (strictly gated on auth + host approval)
       responses:
         "101": { description: WebSocket Switching Protocols }
+        "429": { description: Too many signaling sockets from this address }
   /relay:
     get:
       summary: WebSocket byte relay for end-to-end encrypted bulk lanes (host token + ticket pairing)
@@ -170,3 +327,41 @@ paths:
         "403": { description: Origin not allowed }
         "404": { description: Relay disabled }
         "429": { description: Too many relay sockets from this address }
+components:
+  requestBodies:
+    HostRoomAction:
+      required: true
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [room_id, host_token]
+            properties:
+              room_id: { $ref: "#/components/schemas/PublicId" }
+              host_token: { type: string }
+  schemas:
+    PublicId: { type: string, pattern: "^[1-9A-HJ-NP-Za-km-z]{7}$" }
+    ClientSession: { type: string, pattern: "^[A-Za-z0-9_-]{1,64}$" }
+    PowChallenge:
+      type: object
+      properties:
+        challenge_id: { type: string }
+        operation: { type: string }
+        resource_id: { type: string }
+        client_session: { type: string }
+        salt_hex: { type: string }
+        difficulty_bits: { type: integer }
+        expires_at_unix: { type: integer }
+        signature_hex: { type: string }
+    PowChallengeEnvelope:
+      type: object
+      required: [required]
+      properties:
+        required: { type: boolean }
+        challenge: { $ref: "#/components/schemas/PowChallenge" }
+    PowSolution:
+      type: object
+      required: [challenge, nonce]
+      properties:
+        challenge: { $ref: "#/components/schemas/PowChallenge" }
+        nonce: { type: integer, minimum: 0 }

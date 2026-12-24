@@ -10,7 +10,7 @@
 - **Zero Server-Side File Storage:** No file upload endpoints exist in the backend. Signaling routes only room control, authentication handshake messages, and (post-host-approval) WebRTC SDP/ICE.
 - **Envelope-Encrypted Shortened URLs:** Destination URLs are encrypted at rest in PostgreSQL using an external KEK. Note that shortened URLs are **not** end-to-end encrypted because the server must evaluate policies and deliver the URL on resolve.
 - **Capability-Based Link Management:** Private analytics and management use a 44-character Base58 secret in the URL fragment (`#ID!ADMIN_SECRET`), stored server-side only as a domain-separated HMAC-SHA-256 verifier checked in constant time.
-- **Fail-Closed Policies:** GeoIP, Tor/VPN blocking, URL reputation, and PQ key establishment fail closed when required checks cannot be completed safely.
+- **Fail-Closed Policies:** GeoIP, Tor/VPN blocking, the local and DNS checks of link destinations, and PQ key establishment fail closed when required checks cannot be completed safely. The optional external reputation providers are advisory: an outage of one of them does not stop link creation.
 - **Zero Sensitive Logging:** PINs, passwords, admin secrets, session tokens, destination URLs, file metadata, and SDP/ICE payloads are excluded from logs across application and reverse proxy layers.
 
 ## Honest Security Limitations

@@ -60,7 +60,7 @@ The installer sets up the API, web client, PostgreSQL, Valkey and automatic HTTP
 
 [Native binaries and installer flags](docs/deployment/INSTALL.md) · [Operations](docs/deployment/DEPLOYMENT.md) · [High availability](docs/deployment/HIGH_AVAILABILITY.md)
 
-For a standalone client, open [GitHub Pages](https://pwn-all.github.io/iced.cloud/) or serve the static ZIP from a [release](https://github.com/pwn-all/iced.cloud/releases/latest). Select your API under **Backend** in the footer and allow the frontend origin on that API.
+For a standalone client, open [GitHub Pages](https://pwn-all.github.io/iced.cloud/) or serve the static ZIP from a [release](https://github.com/pwn-all/iced.cloud/releases/latest). Select your API under **Backend** in the footer and allow the frontend origin on that API. Accounts and link management work only if client and API share a site, because browsers do not send their cookies otherwise.
 
 ## Transfer performance
 

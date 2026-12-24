@@ -14,4 +14,4 @@ Shortened destination URLs must be stored temporarily in PostgreSQL so the backe
 ## Consequences
 - Database-only compromise does not reveal destination URLs or admin secrets.
 - Honest terminology: shortened URLs are *envelope-encrypted at rest*, NOT end-to-end encrypted.
-- Key rotation of the Master KEK is supported via a `kek_version` column on encrypted link records.
+- Every encrypted link records a `kek_version`, but the service holds only one Master KEK. Rotation is not implemented: links created under another KEK cannot be opened after the key is replaced.

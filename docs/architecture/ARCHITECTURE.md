@@ -88,17 +88,15 @@ iced-cloud/
 │   ├── links/                # URL parsing, ClearURLs sanitizer, creation, atomic resolution, management, analytics
 │   ├── rooms/                # File sharing room state machine, admission tokens, 3-strike freeze, host capabilities
 │   ├── signaling/            # Authenticated WebSocket signaling hub with strict pre-approval SDP/ICE gating
-│   └── api/                  # Axum HTTP/WS server, security headers, WebAuthn accounts, OpenAPI, graceful shutdown
+│   └── api/                  # Axum HTTP/WS server, security headers, WebAuthn accounts, graceful shutdown; tests/ runs against real PostgreSQL & Valkey
 ├── migrations/               # SQLx PostgreSQL migrations
 ├── infrastructure/
 │   ├── docker/               # Hardened multi-stage non-root Dockerfiles
 │   ├── caddy/                # Production Caddyfile (TLS 1.3, CSP, header hardening)
 │   └── monitoring/           # Privacy-preserving Prometheus/metrics config
 ├── tests/
-│   ├── integration/          # End-to-end backend & DB/Valkey tests
-│   ├── e2e/                  # Playwright browser E2E suite
-│   ├── security/             # Concurrency, brute-force, XSS, SSRF, crypto tamper tests
-│   └── fuzz/                 # Fuzz targets for binary wire protocol & parsers
+│   └── e2e/                  # Playwright browser E2E suite
+├── fuzz/                     # Fuzz targets for binary wire protocol & parsers
 └── docs/
     ├── architecture/         # Architecture, Data Retention, Browser Compatibility, ADRs
     ├── threat-model/         # Comprehensive Threat Model
@@ -133,7 +131,7 @@ iced-cloud/
 
 ## 5. Module Decomposition & Multi-Replica Scaling Strategy
 
-Although deployed as a modular Rust monolith (`iced-api`), every domain crate communicates via explicit Rust traits (`LinkRepository`, `EphemeralStore`, `ClusterBus`, `GeoIpProvider`, `IpIntelligenceProvider`, `ReputationProvider`) so multiple `iced-api` replicas scale horizontally behind any L7 load balancer **without requiring sticky sessions**:
+Although deployed as a modular Rust monolith (`iced-api`), every domain crate communicates via explicit Rust traits (`LinkRepository`, `EphemeralStore`, `ClusterBus`, `GeoIpProvider`, `IpIntelligenceProvider`, `ReputationProvider`) so multiple `iced-api` replicas scale horizontally behind any L7 load balancer **without sticky sessions**. Only the WebSocket relay needs a [fixed replica](../deployment/HIGH_AVAILABILITY.md#2-stateless-iced-api-replicas):
 
 - **Stateless HTTP scaling:** Multiple `iced-api` replicas share PostgreSQL and Valkey.
 - **Distributed Multi-Replica Signaling (`crates/signaling`):**

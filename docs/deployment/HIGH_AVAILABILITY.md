@@ -6,7 +6,7 @@ The default `docker-compose.yml` is intentionally optimized for single-node self
 
 ```mermaid
 flowchart LR
-    LB["L7 Load Balancer (Caddy / HAProxy / Envoy)\nNo sticky sessions required"]
+    LB["L7 Load Balancer (Caddy / HAProxy / Envoy)\n/api/v1/relay goes to one replica, everything else to any"]
     LB --> A["iced-api replica A\nICED_NODE_ID=api-a"]
     LB --> B["iced-api replica B\nICED_NODE_ID=api-b"]
     LB --> C["iced-api replica C\nICED_NODE_ID=api-c"]
@@ -29,18 +29,24 @@ flowchart LR
     PROM["Prometheus"] -. "/metrics (Bearer token)" .-> A & B & C
 ```
 
-## 2. Stateless `iced-api` Replicas (Zero Sticky Sessions)
+## 2. Stateless `iced-api` Replicas
+
+HTTP requests and signaling sockets can go to any replica, without sticky sessions. The WebSocket relay is the exception: it pairs the sockets of host and receiver in the memory of one process, and the two arrive from different addresses, so sticky sessions do not bring them together. Send `/api/v1/relay` to one fixed replica, or set `ICED_RELAY_DISABLED=1` on all of them. TCP-only transfers then use TURN alone and are slower.
+
+The load balancer must append the client address to `X-Forwarded-For`, and its own address must be in `ICED_TRUSTED_PROXIES`. Otherwise all visitors share one set of rate limits and bans.
 
 - Set a unique `ICED_NODE_ID` per replica (or leave unset to auto-generate a unique CSPRNG `node-<id>` per process).
 - Every replica subscribes to:
   - `iced:node:{node_id}` (unicast cross-replica WebSocket frame delivery)
   - `iced:cluster:broadcast` (`RoomClosed`, `RoomRotated`, `RoomFrozen`, and versioned `RuntimePowSettings` invalidation)
 - **Confirmed delivery for critical signaling messages:**
-  - Critical cross-replica frames (PAKE/ML-KEM handshake messages, WebRTC SDP offers/answers, approvals, rejections, room lifecycle signals) are enqueued with a unique `msg_id` in the target replica's bounded Valkey outbox (`iced:outbox:{node_id}:data` + `iced:outbox:{node_id}:pending`, max 1,024 entries, 60s TTL) **before** firing the Valkey Pub/Sub doorbell.
-  - Receivers deliver locally to the target WebSocket first and then explicitly ACK (`outbox_ack`: atomic `ZREM` + `HDEL`), while tracking recently processed `msg_id` values in a bounded 60s deduplication cache so Pub/Sub + retry races never deliver duplicate frames.
-  - Non-destructive `outbox_claim_due` runs on startup, Pub/Sub reconnect, and a 500ms retry tick (re-scheduling un-ACKed messages after a 1s backoff rather than popping/losing them on crash or transient socket congestion).
+  - Critical cross-replica frames (PAKE/ML-KEM handshake messages, WebRTC SDP offers/answers, approvals, rejections, room lifecycle signals) are enqueued with a unique `msg_id` in the target replica's bounded Valkey outbox (`iced:outbox:{node_id}:data` + `iced:outbox:{node_id}:pending`, max 512 entries; the outbox expires 60s after the last message was added) **before** firing the Valkey Pub/Sub doorbell.
+  - Receivers hand the frame to the send queue of the target WebSocket first and then explicitly ACK (`outbox_ack`: atomic `ZREM` + `HDEL`), while tracking recently processed `msg_id` values in a bounded 60s deduplication cache so Pub/Sub + retry races never deliver duplicate frames.
+  - Non-destructive `outbox_claim_due` runs on startup, Pub/Sub reconnect, and a 500ms retry tick (re-scheduling un-ACKed messages after a 1.5s backoff rather than popping/losing them on crash).
+  - An ACK means that the frame reached the send queue of the socket, not the browser. If the socket breaks before the frame is written, the frame is lost with it: a host that reconnects gets the list of its peers again, a receiver has to join again.
+  - A socket that does not take a frame within 50ms while its queue of 64 frames is full gets disconnected, so that one stalled browser cannot hold up the rooms of all others.
 - **Idempotent invitation rotation recovery:**
-  - `POST /api/v1/rooms/:id/rotate` atomically stores `last_rotation` (capturing `old_room_id`, constant-time `old_host_token_verifier`, `new_room_id`, and `rotation_epoch`) inside the same CAS commit and keeps the retired `room:alias:{old_room_id}` pointer for 5 minutes (capped by room TTL).
+  - `POST /api/v1/rooms/rotate` atomically stores `last_rotation` (capturing `old_room_id`, constant-time `old_host_token_verifier`, `new_room_id`, and `rotation_epoch`) inside the same CAS commit and keeps the retired `room:alias:{old_room_id}` pointer for 5 minutes (capped by room TTL).
   - If the HTTP response is lost mid-flight after Valkey commits, an authenticated Host retry against the old `room_id` deterministically recovers the committed `new_room_id`, while all public/admission endpoints strictly reject the retired ID.
 - Health checks for your load balancer:
   - Liveness: `GET /healthz`
@@ -72,9 +78,10 @@ PostgreSQL holds encrypted links, issued-ID uniqueness registry, abuse reports, 
 
 ## 5. Privacy-Preserving Monitoring & Alerts
 
-Configure `ICED_METRICS_TOKEN` on every replica and scrape `/metrics` with [infrastructure/monitoring/prometheus.yml](../infrastructure/monitoring/prometheus.yml). Recommended alert rules:
+Configure `ICED_METRICS_TOKEN` on every replica and scrape `/metrics` with [infrastructure/monitoring/prometheus.yml](../../infrastructure/monitoring/prometheus.yml). Recommended alert rules:
 
 - `increase(iced_signaling_relays_total{path="undelivered"}[5m]) > 0` — frames aimed at dead/expired replica leases.
 - `increase(iced_cluster_bus_events_total{event="reconnect"}[5m]) > 3` — Valkey Pub/Sub instability.
 - `rate(iced_http_requests_total{status_class="5xx"}[5m]) > 0.01` — backend errors.
-- `increase(iced_cleanup_leader_total{outcome="acquired"}[10m]) == 0` — no replica running expiration cleanup.
+- `increase(iced_cleanup_runs_total{outcome="success"}[10m]) == 0` — no replica completes the expiration cleanup.
+- `increase(iced_cleanup_runs_total{outcome="failed"}[10m]) > 0` — cleanup runs, but something could not be deleted.

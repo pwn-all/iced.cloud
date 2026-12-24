@@ -18,7 +18,21 @@ Every error response uses:
 ```
 
 ### Standard Error Codes
-`INVALID_URL`, `LINK_UNAVAILABLE`, `GEO_BLOCKED`, `VPN_BLOCKED`, `TOR_BLOCKED`, `DEVICE_BLOCKED`, `UNSAFE_DESTINATION`, `REPUTATION_CHECK_UNAVAILABLE`, `POW_REQUIRED`, `POW_INVALID`, `RATE_LIMITED`, `ROOM_UNAVAILABLE`, `ROOM_FROZEN`, `AUTHENTICATION_FAILED`, `PEER_REJECTED`, `P2P_UNAVAILABLE`, `CRYPTO_NEGOTIATION_FAILED`, `UNSUPPORTED_BROWSER`, `TRACKING_POLICY_CONFLICT`, `POLICY_CONFLICT`, `UNAUTHORIZED`, `FORBIDDEN`, `BAD_REQUEST`, `INTERNAL_ERROR`.
+`INVALID_URL`, `LINK_UNAVAILABLE`, `GEO_BLOCKED`, `VPN_BLOCKED`, `TOR_BLOCKED`, `DEVICE_BLOCKED`, `UNSAFE_DESTINATION`, `REPUTATION_CHECK_UNAVAILABLE`, `POW_REQUIRED`, `POW_INVALID`, `RATE_LIMITED`, `ROOM_UNAVAILABLE`, `ROOM_FROZEN`, `AUTHENTICATION_FAILED`, `PEER_REJECTED`, `P2P_UNAVAILABLE`, `CRYPTO_NEGOTIATION_FAILED`, `UNSUPPORTED_BROWSER`, `TRACKING_POLICY_CONFLICT`, `POLICY_CONFLICT`, `UNAUTHORIZED`, `FORBIDDEN`, `BAD_REQUEST`, `NOT_FOUND`, `SERVICE_UNAVAILABLE`, `INTERNAL_ERROR`.
+
+### Requests that change something
+
+- `POST`, `PATCH`, `PUT` and `DELETE` need an `Origin` header that `ICED_ALLOWED_ORIGINS` contains, also outside a browser. Another origin, or none, is answered with 403. Only development mode accepts requests without the header.
+- Requests that a session cookie authorizes also need the `csrf_token` of that session in the `X-CSRF-Token` header.
+
+### Proof of work
+
+Opening a link always needs a proof of work. Creating a link and reporting abuse need one unless the administrator turned it off; a new installation has both turned on.
+
+1. Choose a `client_session` of 1–64 letters, digits, `-` or `_`, and request a challenge with it.
+2. `/links/create-challenge` and `/abuse/challenge` answer `{ "required": true, "challenge": {…} }`, or `{ "required": false }` when no proof is needed. `/links/challenge` answers with the challenge itself: `{ challenge_id, operation, resource_id, client_session, salt_hex, difficulty_bits, expires_at_unix, signature_hex }`.
+3. Find a decimal `nonce` for which `SHA-256("iced-pow-v1:" + challenge_id + ":" + resource_id + ":" + salt_hex + ":" + nonce)` starts with `difficulty_bits` zero bits.
+4. Send `"pow": { "challenge": <the unchanged challenge>, "nonce": <number> }` and the same `client_session` with the request. A challenge works once and only until `expires_at_unix`. A missing or wrong proof returns `POW_INVALID` (400).
 
 ## 2. Endpoints
 
@@ -26,17 +40,18 @@ Every error response uses:
 | Method | Path | Auth | Purpose |
 |---|---|---|---|
 | `POST` | `/api/v1/links/preview` | Optional session | Parse, validate, sanitize tracking params, and return cleaned URL preview + warnings (HTTP, IDN/punycode, removed params) |
-| `POST` | `/api/v1/links` | Optional session | Create shortened link; returns `{ id, public_url, admin_url, admin_secret, cleaned_url, removed_tracking_params, expires_at, max_expires_at, max_opens, warnings }` |
-| `POST` | `/api/v1/links/challenge` | Public | Issue single-use Mini PoW challenge bound to `link_id`, operation `resolve`, and ephemeral client token |
-| `POST` | `/api/v1/links/resolve` | Public + PoW | Verify PoW, GeoIP, Tor/VPN, OS/UA hints, expiration, atomic open limit; returns `{ destination_url, warning_http }` or uniform block/expired error |
+| `POST` | `/api/v1/links/create-challenge` | Public | Proof-of-work challenge for creating a link. Body: `{ client_session }` |
+| `POST` | `/api/v1/links` | Optional session + PoW | Create shortened link; returns `{ id, public_url, admin_url, admin_secret, cleaned_url, removed_tracking_params, expires_at, max_expires_at, max_opens, warnings }` |
+| `POST` | `/api/v1/links/challenge` | Public | Issue single-use Mini PoW challenge bound to the link, operation `resolve`, and ephemeral client token. Body: `{ id, client_session }` |
+| `POST` | `/api/v1/links/resolve` | Public + PoW | Verify PoW, GeoIP, Tor/VPN, OS/UA hints, expiration, atomic open limit. Body: `{ id, pow, client_session, referrer?, attribution?, platform_hint? }`; returns `{ destination_url, warning_http, warning_suspicious, warning_reasons? }` or uniform block/expired error |
 
 ### Private Link Management (Capability-Based)
 | Method | Path | Auth | Purpose |
 |---|---|---|---|
-| `POST` | `/api/v1/manage/session` | `link_id` + `admin_secret` | Constant-time HMAC verifier check (3-strike IP ban 15m/1h/24h); sets short-lived `HttpOnly` session cookie + returns CSRF token |
+| `POST` | `/api/v1/manage/session` | `id` + `admin_secret` | Constant-time HMAC verifier check (3-strike IP ban 15m/1h/24h); sets short-lived `HttpOnly` session cookie + returns CSRF token |
 | `GET` | `/api/v1/manage/links/{id}` | Mgmt session OR owner account | Fetch policy, status, remaining opens, remaining lifetime (never plaintext admin secret) |
 | `GET` | `/api/v1/manage/links/{id}/analytics` | Mgmt session OR owner account | Fetch aggregated analytics (totals, hourly timeline, countries, OS, browser families, device categories, referrers, allowed attribution) |
-| `PATCH` | `/api/v1/manage/links/{id}` | Mgmt session + CSRF OR owner | Update geo/Tor/VPN/OS policies, active/paused toggle, or tighten expiration/max_opens (cannot exceed original `max_expires_at`) |
+| `PATCH` | `/api/v1/manage/links/{id}` | Mgmt session + CSRF OR owner | Update geo/Tor/VPN/OS policies, active/paused toggle, or change expiration/max_opens (cannot exceed original `max_expires_at`). Missing fields stay unchanged; `"max_opens": null` removes the limit. A link that has expired or used up its opens can no longer be changed (`POLICY_CONFLICT`) |
 | `DELETE` | `/api/v1/manage/links/{id}` | Mgmt session + CSRF OR owner | Permanently delete destination URL, policies, verifier, and analytics (keeps only minimal ID in `issued_ids`) |
 | `POST` | `/api/v1/manage/links/{id}/rotate-key` | Mgmt session + CSRF OR owner | Generate new 44-char Base58 admin secret, replace verifier, invalidate all prior management sessions |
 
@@ -52,9 +67,10 @@ For raw API requests, omitting both fields selects `automatic_direct` with `expl
 | `POST` | `/api/v1/rooms/admission` | Public | Issue single-use admission attempt token & ephemeral `peer_id` for a Receiver (blocked if room frozen or IP banned) |
 | `POST` | `/api/v1/rooms/close` | `host_token` | Immediately destroy room state, disconnect peers, clear ephemeral metadata |
 | `POST` | `/api/v1/rooms/unlock` | `host_token` | Unfreeze room after 3-strike freeze (does **not** clear attacker IP ban) |
-| `POST` | `/api/v1/rooms/rotate` | `host_token` | Issue new 7-char room invitation ID, revoking old ID for new joins while keeping active approved transfers intact |
-| `WS` | `/api/v1/signaling` | `host_token` or `admission_token` | Room-isolated WebSocket signaling with strict state gating (PAKE/PQ messages allowed during auth; SDP/ICE strictly gated on Host approval) |
-| `WS` | `/api/v1/relay` | `host_token` plus a 256-bit ticket (host); the same ticket (receiver) | Byte relay for bulk lanes on TCP-only paths. The first text message is `{"role":"host","room_id","host_token","ticket"}` or `{"role":"peer","ticket"}`. The room must have `explicit_relay_consent`. After `{"paired":true}` both sockets carry binary frames of at most 256 KiB, sealed end to end. Limits: 32 sockets per IPv4 address or IPv6 /64, 8 pairs per room, 60 s idle, room lifetime. `ICED_RELAY_DISABLED=1` returns 404. |
+| `POST` | `/api/v1/rooms/rotate` | `host_token` | Issue new 7-char room invitation ID, revoking old ID for new joins while keeping active approved transfers intact; 20 per minute and client address |
+| `POST` | `/api/v1/rooms/ice` | `host_token` | Fresh ICE servers with new short-lived TURN credentials for the host; 20 per minute and client address |
+| `WS` | `/api/v1/signaling` | `host_token` or `admission_token` | Room-isolated WebSocket signaling with strict state gating (PAKE/PQ messages allowed during auth; SDP/ICE strictly gated on Host approval). Limits: 128 sockets per IPv4 address or IPv6 /64 (HTTP 429), and 50 messages per second after a burst of 1,024; faster senders are slowed down |
+| `WS` | `/api/v1/relay` | `host_token` plus a 256-bit ticket (host); the same ticket (receiver) | Byte relay for bulk lanes on TCP-only paths. The first text message is `{"role":"host","room_id","host_token","ticket"}` or `{"role":"peer","ticket"}`. The room must have `explicit_relay_consent`. After `{"paired":true}` both sockets carry binary frames of at most 256 KiB, sealed end to end. Limits: 32 sockets per IPv4 address or IPv6 /64, 8 pairs per room, 60 s idle. A pair ends when its room closes or expires. `ICED_RELAY_DISABLED=1` returns 404. |
 
 ### Accounts (Passkeys / WebAuthn) & Abuse
 | Method | Path | Auth | Purpose |
@@ -67,7 +83,26 @@ For raw API requests, omitting both fields selects `automatic_direct` with `expl
 | `GET` | `/api/v1/accounts/me` | Account session | Account info + passkey metadata |
 | `DELETE` | `/api/v1/accounts/me` | Account session + CSRF | Delete account, passkeys, sessions, and owned links |
 | `GET` | `/api/v1/accounts/links` | Account session | List registered user's active & recently expired links |
-| `POST` | `/api/v1/abuse/report` | Public (rate-limited) | Report phishing/malware/abusive link |
+| `POST` | `/api/v1/abuse/challenge` | Public | Proof-of-work challenge for a report. Body: `{ resource_id, client_session }` |
+| `POST` | `/api/v1/abuse/report` | Public (rate-limited) + PoW | Report a link or room. Body: `{ resource_id, resource_type?, category, details?, pow, client_session }` with category `phishing`, `malware`, `scam`, `spam`, `illegal` or `other` and at most 500 characters of details. A valid report gets 202 with `{ status, reference }`, whether or not the ID exists |
 | `GET` | `/healthz` / `/readyz` | Public | Liveness and PostgreSQL/Valkey readiness checks |
+| `GET` | `/metrics` | `ICED_METRICS_TOKEN` as bearer token, or a private address when none is set | Prometheus metrics |
 
-Full machine-readable OpenAPI 3.1 schema is maintained at `docs/api/openapi.yaml`.
+### Moderation Console
+
+`{hash}` is the secret part of the console address that setup returns once. All calls after the login need the console session, and changing calls its CSRF token.
+
+| Method | Path | Purpose |
+|---|---|---|
+| `GET` | `/api/v1/admin/setup/status` | Whether setup is still open and needs a token; 404 once it is done |
+| `POST` | `/api/v1/admin/setup` | One-time setup: `{ password, password_confirm, setup_token? }`; returns `{ url_hash, admin_path }` |
+| `POST` | `/api/v1/admin/{hash}/login` | `{ password }`; sets the session cookie and returns the CSRF token |
+| `POST` | `/api/v1/admin/{hash}/logout` | End the session |
+| `GET` | `/api/v1/admin/{hash}/me` | Check the session and get its CSRF token |
+| `GET` | `/api/v1/admin/{hash}/abuse` | Reports grouped by link or room; filters `status`, `category`, `resource_type`, `resource_id`, `q`, `limit`, `offset` |
+| `GET` / `DELETE` | `/api/v1/admin/{hash}/abuse/resources/{resource_type}/{resource_id}/reports` | List or delete all reports about one link or room |
+| `POST` | `/api/v1/admin/{hash}/abuse/resources/{resource_type}/{resource_id}/moderate` | `{ action, moderator_notes? }` with `block_link`, `delete_link`, `mark_reviewing`, `dismiss_all` or `reopen_all` |
+| `PATCH` / `DELETE` | `/api/v1/admin/{hash}/abuse/{id}` | Change status and notes of one report, or delete it |
+| `GET` / `PUT` | `/api/v1/admin/{hash}/settings/pow` | Read or change proof-of-work and link lifetime settings |
+
+[`openapi.yaml`](openapi.yaml) describes the link, room and report endpoints as an OpenAPI 3.1 schema.

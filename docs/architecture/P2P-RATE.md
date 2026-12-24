@@ -124,7 +124,7 @@ Above 50 ms the per-lane logic still runs. One SCTP association settles near 1.2
 
 - The shared controller is limited to paths up to 50 ms. In browsers it still ramps slower than E34 above that.
 - On a TCP-only path L0 still needs TURN TCP: the first relay data arrives 4–7 s after approval. Carrying L0 over the relay would save the TURN, ICE, DTLS and SCTP setup.
-- The relay pairs sockets inside one API process. Several API instances need sticky routing for `/api/v1/relay`.
+- The relay pairs sockets inside one API process. With several API instances `/api/v1/relay` must go to one fixed instance; sticky sessions do not bring the two sockets together.
 - Relay traffic passes through the API host twice, like TURN traffic.
 - No physical phones or cellular paths were tested in this series. Receive-buffer drops on hosts with default UDP buffers cut every build's throughput.
 - Most cells are medians of a few transfers on shared virtual machines. The local host showed bimodal results for the same build (E34 at 70 ms: 42–84 Mbit/s).
