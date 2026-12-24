@@ -311,37 +311,16 @@ pub(crate) fn file_name_ends_with(raw_path: &str, extensions: &[&str]) -> bool {
     extensions.iter().any(|ext| last_segment.ends_with(ext))
 }
 
+/// An IPv4 address in any other form than four plain decimal numbers, like `0x7f.1` or `0177.0.0.1`.
+/// As in the URL standard, the last label decides whether a host is an address or a name.
 fn is_ambiguous_numeric_host(raw_host: &str) -> bool {
-    if raw_host.is_empty() || raw_host.starts_with('[') {
-        return false;
-    }
-    // Single pure decimal integer or hex (e.g. 2130706433 or 0x7f000001)
-    if raw_host.chars().all(|c| c.is_ascii_digit()) {
-        return true;
-    }
-    if raw_host.starts_with("0x") || raw_host.starts_with("0X") {
-        return true;
-    }
-    // Dotted parts with leading zero (octal IPv4 like 0177.0.0.1) or hex parts
-    let parts: Vec<&str> = raw_host.split('.').collect();
-    if (2..=4).contains(&parts.len())
-        && parts.iter().all(|p| {
-            !p.is_empty()
-                && p.chars()
-                    .all(|c| c.is_ascii_hexdigit() || c == 'x' || c == 'X')
-        })
-    {
-        for p in &parts {
-            if (p.len() > 1 && p.starts_with('0')) || p.contains('x') || p.contains('X') {
-                return true;
-            }
-        }
-        // Short-form IPv4 like 127.1 or 10.1
-        if parts.len() < 4 && parts.iter().all(|p| p.chars().all(|c| c.is_ascii_digit())) {
-            return true;
-        }
-    }
-    false
+    let host = raw_host.strip_suffix('.').unwrap_or(raw_host);
+    let last = host.rsplit('.').next().unwrap_or("");
+    let is_number = match last.strip_prefix("0x").or(last.strip_prefix("0X")) {
+        Some(hex) => hex.bytes().all(|b| b.is_ascii_hexdigit()),
+        None => !last.is_empty() && last.bytes().all(|b| b.is_ascii_digit()),
+    };
+    is_number && host.parse::<std::net::Ipv4Addr>().is_err()
 }
 
 fn is_disallowed_ipv4(ip: Ipv4Addr) -> bool {
@@ -595,6 +574,35 @@ mod tests {
                 "Expected URL to be rejected: {bad}"
             );
         }
+    }
+
+    #[test]
+    fn only_numeric_hosts_are_refused_as_disguised_addresses() {
+        for name in [
+            "0xstudio.example.org",
+            "0xab.de",
+            "0815.de",
+            "00.example",
+            "123.example.org",
+            "93.184.216.34",
+            "[::1",
+        ] {
+            assert!(!is_ambiguous_numeric_host(name), "{name}");
+        }
+        for address in [
+            "2130706433",
+            "0x7f000001",
+            "0X7F.1",
+            "127.1",
+            "0177.0.0.1",
+            "0x7f.0.0.0x1",
+            "127.0.0.1.1",
+            "127.1.",
+            "0x",
+        ] {
+            assert!(is_ambiguous_numeric_host(address), "{address}");
+        }
+        assert!(validate_destination_url("https://0xab.de/", "iced.cloud").is_ok());
     }
 
     #[test]
