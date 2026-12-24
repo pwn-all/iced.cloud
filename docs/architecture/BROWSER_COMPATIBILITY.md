@@ -20,7 +20,7 @@ This document honestly records real-world browser capabilities and limitations a
 ## 2. Explicit Technical Limitations & Mitigations
 
 ### 2.1. Streaming File Save & Large File RAM Limits
-- **Chromium Desktop:** Uses **File System Access API** (`showSaveFilePicker` / `showDirectoryPicker`) to stream decrypted chunks directly to disk via `FileSystemWritableFileStream` with bounded RAM usage (~1–4 MiB regardless of multi-GB transfer size).
+- **Chromium Desktop:** Uses **File System Access API** (`showSaveFilePicker` / `showDirectoryPicker`) to stream decrypted chunks directly to disk via `FileSystemWritableFileStream` with bounded RAM usage regardless of the transfer size: up to 12 MiB under way and 8 MiB out of order, up to 16 MiB each over the WebSocket relay, plus write batches of 1 MiB.
 - **Browsers without a file picker** can use the origin private file system (OPFS) when available. A transfer can fail partway through if the site runs out of storage quota, especially in private browsing. For large files, use a regular browser profile with sufficient free space. When no streaming destination is available, the receiver limits in-memory buffering.
 
 ### 2.2. Local Network Only Mode & mDNS Restrictions

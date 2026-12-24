@@ -67,7 +67,7 @@ flowchart LR
     SIG --> ROOMS & STORE
     STORE --> PG & VK
 
-    RTC_A <== "E2EE Application-Layer Ciphertext\n(LAN Host / mDNS / Direct P2P)\nNEVER touches Backend" ==> RTC_B
+    RTC_A <== "E2EE Application-Layer Ciphertext\n(LAN Host / mDNS / Direct P2P)\nBackend sees at most sealed relay frames" ==> RTC_B
 ```
 
 ## 3. Repository & Cargo Workspace Structure
@@ -83,7 +83,7 @@ iced-cloud/
 │   ├── crypto-wasm/          # wasm-bindgen bindings compiled to wasm32-unknown-unknown
 │   ├── security/             # Envelope encryption, HMAC verifiers, PoW, rate limiting, OS/UA parser, secret redaction
 │   ├── geoip/                # MaxMind GeoIP2/Anonymous IP reader, Tor exit list, pluggable IP intelligence
-│   ├── reputation/           # URL Reputation Engine (local denylist, URLhaus, Google Web Risk, PhishTank, circuit breaker)
+│   ├── reputation/           # URL Reputation Engine (local feeds, VirusTotal, Google Safe Browsing, RDAP, circuit breaker)
 │   ├── storage/              # PostgreSQL (SQLx) repository & Valkey/in-memory ephemeral store
 │   ├── links/                # URL parsing, ClearURLs sanitizer, creation, atomic resolution, management, analytics
 │   ├── rooms/                # File sharing room state machine, admission tokens, 3-strike freeze, host capabilities

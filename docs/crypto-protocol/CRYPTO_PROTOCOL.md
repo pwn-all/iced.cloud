@@ -17,14 +17,16 @@
 5. **Downgrade Prevention:** Protocol version (`1`), suite ID (`0x0001`), room ID, host peer ID, receiver peer ID, and all handshake public payloads are hashed into a running SHA-384 transcript digest bound into key derivation and mutual key confirmation MACs. No fallback to classical-only mode exists.
 
 ### Explicit Limitations / Non-Goals
-- **Not full active PQ authentication with a 6-digit PIN:** Classical SPAKE2 does not resist an *active* cryptographically relevant quantum adversary, and a 6-digit PIN has only ~20 bits of entropy (protected online by server + host rate limiting and 3-strike room freezing, NOT offline brute-force proof if the handshake is captured without high-entropy passphrases). Users transferring highly sensitive data are advised to use a ≥12-character passphrase and compare the **Short Authentication String (SAS)** out of band.
+- **Not full active PQ authentication with a 6-digit PIN:** Classical SPAKE2 does not resist an *active* cryptographically relevant quantum adversary, and a 6-digit PIN has only ~20 bits of entropy (protected online by server + host rate limiting and 3-strike room freezing). Passive capture does not allow an offline PIN search, but a quantum attacker who actively takes part in one handshake could search for the PIN offline. Users transferring highly sensitive data are advised to use a ≥12-character passphrase and compare the **Short Authentication String (SAS)** out of band.
 - **Browser Memory Zeroization:** Rust structs implement `Zeroize` / `ZeroizeOnDrop`, but WebAssembly linear memory and JavaScript GC copies cannot guarantee physical zeroization across all browser engines.
 
-## 2. Cryptographic Primitives & Audited Crates
+## 2. Cryptographic Primitives & Crates
+
+`ml-kem` and `spake2` state themselves that they never had an independent audit.
 
 | Purpose | Primitive | Standard | Rust Crate |
 |---|---|---|---|
-| PAKE | SPAKE2 (Ed25519 group) | RFC 9382 / Ed25519 | `spake2` |
+| PAKE | SPAKE2 (Ed25519 group) | As in python-spake2, not compatible with RFC 9382 | `spake2` |
 | Classical Key Agreement | X25519 | RFC 7748 | `x25519-dalek` |
 | Post-Quantum KEM | ML-KEM-768 | NIST FIPS 203 | `ml-kem` |
 | KDF | HKDF-SHA-384 | RFC 5869 | `hkdf` + `sha2` |
@@ -40,6 +42,7 @@ Roles:
 - **Receiver (`R`)**: Joining peer, enters PIN/password.
 
 ### Context Binding (`ctx`)
+`len_prefixed(x)` is `u32_be(length of x) || x`.
 ```text
 ctx = len_prefixed("iced.cloud-p2p-v1")
    || u16_be(1)                          // Protocol Version
@@ -48,6 +51,7 @@ ctx = len_prefixed("iced.cloud-p2p-v1")
    || len_prefixed(host_peer_id)         // Ephemeral peer ID
    || len_prefixed(receiver_peer_id)     // Ephemeral peer ID
 ```
+The SPAKE2 identities are `"host|" || ctx` and `"receiver|" || ctx`.
 
 ### Phase A — Authenticated PAKE + Hybrid PQ Key Establishment (Over Signaling Before SDP/ICE)
 
@@ -64,7 +68,15 @@ ctx = len_prefixed("iced.cloud-p2p-v1")
    - `h_x25519_pk`: ephemeral X25519 public key (32 bytes) -> derives `ss_x25519 = X25519(h_sk, r_x25519_pk)` (32 bytes, rejects all-zero output)
    - `(h_mlkem_ct, ss_mlkem) = ML-KEM-768.Encaps(r_mlkem_ek)` (`h_mlkem_ct`: 1088 bytes, `ss_mlkem`: 32 bytes)
    - Compute transcript hash:
-     `TH_2 = SHA-384(ctx || encode(M1) || encode(M2_without_confirm))`
+     ```text
+     TH_2 = SHA-384("iced.cloud/v1/transcript2" || len_prefixed(ctx)
+              || u16_be(M1.protocol_version) || u16_be(M1.suite_id)
+              || len_prefixed(r_nonce) || len_prefixed(r_pake_msg)
+              || len_prefixed(r_x25519_pk) || len_prefixed(r_mlkem_ek)
+              || u16_be(M2.protocol_version) || u16_be(M2.suite_id)
+              || len_prefixed(h_nonce) || len_prefixed(h_pake_msg)
+              || len_prefixed(h_x25519_pk) || len_prefixed(h_mlkem_ct))
+     ```
    - Combine hybrid secrets via HKDF-SHA-384 (matching NIST SP 800-56C / hybrid combiner best practices: all shared secrets + public transcript bound in salt/info):
      ```text
      IKM = len_prefixed(ss_pake) || len_prefixed(ss_x25519) || len_prefixed(ss_mlkem)
@@ -82,15 +94,15 @@ ctx = len_prefixed("iced.cloud-p2p-v1")
    - Receiver computes `r_confirm = HMAC-SHA-384(confirm_key_r2h, "receiver-confirm" || TH_2)` and sends `M3 = (r_confirm)`.
 4. **Host Verification & Final Session Key Derivation:**
    - Host verifies `r_confirm` in constant time. Failure triggers a failed admission strike (reported by Host to server via Host Capability Token) and increments local Host rate limit.
-   - On success, compute final transcript `TH_final = SHA-384(TH_2 || h_confirm || r_confirm)`.
+   - On success, compute final transcript `TH_final = SHA-384("iced.cloud/v1/transcript-final" || TH_2 || len_prefixed(h_confirm) || len_prefixed(r_confirm))`.
    - Derive independent, purpose- and direction-separated keys via HKDF-Expand(PRK, label || TH_final):
      - `session_id` (16 bytes): `"iced.cloud/v1/session-id"`
-     - `sas_bytes` (6 bytes → 6-digit + emoji/hex fingerprint): `"iced.cloud/v1/sas"`
+     - `sas_bytes` (6 bytes, shown as 12 hexadecimal digits `XXXX-XXXX-XXXX`): `"iced.cloud/v1/sas"`
      - `k_h2r_control` (32 bytes): `"iced.cloud/v1/key/h2r/control"`
      - `k_r2h_control` (32 bytes): `"iced.cloud/v1/key/r2h/control"`
      - `k_h2r_data` (32 bytes): `"iced.cloud/v1/key/h2r/data"`
      - `k_r2h_data` (32 bytes): `"iced.cloud/v1/key/r2h/data"`
-     - `nonce_salt_h2r_control` (12 bytes), `nonce_salt_r2h_control` (12 bytes), `nonce_salt_h2r_data` (12 bytes), `nonce_salt_r2h_data` (12 bytes)
+     - `nonce_salt_h2r_control` (12 bytes), `nonce_salt_r2h_control` (12 bytes), `nonce_salt_h2r_data` (12 bytes), `nonce_salt_r2h_data` (12 bytes): `"iced.cloud/v1/salt/{h2r,r2h}/{control,data}"`
      - `rekey_secret` (48 bytes): `"iced.cloud/v1/rekey"`
      - `lane_root` (48 bytes): `"iced.cloud/v1/lane-root"` (used exclusively by the parent control session to derive independent parallel bulk lanes)
    - Ephemeral private keys (`x25519_sk`, `mlkem_dk`, `ss_*`, `PRK`) are immediately zeroized.
@@ -107,8 +119,8 @@ Header (26 bytes, passed as AAD):
   [3]      direction        : u8 (0x01=HostToReceiver, 0x02=ReceiverToHost)
   [4..8]   file_id          : u32_be (0 for Manifest/Control/Rekey)
   [8..16]  seq              : u64_be (strictly monotonic per key+direction, starts at 1; overflow aborts)
-  [16..24] chunk_index      : u64_be (0 for non-chunk frames)
-  [24..26] flags            : u16_be (bit 0 = final chunk of file)
+  [16..24] chunk_index      : u64_be (also counts the parts of a manifest; otherwise 0)
+  [24..26] flags            : u16_be (bit 0 = final chunk of a file or manifest)
 
 Nonce (24 bytes for XChaCha20-Poly1305):
   nonce = nonce_salt (12 bytes) || u32_be(rekey_epoch) || u64_be(seq)
@@ -119,6 +131,10 @@ AAD:
 Wire Frame:
   Header (26 bytes) || AEAD_Encrypt(key, nonce, plaintext, aad)
 ```
+
+The header is authenticated but not encrypted. On the WebSocket relay the server can read it, and with it the number and size of the files.
+
+A separate data channel (ID 77, unordered, unreliable) measures round trips and carries no file data. It is outside this format: the receiver echoes probes of 8 bytes and reports received bytes as `u32_be(0x69637278) || u8 count`, then `u8 lane_id || f64_be bytes` per lane.
 
 ### Strict Verification Rules
 - Receiver tracks `expected_seq` (or strict monotonic check `seq == last_seq + 1` on ordered reliable DataChannel). Any out-of-order, replayed, or skipped `seq` aborts the transfer.
