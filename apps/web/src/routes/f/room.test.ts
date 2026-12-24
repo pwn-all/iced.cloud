@@ -1007,10 +1007,36 @@ describe('receiver resume', () => {
 		await finish(await connect(await handshake()));
 	});
 
-	it('gives up when the host refuses the PIN, so that retries do not block this network', async () => {
+	it('waits for the host to unlock a frozen room', async () => {
+		await interrupted();
+		const frozen = { code: 'ROOM_FROZEN', message: 'Room frozen.' };
+		lastSocket().open();
+		await lastSocket().receive({ type: 'error', ...frozen });
+		expect(text()).toContain('Connection interrupted');
+		expect(document.querySelector('.alert-warning')?.textContent).toMatch(/frozen/i);
+		fetchMock.mockImplementation(async () => json({ error: frozen }, 423));
+		await vi.advanceTimersByTimeAsync(20_000);
+		expect(text()).toContain('Connection interrupted');
+		fetchMock.mockImplementation(async () => json(ADMISSION));
+		await vi.advanceTimersByTimeAsync(10_000);
+		await finish(await connect(await handshake()));
+		expect(text()).not.toMatch(/frozen/i);
+	});
+
+	it('tries again when only the admission was refused, for example after a network change', async () => {
 		await interrupted();
 		const ws = lastSocket();
 		ws.open();
+		await ws.receive({ type: 'error', code: 'AUTHENTICATION_FAILED', message: 'Admission token does not match connecting client.' });
+		ws.close();
+		await vi.advanceTimersByTimeAsync(8_000);
+		expect(lastSocket()).not.toBe(ws);
+		await finish(await connect(await handshake()));
+	});
+
+	it('gives up when the host refuses the PIN, so that retries do not block this network', async () => {
+		await interrupted();
+		const ws = await handshake();
 		await ws.receive({ type: 'error', code: 'AUTHENTICATION_FAILED', message: 'PIN or password verification failed.' });
 		ws.close();
 		await vi.advanceTimersByTimeAsync(30_000);

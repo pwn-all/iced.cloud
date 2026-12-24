@@ -1247,10 +1247,7 @@
 				break;
 			}
 			case 'room_frozen': {
-				frozenBanner = {
-					title: String(msg.title || t('room.frozenTitle')),
-					message: String(msg.message || t('room.frozenMessage'))
-				};
+				showRoomFrozen(msg.title, msg.message);
 				break;
 			}
 			case 'room_closed': {
@@ -2136,6 +2133,13 @@
 		return false;
 	}
 
+	function showRoomFrozen(title?: unknown, message?: unknown) {
+		frozenBanner = {
+			title: String(title || t('room.frozenTitle')),
+			message: String(message || t('room.frozenMessage'))
+		};
+	}
+
 	/** End the attempt, drop partial data and return to the form, where the user can try again. */
 	function endReceiverAttempt(message: string) {
 		receiverJoin?.abort();
@@ -2384,6 +2388,7 @@
 			receiverWs = ws;
 			if (!isReconnect) expectReceiverProgress(30_000, 'The host did not answer. Please try again.');
 			let hs: AsyncReceiverHandshake | null = null;
+			let admitted = false;
 			const current = () => !signal.aborted && receiverWs === ws;
 			const releaseHandshake = async () => {
 				const pending = hs;
@@ -2444,6 +2449,8 @@
 							// Between two attempts only the end of the room or a refusal matters.
 							return;
 						} else if (msg.type === 'authenticated') {
+							admitted = true;
+							frozenBanner = null;
 							await releaseHandshake();
 							if (!current()) return;
 							hs = await crypto.receiverHandshakeStart(
@@ -2601,10 +2608,7 @@
 								}
 							}
 						} else if (msg.type === 'room_frozen') {
-							frozenBanner = {
-								title: String(msg.title || t('room.frozenTitle')),
-								message: String(msg.message || t('room.frozenMessage'))
-							};
+							showRoomFrozen(msg.title, msg.message);
 						} else if (msg.type === 'room_closed') {
 							const reason = String(msg.reason || 'Room closed by Host.');
 							if (receiverStage === 'transferring') {
@@ -2626,14 +2630,18 @@
 							} else if (receiverStage === 'connected') {
 								// The peers may already have all they need to connect.
 								expectReceiverProgress(15_000, reason);
+							} else if (
+								receiverStage === 'reconnecting' &&
+								(msg.code !== 'AUTHENTICATION_FAILED' || !admitted)
+							) {
+								// The host may be back or unlock the room in a moment. A refused
+								// PIN is final: repeating it would block this network.
+								if (msg.code === 'ROOM_FROZEN') showRoomFrozen();
+								retryUnlessConnected();
 							} else if (msg.code === 'ROOM_FROZEN') {
 								clearReceiverReconnectTimers();
 								closeReceiverPc();
 								mode = 'frozen';
-							} else if (receiverStage === 'reconnecting' && msg.code !== 'AUTHENTICATION_FAILED') {
-								// The host may be back in a moment. A refused PIN is final:
-								// repeating it would block this network.
-								retryUnlessConnected();
 							} else {
 								endReceiverAttempt(reason);
 							}
@@ -2650,7 +2658,8 @@
 		} catch (err) {
 			if (signal.aborted) return;
 			join.abort();
-			if (err instanceof ApiClientError && err.code === 'ROOM_FROZEN') {
+			const frozen = err instanceof ApiClientError && err.code === 'ROOM_FROZEN';
+			if (frozen && !isReconnect) {
 				clearReceiverReconnectTimers();
 				closeReceiverPc(undefined, false);
 				mode = 'frozen';
@@ -2660,6 +2669,7 @@
 				mode = 'closed';
 				errorMsg = err.message;
 			} else if (isReconnect) {
+				if (frozen) showRoomFrozen();
 				void retryReceiverReconnect();
 			} else {
 				endReceiverAttempt(err instanceof ApiClientError
