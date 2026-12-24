@@ -68,7 +68,7 @@ For a standalone client, open [GitHub Pages](https://pwn-all.github.io/iced.clou
 
 All **20 transfers of 500 MiB** passed SHA-256 in a separate high-latency test with two concurrent pairs. The [test report](docs/architecture/BENCHMARKS.md) also covers six unsuccessful attempts in the German route study.
 
-On a phone in 5G roaming without UDP, a 64 MiB file took **77 s** at the start of the 16 December work, **31.5 s** with TURN fixes and eight WebRTC lanes and **20.5 s** over the WebSocket relay. Against iced.cloud from a second server with 300 ms and no UDP, 150 MiB took 28.9 s instead of 103 s. [Rate control and relay study](docs/architecture/P2P-RATE.md)
+On a phone in 5G roaming without UDP, a 64 MiB file took **77 s** at the start of the 16 December work, **31.5 s** with TURN fixes and eight WebRTC lanes and **20.5 s** over the WebSocket relay. Against iced.cloud from a second server with 300 ms and no UDP, 150 MiB took 26.6 s instead of 103 s. [Rate control and relay study](docs/architecture/P2P-RATE.md)
 
 [Direct P2P comparison](docs/architecture/P2P.md) · [Sharing services](docs/architecture/TRANSFERS.md) · [Signaling capacity](docs/architecture/CAPACITY.md) · [Feature comparison](docs/COMPARISON.md)
 

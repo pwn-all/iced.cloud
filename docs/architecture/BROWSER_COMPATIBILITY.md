@@ -13,14 +13,14 @@ This document honestly records real-world browser capabilities and limitations a
 | **WebAuthn / Passkeys** | Full | Full | Full | Full | Full |
 | **Multi-file selection** | Full | Full | Full | Full | Full |
 | **Folder selection (`webkitdirectory` / DnD)** | Full (incl. nested DnD) | Full | Full (single folder via picker; nested DnD) | Limited (varies by OS picker) | Limited (iOS picker restricts folder upload) |
-| **File System Access API (Streaming Disk Write)** | Full (`showDirectoryPicker` / `showSaveFilePicker`) | Not supported (uses safe fallback) | Partial (OPFS only, no `showDirectoryPicker`) | Supported since Chrome 132 | Not supported (uses safe fallback) |
+| **File System Access API (Streaming Disk Write)** | Full (`showDirectoryPicker`) | Not supported (uses safe fallback) | Partial (OPFS only, no `showDirectoryPicker`) | Supported since Chrome 132 | Not supported (uses safe fallback) |
 | **mDNS Local ICE Candidates (`.local`)** | Supported | Supported | Supported | Supported | Supported (subject to Local Network permission) |
 | **Background Tab Transfer** | Throttled after timeout; active DataChannel stays open briefly | Throttled | Aggressively suspended in background | Suspended when screen locked | **Aggressively suspended** when backgrounded or screen locked |
 
 ## 2. Explicit Technical Limitations & Mitigations
 
 ### 2.1. Streaming File Save & Large File RAM Limits
-- **Chromium Desktop:** Uses **File System Access API** (`showSaveFilePicker` / `showDirectoryPicker`) to stream decrypted chunks directly to disk via `FileSystemWritableFileStream` with bounded RAM usage regardless of the transfer size: up to 12 MiB under way and 8 MiB out of order, up to 16 MiB each over the WebSocket relay, plus write batches of 1 MiB. While the disk is busy, encrypted frames wait in a queue of at most two credit windows plus 0.5 MiB: 24.5 MiB on desktop, 32.5 MiB over the relay, 12.5 MiB on mobile.
+- **Chromium Desktop:** Uses **File System Access API** (`showDirectoryPicker`) to stream decrypted chunks directly to disk via `FileSystemWritableFileStream` with bounded RAM usage regardless of the transfer size: up to 12 MiB under way and 8 MiB out of order, up to 16 MiB each over the WebSocket relay, plus write batches of 1 MiB. While the disk is busy, encrypted frames wait in a queue of at most two credit windows plus 0.5 MiB: 24.5 MiB on desktop, 32.5 MiB over the relay, 12.5 MiB on mobile.
 - **Browsers without a file picker** can use the origin private file system (OPFS) when available. A transfer can fail partway through if the site runs out of storage quota, especially in private browsing. For large files, use a regular browser profile with sufficient free space. When no streaming destination is available, the receiver limits in-memory buffering.
 
 ### 2.2. Local Network Only Mode & mDNS Restrictions

@@ -189,7 +189,7 @@ For high-throughput transfers over multiple WebRTC DataChannels (`L1..L8` bulk l
 
 Before displaying or saving any file from a decrypted manifest:
 - Reject empty paths, paths > 1024 bytes, > 32 directory depth, > 10,000 entries.
-- Reject absolute paths (`/`, `\`), Windows drive letters (`C:`), UNC paths (`\\server`), NUL bytes (`\0`), control chars (`< 0x20`, `0x7F`), Unicode bidi overrides (`U+202A..U+202E`, `U+2066..U+2069`).
-- Reject `.` or `..` segments anywhere in path.
+- Reject paths that start or end with `/`, any backslash (UNC paths such as `\\server`), any colon (drive letters such as `C:`), control characters (`U+0000..U+001F`, `U+007F..U+009F`), Unicode bidi controls (`U+061C`, `U+200E`, `U+200F`, `U+202A..U+202E`, `U+2066..U+2069`) and `U+FEFF`.
+- Reject segments that are empty, `.` or `..`, and segments that end in a dot or a space.
 - Reject Windows reserved device names (`CON`, `PRN`, `AUX`, `NUL`, `COM1`–`COM9`, `LPT1`–`LPT9`, with or without extensions).
 - Reject case-insensitive duplicate normalized paths (collision protection).
