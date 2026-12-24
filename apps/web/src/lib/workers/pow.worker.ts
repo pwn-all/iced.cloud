@@ -151,10 +151,6 @@ export function solvePowSync(
 	maxMs = 6000,
 	startNonce = 0
 ): PowWorkerResult {
-	if (challenge.expires_at_unix * 1000 <= Date.now()) {
-		return { ok: false, error: 'POW_EXPIRED', nextNonce: startNonce };
-	}
-
 	const prefix = `iced-pow-v1:${challenge.challenge_id}:${challenge.resource_id}:${challenge.salt_hex}:`;
 	const prefixBytes = new TextEncoder().encode(prefix);
 	if (prefixBytes.byteLength > 200) {

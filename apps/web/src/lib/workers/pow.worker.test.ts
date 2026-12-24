@@ -36,20 +36,17 @@ describe('Fast RFC 6234 SHA-256 PoW solver', () => {
 		expect(hasLeadingZeroBits(digest, 16)).toBe(true);
 	});
 
-	it('immediately rejects expired challenges without spinning', () => {
-		const expired: PowChallenge = {
-			challenge_id: 'expired',
+	it('leaves the expiry to the server, because the clock of the device may be wrong', () => {
+		const challenge: PowChallenge = {
+			challenge_id: 'early',
 			operation: 'resolve_link',
 			resource_id: 'ahJ2bG3',
 			client_session: 'sess',
 			salt_hex: '00',
-			difficulty_bits: 16,
+			difficulty_bits: 4,
 			expires_at_unix: Math.floor(Date.now() / 1000) - 10,
 			signature_hex: 'aa'
 		};
-		const res = solvePowSync(expired, 500, 42);
-		expect(res.ok).toBe(false);
-		expect(res.error).toBe('POW_EXPIRED');
-		expect(res.nextNonce).toBe(42);
+		expect(solvePowSync(challenge, 500).ok).toBe(true);
 	});
 });

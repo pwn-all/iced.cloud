@@ -80,6 +80,7 @@ afterEach(async () => {
 	app = null;
 	document.body.innerHTML = '';
 	vi.unstubAllGlobals();
+	vi.restoreAllMocks();
 });
 
 describe('opening a link', () => {
@@ -106,6 +107,24 @@ describe('opening a link', () => {
 		await resolve.reply({ destination_url: 'https://iced.test/l#redirected', warning_http: false });
 		expect(window.location.hash).toBe('#abcdefg');
 	});
+
+	it.each([['at once', 0, 1], ['after a minute', 61_000, 2]])(
+		'judges a challenge confirmed %s by its age, not by the clock of the device', async (_when, waited, asked) => {
+			await open('/l#abcdefg');
+			await pending('/challenge').reply({ challenge_id: 'c', expires_at_unix: Math.floor(Date.now() / 1000) - 300 });
+			FakeWorker.all[0].onmessage!({ data: { ok: false, error: 'POW_TIMEOUT', nextNonce: 5 } });
+			await settle();
+			const now = performance.now();
+			vi.spyOn(performance, 'now').mockImplementation(() => now + waited);
+			[...document.querySelectorAll('button')].find((b) => /confirm|continue|verify/i.test(b.textContent!))!.click();
+			await settle();
+			expect(requests.filter((r) => r.path.includes('/challenge'))).toHaveLength(asked);
+			if (asked === 2) await pending('/challenge').reply({ challenge_id: 'd' });
+			FakeWorker.all.at(-1)!.solve();
+			await settle();
+			expect(pending('/resolve')).toBeDefined();
+		}
+	);
 
 	it('follows only the newest link when the address changes', async () => {
 		await open('/l#abcdefg');

@@ -136,6 +136,7 @@
 
 	// Fallback PoW state
 	let pendingChallenge: PowChallenge | null = null;
+	let challengeReceivedAt = 0;
 	let powNextNonce = 0;
 	let clientSessionId = '';
 	let analyticsReqGen = 0;
@@ -195,6 +196,7 @@
 				body: { id, client_session: clientSessionId }
 			});
 			pendingChallenge = challenge;
+			challengeReceivedAt = performance.now();
 
 			const solution = await solvePowInWorker(challenge);
 			await submitResolve(id, solution);
@@ -251,8 +253,8 @@
 		view = 'loading';
 		statusMessage = 'Completing verification...';
 		try {
-			// If challenge expired while waiting for user interaction, request a fresh challenge
-			if (pendingChallenge.expires_at_unix * 1000 <= Date.now()) {
+			// A challenge lives 90 s by the clock of the server, and solving it here may take 25 s.
+			if (performance.now() - challengeReceivedAt > 60_000) {
 				powNextNonce = 0;
 				pendingChallenge = await request<PowChallenge>('/api/v1/links/challenge', {
 					method: 'POST',
