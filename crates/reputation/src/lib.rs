@@ -1203,6 +1203,15 @@ mod tests {
             "https://strike.me/account",
             "https://www.finance.gov.au/",
             "https://stripe.co/docs",
+            // Names and addresses that only contain a brand or a login word
+            "https://security.googleblog.com/2026/11/security-update.html",
+            "https://appleinsider.com/articles/26/11/01/apple-wallet-security-update",
+            "https://www.aboutamazon.com/news/security",
+            "https://www.amazon.science/blog/formal-verification-of-accounts",
+            "https://steamauthors.example/",
+            "https://google.github.io/styleguide/",
+            "https://apple.stackexchange.com/questions/1/how-to-update-my-account",
+            "https://google.community.example/",
         ] {
             let r = evaluate_url_heuristics(&Url::parse(ok).unwrap());
             assert_eq!(r.verdict, ReputationVerdict::Safe, "{ok}: {:?}", r.reasons);
@@ -1216,6 +1225,55 @@ mod tests {
             ("https://paypal.top/login", ReputationVerdict::Malicious),
             ("https://iced-login.com/", ReputationVerdict::Malicious),
             ("https://micros0ft.com/", ReputationVerdict::Malicious),
+            // A login word at the edge of a word, or a brand in it
+            (
+                "https://secure-paypal-login.example/",
+                ReputationVerdict::Malicious,
+            ),
+            ("https://paypallogin.example/", ReputationVerdict::Malicious),
+            ("https://authpaypal.example/", ReputationVerdict::Malicious),
+            (
+                "https://paypal-authentication.example/",
+                ReputationVerdict::Malicious,
+            ),
+            (
+                "https://paypal-myaccount.example/",
+                ReputationVerdict::Malicious,
+            ),
+            (
+                "https://paypal-help.example/login.php",
+                ReputationVerdict::Malicious,
+            ),
+            (
+                "https://paypalhelp.example/account/verify-2",
+                ReputationVerdict::Suspicious,
+            ),
+            // The brand in front of a foreign domain
+            (
+                "https://paypal.com.evil.xyz/",
+                ReputationVerdict::Suspicious,
+            ),
+            (
+                "https://paypal.com.evil.xyz/login",
+                ReputationVerdict::Malicious,
+            ),
+            (
+                "https://paypa1.com.evil.example/",
+                ReputationVerdict::Suspicious,
+            ),
+            (
+                "https://www-paypal-com.evil.example/",
+                ReputationVerdict::Suspicious,
+            ),
+            (
+                "https://login.paypal.evil.example/",
+                ReputationVerdict::Suspicious,
+            ),
+            (
+                "https://paypal.evil.example/signin",
+                ReputationVerdict::Suspicious,
+            ),
+            ("https://paypal.evil.xyz/", ReputationVerdict::Suspicious),
         ] {
             let r = evaluate_url_heuristics(&Url::parse(bad).unwrap());
             assert_eq!(r.verdict, expected, "{bad}: {:?}", r.reasons);

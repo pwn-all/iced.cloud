@@ -55,6 +55,7 @@ const PROTECTED_BRANDS: &[ProtectedBrand] = &[
             "google.de",
             "google.ru",
             "g.co",
+            "googleblog.com",
         ],
     },
     ProtectedBrand {
@@ -67,6 +68,7 @@ const PROTECTED_BRANDS: &[ProtectedBrand] = &[
             "amazon.co.jp",
             "amazonaws.com",
             "amzn.to",
+            "aboutamazon.com",
         ],
     },
     ProtectedBrand {
@@ -168,11 +170,10 @@ const OPEN_COUNTRY_TLDS: &[&str] = &[
     "ms", "nu", "pw", "sc", "sh", "sr", "su", "to", "tv", "vc", "ws",
 ];
 
+/// Also as a part of a word ("myaccount"). "auth" counts only as a whole one, because of "author".
 const AUTH_LURE_KEYWORDS: &[&str] = &[
     "login",
     "signin",
-    "sign-in",
-    "log-in",
     "verify",
     "verification",
     "secure",
@@ -184,7 +185,9 @@ const AUTH_LURE_KEYWORDS: &[&str] = &[
     "billing",
     "recover",
     "recovery",
-    "auth",
+    "oauth",
+    "authenticat",
+    "authoriz",
     "webscr",
     "banking",
     "unlock",
@@ -273,11 +276,17 @@ pub fn evaluate_url_heuristics(url: &Url) -> HeuristicReport {
 
     // 1. Brand impersonation, typosquatting, and confusables (cap 80)
     let unicode_reg_label = decode_label_to_skeleton(reg_label);
-    let has_auth_lure = AUTH_LURE_KEYWORDS
-        .iter()
-        .any(|kw| host.contains(kw) || decoded_path.contains(kw));
+    // The title of an article may hold any word. A login page has an address of nothing else.
+    let path_lure = decoded_path.split('/').any(is_lure_segment);
 
     for pb in PROTECTED_BRANDS {
+        let host_lure = host
+            .replace(pb.brand, ".")
+            .replace("sign-in", "signin")
+            .replace("log-in", "login")
+            .split(['.', '-'])
+            .any(is_lure_word);
+        let has_auth_lure = host_lure || path_lure;
         let is_official = pb
             .official_domains
             .iter()
@@ -314,7 +323,12 @@ pub fn evaluate_url_heuristics(url: &Url) -> HeuristicReport {
         if mentions_brand(reg_label, &unicode_reg_label, pb.brand)
             && (has_auth_lure || reg_label.contains('-'))
         {
-            let pts = if has_auth_lure { 80 } else { 50 };
+            let has_hyphen = reg_label.contains('-');
+            let pts = match (host_lure || (has_hyphen && path_lure), has_hyphen) {
+                (true, _) => 80,
+                (false, true) => 50,
+                (false, false) => 40,
+            };
             brand_score = brand_score.max(pts);
             reasons.push(format!("Suspected brand phishing domain ({})", pb.brand));
             break;
@@ -331,11 +345,21 @@ pub fn evaluate_url_heuristics(url: &Url) -> HeuristicReport {
             break;
         }
 
-        // Brand token inside subdomain of an unrelated host (e.g., paypal.com.evil.xyz)
+        // Brand token inside subdomain of an unrelated host (e.g., paypal.com.evil.xyz). The name
+        // alone is common on real platforms (google.github.io), so it only adds to other signals.
         if !subdomain_part.is_empty() {
             let sub_skeleton = decode_label_to_skeleton(subdomain_part);
             if mentions_brand(subdomain_part, &sub_skeleton, pb.brand) {
-                let pts = if has_auth_lure { 65 } else { 40 };
+                let whole_domain = pb
+                    .official_domains
+                    .iter()
+                    .any(|off| spells_domain(subdomain_part, off));
+                let pts = match (host_lure || (whole_domain && path_lure), whole_domain) {
+                    (true, _) => 65,
+                    (false, true) => 40,
+                    (false, false) if path_lure => 40,
+                    (false, false) => 20,
+                };
                 brand_score = brand_score.max(pts);
                 reasons.push(format!("Brand impersonation in subdomain ({})", pb.brand));
             }
@@ -479,6 +503,39 @@ pub fn evaluate_url_heuristics(url: &Url) -> HeuristicReport {
         verdict,
         reasons,
     }
+}
+
+fn is_lure_word(word: &str) -> bool {
+    word == "auth" || AUTH_LURE_KEYWORDS.iter().any(|kw| word.contains(kw))
+}
+
+/// One part of a path that consists of login words, such as `verify-account` or `login.php`.
+fn is_lure_segment(segment: &str) -> bool {
+    let name = segment
+        .split('.')
+        .next()
+        .unwrap_or("")
+        .replace("sign-in", "signin")
+        .replace("log-in", "login");
+    let mut words = name
+        .split(['-', '_', ' '])
+        .filter(|word| !word.bytes().all(|b| b.is_ascii_digit()))
+        .peekable();
+    words.peek().is_some() && words.all(is_lure_word)
+}
+
+/// Whether a subdomain contains this domain as it is read: `paypal.com`, `www-paypal-com`, `paypa1.com`.
+fn spells_domain(subdomain: &str, domain: &str) -> bool {
+    let words: Vec<String> = subdomain
+        .split('.')
+        .flat_map(|label| match label.starts_with("xn--") {
+            true => vec![label],
+            false => label.split('-').collect(),
+        })
+        .map(decode_label_to_skeleton)
+        .collect();
+    let labels: Vec<&str> = domain.split('.').collect();
+    words.windows(labels.len()).any(|part| part == labels)
 }
 
 /// Four-letter brands count only as a whole word: "iced" is also part of "spiced" and "serviced".
