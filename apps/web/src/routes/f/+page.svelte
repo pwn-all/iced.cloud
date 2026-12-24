@@ -400,8 +400,9 @@
 	/** Opening another room link in this tab changes only the fragment, so the browser does not reload. */
 	function handleRoomLinkChange() {
 		if (parseRoomFragment(window.location.hash) === roomId) return;
-		const inUse = mode === 'host' || (mode === 'receiver' &&
-			(receiverStage === 'transferring' || receiverStage === 'reconnecting'));
+		const inUse = mode === 'host'
+			? !hostExplicitlyClosed || peers.some((p) => hostTransferRunning(p.peerId))
+			: mode === 'receiver' && (receiverStage === 'transferring' || receiverStage === 'reconnecting');
 		if (!inUse) {
 			window.location.reload();
 			return;
@@ -936,10 +937,16 @@
 	}
 
 	/** The server ended the room or gave it to another tab. Transfers run without it. */
-	function handleHostRoomEnded(reason: string) {
+	function handleHostRoomEnded(reason: string, roomExists = false) {
 		hostExplicitlyClosed = true;
 		clearHostReconnectTimer();
+		// A reload must not offer to resume a room that is gone.
+		if (!roomExists) clearPendingHostRoom(roomId);
 		if (peers.some((p) => hostTransferRunning(p.peerId))) {
+			// Nobody can be let in any more. Running transfers stay.
+			for (const { peerId } of peers) void handleHostServerSignal({ type: 'peer_disconnected', peer_id: peerId });
+			frozenBanner = null;
+			qrOpen = false;
 			noticeMsg = `${reason} Running transfers continue, but nobody else can join.`;
 			return;
 		}
@@ -1264,7 +1271,7 @@
 					// The room may have a new ID although the answer to the rotation got lost.
 					// The server repeats that answer when it is asked with the old ID.
 					if (msg.code === 'ROOM_UNAVAILABLE' && hostRotationUnconfirmed && (await rotateInvitation())) break;
-					handleHostRoomEnded(reason);
+					handleHostRoomEnded(reason, msg.code === 'UNAUTHORIZED');
 				} else {
 					errorMsg = reason;
 				}
@@ -1531,10 +1538,17 @@
 
 	/** `session` is the one the user approved. A retry must not pick up another one. */
 	async function startHostConnection(peerId: string, includeTcpTurn: boolean, session: AsyncTransferSession) {
-		if (!hostData || !hostWs || hostWs.readyState !== WebSocket.OPEN) return;
-		if (hostSessions.get(peerId) !== session) return;
+		if (!hostData || hostSessions.get(peerId) !== session) return;
 
 		closeHostPc(peerId);
+		if (hostWs?.readyState !== WebSocket.OPEN) {
+			updatePeer(peerId, {
+				connStage: null,
+				stageDeadlineMs: null,
+				connError: 'Not connected to the server, so no other route could be tried. The receiver has to join again.'
+			});
+			return;
+		}
 		const attemptId = (hostAttemptSeq.get(peerId) ?? 0) + 1;
 		hostAttemptSeq.set(peerId, attemptId);
 		hostActiveAttempt.set(peerId, attemptId);
@@ -3378,9 +3392,9 @@
 		<header class="page-head">
 			<div class="page-identity">
 				<div class="page-title-row">
-					<span class="status-pill active">
+					<span class="status-pill" class:active={!hostExplicitlyClosed}>
 						<span class="status-dot"></span>
-						HOST · LIVE
+						{hostExplicitlyClosed ? 'HOST · ENDED' : 'HOST · LIVE'}
 					</span>
 					<h1 class="page-title">File Room <span class="mono-id">#{hostData.roomId}</span></h1>
 				</div>
@@ -3392,24 +3406,26 @@
 					<span>ML-KEM-768 + X25519</span>
 				</p>
 			</div>
-			<div class="page-actions">
-				<button type="button" class="btn md-btn-tonal btn-sm" on:click={copyShareUrl}>
-					<MaterialIcons name={copiedShare ? 'check' : 'copy'} size={15} />
-					<span>{copiedShare ? 'Copied' : 'Copy Link'}</span>
-				</button>
-				<button type="button" class="btn md-btn-tonal btn-sm" on:click={() => (qrOpen = true)}>
-					<MaterialIcons name="qr" size={15} />
-					<span>QR</span>
-				</button>
-				<button type="button" class="btn btn-sm" on:click={rotateInvitation}>
-					<MaterialIcons name="key" size={15} />
-					<span>Rotate</span>
-				</button>
-				<button type="button" class="btn btn-danger btn-sm" on:click={closeRoom}>
-					<MaterialIcons name="delete" size={15} />
-					<span>Close</span>
-				</button>
-			</div>
+			{#if !hostExplicitlyClosed}
+				<div class="page-actions">
+					<button type="button" class="btn md-btn-tonal btn-sm" on:click={copyShareUrl}>
+						<MaterialIcons name={copiedShare ? 'check' : 'copy'} size={15} />
+						<span>{copiedShare ? 'Copied' : 'Copy Link'}</span>
+					</button>
+					<button type="button" class="btn md-btn-tonal btn-sm" on:click={() => (qrOpen = true)}>
+						<MaterialIcons name="qr" size={15} />
+						<span>QR</span>
+					</button>
+					<button type="button" class="btn btn-sm" on:click={rotateInvitation}>
+						<MaterialIcons name="key" size={15} />
+						<span>Rotate</span>
+					</button>
+					<button type="button" class="btn btn-danger btn-sm" on:click={closeRoom}>
+						<MaterialIcons name="delete" size={15} />
+						<span>Close</span>
+					</button>
+				</div>
+			{/if}
 		</header>
 
 		<QrModal
@@ -3449,7 +3465,7 @@
 				String (SAS) out-of-band for sensitive files.
 			</p>
 
-			{#if CAN_CHOOSE_BACKEND}
+			{#if CAN_CHOOSE_BACKEND && !hostExplicitlyClosed}
 				<p class="muted">
 					The invitation link opens the page of the server that manages this room. A receiver who
 					should not have to trust that server can open <code class="mono-id">/f#{hostData.roomId}</code>

@@ -541,6 +541,22 @@ describe('host connection to the server', () => {
 		await vi.advanceTimersByTimeAsync(5_000);
 		expect(FakeSocket.all.length).toBe(1);
 	});
+
+	it('does not look live any more when the room ended during a transfer', async () => {
+		const { ws, dc } = await sending();
+		await authenticate(ws, 'p2');
+		expect(button('Send files')).toBeDefined();
+		await ws.receive({ type: 'room_closed', reason: 'Room expired.' });
+		expect(text()).toContain('HOST · ENDED');
+		for (const label of ['Send files', 'Copy Link', 'QR', 'Rotate', /^ ?Close/]) expect(button(label)).toBeUndefined();
+		expect(window.sessionStorage.length).toBe(0);
+		await dc.receive(
+			control({ type: 'file_complete_ack', file_id: 1 }),
+			control({ type: 'transfer_complete_ack', files: 1, bytes: 4 })
+		);
+		await vi.advanceTimersByTimeAsync(2_000);
+		expect(text()).toContain('100.0%');
+	});
 });
 
 describe('another room link opened in the same tab', () => {
@@ -1110,6 +1126,18 @@ describe('restoring a room', () => {
 });
 
 describe('connection deadline of the host', () => {
+	it('says so when no other route can be tried because the server is unreachable', async () => {
+		const ws = await openHost({
+			iceServers: [{ urls: 'turns:turn.example?transport=tcp', username: 'u', credential: 'c' }]
+		});
+		await authenticate(ws);
+		await click('Send files');
+		ws.close();
+		await vi.advanceTimersByTimeAsync(20_000);
+		expect(FakePeerConnection.rooms).toHaveLength(1);
+		expect(alertText()).toContain('has to join again');
+	});
+
 	it('still falls back in time when late UDP candidates cancel the early fallback', async () => {
 		const servers = [
 			{ urls: 'stun:stun.example' },
