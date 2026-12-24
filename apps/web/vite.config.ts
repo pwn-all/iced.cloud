@@ -21,11 +21,19 @@ const startup = preloadRootError(
 		: adapterNode()
 );
 
+const oldSyntax = [
+	'legacy_mode_deprecated', 'event_directive_deprecated', 'class_directive_deprecated',
+	'slot_element_deprecated', 'action_deprecated'
+];
+
 export default defineConfig({
 	plugins: [
 		startup.plugin,
 		sveltekit({
 			preprocess: vitePreprocess(),
+			// shortcut: the components use Svelte's older syntax, which only warns so far. Remove this
+			// filter when they move to runes, before a Svelte version without that syntax.
+			compilerOptions: { warningFilter: (warning) => !oldSyntax.includes(warning.code) },
 			adapter: startup.adapter,
 			paths: basePath ? { base: basePath } : undefined,
 			csp: {
