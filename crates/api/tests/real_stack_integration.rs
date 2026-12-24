@@ -1077,6 +1077,43 @@ async fn real_postgres_cleanup_wipes_links_that_an_old_version_left_used_up() {
     );
 }
 
+/// Two scans of one domain can overlap. The one that a provider did not answer is dated back.
+#[tokio::test]
+async fn real_postgres_an_incomplete_scan_does_not_replace_a_complete_one() {
+    use iced_common::ReputationVerdict::{Malicious, Safe};
+    use iced_storage::DomainReputationStore;
+    let Some((_serial, pool, _valkey)) = connect_real_stack().await else {
+        return;
+    };
+    let store = iced_storage::PgDomainReputationStore::new(pool);
+    let host = format!("{}.example", uuid::Uuid::new_v4());
+    let now = Utc::now();
+    for (hours_ago, verdict, expected) in [
+        (30, Safe, Safe),
+        (0, Malicious, Malicious),
+        (23, Safe, Malicious),
+        (-1, Safe, Safe),
+    ] {
+        let scan = iced_storage::DomainReputationRecord {
+            host: host.clone(),
+            registrable_domain: host.clone(),
+            verdict,
+            reasons: vec![],
+            registered_at: None,
+            domain_age_days: None,
+            vt_malicious: None,
+            vt_suspicious: None,
+            gsb_flagged: false,
+            quad9_blocked: false,
+            cf_malware_blocked: false,
+            last_scanned_at: now - chrono::Duration::hours(hours_ago),
+        };
+        store.upsert_domain(&scan).await.unwrap();
+        let row = store.get_domain(&host).await.unwrap().unwrap();
+        assert_eq!(row.verdict, expected, "{hours_ago} hours ago");
+    }
+}
+
 #[tokio::test]
 async fn real_postgres_analytics_deduplicate_labels_and_cap_their_number() {
     let Some((_serial, pool, _valkey)) = connect_real_stack().await else {

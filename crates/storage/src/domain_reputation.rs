@@ -29,6 +29,8 @@ pub struct DomainReputationRecord {
 #[async_trait]
 pub trait DomainReputationStore: Send + Sync {
     async fn get_domain(&self, host: &str) -> Result<Option<DomainReputationRecord>, StorageError>;
+    /// Keeps a row with a later `last_scanned_at`. Two scans can overlap, and an incomplete one, which
+    /// is dated back, must not replace a complete one.
     async fn upsert_domain(&self, record: &DomainReputationRecord) -> Result<(), StorageError>;
     /// Delete domain reputation records whose `last_scanned_at` is older than `cutoff` (e.g., 30 days).
     async fn purge_older_than(&self, cutoff: DateTime<Utc>) -> Result<u64, StorageError>;
@@ -126,6 +128,7 @@ impl DomainReputationStore for PgDomainReputationStore {
                 quad9_blocked = EXCLUDED.quad9_blocked,
                 cf_malware_blocked = EXCLUDED.cf_malware_blocked,
                 last_scanned_at = EXCLUDED.last_scanned_at
+            WHERE domain_reputation_cache.last_scanned_at <= EXCLUDED.last_scanned_at
             "#,
         )
         .bind(&record.host)
@@ -182,10 +185,11 @@ impl DomainReputationStore for MemoryDomainReputationStore {
     }
 
     async fn upsert_domain(&self, record: &DomainReputationRecord) -> Result<(), StorageError> {
-        self.rows
-            .lock()
-            .await
-            .insert(record.host.clone(), record.clone());
+        let mut rows = self.rows.lock().await;
+        let newer = |row: &DomainReputationRecord| row.last_scanned_at > record.last_scanned_at;
+        if !rows.get(&record.host).is_some_and(newer) {
+            rows.insert(record.host.clone(), record.clone());
+        }
         Ok(())
     }
 
