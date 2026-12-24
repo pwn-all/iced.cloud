@@ -11,9 +11,9 @@ use iced_geoip::{GeoIpProvider, IpIntelligenceProvider};
 use iced_reputation::ReputationEngine;
 use iced_security::{
     compute_admin_verifier, normalize_referrer_host, sanitize_attribution_label,
-    sanitize_attribution_params, validate_abuse_category, validate_and_sanitize_note,
-    verify_admin_secret, EnvelopeCipher, PowChallenge, PowSolution, PowVerifier, UserAgentAnalyzer,
-    MAX_ABUSE_DETAILS_LEN,
+    sanitize_attribution_params, session_store_key, validate_abuse_category,
+    validate_and_sanitize_note, verify_admin_secret, EnvelopeCipher, PowChallenge, PowSolution,
+    PowVerifier, UserAgentAnalyzer, MAX_ABUSE_DETAILS_LEN,
 };
 use iced_storage::{
     AbuseReportInput, AnalyticsEvent, AnalyticsGranularity, AnalyticsSummary, BanStatus,
@@ -1084,7 +1084,7 @@ impl LinkService {
             admin_key_version: link.admin_key_version,
             csrf_token: csrf_token.clone(),
         };
-        let key = format!("mgmt:sess:{session_token}");
+        let key = session_store_key("mgmt", &session_token);
         let serialized = serde_json::to_string(&sess)
             .map_err(|_| ApiError::new(ErrorCode::InternalError, "Session encoding failed."))?;
         self.ephemeral
@@ -1107,7 +1107,7 @@ impl LinkService {
         expected_link_id: &str,
         require_csrf: Option<&str>,
     ) -> Result<LinkRecord, ApiError> {
-        let key = format!("mgmt:sess:{session_token}");
+        let key = session_store_key("mgmt", session_token);
         let Some(raw) = self.ephemeral.get(&key).await.map_err(|_| {
             ApiError::new(ErrorCode::ServiceUnavailable, "Session store unavailable.")
         })?
@@ -2176,6 +2176,9 @@ mod tests {
             .authorize_management(&created.id, &created.admin_secret, admin_ip)
             .await
             .unwrap();
+        // Whoever can list the keys of the store must not get usable sessions
+        let plain_key = format!("mgmt:sess:{}", sess.session_token);
+        assert_eq!(f.service.ephemeral.get(&plain_key).await.unwrap(), None);
         assert!(f
             .service
             .validate_management_session(&sess.session_token, &created.id, Some(&sess.csrf_token))

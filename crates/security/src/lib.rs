@@ -15,7 +15,8 @@ pub use sanitize::{
 pub use user_agent::{ClientEnvInfo, UserAgentAnalyzer};
 pub use verifier::{
     anonymize_ip_bucket, compute_admin_panel_hash_digest, compute_admin_verifier,
-    is_valid_admin_panel_hash, pbkdf2_hmac_sha256, validate_admin_password_policy,
-    verify_admin_panel_hash, verify_admin_secret, verify_pbkdf2_password, ADMIN_PASSWORD_MAX_LEN,
-    ADMIN_PASSWORD_MIN_LEN, ADMIN_PBKDF2_ITERATIONS,
+    is_valid_admin_panel_hash, pbkdf2_hmac_sha256, session_store_key,
+    validate_admin_password_policy, verify_admin_panel_hash, verify_admin_secret,
+    verify_pbkdf2_password, ADMIN_PASSWORD_MAX_LEN, ADMIN_PASSWORD_MIN_LEN,
+    ADMIN_PBKDF2_ITERATIONS,
 };

@@ -557,6 +557,23 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn account_sessions_are_not_readable_from_the_store_keys() {
+        let (_app, state, _admin_repo) = test_app();
+        let token = state
+            .accounts
+            .issue_session(uuid::Uuid::new_v4(), "alice".into(), "Alice".into())
+            .await
+            .unwrap()
+            .session_token;
+        let stored = state.ephemeral.get(&format!("acct:sess:{token}")).await;
+        assert_eq!(stored.unwrap(), None);
+        let key = iced_security::session_store_key("acct", &token);
+        assert!(state.ephemeral.get(&key).await.unwrap().is_some());
+        state.accounts.revoke_session(&token).await.unwrap();
+        assert_eq!(state.ephemeral.get(&key).await.unwrap(), None);
+    }
+
+    #[tokio::test]
     async fn new_invitations_and_relay_credentials_are_limited_per_client() {
         let (app, state, _admin_repo) = test_app();
         for path in ["/api/v1/rooms/rotate", "/api/v1/rooms/ice"] {

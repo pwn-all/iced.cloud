@@ -1,5 +1,6 @@
 use iced_common::{generate_token, ApiError, ErrorCode};
 use iced_core::AppConfig;
+use iced_security::session_store_key;
 use iced_storage::{AccountRepository, EphemeralStore, RateLimiter, StorageError};
 use serde::{Deserialize, Serialize};
 use std::net::IpAddr;
@@ -456,7 +457,7 @@ impl AccountService {
             .map_err(|_| ApiError::new(ErrorCode::InternalError, "Session encode failed."))?;
         self.ephemeral
             .set_ex(
-                &format!("acct:sess:{session_token}"),
+                &session_store_key("acct", &session_token),
                 &encoded,
                 ACCOUNT_SESSION_TTL_SECS,
             )
@@ -481,7 +482,7 @@ impl AccountService {
     ) -> Result<AccountSessionData, ApiError> {
         let Some(raw) = self
             .ephemeral
-            .get(&format!("acct:sess:{session_token}"))
+            .get(&session_store_key("acct", session_token))
             .await
             .map_err(|_| {
                 ApiError::new(ErrorCode::ServiceUnavailable, "Session store unavailable.")
@@ -513,7 +514,7 @@ impl AccountService {
         if !exists {
             let _ = self
                 .ephemeral
-                .del(&format!("acct:sess:{session_token}"))
+                .del(&session_store_key("acct", session_token))
                 .await;
             return Err(ApiError::new(
                 ErrorCode::Unauthorized,
@@ -525,7 +526,7 @@ impl AccountService {
 
     pub async fn revoke_session(&self, session_token: &str) -> Result<(), ApiError> {
         self.ephemeral
-            .del(&format!("acct:sess:{session_token}"))
+            .del(&session_store_key("acct", session_token))
             .await
             .map_err(|_| {
                 ApiError::new(

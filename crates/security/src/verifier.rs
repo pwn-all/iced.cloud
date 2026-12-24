@@ -1,5 +1,5 @@
 use hmac::{Hmac, KeyInit, Mac};
-use sha2::Sha256;
+use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 
 type HmacSha256 = Hmac<Sha256>;
@@ -135,6 +135,13 @@ pub fn verify_pbkdf2_password(
     }
     let computed = pbkdf2_hmac_sha256(password.as_bytes(), salt, iterations);
     bool::from(computed.ct_eq(expected_hash))
+}
+
+/// Store key of a session, without the token itself: key names show up in store dumps, slow logs and
+/// `MONITOR`. A plain hash is enough because session tokens are 256-bit random values.
+pub fn session_store_key(namespace: &str, session_token: &str) -> String {
+    let digest = Sha256::digest(session_token.as_bytes());
+    format!("{namespace}:sess:{}", hex::encode(digest))
 }
 
 /// Compute a privacy-preserving hex HMAC of a normalized IP bucket for ephemeral rate-limit keys.
