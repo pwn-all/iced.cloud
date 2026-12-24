@@ -202,6 +202,14 @@ test.describe('iced.cloud UI & Legal E2E flows', () => {
 		});
 	}
 
+	test('Opening another room link in the same tab opens that room', async ({ page }) => {
+		await page.goto('/f#Abc1234');
+		await expect(page.getByText('#Abc1234')).toBeVisible();
+		await page.goto('/f#Xyz9876');
+		await expect(page.getByText('#Xyz9876')).toBeVisible();
+		await expect(page.getByPlaceholder('Enter PIN or password')).toBeVisible();
+	});
+
 	test('File Sharing enforces weak PIN blocklist and accepts strong PIN', async ({ page }) => {
 		await page.goto('/file');
 		await expect(page.getByRole('region', { name: 'Drop files or folders here' })).toBeVisible();

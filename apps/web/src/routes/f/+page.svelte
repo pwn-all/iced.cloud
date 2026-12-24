@@ -394,6 +394,19 @@
 		}
 	});
 
+	/** Opening another room link in this tab changes only the fragment, so the browser does not reload. */
+	function handleRoomLinkChange() {
+		if (parseRoomFragment(window.location.hash) === roomId) return;
+		const inUse = mode === 'host' || (mode === 'receiver' &&
+			(receiverStage === 'transferring' || receiverStage === 'reconnecting'));
+		if (!inUse) {
+			window.location.reload();
+			return;
+		}
+		window.history.replaceState(null, '', appPath(`/f#${roomId}`));
+		errorMsg = 'This tab is still busy with this room. Open the other link in a new tab.';
+	}
+
 	async function resumeAsHost() {
 		if (!resumeHostMeta) return;
 		errorMsg = '';
@@ -3229,6 +3242,8 @@
 		}
 	}
 </script>
+
+<svelte:window on:hashchange={handleRoomLinkChange} />
 
 <svelte:head>
 	<link rel="preconnect" href={appPath('/')} />

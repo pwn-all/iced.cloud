@@ -521,6 +521,27 @@ describe('host connection to the server', () => {
 	});
 });
 
+describe('another room link opened in the same tab', () => {
+	async function openLink() {
+		window.location.hash = '#hijkmnp';
+		await vi.advanceTimersByTimeAsync(10);
+		expect(window.location.hash).toBe(`#${HOST.roomId}`);
+		expect(alertText()).toContain('new tab');
+	}
+
+	it('does not end the room that is hosted here', async () => {
+		const ws = await openHost();
+		await openLink();
+		expect(ws.readyState).toBe(FakeSocket.OPEN);
+	});
+
+	it('does not end a running download', async () => {
+		const { dc } = await receiving();
+		await openLink();
+		expect(dc.readyState).toBe('open');
+	});
+});
+
 describe('rotated invitation', () => {
 	it('tells connected receivers the new room ID over the encrypted channel', async () => {
 		const { ws, dc } = await sending();
