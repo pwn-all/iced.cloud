@@ -2,10 +2,18 @@
 # All base images are pinned by immutable SHA-256 digest (no floating base tags).
 # Generate `.env` with auto-detected hardware limits via `./scripts/install.sh`.
 
+# Docker keeps container logs without any limit by default.
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: 10m
+    max-file: "3"
+
 services:
   postgres:
     image: postgres:19.0-alpine@sha256:6b82e2d3451fb17269ec8993e3aaad8e02f8d729c8c207a0a3cb83a3e938b6b8
     restart: unless-stopped
+    logging: *logging
     environment:
       POSTGRES_USER: iced
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
@@ -40,6 +48,7 @@ services:
   valkey:
     image: valkey/valkey:9.2.2-alpine@sha256:ae04a5023e8dcdcf6aee74542ca38e1e55769bad888e7b2fb99c232b6a63b21a
     restart: unless-stopped
+    logging: *logging
     environment:
       VALKEY_PASSWORD: ${VALKEY_PASSWORD:?Set VALKEY_PASSWORD in .env}
       VALKEY_MAXMEMORY: ${VALKEY_MAXMEMORY:-384mb}
@@ -75,6 +84,7 @@ services:
       context: .
       dockerfile: infrastructure/docker/Dockerfile.api
     restart: unless-stopped
+    logging: *logging
     env_file:
       - .env
     volumes:
@@ -104,7 +114,7 @@ services:
           cpus: "${ICED_API_CPU_LIMIT:-2.0}"
     networks:
       - backend
-      - edge
+      - public
 
   web:
     image: ghcr.io/pwn-all/iced.cloud/web:${ICED_VERSION:-1.1.0}
@@ -112,6 +122,7 @@ services:
       context: .
       dockerfile: infrastructure/docker/Dockerfile.web
     restart: unless-stopped
+    logging: *logging
     environment:
       ORIGIN: ${ICED_PUBLIC_BASE_URL:?Set ICED_PUBLIC_BASE_URL in .env}
       NODE_OPTIONS: "--max-old-space-size=${ICED_WEB_NODE_HEAP_MB:-256}"
@@ -137,11 +148,12 @@ services:
           memory: ${ICED_WEB_MEM_LIMIT:-384M}
           cpus: "${ICED_WEB_CPU_LIMIT:-1.0}"
     networks:
-      - edge
+      - public
 
   caddy:
     image: caddy:2.11.9-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0
     restart: unless-stopped
+    logging: *logging
     ports:
       - "80:80"
       - "443:443"
@@ -174,7 +186,7 @@ services:
           memory: ${ICED_CADDY_MEM_LIMIT:-512M}
           cpus: "${ICED_CADDY_CPU_LIMIT:-1.5}"
     networks:
-      - edge
+      - public
 
 volumes:
   pg_data:
@@ -184,4 +196,9 @@ volumes:
 networks:
   backend:
     internal: true
-  edge:
+  public:
+    # Without IPv6 here, Docker hands all IPv6 visitors to Caddy under one bridge address, so they
+    # share one rate limit and one country. Needs Docker Engine 27 or newer and an IPv6 route.
+    # Run `docker compose down` before changing it on a running stack: Compose otherwise loses the
+    # service names on this network and Caddy no longer finds the API.
+    enable_ipv6: ${ICED_DOCKER_IPV6:-false}

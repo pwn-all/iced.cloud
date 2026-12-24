@@ -1,8 +1,8 @@
 # Installation options
 
-Deploy the complete production stack (**Rust API + Rust/WASM SvelteKit 3 Web + PostgreSQL 19 + Valkey 9 + Automatic Let's Encrypt HTTPS + Live Threat Feeds + GeoIP**) on any fresh Ubuntu / Debian server in a single command — with **automatic adaptive resource tuning** based on your server's CPU & RAM, and your choice of **Docker Compose** or **Native Linux Binaries** (either **official signed prebuilt releases** or **local compilation from source**).
+Deploy the complete production stack (**Rust API + Rust/WASM SvelteKit 3 Web + PostgreSQL 19 + Valkey 9 + Automatic Let's Encrypt HTTPS + Live Threat Feeds + GeoIP**) on any fresh Ubuntu / Debian server in a single command — with **automatic adaptive resource tuning** based on your server's CPU & RAM, and your choice of **Docker Compose** or **Native Linux Binaries** (either **official prebuilt releases** or **local compilation from source**).
 
-## Docker with signed images
+## Docker with prebuilt images
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/pwn-all/iced.cloud/main/scripts/install.sh | sudo bash
@@ -15,6 +15,8 @@ curl -fsSL https://raw.githubusercontent.com/pwn-all/iced.cloud/main/scripts/ins
 ```
 
 ## Native Linux binaries
+
+Needs Ubuntu 24.04+ or Debian 12+ (Valkey, or Redis 6.2 and newer) and a server where nothing else uses Valkey, Redis or Caddy. The installer stops if it finds their existing configuration.
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/pwn-all/iced.cloud/main/scripts/install.sh | sudo bash -s -- --mode binary --version 1.1.0
@@ -55,11 +57,17 @@ curl -fsSL https://raw.githubusercontent.com/pwn-all/iced.cloud/main/scripts/ins
 
 ### What `install.sh` automates out of the box
 
-- **Docker or Native Binary:** Installs Docker Engine + Compose v2 (`--mode docker`) OR local PostgreSQL + Valkey + Node.js 26 + Caddy + hardened `systemd` units (`--mode binary`).
-- **Prebuilt or Local Build:** Pulls signed GHCR images / downloads SHA-256-verified GitHub Release binaries by default (`--prebuilt`), or compiles everything locally from source (`--build`).
-- **Hardened Secrets:** Atomically generates 5 independent 256-bit cryptographic secrets (`ICED_MASTER_KEK_HEX`, peppers, signing key, `ICED_ADMIN_SETUP_TOKEN`) plus PostgreSQL & Valkey passwords in `chmod 600 .env` (preserving existing keys on re-run).
+- **Docker or Native Binary:** Installs Docker Engine + Compose v2 (`--mode docker`) OR local PostgreSQL + Valkey + Node.js 26 + Caddy + `systemd` units that run without root rights (`--mode binary`).
+- **Prebuilt or Local Build:** Pulls GHCR images / downloads GitHub Release binaries and checks them against the published `SHA256SUMS` by default (`--prebuilt`), or compiles everything locally from source (`--build`). The installer does not check signatures, see [below](#release-artifacts).
+- **Hardened Secrets:** Atomically generates 5 independent 256-bit cryptographic secrets (`ICED_MASTER_KEK_HEX`, peppers, signing key, `ICED_ADMIN_SETUP_TOKEN`) plus PostgreSQL & Valkey passwords in `chmod 600 .env`.
 - **Automatic Let's Encrypt HTTPS:** Caddy provisions and auto-renews TLS certificates on ports `80`/`443` (or defaults to `<ip>.sslip.io` when no domain is supplied).
 - **Live Threat Feeds & GeoIP:** Downloads MaxMind GeoLite2-Country (if configured), Tor exit nodes, and 460,000+ phishing/malware domains, scheduling automatic refreshes via `/etc/cron.d/iced-cloud-feeds`.
+
+### Running it again
+
+A second run keeps the deployment mode, all secrets and every setting in `.env`, including keys the installer does not know. It replaces only the version, the resource limits and what you pass as an option or environment variable. The previous file stays next to it as `.env.previous`. With a new `--domain`, the web address, the passkey domain and the matching allowed origin follow; existing passkeys do not work on another domain.
+
+The command ends with an error if a requested release does not exist or if the site does not become reachable over HTTPS. In the second case the services keep running, and the output shows their state.
 
 <details>
 <summary><strong>All Installer Options</strong></summary>
@@ -67,7 +75,7 @@ curl -fsSL https://raw.githubusercontent.com/pwn-all/iced.cloud/main/scripts/ins
 | Flag | Environment Variable | Description |
 | :--- | :--- | :--- |
 | `--mode <docker\|binary>` | `ICED_DEPLOY_MODE` | Deployment mode: `docker` (default) or native `binary` + systemd |
-| `--prebuilt` | — | Use official signed GHCR images or SHA-256-verified GitHub Release binaries (default) |
+| `--prebuilt` | — | Use official GHCR images or SHA-256-verified GitHub Release binaries (default) |
 | `--build` | — | Compile Docker images or native Rust/WASM/Web binaries locally from source |
 | `--profile <auto\|small\|medium\|large\|xl>` | `ICED_RESOURCE_PROFILE` | Adaptive hardware resource profile (default: `auto`) |
 | `--print-profile` | — | Dry-run: print detected hardware & adaptive limits and exit |
@@ -98,6 +106,12 @@ Download the six files and the accompanying `SHA256SUMS` into one folder. On Lin
 sha256sum --check SHA256SUMS
 ```
 
-Checksums verify the local files against the manifest. The [release workflow](../../.github/workflows/release.yml) also signs the API and web container images using Cosign and generates GitHub build provenance attestations.
+Checksums verify the local files against the manifest. The [release workflow](../../.github/workflows/release.yml) also signs the API and web container images using Cosign and generates GitHub build provenance attestations. The installer does not verify either. To check an image yourself before starting it, use the [GitHub CLI](https://cli.github.com):
+
+```bash
+gh attestation verify oci://ghcr.io/pwn-all/iced.cloud/api:1.1.0 --repo pwn-all/iced.cloud
+```
 
 The standalone frontend can connect to a different API. Select **Backend** in the footer and configure `ICED_ALLOWED_ORIGINS` on that deployment to include the frontend origin.
+
+Session cookies are `SameSite=Strict`, so browsers send them only if both share one registrable domain, for example `app.example.com` and `api.example.com`. From any other site the frontend can create and open links and share files, but managing links, accounts and the admin panel do not work.
