@@ -27,6 +27,9 @@ const COMPILE_TIME_DEFAULT_API_BASE = (
 	.trim()
 	.replace(/\/+$/, '');
 
+/** The CSP of the server build allows API requests to its own origin only. */
+export const CAN_CHOOSE_BACKEND = typeof __ICED_STATIC_PAGES__ === 'boolean' && __ICED_STATIC_PAGES__;
+
 export function isStaticStandaloneBuild(): boolean {
 	return COMPILE_TIME_DEFAULT_API_BASE.length > 0;
 }

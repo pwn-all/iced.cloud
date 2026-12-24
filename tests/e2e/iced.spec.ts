@@ -223,6 +223,21 @@ test.describe('iced.cloud UI & Legal E2E flows', () => {
 		await expect(page.getByRole('button', { name: /^Freeze Room$/i })).toBeEnabled();
 	});
 
+	test('Page metadata and footer follow client-side navigation', async ({ page }) => {
+		await page.goto('/');
+		const home = page.getByRole('navigation', { name: 'Footer navigation' }).getByRole('link', { name: 'Home' });
+		await expect(home).toBeHidden();
+		await page.evaluate(() => Object.assign(window, { sameDocument: true }));
+		await page.getByRole('link', { name: 'Privacy' }).click();
+		await expect(page).toHaveTitle(/Privacy/);
+		await expect(home).toBeVisible();
+		await expect(page.locator('link[rel="canonical"]')).toHaveAttribute('href', /\/privacy$/);
+		expect(await page.evaluate(() => 'sameDocument' in window)).toBe(true);
+		await home.click();
+		await expect(home).toBeHidden();
+		await expect(page.locator('link[rel="canonical"]')).toHaveAttribute('href', /\.cloud\/?$/);
+	});
+
 	test('Security & Terms pages disclose honest limitations and operator liability disclaimer', async ({
 		page
 	}) => {

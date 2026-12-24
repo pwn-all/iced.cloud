@@ -49,7 +49,8 @@ export default defineConfig({
 		})
 	],
 	define: {
-		__ICED_BASE_PATH__: JSON.stringify(basePath)
+		__ICED_BASE_PATH__: JSON.stringify(basePath),
+		__ICED_STATIC_PAGES__: JSON.stringify(isStaticPages)
 	},
 	resolve: {
 		alias: {

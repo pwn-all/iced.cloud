@@ -14,15 +14,23 @@ export function resolveTheme(mode: ThemeMode): 'dark' | 'light' {
 
 export function loadThemeMode(): ThemeMode {
 	if (typeof window === 'undefined') return 'system';
-	const stored = window.localStorage.getItem(STORAGE_KEY);
-	if (stored === 'dark' || stored === 'light' || stored === 'system') {
-		return stored;
+	try {
+		const stored = window.localStorage.getItem(STORAGE_KEY);
+		if (stored === 'dark' || stored === 'light' || stored === 'system') {
+			return stored;
+		}
+	} catch {
+		// storage blocked
 	}
 	return 'system';
 }
 
 export function applyThemeMode(mode: ThemeMode): void {
 	if (typeof window === 'undefined') return;
-	window.localStorage.setItem(STORAGE_KEY, mode);
+	try {
+		window.localStorage.setItem(STORAGE_KEY, mode);
+	} catch {
+		// storage blocked
+	}
 	document.documentElement.setAttribute('data-theme', resolveTheme(mode));
 }

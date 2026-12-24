@@ -1,8 +1,10 @@
 <script lang="ts">
 	import '../app.css';
 	import { onMount } from 'svelte';
+	import { afterNavigate } from '$app/navigation';
 	import { page } from '$app/state';
 	import {
+		CAN_CHOOSE_BACKEND,
 		getApiBaseUrl,
 		isStaticStandaloneBuild,
 		normalizeApiBaseUrl,
@@ -22,7 +24,9 @@
 
 	const href = (p: string) => appPath(p);
 
-	$: normalizedPath = stripBasePath(page.url.pathname);
+	// `$:` does not track $app/state.
+	let normalizedPath = stripBasePath(page.url.pathname);
+	afterNavigate(() => (normalizedPath = stripBasePath(page.url.pathname)));
 	$: seo = resolveRouteSeo(normalizedPath);
 	$: jsonLdTag = seo.jsonLd
 		? `<script type="application/ld+json">${seo.jsonLd}<` + `/script>`
@@ -162,15 +166,17 @@
 			<a href={href('/ai')}>AI / API</a>
 			<span class="dot" aria-hidden="true">·</span>
 			<a href={href('/abuse')}>Report Abuse</a>
-			<span class="dot" aria-hidden="true">·</span>
-			<button
-				type="button"
-				class="footer-btn"
-				on:click={openInstanceModal}
-				title="Configure custom iced.cloud backend instance"
-			>
-				Backend: {activeInstanceLabel}
-			</button>
+			{#if CAN_CHOOSE_BACKEND}
+				<span class="dot" aria-hidden="true">·</span>
+				<button
+					type="button"
+					class="footer-btn"
+					on:click={openInstanceModal}
+					title="Configure custom iced.cloud backend instance"
+				>
+					Backend: {activeInstanceLabel}
+				</button>
+			{/if}
 		</nav>
 		<p class="footer-disclaimer">
 			iced.cloud is an independent, ephemeral utility provided &ldquo;as is&rdquo;. The site operator
