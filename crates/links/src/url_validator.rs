@@ -386,6 +386,26 @@ fn is_disallowed_ipv6(ip: Ipv6Addr) -> bool {
         || (seg0 == 0x2001 && seg[1] == 0x0db8)
 }
 
+/// The standard library passes on only the text of a `getaddrinfo` error (glibc, macOS). Everything
+/// but "no such name" and "no address" is an outage and says nothing about the destination.
+fn lookup_failure(error: &std::io::Error) -> ApiError {
+    let text = error.to_string();
+    if text.contains("not known") || text.contains("No address associated") {
+        return ApiError::new(
+            ErrorCode::InvalidUrl,
+            "Destination hostname could not be resolved.",
+        );
+    }
+    dns_unavailable()
+}
+
+fn dns_unavailable() -> ApiError {
+    ApiError::new(
+        ErrorCode::ReputationCheckUnavailable,
+        "The destination's DNS records cannot be checked right now. Please try again shortly.",
+    )
+}
+
 /// Resolve domain A/AAAA records, verify every returned IP is public, and return the validated `SocketAddr` list
 /// (used both for DNS verification and for DNS-pinned HTTP connections in redirect inspection).
 pub async fn resolve_public_socket_addrs(url: &Url) -> Result<Vec<SocketAddr>, ApiError> {
@@ -401,18 +421,8 @@ pub async fn resolve_public_socket_addrs(url: &Url) -> Result<Vec<SocketAddr>, A
         tokio::net::lookup_host((domain, port)),
     )
     .await
-    .map_err(|_| {
-        ApiError::new(
-            ErrorCode::InvalidUrl,
-            "Destination hostname DNS verification timed out.",
-        )
-    })?
-    .map_err(|_| {
-        ApiError::new(
-            ErrorCode::InvalidUrl,
-            "Destination hostname could not be resolved.",
-        )
-    })?;
+    .map_err(|_| dns_unavailable())?
+    .map_err(|e| lookup_failure(&e))?;
 
     let mut validated = Vec::new();
     for sock in addrs {
@@ -521,6 +531,27 @@ pub fn is_public_ip(ip: IpAddr) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_definite_dns_answer_blames_the_destination() {
+        for (text, code) in [
+            ("Name or service not known", ErrorCode::InvalidUrl),
+            ("No address associated with hostname", ErrorCode::InvalidUrl),
+            (
+                "Temporary failure in name resolution",
+                ErrorCode::ReputationCheckUnavailable,
+            ),
+            (
+                "Non-recoverable failure in name resolution",
+                ErrorCode::ReputationCheckUnavailable,
+            ),
+            ("System error", ErrorCode::ReputationCheckUnavailable),
+        ] {
+            let text = format!("failed to lookup address information: {text}");
+            let err = lookup_failure(&std::io::Error::other(text.clone()));
+            assert_eq!(err.code, code, "{text}");
+        }
+    }
 
     #[test]
     fn validates_safe_and_blocks_dangerous_urls() {

@@ -113,7 +113,7 @@ where
             Ok(Ok(a)) => a,
             Ok(Err(e)) => {
                 // If an intermediate hop points to a private/loopback IP -> hard reject!
-                if hops > 0 {
+                if hops > 0 && e.code == ErrorCode::InvalidUrl {
                     return Err(ApiError::new(
                         ErrorCode::UnsafeDestination,
                         "Destination redirects to a disallowed or unresolvable address.",
@@ -352,6 +352,29 @@ mod tests {
         let half = Duration::from_millis(500);
         let (_, took) = follow("/r/5", 5, half, Duration::from_millis(400)).await;
         assert!(took < Duration::from_millis(700), "{took:?}");
+    }
+
+    #[tokio::test]
+    async fn a_dns_outage_behind_a_redirect_does_not_blame_the_destination() {
+        let addr = redirect_server().await;
+        for (answer, expected) in [
+            (ErrorCode::InvalidUrl, ErrorCode::UnsafeDestination),
+            (
+                ErrorCode::ReputationCheckUnavailable,
+                ErrorCode::ReputationCheckUnavailable,
+            ),
+        ] {
+            let url = Url::parse("http://hop.example/r/1").unwrap();
+            let total = Duration::from_secs(5);
+            let res = follow_redirects(&url, "iced.cloud", 5, total, |url| async move {
+                match url.path() {
+                    "/r/1" => Ok(vec![addr]),
+                    _ => Err(ApiError::new(answer, "")),
+                }
+            })
+            .await;
+            assert_eq!(res.unwrap_err().code, expected);
+        }
     }
 
     /// A browser keeps the cookie and stops at one of these pages, so all of them need a check.
