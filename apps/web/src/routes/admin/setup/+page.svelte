@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
 	import { apiRequest, ApiClientError } from '@lib/api';
+	import { appPath } from '@lib/paths';
 	import MaterialIcons from '@lib/components/MaterialIcons.svelte';
 	import SnowflakeIcon from '@lib/components/SnowflakeIcon.svelte';
 
@@ -78,8 +79,8 @@
 				method: 'POST',
 				body
 			});
-			createdPath = res.admin_path;
-			createdFullUrl = `${window.location.origin}${res.admin_path}`;
+			createdPath = appPath(res.admin_path);
+			createdFullUrl = `${window.location.origin}${appPath(res.admin_path)}`;
 			setupToken = '';
 			password = '';
 			passwordConfirm = '';
@@ -129,7 +130,7 @@
 		</div>
 		<h1>Page not found</h1>
 		<p class="muted">This page does not exist or has already melted away.</p>
-		<a href="/" class="btn btn-primary btn-sm">Return to iced.cloud</a>
+		<a href={appPath('/')} class="btn btn-primary btn-sm">Return to iced.cloud</a>
 	</section>
 {:else if view === 'completed'}
 	<section class="page-shell page-shell-narrow">

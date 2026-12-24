@@ -2,6 +2,7 @@
 	import { appPath } from '@lib/paths';
 	import { apiRequest, ApiClientError, type PowSolution } from '@lib/api';
 	import { isValidPublicId } from '@lib/crypto/p2pCrypto';
+	import { stripBasePath } from '@lib/paths';
 	import {
 		generateClientSession,
 		solvePowInWorker,
@@ -45,7 +46,7 @@
 			try {
 				const parsedUrl = new URL(trimmed);
 				if (!isAllowedOrigin(parsedUrl.origin)) return null;
-				const path = parsedUrl.pathname.replace(/\/+$/, '');
+				const path = stripBasePath(parsedUrl.pathname);
 				if (path !== '/l' && path !== '/f') return null;
 				// Strip leading `#` and any capability `!ADMIN_SECRET`
 				const fragId = parsedUrl.hash.replace(/^#/, '').split('!')[0];
@@ -61,7 +62,7 @@
 		}
 
 		// 2. Relative path `/l#ID` or `/f#ID`
-		const relMatch = trimmed.match(/^\/([lf])(?:\?[^#]*)?#([1-9A-HJ-NP-Za-km-z]{7})(?:!.*)?$/i);
+		const relMatch = stripBasePath(trimmed).match(/^\/([lf])(?:\?[^#]*)?#([1-9A-HJ-NP-Za-km-z]{7})(?:!.*)?$/i);
 		if (relMatch) {
 			const prefix = relMatch[1].toLowerCase();
 			const id = relMatch[2];

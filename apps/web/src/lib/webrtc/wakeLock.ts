@@ -4,6 +4,8 @@
 //          for iOS Safari & iOS Chrome/Firefox (WKWebView) where Wake Lock API is unsupported, ignored,
 //          or silently drops during long backgrounded WebRTC transfers.
 
+import { appPath } from '@lib/paths';
+
 export type WakeLockState = 'idle' | 'active' | 'unsupported' | 'denied';
 
 interface WakeLockSentinelLike {
@@ -104,7 +106,7 @@ export class ScreenWakeLockController {
 		try {
 			if (!this.fallbackVideo) {
 				const v = document.createElement('video');
-				v.src = '/keepawake.mp4';
+				v.src = appPath('/keepawake.mp4');
 				v.muted = true;
 				v.defaultMuted = true;
 				v.loop = true;

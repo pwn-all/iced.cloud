@@ -2,13 +2,13 @@
   "name": "iced.cloud — Freeze. Share. Disappear.",
   "short_name": "iced.cloud",
   "description": "Privacy-first ephemeral URL shortener and zero-storage post-quantum end-to-end encrypted P2P file sharing.",
-  "start_url": "/",
+  "start_url": "./",
   "display": "standalone",
   "background_color": "#080E16",
   "theme_color": "#080E16",
   "icons": [
     {
-      "src": "/favicon.svg",
+      "src": "favicon.svg",
       "sizes": "any",
       "type": "image/svg+xml",
       "purpose": "any"

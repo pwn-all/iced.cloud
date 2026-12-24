@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
 	import { apiRequest, ApiClientError, formatDuration } from '@lib/api';
+	import { appPath } from '@lib/paths';
 
 	interface UserLink {
 		id: string;
@@ -70,8 +71,8 @@
 			</p>
 		</div>
 		<div class="page-actions">
-			<a href="/account" class="btn btn-sm">Account</a>
-			<a href="/" class="btn btn-primary btn-sm">New Link</a>
+			<a href={appPath('/account')} class="btn btn-sm">Account</a>
+			<a href={appPath('/')} class="btn btn-primary btn-sm">New Link</a>
 		</div>
 	</header>
 

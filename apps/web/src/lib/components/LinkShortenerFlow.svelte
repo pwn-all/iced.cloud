@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { fade } from 'svelte/transition';
 	import { apiRequest, ApiClientError, OS_PLATFORMS, type PowSolution } from '@lib/api';
+	import { appPath } from '@lib/paths';
 	import {
 		generateClientSession,
 		solvePowInWorker,
@@ -136,11 +137,15 @@
 	async function handleContinue() {
 		errorMsg = '';
 		loading = true;
+		const url = rawUrl.trim();
 		try {
-			preview = await apiRequest<PreviewResponse>('/api/v1/links/preview', {
+			const checked = await apiRequest<PreviewResponse>('/api/v1/links/preview', {
 				method: 'POST',
-				body: { url: rawUrl.trim() }
+				body: { url }
 			});
+			// The field stays editable. Freeze only an address the user has reviewed.
+			if (rawUrl.trim() !== url) return;
+			preview = checked;
 			step = 'settings';
 		} catch (err) {
 			errorMsg = err instanceof ApiClientError ? err.message : 'Unable to validate URL.';
@@ -550,7 +555,7 @@
 				>
 					Create another
 				</button>
-				<a class="btn btn-primary" href={`/l#${created.id}!${created.admin_secret}`}>
+				<a class="btn btn-primary" href={appPath(`/l#${created.id}!${created.admin_secret}`)}>
 					<span>Open Private Analytics</span>
 					<MaterialIcons name="arrow_forward" size={18} />
 				</a>

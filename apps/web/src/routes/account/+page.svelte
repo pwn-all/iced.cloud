@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
 	import { apiRequest, ApiClientError } from '@lib/api';
+	import { appPath } from '@lib/paths';
 
 	interface AccountMe {
 		user_id: string;
@@ -199,7 +200,7 @@
 		</div>
 		{#if me}
 			<div class="page-actions">
-				<a href="/account/links" class="btn btn-primary btn-sm">My Links →</a>
+				<a href={appPath('/account/links')} class="btn btn-primary btn-sm">My Links →</a>
 				<button type="button" class="btn btn-sm" on:click={logout}>Sign Out</button>
 			</div>
 		{/if}

@@ -57,7 +57,7 @@
 					High-level capabilities, canonical routes, and critical agent rules.
 				</p>
 				<div class="spec-actions">
-					<a href="/llms.txt" class="btn btn-sm btn-primary" target="_blank" rel="noopener">
+					<a href={appPath('/llms.txt')} class="btn btn-sm btn-primary" target="_blank" rel="noopener">
 						Open /llms.txt
 					</a>
 					<button
@@ -80,7 +80,7 @@
 					Complete REST API workflows, JSON schemas, Python SHA-256 PoW solver, and error codes.
 				</p>
 				<div class="spec-actions">
-					<a href="/llms-full.txt" class="btn btn-sm btn-primary" target="_blank" rel="noopener">
+					<a href={appPath('/llms-full.txt')} class="btn btn-sm btn-primary" target="_blank" rel="noopener">
 						Open /llms-full.txt
 					</a>
 					<button
