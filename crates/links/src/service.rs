@@ -1001,8 +1001,6 @@ impl LinkService {
         admin_secret: &str,
         client_ip: IpAddr,
     ) -> Result<ManagementAuthResult, ApiError> {
-        let ip_hash = self.rate_limiter.ip_hash(client_ip);
-
         // 1. Check escalating IP ban strictly in the `admin_auth` namespace
         if let BanStatus::Banned { retry_after_secs } =
             self.rate_limiter.check_ban("admin_auth", client_ip).await?
@@ -1012,7 +1010,7 @@ impl LinkService {
 
         // 2. Multi-dimensional rate limits
         self.rate_limiter
-            .check_window("admin_auth_ip", &ip_hash, 15, 60)
+            .check_client_window("admin_auth_ip", client_ip, 15, 60)
             .await?;
         self.rate_limiter
             .check_window("admin_auth_global", "all", GLOBAL_LOAD_SHED_PER_MIN, 60)
@@ -1343,9 +1341,8 @@ impl LinkService {
             ));
         }
 
-        let ip_hash = self.rate_limiter.ip_hash(client_ip);
         self.rate_limiter
-            .check_window("create_pow_ip", &ip_hash, 30, 60)
+            .check_client_window("create_pow_ip", client_ip, 30, 60)
             .await?;
         self.rate_limiter
             .check_window("create_pow_global", "all", GLOBAL_LOAD_SHED_PER_MIN, 60)
@@ -1405,9 +1402,8 @@ impl LinkService {
             ));
         }
 
-        let ip_hash = self.rate_limiter.ip_hash(client_ip);
         self.rate_limiter
-            .check_window("abuse_pow_ip", &ip_hash, 10, 300)
+            .check_client_window("abuse_pow_ip", client_ip, 10, 300)
             .await?;
         self.rate_limiter
             .check_window("abuse_pow_global", "all", GLOBAL_LOAD_SHED_PER_MIN, 60)
@@ -1488,10 +1484,10 @@ impl LinkService {
 
         // 1. Per-IP intake rate limits (independent of resource existence)
         self.rate_limiter
-            .check_window("abuse_report_ip_10m", &ip_hash, 5, 600)
+            .check_client_window("abuse_report_ip_10m", client_ip, 5, 600)
             .await?;
         self.rate_limiter
-            .check_window("abuse_report_ip_24h", &ip_hash, 20, 86_400)
+            .check_client_window("abuse_report_ip_24h", client_ip, 20, 86_400)
             .await?;
 
         // 2. Dynamic runtime Mini PoW verification + atomic single-use replay consumption
@@ -1753,7 +1749,7 @@ fn parse_country_list(raw: &[String]) -> Result<Vec<String>, ApiError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use iced_core::FixedClock;
+    use iced_core::{FixedClock, IPV6_SITE_SHARES};
     use iced_geoip::{TestGeoIpProvider, TestIpIntelligence};
     use iced_reputation::{HeuristicProvider, ThreatFeedStore};
     use iced_security::pow::solve_pow;
@@ -1967,6 +1963,51 @@ mod tests {
         assert!(f
             .service
             .issue_create_link_pow_challenge("sess", owner)
+            .await
+            .is_ok());
+    }
+
+    #[tokio::test]
+    async fn an_ipv6_site_gets_only_its_share_of_the_shared_budgets() {
+        let f = build_fixture();
+        let created = f
+            .service
+            .create_link(
+                default_create_req("https://example.org/a"),
+                None,
+                "198.51.100.10".parse().unwrap(),
+            )
+            .await
+            .unwrap();
+        let (mut create_pow, mut abuse_pow, mut admin) = (0, 0, 0);
+        for network in 0..300 {
+            let ip = format!("2001:db8:1:{network:x}::1").parse().unwrap();
+            let s = &f.service;
+            create_pow += usize::from(s.issue_create_link_pow_challenge("s", ip).await.is_ok());
+            abuse_pow += usize::from(
+                s.issue_abuse_pow_challenge("ahJ2bG3", "s", ip)
+                    .await
+                    .is_ok(),
+            );
+            // The limit per link is lower than that of a site, so try links that do not exist
+            let refused = s
+                .authorize_management("none", "none", ip)
+                .await
+                .unwrap_err();
+            admin += usize::from(refused.code != ErrorCode::RateLimited);
+        }
+        assert_eq!(
+            (create_pow, abuse_pow, admin),
+            (
+                30 * IPV6_SITE_SHARES,
+                10 * IPV6_SITE_SHARES,
+                15 * IPV6_SITE_SHARES
+            )
+        );
+        let elsewhere = "2001:db8:2::1".parse().unwrap();
+        assert!(f
+            .service
+            .authorize_management(&created.id, &created.admin_secret, elsewhere)
             .await
             .is_ok());
     }

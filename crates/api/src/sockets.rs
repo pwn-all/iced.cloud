@@ -1,5 +1,6 @@
 //! Limits on open WebSockets and on the messages one of them may send.
 
+use iced_core::{ipv6_site, IPV6_SITE_SHARES};
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv6Addr};
 use std::sync::{Mutex, MutexGuard};
@@ -24,9 +25,19 @@ pub(crate) fn ip_prefix(ip: IpAddr) -> IpAddr {
 struct Open {
     total: usize,
     per_prefix: HashMap<IpAddr, usize>,
+    per_site: HashMap<IpAddr, usize>,
 }
 
-/// Open sockets of one endpoint, bounded in total and per client.
+fn count_down(counts: &mut HashMap<IpAddr, usize>, key: IpAddr) {
+    if let Some(n) = counts.get_mut(&key) {
+        *n = n.saturating_sub(1);
+        if *n == 0 {
+            counts.remove(&key);
+        }
+    }
+}
+
+/// Open sockets of one endpoint, bounded in total, per client and per IPv6 /48.
 pub(crate) struct SocketLimit {
     max: usize,
     max_per_prefix: usize,
@@ -49,11 +60,19 @@ impl SocketLimit {
     pub(crate) fn acquire(&'static self, prefix: IpAddr) -> Option<SocketGuard> {
         let mut open = self.open();
         let from_prefix = open.per_prefix.get(&prefix).copied().unwrap_or(0);
-        if open.total >= self.max || from_prefix >= self.max_per_prefix {
+        let site = ipv6_site(prefix);
+        let from_site = site.and_then(|s| open.per_site.get(&s).copied());
+        if open.total >= self.max
+            || from_prefix >= self.max_per_prefix
+            || from_site.unwrap_or(0) >= self.max_per_prefix * IPV6_SITE_SHARES
+        {
             return None;
         }
         open.total += 1;
         *open.per_prefix.entry(prefix).or_insert(0) += 1;
+        if let Some(site) = site {
+            *open.per_site.entry(site).or_insert(0) += 1;
+        }
         Some(SocketGuard {
             limit: self,
             prefix,
@@ -71,11 +90,9 @@ impl Drop for SocketGuard {
     fn drop(&mut self) {
         let mut open = self.limit.open();
         open.total = open.total.saturating_sub(1);
-        if let Some(n) = open.per_prefix.get_mut(&self.prefix) {
-            *n = n.saturating_sub(1);
-            if *n == 0 {
-                open.per_prefix.remove(&self.prefix);
-            }
+        count_down(&mut open.per_prefix, self.prefix);
+        if let Some(site) = ipv6_site(self.prefix) {
+            count_down(&mut open.per_site, site);
         }
     }
 }
@@ -138,6 +155,29 @@ mod tests {
         assert!(
             LIMIT.acquire(b).is_some(),
             "a closed socket frees its place"
+        );
+    }
+
+    /// One IPv6 customer can hold 65,536 networks, enough to take every socket.
+    #[test]
+    fn an_ipv6_site_holds_no_more_than_its_share() {
+        static LIMIT: LazyLock<SocketLimit> = LazyLock::new(|| SocketLimit::new(1_000, 2));
+        let network =
+            |site: u16, n: u16| ip_prefix(IpAddr::from([0x2001, 0xdb8, site, n, 0, 0, 0, 1]));
+        let mut held: Vec<_> = (0..100)
+            .filter_map(|n| LIMIT.acquire(network(1, n)))
+            .collect();
+        assert_eq!(held.len(), 2 * IPV6_SITE_SHARES);
+        assert!(LIMIT.acquire(network(2, 0)).is_some(), "another site");
+        // The first network of a site has the same address as the site
+        assert!(LIMIT.acquire(network(1, 0)).is_none());
+        held.pop();
+        assert!(LIMIT.acquire(network(1, 200)).is_some(), "a closed socket");
+        drop(held);
+        let open = LIMIT.open();
+        assert_eq!(
+            (open.total, open.per_prefix.len(), open.per_site.len()),
+            (0, 0, 0)
         );
     }
 

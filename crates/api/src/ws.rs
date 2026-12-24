@@ -27,7 +27,8 @@ const WS_PING_INTERVAL: Duration = Duration::from_secs(15);
 const WS_SEND_DEADLINE: Duration = Duration::from_secs(5);
 /// Below the smallest file descriptor limit we ship (65,536), so HTTP requests still get through.
 const WS_MAX_SOCKETS: usize = 50_000;
-/// Per IPv4 address or IPv6 /64. Many people can share one address behind a carrier or an office.
+/// Per IPv4 address or IPv6 /64; an IPv6 /48 gets `IPV6_SITE_SHARES` times as much.
+/// Many people can share one address behind a carrier or an office.
 const WS_MAX_SOCKETS_PER_PREFIX: usize = 128;
 
 static SOCKETS: LazyLock<SocketLimit> =

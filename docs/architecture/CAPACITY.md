@@ -68,7 +68,7 @@ Simultaneous browser-to-browser encrypted file transfers (`SPAKE2 + X25519 + ML-
 
 ## Resource planning
 
-One `iced-api` process accepts 50,000 signaling sockets, and 128 from one IPv4 address or IPv6 /64. Both limits are constants in `crates/api/src/ws.rs`. The load tests above predate them. To repeat one from a few hosts, the test system must trust the client addresses that the load generator simulates in `X-Forwarded-For`; the bundled Nginx configuration overwrites them.
+One `iced-api` process accepts 50,000 signaling sockets, 128 from one IPv4 address or IPv6 /64, and 1,024 from one IPv6 /48. The limits are constants in `crates/api/src/ws.rs`; the /48 gets `IPV6_SITE_SHARES` (`crates/core/src/network.rs`) times the limit of a /64. The load tests above predate them. To repeat one from a few hosts, the test system must trust the client addresses that the load generator simulates in `X-Forwarded-For`; the bundled Nginx configuration overwrites them.
 
 The 8 KiB read and write buffers in `crates/api/src/ws.rs` reduced measured API memory per connection from 136 KiB to 18.1 KiB at 10,000 connections. See the [Nginx configuration](../../infrastructure/nginx/iced.cloud.conf) and [kernel settings](../../infrastructure/sysctl/99-iced-wss.conf) for the tested setup.
 

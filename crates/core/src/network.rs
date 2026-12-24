@@ -61,6 +61,21 @@ pub fn ip_rate_limit_bucket(ip: IpAddr) -> String {
     }
 }
 
+/// How many times the limit of one IPv6 /64 a whole /48 may use.
+pub const IPV6_SITE_SHARES: usize = 8;
+
+/// The /48 of an IPv6 address. Hosters and tunnel brokers hand out one to a single customer, who
+/// then has 65,536 networks of /64: limits that protect something shared must count it as well.
+pub fn ipv6_site(ip: IpAddr) -> Option<IpAddr> {
+    match ip.to_canonical() {
+        IpAddr::V4(_) => None,
+        IpAddr::V6(v6) => {
+            let seg = v6.segments();
+            Some(Ipv6Addr::new(seg[0], seg[1], seg[2], 0, 0, 0, 0, 0).into())
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -112,5 +127,15 @@ mod tests {
         let ip2: IpAddr = "2001:db8:abcd:1234:ffff::99".parse().unwrap();
         assert_eq!(ip_rate_limit_bucket(ip1), "2001:db8:abcd:1234::/64");
         assert_eq!(ip_rate_limit_bucket(ip1), ip_rate_limit_bucket(ip2));
+    }
+
+    #[test]
+    fn an_ipv6_site_is_a_slash_48() {
+        let site = |ip: &str| ipv6_site(ip.parse().unwrap()).map(|s| s.to_string());
+        assert_eq!(site("2001:db8:1:2::9").as_deref(), Some("2001:db8:1::"));
+        assert_eq!(site("2001:db8:1:ffff::9").as_deref(), Some("2001:db8:1::"));
+        assert_eq!(site("2001:db8:2::9").as_deref(), Some("2001:db8:2::"));
+        assert_eq!(site("192.0.2.7"), None);
+        assert_eq!(site("::ffff:192.0.2.7"), None);
     }
 }

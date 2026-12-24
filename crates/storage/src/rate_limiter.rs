@@ -1,6 +1,6 @@
 use crate::ephemeral::EphemeralStore;
 use iced_common::{ApiError, ErrorCode};
-use iced_core::ip_rate_limit_bucket;
+use iced_core::{ip_rate_limit_bucket, ipv6_site, IPV6_SITE_SHARES};
 use iced_security::anonymize_ip_bucket;
 use std::net::IpAddr;
 use std::sync::Arc;
@@ -19,7 +19,7 @@ pub struct StrikeOutcome {
 }
 
 /// Privacy-preserving rate limiter and escalating ban engine.
-/// IP addresses are bucketed (IPv4 /32, IPv6 /64) and HMAC-hashed with a server pepper that stays the same until the operator changes it.
+/// IP addresses are bucketed (IPv4 /32, IPv6 /64, and also /48 before shared limits) and HMAC-hashed with a server pepper that stays the same until the operator changes it.
 pub struct RateLimiter {
     store: Arc<dyn EphemeralStore>,
     pepper: [u8; 32],
@@ -67,6 +67,26 @@ impl RateLimiter {
             return Err(ApiError::rate_limited(ttl));
         }
         Ok(())
+    }
+
+    /// A client's own window in front of a shared one. Counts the whole /48 of an IPv6 client too:
+    /// its many /64 networks could otherwise use up the shared window without reaching a limit.
+    pub async fn check_client_window(
+        &self,
+        scope: &str,
+        ip: IpAddr,
+        max_requests: u64,
+        window_secs: u64,
+    ) -> Result<(), ApiError> {
+        self.check_window(scope, &self.ip_hash(ip), max_requests, window_secs)
+            .await?;
+        let Some(site) = ipv6_site(ip) else {
+            return Ok(());
+        };
+        let site_hash = anonymize_ip_bucket(&self.pepper, &format!("{site}/48"));
+        let site_max = max_requests * IPV6_SITE_SHARES as u64;
+        self.check_window(scope, &site_hash, site_max, window_secs)
+            .await
     }
 
     /// Check if an IP is temporarily banned in a specific namespace (`admin_auth` or `room_auth`).

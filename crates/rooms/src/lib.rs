@@ -450,9 +450,8 @@ impl RoomService {
             return Err(ApiError::rate_limited(retry_after_secs));
         }
 
-        let ip_hash = self.rate_limiter.ip_hash(client_ip);
         self.rate_limiter
-            .check_window("room_admit_ip", &ip_hash, 12, 60)
+            .check_client_window("room_admit_ip", client_ip, 12, 60)
             .await?;
         self.rate_limiter
             .check_window(
@@ -492,7 +491,7 @@ impl RoomService {
             room_id: room.room_id.clone(),
             peer_id: peer_id.clone(),
             peer_name: peer_name.clone(),
-            client_ip_hash: ip_hash,
+            client_ip_hash: self.rate_limiter.ip_hash(client_ip),
             browser_family,
             os_label,
         };
@@ -1510,7 +1509,7 @@ mod tests {
     #[tokio::test]
     async fn one_client_over_its_limit_does_not_block_room_joins_for_others() {
         let mut config = AppConfig::for_testing();
-        config.room_admit_global_per_min = 40;
+        config.room_admit_global_per_min = 120;
         let config = Arc::new(config);
         let clock = Arc::new(FixedClock::new(Utc::now()));
         let ephemeral = Arc::new(MemoryEphemeralStore::new(clock.clone()));
@@ -1532,10 +1531,13 @@ mod tests {
             .await
             .unwrap();
 
-        let noisy: IpAddr = "203.0.113.77".parse().unwrap();
-        for _ in 0..100 {
+        // One address, and the many networks of one IPv6 site
+        let noisy = (0..150).map(|_| "203.0.113.77".to_string());
+        let site = (0..150).map(|n| format!("2001:db8:1:{n:x}::1"));
+        for ip in noisy.chain(site) {
+            let ip = ip.parse().unwrap();
             let _ = svc
-                .request_admission("ahJ2bG3", noisy, "Chrome".into(), "Linux".into())
+                .request_admission("ahJ2bG3", ip, "Chrome".into(), "Linux".into())
                 .await;
         }
         assert!(svc

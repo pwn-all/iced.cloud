@@ -26,6 +26,7 @@ use axum::{
 use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{SinkExt, StreamExt};
 use iced_common::ErrorCode;
+use iced_core::{ipv6_site, IPV6_SITE_SHARES};
 use iced_rooms::RoomService;
 use serde::Deserialize;
 use std::collections::HashMap;
@@ -46,7 +47,7 @@ const RELAY_PAIR_TIMEOUT: Duration = Duration::from_secs(12);
 const RELAY_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 /// Relay sockets at any stage, including before their hello.
 const RELAY_MAX_SOCKETS: usize = 2048;
-/// Per IPv4 address or IPv6 /64.
+/// Per IPv4 address or IPv6 /64; an IPv6 /48 gets `IPV6_SITE_SHARES` times as much.
 const RELAY_MAX_SOCKETS_PER_PREFIX: usize = 32;
 const RELAY_MAX_PENDING: usize = 1024;
 /// Peers present only a ticket. Keep room for authenticated hosts.
@@ -381,6 +382,12 @@ fn join(key: [u8; 32], side: Side, prefix: IpAddr, room: Option<RelayRoom>) -> J
         return Join::Handoff(other.tx, PairGuard { room, closed });
     }
     let from_prefix = reg.pending.values().filter(|p| p.prefix == prefix).count();
+    let site = ipv6_site(prefix);
+    let from_site = reg
+        .pending
+        .values()
+        .filter(|p| site.is_some() && ipv6_site(p.prefix) == site)
+        .count();
     let peers = reg
         .pending
         .values()
@@ -388,6 +395,7 @@ fn join(key: [u8; 32], side: Side, prefix: IpAddr, room: Option<RelayRoom>) -> J
         .count();
     if reg.pending.len() >= RELAY_MAX_PENDING
         || from_prefix >= RELAY_MAX_PENDING_PER_PREFIX
+        || from_site >= RELAY_MAX_PENDING_PER_PREFIX * IPV6_SITE_SHARES
         || (side == Side::Peer && peers >= RELAY_MAX_PENDING_PEERS)
     {
         return Join::Reject("relay_busy");
@@ -568,6 +576,25 @@ mod tests {
             join(key(201), Side::Peer, ip, None),
             Join::Wait(..)
         ));
+    }
+
+    #[test]
+    fn one_ipv6_site_cannot_fill_the_pending_table() {
+        let waits = |site: u16, network: u16| {
+            let mut ticket = [0x51; 32];
+            ticket[..2].copy_from_slice(&site.to_be_bytes());
+            ticket[2..4].copy_from_slice(&network.to_be_bytes());
+            let ip = IpAddr::from([0x2001, 0xdb8, site, network, 0, 0, 0, 0]);
+            match join(ticket, Side::Peer, ip, None) {
+                Join::Wait(_, rx) => Some(rx),
+                _ => None,
+            }
+        };
+        let held: Vec<_> = (0..200).filter_map(|n| waits(1, n)).collect();
+        assert_eq!(held.len(), RELAY_MAX_PENDING_PER_PREFIX * IPV6_SITE_SHARES);
+        assert!(waits(2, 0).is_some(), "another site");
+        drop(held);
+        assert!(waits(1, 200).is_some(), "closed waiters no longer count");
     }
 
     #[test]
