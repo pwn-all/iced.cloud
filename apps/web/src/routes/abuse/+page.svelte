@@ -1,6 +1,6 @@
 <script lang="ts">
 	import { appPath } from '@lib/paths';
-	import { apiRequest, ApiClientError, type PowSolution } from '@lib/api';
+	import { apiRequest, ApiClientError, getApiBaseUrl, type PowSolution } from '@lib/api';
 	import { isValidPublicId } from '@lib/crypto/p2pCrypto';
 	import { stripBasePath } from '@lib/paths';
 	import {
@@ -29,13 +29,11 @@
 		explicitType: boolean;
 	}
 
+	/** The report goes to the selected server, which knows only its own links. */
 	function isAllowedOrigin(origin: string): boolean {
-		const allowed = new Set<string>(['https://iced.cloud']);
-		if (typeof window !== 'undefined' && window.location?.origin) {
-			allowed.add(window.location.origin);
-		}
-		return allowed.has(origin);
+		return origin === window.location.origin || origin === getApiBaseUrl();
 	}
+	const exampleLink = () => (getApiBaseUrl() || window.location.origin) + '/l#ahJ2bG3';
 
 	function parseAbuseTarget(input: string): ParsedTarget | null {
 		const trimmed = input.trim();
@@ -97,8 +95,7 @@
 			return;
 		}
 		if (!parsed) {
-			errorMsg =
-				'Paste a valid iced.cloud link (e.g. https://iced.cloud/l#ahJ2bG3 or https://iced.cloud/f#p4Xn8Ws) or 7-character Base58 ID.';
+			errorMsg = `Paste a link of the server that you use (for example ${exampleLink()}) or a 7-character Base58 ID.`;
 			return;
 		}
 		if (!ALLOWED_CATEGORIES.includes(category)) {
@@ -229,8 +226,8 @@
 
 				{#if rawInput.trim() && !parsed}
 					<p id="abuse-target-hint" class="hint-invalid" role="alert">
-						Expected an iced.cloud URL (<code class="mono-id">https://iced.cloud/l#...</code> or
-						<code class="mono-id">https://iced.cloud/f#...</code>) or 7-character Base58 ID.
+						Expected a link of the server that you use, like
+						<code class="mono-id">{exampleLink()}</code>, or a 7-character Base58 ID.
 					</p>
 				{/if}
 
