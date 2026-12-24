@@ -51,10 +51,6 @@ pub struct AppConfig {
     pub domain_cache_retention_days: i64,
     /// Enable RDAP fallback when VirusTotal doesn't return domain creation_date (default true in prod).
     pub rdap_enabled: bool,
-    /// Submit unknown (404) non-sensitive URLs asynchronously to VirusTotal (default false).
-    pub virustotal_submit_unknown: bool,
-    /// Allow VirusTotal domain-only lookup when URL contains sensitive parameters (default true).
-    pub virustotal_domain_fallback: bool,
     /// Shared VirusTotal API rate limits (per minute & per day).
     pub virustotal_rate_per_min: u64,
     pub virustotal_rate_per_day: u64,
@@ -283,12 +279,6 @@ impl AppConfig {
             rdap_enabled: env::var("ICED_RDAP_ENABLED")
                 .map(|v| v != "false" && v != "0")
                 .unwrap_or(production_mode),
-            virustotal_submit_unknown: env::var("ICED_VT_SUBMIT_UNKNOWN")
-                .map(|v| v.eq_ignore_ascii_case("true") || v == "1")
-                .unwrap_or(false),
-            virustotal_domain_fallback: env::var("ICED_VT_DOMAIN_FALLBACK")
-                .map(|v| v != "false" && v != "0")
-                .unwrap_or(true),
             virustotal_rate_per_min: env::var("ICED_VT_RATE_PER_MIN")
                 .ok()
                 .and_then(|s| s.parse().ok())
@@ -379,8 +369,6 @@ impl AppConfig {
             domain_cache_ttl_hours: 24,
             domain_cache_retention_days: 30,
             rdap_enabled: false,
-            virustotal_submit_unknown: false,
-            virustotal_domain_fallback: true,
             virustotal_rate_per_min: 4,
             virustotal_rate_per_day: 500,
             redirect_unroll_enabled: false,
