@@ -342,6 +342,11 @@
 				case 'UNSAFE_DESTINATION':
 					view = 'unsafe';
 					break;
+				case 'POW_INVALID':
+					// Too old: the clock of this page may stand still while the device sleeps.
+					challengeReceivedAt = -Infinity;
+					view = 'pow_fallback';
+					break;
 				case 'SERVICE_UNAVAILABLE':
 				case 'REPUTATION_CHECK_UNAVAILABLE':
 				case 'RATE_LIMITED':

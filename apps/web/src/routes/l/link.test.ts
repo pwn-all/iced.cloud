@@ -126,6 +126,21 @@ describe('opening a link', () => {
 		}
 	);
 
+	it('asks for a new challenge when the server refuses the old one', async () => {
+		await open('/l#abcdefg');
+		await pending('/challenge').reply({ challenge_id: 'c' });
+		FakeWorker.all[0].solve();
+		await settle();
+		await pending('/resolve').reply({ error: { code: 'POW_INVALID', message: 'Expired.' } }, 400);
+		[...document.querySelectorAll('button')].find((b) => /confirm|continue|verify/i.test(b.textContent!))!.click();
+		await settle();
+		expect(requests.filter((r) => r.path.includes('/challenge'))).toHaveLength(2);
+		await pending('/challenge').reply({ challenge_id: 'd' });
+		FakeWorker.all.at(-1)!.solve();
+		await settle();
+		expect(requests.filter((r) => r.path.includes('/resolve'))).toHaveLength(2);
+	});
+
 	it('follows only the newest link when the address changes', async () => {
 		await open('/l#abcdefg');
 		await pending('/challenge').reply({ challenge_id: 'c' });
