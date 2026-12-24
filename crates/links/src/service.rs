@@ -1017,7 +1017,7 @@ impl LinkService {
     }
 
     /// Exchange `(link_id, admin_secret)` for a short-lived capability management session.
-    /// Enforces per-IP, per-link, global limits, constant-time HMAC verification, uniform errors,
+    /// Enforces per-IP and global limits, constant-time HMAC verification, uniform errors,
     /// and 3-strike escalating IP bans (15m -> 1h -> 24h) WITHOUT affecting public link opens.
     pub async fn authorize_management(
         &self,
@@ -1039,11 +1039,8 @@ impl LinkService {
         self.rate_limiter
             .check_window("admin_auth_global", "all", GLOBAL_LOAD_SHED_PER_MIN, 60)
             .await?;
-        if is_valid_public_id(link_id) {
-            self.rate_limiter
-                .check_window("admin_auth_link", link_id, 30, 60)
-                .await?;
-        }
+        // No limit per link: strangers who know its public ID could use it up and lock the owner out,
+        // and nobody can guess a secret of 44 characters at any rate.
 
         // Uniform error for both nonexistent IDs and invalid secrets
         let uniform_fail = || {
@@ -2120,9 +2117,8 @@ mod tests {
                     .await
                     .is_ok(),
             );
-            // The limit per link is lower than that of a site, so try links that do not exist
             let refused = s
-                .authorize_management("none", "none", ip)
+                .authorize_management(&created.id, "none", ip)
                 .await
                 .unwrap_err();
             admin += usize::from(refused.code != ErrorCode::RateLimited);
