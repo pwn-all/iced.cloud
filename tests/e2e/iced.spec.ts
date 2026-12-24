@@ -245,7 +245,7 @@ test.describe('iced.cloud UI & Legal E2E flows', () => {
 		expect(await page.evaluate(() => 'sameDocument' in window)).toBe(true);
 		await home.click();
 		await expect(home).toBeHidden();
-		await expect(page.locator('link[rel="canonical"]')).toHaveAttribute('href', /\.cloud\/?$/);
+		await expect(page.locator('link[rel="canonical"]')).toHaveAttribute('href', new URL('/', page.url()).href);
 	});
 
 	test('Security & Terms pages disclose honest limitations and operator liability disclaimer', async ({

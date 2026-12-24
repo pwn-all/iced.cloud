@@ -241,7 +241,7 @@ impl AccountService {
                 )
             })?;
 
-        let cred_id = passkey.cred_id().as_slice().to_vec();
+        let cred_id = passkey.cred_id().to_vec();
         let pk_json = serde_json::to_value(&passkey)
             .map_err(|_| ApiError::new(ErrorCode::InternalError, "Failed to encode passkey."))?;
         let label = req
