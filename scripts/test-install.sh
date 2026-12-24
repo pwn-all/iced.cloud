@@ -16,6 +16,9 @@ fi
 APP=/opt/app
 STUBS=/stubs
 FAILED=0
+# The version that the installer sets up unless told otherwise; the stub of git names it too
+RELEASE="$(sed -n 's/^ICED_VERSION="${ICED_VERSION:-\(.*\)}"$/v\1/p' /installer.sh)"
+export RELEASE
 mkdir -p "${STUBS}" /etc/caddy /etc/redis /etc/systemd/system
 export PATH="${STUBS}:${PATH}"
 
@@ -48,7 +51,7 @@ case "$*" in
   clone*--branch*) exit 128 ;;
   clone*) cp -r "${FRESH}" "${!#}" ;;
   *"tag --points-at"*) echo "${CHECKOUT_TAG:-}" ;;
-  *describe*) echo v1.1.0-3-gabcdef ;;
+  *describe*) echo "${RELEASE}-3-gabcdef" ;;
 esac'
 # Answers the release downloads and shows the finished site
 stub curl '
@@ -74,8 +77,8 @@ esac
 echo "${body}" > "${out}"
 [[ -z "${format}" ]] || echo -n "${code}"'
 mkdir -p /release /tmp/r/build && touch /tmp/r/iced-api
-tar -czf /release/iced-api-v1.1.0-linux-x86_64.tar.gz -C /tmp/r iced-api
-tar -czf /release/iced-web-v1.1.0-node26.tar.gz -C /tmp/r build
+tar -czf "/release/iced-api-${RELEASE}-linux-x86_64.tar.gz" -C /tmp/r iced-api
+tar -czf "/release/iced-web-${RELEASE}-node26.tar.gz" -C /tmp/r build
 
 check() { # description, command...
   local what="$1"; shift
@@ -183,16 +186,16 @@ NOT_READY=1 check "an unreachable site is an error" fails
 WRONG_PAGE=1 check "another site at this address is an error" fails
 PREVIEW_CODE=200 check "a site without link checks is an error" fails
 # The images of a release beside the Compose file of another one
-outdated="is not a checkout of v1.1.0"
+outdated="is not a checkout of ${RELEASE}"
 CHECKOUT_TAG=v1.0.0 check "an older checkout does not stop an update" run
 check "but is named at the start" says "${outdated}"
-check "and at the end" says "v1.1.0-3-gabcdef, not v1.1.0"
+check "and at the end" says "${RELEASE}-3-gabcdef, not ${RELEASE}"
 check "its files stay" cmp -s /repo/docker-compose.yml "${APP}/docker-compose.yml"
-CHECKOUT_TAG=v1.1.0 check "the checkout of the release is fine" eval 'run && ! says "${outdated}" && ! says "not v1.1.0"'
-check "so is a build of what is there" eval 'run --build && ! says "${outdated}" && ! says "not v1.1.0"'
+CHECKOUT_TAG="${RELEASE}" check "the checkout of the release is fine" eval 'run && ! says "${outdated}" && ! says "not ${RELEASE}"'
+check "so is a build of what is there" eval 'run --build && ! says "${outdated}" && ! says "not ${RELEASE}"'
 NO_IMAGES=1 CHECKOUT_TAG=v1.0.0 check "missing images do not build another version" fails
-NO_IMAGES=1 CHECKOUT_TAG=v1.1.0 check "missing images are built from the same version" run
-check "the summary names the source" eval 'says "local source build" && says "(v1.1.0-3-gabcdef)"'
+NO_IMAGES=1 CHECKOUT_TAG="${RELEASE}" check "missing images are built from the same version" run
+check "the summary names the source" eval 'says "local source build" && says "(${RELEASE}-3-gabcdef)"'
 
 fresh; FRESH="$(mktemp -d)/app"; export FRESH; mv "${APP}" "${FRESH}"
 missing_release() { (cd / && bash /installer.sh --non-interactive --skip-cron --skip-sysctl --dir "${APP}" --version 9.9.9) >/tmp/out.log 2>&1; }
