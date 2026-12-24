@@ -439,7 +439,7 @@ impl AccountService {
             .await
     }
 
-    async fn issue_session(
+    pub(crate) async fn issue_session(
         &self,
         user_id: Uuid,
         handle: String,

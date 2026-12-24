@@ -19,7 +19,7 @@ pub struct StrikeOutcome {
 }
 
 /// Privacy-preserving rate limiter and escalating ban engine.
-/// IP addresses are bucketed (IPv4 /32, IPv6 /64) and HMAC-hashed with a rotating server pepper.
+/// IP addresses are bucketed (IPv4 /32, IPv6 /64) and HMAC-hashed with a server pepper that stays the same until the operator changes it.
 pub struct RateLimiter {
     store: Arc<dyn EphemeralStore>,
     pepper: [u8; 32],
@@ -36,6 +36,8 @@ impl RateLimiter {
     }
 
     /// Enforce a fixed-window rate limit for a scoped key (e.g. per-IP, per-link, global).
+    /// Rejected requests count too, so check the caller's own window before any shared one:
+    /// otherwise one client over its limit uses up the budget of everybody else.
     pub async fn check_window(
         &self,
         scope: &str,
@@ -93,18 +95,15 @@ impl RateLimiter {
         &self,
         namespace: &str,
         ip: IpAddr,
-        resource_id: Option<&str>,
     ) -> Result<StrikeOutcome, ApiError> {
         let hash = self.ip_hash(ip);
-        self.record_auth_failure_by_hash(namespace, &hash, resource_id)
-            .await
+        self.record_auth_failure_by_hash(namespace, &hash).await
     }
 
     pub async fn record_auth_failure_by_hash(
         &self,
         namespace: &str,
         hash: &str,
-        resource_id: Option<&str>,
     ) -> Result<StrikeOutcome, ApiError> {
         let fail_key = format!("fail:{namespace}:{hash}");
         let failures = self
@@ -112,11 +111,6 @@ impl RateLimiter {
             .incr_with_ttl(&fail_key, 900)
             .await
             .map_err(|_| ApiError::new(ErrorCode::ServiceUnavailable, "Store unavailable."))?;
-
-        if let Some(res_id) = resource_id {
-            let pair_key = format!("fail_pair:{namespace}:{res_id}:{hash}");
-            let _ = self.store.incr_with_ttl(&pair_key, 900).await;
-        }
 
         if failures >= 3 {
             // Escalate offense counter retained for 24h
@@ -176,21 +170,18 @@ mod tests {
 
         // 1st cycle: 3 failures -> 15 min ban
         assert!(
-            !rl.record_auth_failure("admin_auth", ip, Some("ahJ2bG3"))
+            !rl.record_auth_failure("admin_auth", ip)
                 .await
                 .unwrap()
                 .banned
         );
         assert!(
-            !rl.record_auth_failure("admin_auth", ip, Some("ahJ2bG3"))
+            !rl.record_auth_failure("admin_auth", ip)
                 .await
                 .unwrap()
                 .banned
         );
-        let s3 = rl
-            .record_auth_failure("admin_auth", ip, Some("ahJ2bG3"))
-            .await
-            .unwrap();
+        let s3 = rl.record_auth_failure("admin_auth", ip).await.unwrap();
         assert!(s3.banned);
         assert_eq!(s3.ban_duration_secs, 900);
         assert!(matches!(
@@ -211,31 +202,17 @@ mod tests {
         );
 
         // 2nd cycle: 3 failures -> 1h ban
-        rl.record_auth_failure("admin_auth", ip, None)
-            .await
-            .unwrap();
-        rl.record_auth_failure("admin_auth", ip, None)
-            .await
-            .unwrap();
-        let s6 = rl
-            .record_auth_failure("admin_auth", ip, None)
-            .await
-            .unwrap();
+        rl.record_auth_failure("admin_auth", ip).await.unwrap();
+        rl.record_auth_failure("admin_auth", ip).await.unwrap();
+        let s6 = rl.record_auth_failure("admin_auth", ip).await.unwrap();
         assert_eq!(s6.ban_duration_secs, 3600);
 
         // Advance past 1h
         clock.advance(Duration::seconds(3601));
         // 3rd cycle: 3 failures -> 24h ban
-        rl.record_auth_failure("admin_auth", ip, None)
-            .await
-            .unwrap();
-        rl.record_auth_failure("admin_auth", ip, None)
-            .await
-            .unwrap();
-        let s9 = rl
-            .record_auth_failure("admin_auth", ip, None)
-            .await
-            .unwrap();
+        rl.record_auth_failure("admin_auth", ip).await.unwrap();
+        rl.record_auth_failure("admin_auth", ip).await.unwrap();
+        let s9 = rl.record_auth_failure("admin_auth", ip).await.unwrap();
         assert_eq!(s9.ban_duration_secs, 86_400);
     }
 }

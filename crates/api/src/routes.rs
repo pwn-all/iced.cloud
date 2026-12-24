@@ -149,14 +149,20 @@ fn hdr_str<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
     headers.get(name).and_then(|v| v.to_str().ok())
 }
 
-async fn optional_account_user_id(state: &AppState, jar: &CookieJar) -> Option<uuid::Uuid> {
-    let token = jar.get(ACCT_COOKIE_NAME)?.value();
-    state
-        .accounts
-        .validate_session(token, None)
-        .await
-        .ok()
-        .map(|s| s.user_id)
+/// `None` for visitors without a valid session. An outage is an error, so a signed-in user's link
+/// is never created as an anonymous one.
+async fn optional_account_user_id(
+    state: &AppState,
+    jar: &CookieJar,
+) -> Result<Option<uuid::Uuid>, ApiError> {
+    let Some(cookie) = jar.get(ACCT_COOKIE_NAME) else {
+        return Ok(None);
+    };
+    match state.accounts.validate_session(cookie.value(), None).await {
+        Ok(s) => Ok(Some(s.user_id)),
+        Err(e) if e.code == ErrorCode::Unauthorized => Ok(None),
+        Err(e) => Err(e),
+    }
 }
 
 // --- Safe HTML Shells (Messenger Preview Protection) ---
@@ -246,7 +252,10 @@ async fn preview_url_handler(
     jar: CookieJar,
     Json(req): Json<PreviewUrlRequest>,
 ) -> Response {
-    let is_reg = optional_account_user_id(&state, &jar).await.is_some();
+    let is_reg = match optional_account_user_id(&state, &jar).await {
+        Ok(user) => user.is_some(),
+        Err(e) => return api_err_response(e),
+    };
     match state.links.preview_url(&req, is_reg) {
         Ok(res) => (StatusCode::OK, Json(res)).into_response(),
         Err(e) => api_err_response(e),
@@ -283,7 +292,10 @@ async fn create_link_handler(
     Json(req): Json<CreateLinkRequest>,
 ) -> Response {
     let ip = client_ip_from(&state, addr, &headers);
-    let user_id = optional_account_user_id(&state, &jar).await;
+    let user_id = match optional_account_user_id(&state, &jar).await {
+        Ok(user) => user,
+        Err(e) => return api_err_response(e),
+    };
     match state.links.create_link(req, user_id, ip).await {
         Ok(res) => (StatusCode::CREATED, Json(res)).into_response(),
         Err(e) => api_err_response(e),

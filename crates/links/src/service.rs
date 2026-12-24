@@ -32,6 +32,9 @@ use uuid::Uuid;
 pub const ANONYMOUS_MAX_LIFETIME_HOURS: i64 = 24;
 pub const REGISTERED_MAX_LIFETIME_DAYS: i64 = 31;
 pub const MGMT_SESSION_TTL_SECS: u64 = 1800; // 30 minutes
+/// Ceiling per minute shared by all callers. It protects the server from overload and is far above
+/// what single clients may do, so a handful of them cannot shut everyone else out.
+const GLOBAL_LOAD_SHED_PER_MIN: u64 = 6_000;
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct PreviewUrlRequest {
@@ -1004,10 +1007,10 @@ impl LinkService {
 
         // 2. Multi-dimensional rate limits
         self.rate_limiter
-            .check_window("admin_auth_global", "global", 500, 60)
+            .check_window("admin_auth_ip", &ip_hash, 15, 60)
             .await?;
         self.rate_limiter
-            .check_window("admin_auth_ip", &ip_hash, 15, 60)
+            .check_window("admin_auth_global", "all", GLOBAL_LOAD_SHED_PER_MIN, 60)
             .await?;
         if is_valid_public_id(link_id) {
             self.rate_limiter
@@ -1025,7 +1028,10 @@ impl LinkService {
 
         let valid_format = is_valid_public_id(link_id) && is_valid_admin_secret(admin_secret);
         let link_opt = if valid_format {
-            self.repo.get_link(link_id).await.ok().flatten()
+            // An outage must not look like a wrong secret: three of those ban the caller
+            self.repo.get_link(link_id).await.map_err(|_| {
+                ApiError::new(ErrorCode::ServiceUnavailable, "Link store unavailable.")
+            })?
         } else {
             None
         };
@@ -1053,7 +1059,7 @@ impl LinkService {
         if !verified {
             let strike = self
                 .rate_limiter
-                .record_auth_failure("admin_auth", client_ip, Some(link_id))
+                .record_auth_failure("admin_auth", client_ip)
                 .await?;
             if strike.banned {
                 return Err(ApiError::rate_limited(strike.ban_duration_secs));
@@ -1344,7 +1350,7 @@ impl LinkService {
             .check_window("create_pow_ip", &ip_hash, 30, 60)
             .await?;
         self.rate_limiter
-            .check_window("create_pow_global", "all", 300, 60)
+            .check_window("create_pow_global", "all", GLOBAL_LOAD_SHED_PER_MIN, 60)
             .await?;
 
         let pow_cfg = self.pow_settings.snapshot();
@@ -1406,7 +1412,7 @@ impl LinkService {
             .check_window("abuse_pow_ip", &ip_hash, 10, 300)
             .await?;
         self.rate_limiter
-            .check_window("abuse_pow_global", "all", 300, 60)
+            .check_window("abuse_pow_global", "all", GLOBAL_LOAD_SHED_PER_MIN, 60)
             .await?;
 
         let pow_cfg = self.pow_settings.snapshot();
@@ -1902,6 +1908,56 @@ mod tests {
         let stored = f.repo.get_link(&created.id).await.unwrap().unwrap();
         assert_eq!(stored.status, LinkStatus::Expired);
         assert!(stored.envelope.is_none());
+    }
+
+    #[tokio::test]
+    async fn clients_over_their_own_limits_do_not_lock_out_everyone_else() {
+        let f = build_fixture();
+        let owner: IpAddr = "198.51.100.10".parse().unwrap();
+        let noisy: IpAddr = "203.0.113.10".parse().unwrap();
+        let created = f
+            .service
+            .create_link(default_create_req("https://example.org/a"), None, owner)
+            .await
+            .unwrap();
+        let noisy_link = f
+            .service
+            .create_link(default_create_req("https://example.org/b"), None, noisy)
+            .await
+            .unwrap();
+
+        // Correct credentials, so the noisy client never gets a strike or a ban
+        for _ in 0..600 {
+            let _ = f
+                .service
+                .authorize_management(&noisy_link.id, &noisy_link.admin_secret, noisy)
+                .await;
+        }
+        assert!(f
+            .service
+            .authorize_management(&created.id, &created.admin_secret, owner)
+            .await
+            .is_ok());
+
+        // A few dozen addresses that each stay within their own limit
+        for i in 0..40u8 {
+            let ip: IpAddr = format!("203.0.113.{}", i + 100).parse().unwrap();
+            for _ in 0..10 {
+                f.service
+                    .issue_create_link_pow_challenge("sess", ip)
+                    .await
+                    .unwrap();
+                f.service
+                    .issue_abuse_pow_challenge(&created.id, "sess", ip)
+                    .await
+                    .unwrap();
+            }
+        }
+        assert!(f
+            .service
+            .issue_create_link_pow_challenge("sess", owner)
+            .await
+            .is_ok());
     }
 
     #[tokio::test]

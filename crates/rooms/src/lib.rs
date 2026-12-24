@@ -452,15 +452,15 @@ impl RoomService {
 
         let ip_hash = self.rate_limiter.ip_hash(client_ip);
         self.rate_limiter
+            .check_window("room_admit_ip", &ip_hash, 12, 60)
+            .await?;
+        self.rate_limiter
             .check_window(
                 "room_admit_global",
                 "global",
                 self.config.room_admit_global_per_min,
                 60,
             )
-            .await?;
-        self.rate_limiter
-            .check_window("room_admit_ip", &ip_hash, 12, 60)
             .await?;
         self.rate_limiter
             .check_window("room_admit_room", room_id, 30, 60)
@@ -852,7 +852,7 @@ impl RoomService {
     ) -> Result<AuthFailureReport, ApiError> {
         let strike = self
             .rate_limiter
-            .record_auth_failure_by_hash("room_auth", peer_ip_hash, Some(room_uid))
+            .record_auth_failure_by_hash("room_auth", peer_ip_hash)
             .await?;
 
         let (updated_room, froze) = self
@@ -1505,6 +1505,48 @@ mod tests {
         assert_eq!(final_room.failed_auth_attempts, 10);
         assert_eq!(final_room.state, RoomState::Frozen);
         assert!(final_room.version >= 11);
+    }
+
+    #[tokio::test]
+    async fn one_client_over_its_limit_does_not_block_room_joins_for_others() {
+        let mut config = AppConfig::for_testing();
+        config.room_admit_global_per_min = 40;
+        let config = Arc::new(config);
+        let clock = Arc::new(FixedClock::new(Utc::now()));
+        let ephemeral = Arc::new(MemoryEphemeralStore::new(clock.clone()));
+        let rl = Arc::new(RateLimiter::new(
+            ephemeral.clone(),
+            config.rate_limit_pepper,
+        ));
+        let repo = Arc::new(MemoryLinkRepository::new());
+        let svc = RoomService::new(config, clock, repo, ephemeral, rl);
+        let room = svc
+            .create_room(
+                CreateRoomRequest {
+                    connection_mode: ConnectionMode::LocalNetworkOnly,
+                    explicit_relay_consent: false,
+                    ttl_seconds: Some(3600),
+                },
+                "198.51.100.1".parse().unwrap(),
+            )
+            .await
+            .unwrap();
+
+        let noisy: IpAddr = "203.0.113.77".parse().unwrap();
+        for _ in 0..100 {
+            let _ = svc
+                .request_admission("ahJ2bG3", noisy, "Chrome".into(), "Linux".into())
+                .await;
+        }
+        assert!(svc
+            .request_admission(
+                &room.room_id,
+                "203.0.113.88".parse().unwrap(),
+                "Chrome".into(),
+                "Linux".into()
+            )
+            .await
+            .is_ok());
     }
 
     #[tokio::test]

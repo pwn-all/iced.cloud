@@ -357,10 +357,18 @@ mod tests {
     use tower::ServiceExt;
 
     fn test_app() -> (axum::Router, Arc<AppState>, Arc<MemoryAdminRepository>) {
+        test_app_with(
+            Arc::new(MemoryLinkRepository::new()),
+            Arc::new(MemoryAccountRepository::new()),
+        )
+    }
+
+    fn test_app_with(
+        link_repo: Arc<dyn LinkRepository>,
+        acct_repo: Arc<dyn AccountRepository>,
+    ) -> (axum::Router, Arc<AppState>, Arc<MemoryAdminRepository>) {
         let config = Arc::new(AppConfig::for_testing());
         let clock = Arc::new(FixedClock::new(Utc::now()));
-        let link_repo = Arc::new(MemoryLinkRepository::new());
-        let acct_repo = Arc::new(MemoryAccountRepository::new());
         let admin_repo = Arc::new(MemoryAdminRepository::new());
         let ephemeral = Arc::new(MemoryEphemeralStore::new(clock.clone()));
         let geoip = Arc::new(TestGeoIpProvider::new());
@@ -393,6 +401,122 @@ mod tests {
         let addr: SocketAddr = "198.51.100.42:54321".parse().unwrap();
         req.extensions_mut().insert(ConnectInfo(addr));
         req
+    }
+
+    /// A PostgreSQL pool whose every query fails, as during an outage.
+    fn unreachable_pg() -> sqlx::PgPool {
+        sqlx::postgres::PgPoolOptions::new()
+            .acquire_timeout(std::time::Duration::from_millis(50))
+            .connect_lazy("postgres://iced:x@127.0.0.1:1/none")
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn database_outage_is_not_counted_as_a_wrong_admin_secret() {
+        let (_app, state, _admin_repo) = test_app_with(
+            Arc::new(iced_storage::PgLinkRepository::new(unreachable_pg())),
+            Arc::new(MemoryAccountRepository::new()),
+        );
+        let owner: std::net::IpAddr = "198.51.100.42".parse().unwrap();
+        for _ in 0..3 {
+            let err = state
+                .links
+                .authorize_management("ahJ2bG3", &iced_common::generate_admin_secret(), owner)
+                .await
+                .unwrap_err();
+            assert_eq!(err.code, iced_common::ErrorCode::ServiceUnavailable);
+        }
+        let limiter = RateLimiter::new(state.ephemeral.clone(), state.config.rate_limit_pepper);
+        assert_eq!(
+            limiter.check_ban("admin_auth", owner).await.unwrap(),
+            iced_storage::BanStatus::Allowed
+        );
+    }
+
+    #[tokio::test]
+    async fn account_lookup_outage_does_not_create_an_anonymous_link() {
+        let (app, state, _admin_repo) = test_app_with(
+            Arc::new(MemoryLinkRepository::new()),
+            Arc::new(iced_storage::PgAccountRepository::new(unreachable_pg())),
+        );
+        let create = |cookie: &str| {
+            with_peer(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/v1/links")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::ORIGIN, "https://iced.cloud")
+                    .header(header::COOKIE, cookie)
+                    .body(Body::from(r#"{"url":"https://example.org/doc"}"#))
+                    .unwrap(),
+            )
+        };
+        let session = state
+            .accounts
+            .issue_session(uuid::Uuid::new_v4(), "alice".into(), "Alice".into())
+            .await
+            .unwrap()
+            .session_token;
+        let resp = app
+            .clone()
+            .oneshot(create(&format!("iced_account_session={session}")))
+            .await
+            .unwrap();
+        assert!(resp.status().is_server_error(), "{}", resp.status());
+
+        // An expired session is still an ordinary anonymous visitor
+        let resp = app
+            .clone()
+            .oneshot(create("iced_account_session=long-gone"))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::CREATED);
+    }
+
+    #[tokio::test]
+    async fn admin_login_with_a_wrong_url_hash_does_not_use_up_the_global_budget() {
+        let (_app, state, _admin_repo) = test_app();
+        let owner: std::net::IpAddr = "198.51.100.42".parse().unwrap();
+        let password = "SuperStrong#Admin2026";
+        let setup = state
+            .admin_panel
+            .complete_setup(
+                crate::admin::AdminSetupRequest {
+                    setup_token: None,
+                    password: password.into(),
+                    password_confirm: password.into(),
+                },
+                owner,
+            )
+            .await
+            .unwrap();
+        for i in 0..60u8 {
+            let ip: std::net::IpAddr = format!("203.0.113.{i}").parse().unwrap();
+            let err = state
+                .admin_panel
+                .login(
+                    "11111111111111111111111111111111",
+                    crate::admin::AdminLoginRequest {
+                        password: "x".into(),
+                    },
+                    ip,
+                )
+                .await
+                .err()
+                .unwrap();
+            assert_eq!(err.code, iced_common::ErrorCode::NotFound);
+        }
+        assert!(state
+            .admin_panel
+            .login(
+                &setup.url_hash,
+                crate::admin::AdminLoginRequest {
+                    password: password.into()
+                },
+                owner,
+            )
+            .await
+            .is_ok());
     }
 
     #[tokio::test]

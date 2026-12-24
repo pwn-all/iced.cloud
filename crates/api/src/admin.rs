@@ -270,9 +270,6 @@ impl AdminPanelService {
         self.rate_limiter
             .check_window("admin_setup_ip", &ip_hash, 10, 300)
             .await?;
-        self.rate_limiter
-            .check_window("admin_setup_global", "all", 20, 300)
-            .await?;
 
         if self.is_initialized().await? {
             return Err(ApiError::new(ErrorCode::NotFound, "Not found."));
@@ -309,6 +306,10 @@ impl AdminPanelService {
             }
             None => {}
         }
+        // After the token check, so callers without the token cannot use it up
+        self.rate_limiter
+            .check_window("admin_setup_global", "all", 20, 300)
+            .await?;
 
         if req.password != req.password_confirm {
             return Err(ApiError::new(
@@ -394,7 +395,7 @@ impl AdminPanelService {
     ) -> Result<AdminLoginResult, ApiError> {
         let ip_hash = self.rate_limiter.ip_hash(client_ip);
 
-        // Enforce ban + per-IP & global brute-force rate limits before any crypto work
+        // Enforce ban + per-IP brute-force rate limits before any crypto work
         if let BanStatus::Banned { retry_after_secs } = self
             .rate_limiter
             .check_ban("panel_admin_auth", client_ip)
@@ -408,9 +409,6 @@ impl AdminPanelService {
         self.rate_limiter
             .check_window("panel_admin_login_ip", &ip_hash, 10, 60)
             .await?;
-        self.rate_limiter
-            .check_window("panel_admin_login_global", "all", 40, 60)
-            .await?;
 
         // Check URL hash first (returns 404 on mismatch, never reveals password validity)
         let cfg = match self.verify_hash(url_hash).await {
@@ -419,19 +417,24 @@ impl AdminPanelService {
                 if e.code == ErrorCode::NotFound {
                     let _ = self
                         .rate_limiter
-                        .record_auth_failure("panel_admin_auth", client_ip, None)
+                        .record_auth_failure("panel_admin_auth", client_ip)
                         .await;
                 }
                 return Err(e);
             }
         };
 
+        // Charged only to callers who know the hidden URL, so nobody else can use it up
+        self.rate_limiter
+            .check_window("panel_admin_login_global", "all", 40, 60)
+            .await?;
+
         // Consistent Unicode scalar character limit matching setup policy (1..=128 chars)
         let char_len = req.password.chars().count();
         if char_len == 0 || char_len > 128 {
             let _ = self
                 .rate_limiter
-                .record_auth_failure("panel_admin_auth", client_ip, None)
+                .record_auth_failure("panel_admin_auth", client_ip)
                 .await;
             return Err(ApiError::new(
                 ErrorCode::AuthenticationFailed,
@@ -453,7 +456,7 @@ impl AdminPanelService {
         if !valid {
             let _ = self
                 .rate_limiter
-                .record_auth_failure("panel_admin_auth", client_ip, None)
+                .record_auth_failure("panel_admin_auth", client_ip)
                 .await;
             return Err(ApiError::new(
                 ErrorCode::AuthenticationFailed,
