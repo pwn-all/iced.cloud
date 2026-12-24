@@ -1155,9 +1155,9 @@ impl LinkService {
             return Err(ApiError::link_unavailable());
         };
 
-        // Key rotation immediately invalidates all prior management sessions!
+        // Key rotation immediately invalidates all prior management sessions! Do not delete this one:
+        // it may be the one that rotates the key right now and has not been moved yet.
         if link.admin_key_version != sess.admin_key_version {
-            let _ = self.ephemeral.del(&key).await;
             return Err(ApiError::new(
                 ErrorCode::Unauthorized,
                 "Administrative key was rotated; please authenticate with the new key.",
@@ -1301,20 +1301,69 @@ impl LinkService {
         Ok(self.build_management_info(&updated))
     }
 
-    pub async fn rotate_admin_key(&self, link_id: &str) -> Result<(String, String), ApiError> {
+    /// `version` is the key version for which the request was authorized, and `session` the token and
+    /// CSRF token of its management session, if it had one.
+    pub async fn rotate_admin_key(
+        &self,
+        link_id: &str,
+        version: i32,
+        session: Option<(&str, &str)>,
+    ) -> Result<(String, String), ApiError> {
         let new_secret = generate_admin_secret();
         let new_verifier =
             compute_admin_verifier(&self.config.admin_verifier_pepper, link_id, &new_secret);
-        self.repo
-            .rotate_admin_verifier(link_id, new_verifier.to_vec())
+        let new_version = self
+            .repo
+            .rotate_admin_verifier(link_id, version, new_verifier.to_vec())
             .await
             .map_err(|e| match e {
-                StorageError::NotFound => ApiError::link_unavailable(),
+                StorageError::Conflict(msg) => ApiError::new(ErrorCode::PolicyConflict, msg),
                 _ => ApiError::new(ErrorCode::InternalError, "Failed to rotate the admin key."),
             })?;
+        if let Some((token, csrf)) = session {
+            self.move_management_session(token, csrf, link_id, version, new_version)
+                .await;
+        }
 
         let new_admin_url = format!("{}/l#{link_id}!{new_secret}", self.config.public_base_url);
         Ok((new_secret, new_admin_url))
+    }
+
+    /// Keep the session that rotated the key. If the answer with the new key gets lost, it is the only
+    /// way to ask again. It gets exactly the version it created: sessions opened with the old key end.
+    async fn move_management_session(
+        &self,
+        session_token: &str,
+        csrf_token: &str,
+        link_id: &str,
+        version: i32,
+        new_version: i32,
+    ) {
+        let key = session_store_key("mgmt", session_token);
+        let Ok(Some(raw)) = self.ephemeral.get(&key).await else {
+            return;
+        };
+        let Ok(mut session) = serde_json::from_str::<ManagementSessionData>(&raw) else {
+            return;
+        };
+        // The request may have been authorized by the account of the owner instead
+        let csrf_ok = session.csrf_token.as_bytes().ct_eq(csrf_token.as_bytes());
+        if session.link_id != link_id
+            || session.admin_key_version != version
+            || !bool::from(csrf_ok)
+        {
+            return;
+        }
+        session.admin_key_version = new_version;
+        if let (Ok(Some(ttl)), Ok(moved)) = (
+            self.ephemeral.ttl_secs(&key).await,
+            serde_json::to_string(&session),
+        ) {
+            let _ = self
+                .ephemeral
+                .compare_and_swap(&key, Some(&raw), &moved, ttl)
+                .await;
+        }
     }
 
     pub async fn delete_link(&self, link_id: &str) -> Result<(), ApiError> {
@@ -2325,7 +2374,8 @@ mod tests {
             .await
             .is_ok());
 
-        let (new_secret, _) = f.service.rotate_admin_key(&created.id).await.unwrap();
+        let rotated = f.service.rotate_admin_key(&created.id, 1, None).await;
+        let (new_secret, _) = rotated.unwrap();
         assert!(f
             .service
             .validate_management_session(&sess.session_token, &created.id, Some(&sess.csrf_token))
@@ -2347,6 +2397,67 @@ mod tests {
                 .code,
             ErrorCode::LinkUnavailable
         );
+    }
+
+    /// The usual reason for a rotation is a leaked key, so somebody else may be signed in with it.
+    #[tokio::test]
+    async fn only_the_session_that_rotates_the_key_survives_the_rotation() {
+        let f = build_fixture();
+        let ip: IpAddr = "198.51.100.99".parse().unwrap();
+        let req = default_create_req("https://example.org/a");
+        let link = f.service.create_link(req, None, ip).await.unwrap();
+        let sign_in = |secret: String| {
+            let (service, id) = (f.service.clone(), link.id.clone());
+            async move {
+                let login = service.authorize_management(&id, &secret, ip).await;
+                let login = login.unwrap();
+                (login.session_token, login.csrf_token)
+            }
+        };
+        let version_of = |(token, csrf): (String, String)| {
+            let (service, id) = (f.service.clone(), link.id.clone());
+            async move {
+                let link = service.validate_management_session(&token, &id, Some(&csrf));
+                link.await.ok().map(|link| link.admin_key_version)
+            }
+        };
+        let rotate = |version: i32, (token, csrf): (String, String)| {
+            let (service, id) = (f.service.clone(), link.id.clone());
+            async move {
+                let session = Some((token.as_str(), csrf.as_str()));
+                let rotated = service.rotate_admin_key(&id, version, session).await;
+                rotated.map(|(secret, _)| secret)
+            }
+        };
+        let owner = sign_in(link.admin_secret.clone()).await;
+        let thief = sign_in(link.admin_secret.clone()).await;
+
+        // The answer gets lost, so the owner asks again
+        rotate(1, owner.clone()).await.unwrap();
+        assert_eq!(version_of(owner.clone()).await, Some(2));
+        assert_eq!(version_of(thief.clone()).await, None);
+
+        // A rotation of the thief that was authorized just before the one of the owner
+        let late = rotate(1, thief.clone()).await;
+        assert_eq!(late.unwrap_err().code, ErrorCode::PolicyConflict);
+        assert_eq!(version_of(thief.clone()).await, None);
+
+        // The account of the owner may authorize a request that carries some other session
+        let secret = rotate(2, thief.clone()).await.unwrap();
+        assert_eq!(version_of(thief).await, None);
+        assert_eq!(version_of(owner).await, None);
+        let owner = sign_in(secret).await;
+        let wrong_csrf = (owner.0.clone(), "wrong".to_string());
+        let secret = rotate(3, wrong_csrf).await.unwrap();
+        assert_eq!(version_of(owner).await, None);
+
+        // The session does not last longer than without a rotation
+        let owner = sign_in(secret).await;
+        f.clock.advance(Duration::minutes(20));
+        rotate(4, owner.clone()).await.unwrap();
+        assert_eq!(version_of(owner.clone()).await, Some(5));
+        f.clock.advance(Duration::minutes(11));
+        assert_eq!(version_of(owner).await, None);
     }
 
     #[tokio::test]

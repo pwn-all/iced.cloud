@@ -524,10 +524,14 @@ async fn manage_rotate_key_handler(
     jar: CookieJar,
     headers: HeaderMap,
 ) -> Response {
-    if let Err(e) = authorize_link_manager(&state, &id, &jar, &headers, true).await {
-        return api_err_response(e);
-    }
-    match state.links.rotate_admin_key(&id).await {
+    let link = match authorize_link_manager(&state, &id, &jar, &headers, true).await {
+        Ok(link) => link,
+        Err(e) => return api_err_response(e),
+    };
+    let csrf = hdr_str(&headers, "x-csrf-token").unwrap_or("");
+    let session = jar.get(MGMT_COOKIE_NAME).map(|c| (c.value(), csrf));
+    let version = link.admin_key_version;
+    match state.links.rotate_admin_key(&id, version, session).await {
         Ok((new_secret, new_admin_url)) => (
             StatusCode::OK,
             Json(serde_json::json!({

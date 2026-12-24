@@ -21,6 +21,10 @@ pub enum StorageError {
     Database(String),
 }
 
+fn key_changed() -> StorageError {
+    StorageError::Conflict("The key was changed at the same moment. Please try again.".into())
+}
+
 #[derive(Debug, Clone)]
 pub struct CreateLinkRecord {
     pub id: String,
@@ -321,9 +325,11 @@ pub trait LinkRepository: Send + Sync {
         update: LinkPolicyUpdate,
     ) -> Result<LinkRecord, StorageError>;
 
+    /// Fails with `Conflict` unless the key still has `version`, and returns the new version.
     async fn rotate_admin_verifier(
         &self,
         id: &str,
+        version: i32,
         new_verifier: Vec<u8>,
     ) -> Result<i32, StorageError>;
 
@@ -820,6 +826,7 @@ impl LinkRepository for PgLinkRepository {
     async fn rotate_admin_verifier(
         &self,
         id: &str,
+        version: i32,
         new_verifier: Vec<u8>,
     ) -> Result<i32, StorageError> {
         let row = sqlx::query(
@@ -827,16 +834,17 @@ impl LinkRepository for PgLinkRepository {
             UPDATE links
             SET admin_verifier = $2,
                 admin_key_version = admin_key_version + 1
-            WHERE id = $1
+            WHERE id = $1 AND admin_key_version = $3
             RETURNING admin_key_version
             "#,
         )
         .bind(id)
         .bind(new_verifier)
+        .bind(version)
         .fetch_optional(&self.pool)
         .await
         .map_err(|e| StorageError::Database(e.to_string()))?
-        .ok_or(StorageError::NotFound)?;
+        .ok_or_else(key_changed)?;
 
         Ok(row.get("admin_key_version"))
     }
@@ -1612,10 +1620,14 @@ impl LinkRepository for MemoryLinkRepository {
     async fn rotate_admin_verifier(
         &self,
         id: &str,
+        version: i32,
         new_verifier: Vec<u8>,
     ) -> Result<i32, StorageError> {
         let mut st = self.state.lock().await;
-        let link = st.links.get_mut(id).ok_or(StorageError::NotFound)?;
+        let link = st.links.get_mut(id).ok_or_else(key_changed)?;
+        if link.admin_key_version != version {
+            return Err(key_changed());
+        }
         link.admin_verifier = new_verifier;
         link.admin_key_version += 1;
         Ok(link.admin_key_version)

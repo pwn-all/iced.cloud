@@ -55,7 +55,7 @@ Opening a link always needs a proof of work. Creating a link and reporting abuse
 | `GET` | `/api/v1/manage/links/{id}/analytics` | Mgmt session OR owner account | Fetch aggregated analytics (totals, hourly timeline, countries, OS, browser families, device categories, referrers, allowed attribution) |
 | `PATCH` | `/api/v1/manage/links/{id}` | Mgmt session + CSRF OR owner | Update geo/Tor/VPN/OS policies, active/paused toggle, or change expiration/max_opens (cannot exceed original `max_expires_at`). Missing fields stay unchanged; `"max_opens": null` removes the limit. A link that has expired or used up its opens can no longer be changed (`POLICY_CONFLICT`) |
 | `DELETE` | `/api/v1/manage/links/{id}` | Mgmt session + CSRF OR owner | Permanently delete destination URL, policies, verifier, and analytics (keeps only minimal ID in `issued_ids`) |
-| `POST` | `/api/v1/manage/links/{id}/rotate-key` | Mgmt session + CSRF OR owner | Generate new 44-char Base58 admin secret, replace verifier, invalidate all prior management sessions |
+| `POST` | `/api/v1/manage/links/{id}/rotate-key` | Mgmt session + CSRF OR owner | Generate new 44-char Base58 admin secret, replace verifier, invalidate all prior management sessions except the one that sent this request. If the answer gets lost, send the request again with the same session; the last key counts. Two rotations at the same moment: one gets `POLICY_CONFLICT` |
 
 ### File Sharing Rooms & Signaling
 

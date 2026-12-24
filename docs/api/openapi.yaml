@@ -227,7 +227,7 @@ paths:
         "404": { description: The link does not exist any more }
   /manage/links/{id}/rotate-key:
     post:
-      summary: Rotate !ADMIN_SECRET and invalidate prior management sessions
+      summary: Rotate !ADMIN_SECRET and invalidate all management sessions except the one used here
       parameters:
         - name: id
           in: path
@@ -235,6 +235,7 @@ paths:
           schema: { type: string }
       responses:
         "200": { description: New admin secret and URL }
+        "400": { description: "Another request changed the key at the same moment (POLICY_CONFLICT)" }
         "401": { description: "No management session for this link, or it has expired" }
         "404": { description: The link does not exist any more }
   /rooms:

@@ -1029,6 +1029,17 @@ async fn real_postgres_policy_edits_respect_expiry_and_wipe_finished_links() {
         edited,
         Err(iced_storage::StorageError::Conflict(_))
     ));
+
+    // Two rotations that were each authorized with the first key
+    let rotated = repo.rotate_admin_verifier(&id, 1, vec![1; 32]).await;
+    assert_eq!(rotated.unwrap(), 2);
+    let late = repo.rotate_admin_verifier(&id, 1, vec![2; 32]).await;
+    assert!(matches!(late, Err(iced_storage::StorageError::Conflict(_))));
+    let link = repo.get_link(&id).await.unwrap().unwrap();
+    assert_eq!(
+        (link.admin_key_version, link.admin_verifier),
+        (2, vec![1; 32])
+    );
 }
 
 #[tokio::test]
