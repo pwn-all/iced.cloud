@@ -105,7 +105,7 @@ The SPAKE2 identities are `"host|" || ctx` and `"receiver|" || ctx`.
      - `nonce_salt_h2r_control` (12 bytes), `nonce_salt_r2h_control` (12 bytes), `nonce_salt_h2r_data` (12 bytes), `nonce_salt_r2h_data` (12 bytes): `"iced.cloud/v1/salt/{h2r,r2h}/{control,data}"`
      - `rekey_secret` (48 bytes): `"iced.cloud/v1/rekey"`
      - `lane_root` (48 bytes): `"iced.cloud/v1/lane-root"` (used exclusively by the parent control session to derive independent parallel bulk lanes)
-   - Ephemeral private keys (`x25519_sk`, `mlkem_dk`, `ss_*`, `PRK`) are immediately zeroized.
+   - Ephemeral private keys (`x25519_sk`, `mlkem_dk`, `ss_*`) are immediately zeroized. HKDF keeps the `PRK` as its keyed state, which is zeroized when it is dropped, at the latest with the handshake object.
    - Peer enters `AwaitingHostApproval`. Host displays peer metadata + **SAS fingerprint**. Only after Host clicks **Send** does signaling unlock SDP/ICE exchange.
 
 ## 4. Record & File Chunk Encryption Format
@@ -159,7 +159,7 @@ To prevent race conditions between simultaneous traffic in opposite directions (
      salt_{dir}_data      = HKDF-Expand(HK, "iced.cloud/v1/rekey/salt/{dir}/data"    || u32_be(next_epoch), 12)
      next_rekey_secret    = HKDF-Expand(HK, "iced.cloud/v1/rekey/next/{dir}"         || u32_be(next_epoch), 48)
      ```
-     Old directional `rekey_secret` is zeroized, `{dir}_rekey_epoch` increments to `next_epoch`, and `tx_control_seq` / `tx_data_seq` reset to `0` (next frame uses `seq = 1`).
+     Old directional `rekey_secret` and `HK` are zeroized, `{dir}_rekey_epoch` increments to `next_epoch`, and `tx_control_seq` / `tx_data_seq` reset to `0` (next frame uses `seq = 1`).
 3. **Receiver Ratchet (`open_frame`):** When an authenticated `FrameType::Rekey` arrives:
    - Receiver verifies `u32_be(plaintext) == expected_next_epoch` for `header.direction` (rejecting any out-of-sync or forged epoch).
    - Receiver ratchets **only `header.direction`** using the identical HKDF schedule and resets `rx_control_seq` / `rx_data_seq` to `0`.

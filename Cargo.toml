@@ -59,7 +59,7 @@ getrandom = { version = "0.4.4", features = ["sys_rng"] }
 subtle = "2.6.1"
 zeroize = { version = "1.9.2", features = ["derive"] }
 sha1 = "0.11.0"
-sha2 = "0.11.3"
+sha2 = { version = "0.11.3", features = ["zeroize"] }
 hmac = "0.13.0"
 hkdf = "0.13.0"
 chacha20poly1305 = { version = "0.11.0", features = ["getrandom", "zeroize"] }

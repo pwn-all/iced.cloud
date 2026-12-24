@@ -627,6 +627,14 @@ mod tests {
         }
     }
 
+    /// `Hkdf` and `Hmac` keep two hash states that yield the same keys as the secret itself. This
+    /// does not compile without the `zeroize` feature of `sha2`.
+    #[test]
+    fn hash_states_are_wiped_when_they_are_dropped() {
+        fn wiped<T: zeroize::ZeroizeOnDrop>() {}
+        wiped::<sha2::Sha384>();
+    }
+
     #[test]
     fn hybrid_pq_handshake_sas_and_transfer_roundtrip() {
         let ctx = sample_ctx();
