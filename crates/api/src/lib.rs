@@ -574,6 +574,76 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn session_cookies_alone_cannot_change_anything() {
+        let accounts = Arc::new(MemoryAccountRepository::new());
+        let user_id = uuid::Uuid::new_v4();
+        accounts
+            .create_user(user_id, "alice", "Alice")
+            .await
+            .unwrap();
+        let (app, state, _admin_repo) =
+            test_app_with(Arc::new(MemoryLinkRepository::new()), accounts);
+        let ip = "127.0.0.1".parse().unwrap();
+        let link = state
+            .links
+            .create_link(
+                serde_json::from_value(serde_json::json!({ "url": "https://example.org/doc" }))
+                    .unwrap(),
+                None,
+                ip,
+            )
+            .await
+            .unwrap();
+        let manage = state
+            .links
+            .authorize_management(&link.id, &link.admin_secret, ip)
+            .await
+            .unwrap();
+        let account = state
+            .accounts
+            .issue_session(user_id, "alice".into(), "Alice".into())
+            .await
+            .unwrap();
+        let link_path = format!("/api/v1/manage/links/{}", link.id);
+        let rotate_path = format!("{link_path}/rotate-key");
+        let manage_cookie = format!("iced_mgmt_session={}", manage.session_token);
+        let account_cookie = format!("iced_account_session={}", account.session_token);
+        for (method, path, cookie, csrf) in [
+            ("PATCH", &link_path, &manage_cookie, &manage.csrf_token),
+            ("POST", &rotate_path, &manage_cookie, &manage.csrf_token),
+            (
+                "POST",
+                &"/api/v1/accounts/logout".to_string(),
+                &account_cookie,
+                &account.csrf_token,
+            ),
+        ] {
+            let send = |token: Option<&str>| {
+                let mut req = Request::builder()
+                    .method(method)
+                    .uri(path)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::ORIGIN, "https://iced.cloud")
+                    .header(header::COOKIE, cookie);
+                if let Some(token) = token {
+                    req = req.header("x-csrf-token", token);
+                }
+                app.clone()
+                    .oneshot(with_peer(req.body(Body::from("{}")).unwrap()))
+            };
+            for wrong in [None, Some(""), Some("wrong")] {
+                let status = send(wrong).await.unwrap().status();
+                assert!(
+                    matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN),
+                    "{method} {path} with {wrong:?}: {status}"
+                );
+            }
+            let status = send(Some(csrf)).await.unwrap().status();
+            assert_eq!(status, StatusCode::OK, "{method} {path}");
+        }
+    }
+
+    #[tokio::test]
     async fn new_invitations_and_relay_credentials_are_limited_per_client() {
         let (app, state, _admin_repo) = test_app();
         for path in ["/api/v1/rooms/rotate", "/api/v1/rooms/ice"] {
@@ -889,6 +959,28 @@ mod tests {
             serde_json::from_slice(&login_resp.into_body().collect().await.unwrap().to_bytes())
                 .unwrap();
         let csrf = login_json["csrf_token"].as_str().unwrap().to_string();
+
+        // The cookie alone must not be enough to change settings
+        let no_csrf_resp = app
+            .clone()
+            .oneshot(with_peer(
+                Request::builder()
+                    .method(Method::PUT)
+                    .uri(format!("/api/v1/admin/{url_hash}/settings/pow"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::ORIGIN, "https://iced.cloud")
+                    .header(header::COOKIE, &cookie_pair)
+                    .body(Body::from(
+                        serde_json::to_string(&iced_storage::DynamicPowSettings::testing_default(
+                            8,
+                        ))
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(no_csrf_resp.status(), StatusCode::FORBIDDEN);
 
         // 7. Dynamic zero-restart PoW & link lifetime settings from admin panel:
         //    First verify out-of-range link lifetime (0 days) is rejected with 400
