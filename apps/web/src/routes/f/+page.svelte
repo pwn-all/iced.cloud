@@ -195,6 +195,7 @@
 	let hostPingTimer: ReturnType<typeof setInterval> | null = null;
 	let hostReconnectTimer: ReturnType<typeof setTimeout> | null = null;
 	let hostReconnectAttempts = 0;
+	let hostRefusedUntil = 0;
 	let hostAuthenticated = false;
 	let hostExplicitlyClosed = false;
 	const hostPakeBudget = new HostPakeBudget(MAX_HOST_PAKE_ATTEMPTS); // Independent host-side online PAKE cap (C-01)
@@ -256,6 +257,7 @@
 	let receiverProgressTimer: ReturnType<typeof setTimeout> | null = null;
 	// The room ended while files were still arriving over the data channel.
 	let receiverRoomEnded = '';
+	let receiverRejectedUntil = 0;
 	let receiverJoin: AbortController | null = null;
 	let receiverIceDiag: IceDiagSummary | null = null;
 
@@ -1255,7 +1257,10 @@
 				const reason = String(msg.message || 'Signaling error');
 				// Before the server accepts the host, an unavailable room is gone for good.
 				// Later the same code can mean a single receiver, and the reconnect decides.
-				if (msg.code === 'UNAUTHORIZED' || (msg.code === 'ROOM_UNAVAILABLE' && !hostAuthenticated)) {
+				if (msg.code === 'UNAUTHORIZED' && performance.now() > hostRefusedUntil) {
+					// Some servers answer a short outage like a takeover. Try once more after they hang up.
+					hostRefusedUntil = performance.now() + 60_000;
+				} else if (msg.code === 'UNAUTHORIZED' || (msg.code === 'ROOM_UNAVAILABLE' && !hostAuthenticated)) {
 					handleHostRoomEnded(reason);
 				} else {
 					errorMsg = reason;
@@ -2142,6 +2147,14 @@
 		endReceiverAttempt('Transfer cancelled and partial data discarded.');
 	}
 
+	function endRejectedReceiver() {
+		clearReceiverReconnectTimers();
+		closeReceiverPc();
+		receiverStage = 'rejected';
+		errorMsg = 'The host rejected your connection request.';
+		receiverWs?.close();
+	}
+
 	/** The transfer channel closed. Before the first file the host may still offer another route. */
 	function handleReceiverChannelClosed(pc: RTCPeerConnection) {
 		if (receiverPc !== pc || receiverSuspending) return;
@@ -2159,6 +2172,14 @@
 			closeReceiverPc();
 			mode = 'closed';
 			errorMsg = receiverRoomEnded;
+			return;
+		}
+		if (
+			performance.now() < receiverRejectedUntil &&
+			receiverPc === failedPc &&
+			receiverStage === 'transferring'
+		) {
+			endRejectedReceiver();
 			return;
 		}
 		if (
@@ -2180,10 +2201,10 @@
 		try {
 			// Suspend saver without aborting open disk/OPFS writer so exact byte offset + SHA-256 prefix survive sleep
 			const checkpoint = await saver.suspendForReconnect();
-			if (!checkpoint || receiverUserCancelled) {
-				if (!receiverUserCancelled) {
-					endReceiverAttempt('Connection lost before transfer could be checkpointed. Please restart.');
-				}
+			// The user or the host may have ended the attempt meanwhile.
+			if (receiverStage !== 'reconnecting') return;
+			if (!checkpoint) {
+				endReceiverAttempt('Connection lost before transfer could be checkpointed. Please restart.');
 				return;
 			}
 
@@ -2469,11 +2490,14 @@
 							receiverConnError = '';
 							expectReceiverProgress(60_000, 'The host did not start the transfer in time. Please try again.');
 						} else if (msg.type === 'peer_rejected') {
-							clearReceiverReconnectTimers();
-							closeReceiverPc();
-							receiverStage = 'rejected';
-							errorMsg = 'The host rejected your connection request.';
-							ws.close();
+							if (receiverStage === 'completed') return;
+							if (receiverStage === 'transferring') {
+								// A host that cancels closes the channel, too. Some servers also
+								// send this when only their record of this receiver ran out.
+								receiverRejectedUntil = performance.now() + 5_000;
+								return;
+							}
+							endRejectedReceiver();
 						} else if (msg.type === 'rtc_offer') {
 							const laneId = typeof msg.lane_id === 'number' ? msg.lane_id : 0;
 							const laneIncarnation =

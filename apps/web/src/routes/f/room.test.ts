@@ -482,19 +482,41 @@ describe('host connection to the server', () => {
 		expect(FakeSocket.all.length).toBe(2);
 	});
 
-	it.each([
-		['ROOM_UNAVAILABLE', 'This room has expired.'],
-		['UNAUTHORIZED', 'Superseded by a newer Host connection.']
-	])('stops when the server answers %s', async (code, message) => {
-		await openHost();
-		alive().close();
-		await vi.advanceTimersByTimeAsync(1500);
+	async function refused(code: string, message: string) {
 		alive().open();
 		await alive().receive({ type: 'error', code, message });
 		alive().close();
+		await settle();
+	}
+
+	it('stops when the server answers that the room is gone', async () => {
+		await openHost();
+		alive().close();
+		await vi.advanceTimersByTimeAsync(1500);
+		await refused('ROOM_UNAVAILABLE', 'This room has expired.');
 		await vi.advanceTimersByTimeAsync(120_000);
 		expect(FakeSocket.all.length).toBe(2);
-		expect(text()).toContain(message);
+		expect(text()).toContain('This room has expired.');
+	});
+
+	it('tries once more when the server refuses the host, because a short outage can look like this', async () => {
+		const taken = 'Superseded by a newer Host connection.';
+		await openHost();
+		alive().close();
+		await vi.advanceTimersByTimeAsync(1500);
+		await refused('UNAUTHORIZED', taken);
+		expect(text()).toContain('File Room');
+		await vi.advanceTimersByTimeAsync(15_000);
+		expect(FakeSocket.all.length).toBe(3);
+		alive().open();
+		await alive().receive({ type: 'authenticated', role: 'host', room_id: HOST.roomId, peer_id: HOST.hostPeerId });
+		expect(text()).toContain('File Room');
+
+		await refused('UNAUTHORIZED', taken);
+		await vi.advanceTimersByTimeAsync(120_000);
+		expect(FakeSocket.all.length).toBe(3);
+		expect(text()).toContain(taken);
+		expect(text()).not.toContain('File Room');
 	});
 
 	it('opens no connection after the page was left during startup', async () => {
@@ -696,6 +718,37 @@ describe('receiver during a transfer', () => {
 		expect(dc.readyState).toBe('open');
 		await dc.receive(chunkFrame(1, true), encodeFrame(FRAME_FILE_COMPLETE, new Uint8Array(), 1));
 		expect(dc.log()).toContain('transfer_complete_ack');
+	});
+
+	it('goes on when only the server ended its place in the room, and can still resume later', async () => {
+		const { ws, dc } = await receiving();
+		await ws.receive({ type: 'peer_rejected', peer_id: 'me' });
+		ws.close();
+		await vi.advanceTimersByTimeAsync(10_000);
+		expect(dc.readyState).toBe('open');
+		dc.close();
+		await settle();
+		expect(text()).toContain('Connection interrupted');
+	});
+
+	it.each([['before', true], ['after', false]])(
+		'says that the host declined when the channel closes %s the message', async (_order, channelFirst) => {
+			const { ws, dc } = await receiving();
+			if (channelFirst) dc.close();
+			await ws.receive({ type: 'peer_rejected', peer_id: 'me' });
+			if (!channelFirst) dc.close();
+			await vi.advanceTimersByTimeAsync(10_000);
+			expect(text()).toContain('Connection was declined by the Host.');
+			expect(FakeSocket.all.length).toBe(1);
+		}
+	);
+
+	it('keeps the finished transfer on the page when the host removes the receiver', async () => {
+		const { ws, dc } = await receiving();
+		await dc.receive(chunkFrame(1, true), encodeFrame(FRAME_FILE_COMPLETE, new Uint8Array(), 1));
+		await ws.receive({ type: 'peer_rejected', peer_id: 'me' });
+		expect(text()).toContain('ask the sender');
+		expect(text()).not.toContain('declined');
 	});
 
 	it('says that the room is closed when the channel ends with it', async () => {
