@@ -211,8 +211,10 @@ test.describe('iced.cloud UI & Legal E2E flows', () => {
 	});
 
 	test('File Sharing enforces weak PIN blocklist and accepts strong PIN', async ({ page }) => {
+		const worker = page.waitForEvent('worker', (w) => w.url().includes('crypto.worker'));
 		await page.goto('/file');
 		await expect(page.getByRole('region', { name: 'Drop files or folders here' })).toBeVisible();
+		await worker;
 
 		const fileInput = page.locator('input[type="file"]:not([webkitdirectory])');
 		await fileInput.setInputFiles({
@@ -326,7 +328,9 @@ test.describe('iced.cloud Full-Stack Link & WebRTC P2P E2E', () => {
 		try {
 			// 1. Host selects a 64 KiB binary file and creates an encrypted room
 			const payload = Buffer.alloc(64 * 1024, 0x5a);
+			const worker = hostPage.waitForEvent('worker', (w) => w.url().includes('crypto.worker'));
 			await hostPage.goto(`${targetOrigin}/file`);
+			await worker;
 			const fileInput = hostPage.locator('input[type="file"]:not([webkitdirectory])');
 			await fileInput.setInputFiles({
 				name: 'pq-webrtc-test.bin',
@@ -445,7 +449,9 @@ test.describe('iced.cloud Full-Stack Link & WebRTC P2P E2E', () => {
 			});
 
 			const payload = Buffer.alloc(64 * 1024, 0x3c);
+			const worker = hostPage.waitForEvent('worker', (w) => w.url().includes('crypto.worker'));
 			await hostPage.goto(`${targetOrigin}/file`);
+			await worker;
 			await hostPage
 				.locator('input[type="file"]:not([webkitdirectory])')
 				.setInputFiles({
