@@ -44,4 +44,11 @@ describe('selected backend', () => {
 			.toEqual(['https://one.example/x', '/x', 'https://two.example/x']);
 		expect(api.resolveSignalingWsUrl('https://one.example')).toBe('wss://one.example/api/v1/signaling');
 	});
+
+	it('refuses an address that the content policy of the page would block', async () => {
+		const api = await import('./api');
+		expect(api.setApiBaseUrl('http://localhost:8080')).toBe('http://localhost:8080');
+		expect(() => api.setApiBaseUrl('http://[::1]:8080')).toThrow();
+		expect(api.getApiBaseUrl()).toBe('http://localhost:8080');
+	});
 });

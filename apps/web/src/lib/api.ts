@@ -39,8 +39,8 @@ export function normalizeApiBaseUrl(raw: string): string | null {
 	if (!trimmed) return '';
 	try {
 		const u = new URL(trimmed);
-		const isLocal =
-			u.hostname === 'localhost' || u.hostname === '127.0.0.1' || u.hostname === '[::1]';
+		// Not [::1]: a content security policy cannot allow an IPv6 address.
+		const isLocal = u.hostname === 'localhost' || u.hostname === '127.0.0.1';
 		if (u.protocol !== 'https:' && !(u.protocol === 'http:' && isLocal)) {
 			return null;
 		}
