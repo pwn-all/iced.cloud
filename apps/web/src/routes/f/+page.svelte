@@ -610,17 +610,18 @@
 		for (const [key, entry] of hostResumeTickets.entries()) {
 			if (entry.expiresAt <= now) {
 				hostResumeTickets.delete(key);
-				updatePeer(entry.peerId, { mayReturn: false });
+				if (!hasResumeTicket(entry.peerId)) updatePeer(entry.peerId, { mayReturn: false });
 			}
 		}
 	}
 
+	const hasResumeTicket = (peerId: string) =>
+		Array.from(hostResumeTickets.values()).some((entry) => entry.peerId === peerId);
+
 	/** For a connection that ended: its receiver gets back in without a click while a ticket names it. */
 	function showWhetherPeerMayReturn(peerId: string) {
 		pruneExpiredResumeTickets();
-		updatePeer(peerId, {
-			mayReturn: Array.from(hostResumeTickets.values()).some((entry) => entry.peerId === peerId)
-		});
+		updatePeer(peerId, { mayReturn: hasResumeTicket(peerId) });
 	}
 
 	function revokeHostTicketsForPeer(peerId: string) {

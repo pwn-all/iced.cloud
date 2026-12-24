@@ -1624,6 +1624,22 @@ describe('resume ticket of the host', () => {
 		expect(button('End Transfer')).toBeUndefined();
 	});
 
+	it('can still be ended when only an older ticket of the receiver has run out', async () => {
+		const { ws } = await resuming();
+		const dc = connections().at(-1)!;
+		dc.open();
+		await settle();
+		await vi.advanceTimersByTimeAsync(180_000);
+		dc.close();
+		await settle();
+		await ws.receive({ type: 'peer_disconnected', peer_id: 'p2' });
+		await vi.advanceTimersByTimeAsync(421_000);
+		await click('End Transfer');
+		await authenticate(ws, 'p3');
+		await ws.receive(proof('p3', dc.frames[0].body!.ticket));
+		expect(ws.last('host_approve_peer')).toMatchObject({ peer_id: 'p2' });
+	});
+
 	it('is worthless after the host declined the receiver', async () => {
 		const { ws, ticket } = await resuming();
 		const dc = connections().at(-1)!;
