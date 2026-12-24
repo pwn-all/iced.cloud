@@ -61,16 +61,16 @@ if [[ "${ICED_ENABLE_OPENPHISH_FEED:-0}" == "1" ]]; then
   fetch_atomic "openphish.txt" "https://openphish.com/feed.txt" || true
 fi
 
-# 6. Optional: PhishTank verified online CSV (uses ICED_PHISHTANK_KEY if set)
+# 6. Optional: PhishTank verified online CSV (uses ICED_PHISHTANK_KEY, or the one in ICED_ENV_FILE)
+if [[ -z "${ICED_PHISHTANK_KEY:-}" && -r "${ICED_ENV_FILE:-}" ]]; then
+  ICED_PHISHTANK_KEY="$(sed -n 's/^ICED_PHISHTANK_KEY=//p' "${ICED_ENV_FILE}" | tail -n 1)"
+fi
 if [[ -n "${ICED_PHISHTANK_KEY:-}" ]]; then
   tmp_gz="${FEED_DIR}/.phishtank.csv.gz.tmp.$$"
   tmp_csv="${FEED_DIR}/.phishtank.csv.tmp.$$"
   if curl "${CURL_OPTS[@]}" -o "${tmp_gz}" "https://data.phishtank.com/data/${ICED_PHISHTANK_KEY}/online-valid.csv.gz"; then
     if gzip -dc "${tmp_gz}" > "${tmp_csv}" && [[ -s "${tmp_csv}" ]]; then
-      chmod 0640 "${tmp_csv}"
-      if id iced >/dev/null 2>&1; then
-        chown root:iced "${tmp_csv}" || true
-      fi
+      chmod 0644 "${tmp_csv}" # Public data, and the API runs as another user
       mv -f "${tmp_csv}" "${FEED_DIR}/phishtank.csv"
       echo "[ok] updated phishtank.csv ($(wc -l < "${FEED_DIR}/phishtank.csv") lines)"
     else
