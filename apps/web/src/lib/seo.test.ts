@@ -23,6 +23,14 @@ describe('SEO route metadata and AI discoverability', () => {
 		}
 	});
 
+	it('names the address of the server that serves the page', () => {
+		const seo = resolveRouteSeo('/link', 'https://share.example');
+		expect(seo.canonicalUrl).toBe('https://share.example/link');
+		expect(seo.jsonLd).toContain('https://share.example/link');
+		expect(seo.jsonLd).not.toContain('https://iced.cloud');
+		expect(resolveRouteSeo('/l', 'https://share.example').canonicalUrl).toBeNull();
+	});
+
 	it('strictly marks ephemeral, account, and hidden admin routes as noindex without canonical or JSON-LD', () => {
 		for (const route of noindexRoutes) {
 			const seo = resolveRouteSeo(route);

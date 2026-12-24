@@ -13,5 +13,7 @@ it.each([[true, 1], [false, 0]])('offers another backend only where the page may
 	const { default: Layout } = await import('./+layout.svelte');
 	const app = mount(Layout, { target: document.body });
 	expect([...document.querySelectorAll('button')].filter((b) => b.textContent!.includes('Backend:'))).toHaveLength(count);
+	const canonical = document.querySelector('link[rel=canonical]')!.getAttribute('href');
+	expect(canonical).toBe(isStatic ? 'https://iced.cloud/' : 'https://iced.test/');
 	await unmount(app);
 });

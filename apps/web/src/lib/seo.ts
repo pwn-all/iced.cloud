@@ -8,8 +8,8 @@ export interface RouteSeo {
 	suppressTitle?: boolean;
 }
 
-const SITE_ORIGIN = 'https://iced.cloud';
-export const OG_IMAGE_URL = `${SITE_ORIGIN}/og-image.jpg`;
+export const SITE_ORIGIN = 'https://iced.cloud';
+export const OG_IMAGE_PATH = '/og-image.jpg';
 export const OG_IMAGE_WIDTH = '1344';
 export const OG_IMAGE_HEIGHT = '756';
 export const OG_IMAGE_ALT =
@@ -84,7 +84,17 @@ function buildBreadcrumb(name: string, path: string) {
 	};
 }
 
-export function resolveRouteSeo(rawPathname: string): RouteSeo {
+/** `origin` is the address that serves the page: search engines drop a site that names another one as its own. */
+export function resolveRouteSeo(rawPathname: string, origin = SITE_ORIGIN): RouteSeo {
+	const seo = routeSeo(rawPathname);
+	return {
+		...seo,
+		canonicalUrl: seo.canonicalUrl?.replace(SITE_ORIGIN, origin) ?? null,
+		jsonLd: seo.jsonLd?.replaceAll(SITE_ORIGIN, origin) ?? null
+	};
+}
+
+function routeSeo(rawPathname: string): RouteSeo {
 	const pathname = rawPathname === '/' ? '/' : rawPathname.replace(/\/+$/, '');
 
 	// Hidden admin routes manage their own anti-enumeration title & noindex tag
