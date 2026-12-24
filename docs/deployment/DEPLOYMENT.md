@@ -23,6 +23,10 @@ sudo ./scripts/install.sh \
   --non-interactive
 ```
 
+### Choosing the domain
+
+The site tells browsers to use HTTPS only, for two years and for all subdomains (`Strict-Transport-Security: max-age=63072000; includeSubDomains; preload`). With `--domain example.com`, visitors of the site can no longer open `http://intranet.example.com`. Use a name of its own, such as `iced.example.com`, unless everything below the domain works over HTTPS.
+
 ### WebRTC connectivity
 
 The web app enables hosted STUN/TURN fallback for new rooms. The provider uses the selected API deployment. The sample environment and installer configure STUN and leave TURN unconfigured.

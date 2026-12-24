@@ -2,7 +2,7 @@
 
 ## Supported Versions & Audit Status
 
-`iced.cloud` v1.0 is currently in **pre-audit engineering release**. While all cryptographic primitives come from established Rust libraries (`x25519-dalek`, `ml-kem`, `spake2`, `hkdf`, `chacha20poly1305`; `ml-kem` and `spake2` never had an independent audit) and follow our documented threat model (`docs/threat-model/THREAT_MODEL.md`), **an independent third-party cryptographic and application security audit is required before declaring production readiness for high-stakes adversarial use**.
+`iced.cloud` is currently in **pre-audit engineering release**. While all cryptographic primitives come from established Rust libraries (`x25519-dalek`, `ml-kem`, `spake2`, `hkdf`, `chacha20poly1305`; `ml-kem` and `spake2` never had an independent audit) and follow our documented threat model (`docs/threat-model/THREAT_MODEL.md`), **an independent third-party cryptographic and application security audit is required before declaring production readiness for high-stakes adversarial use**.
 
 ## Security Architecture Summary
 

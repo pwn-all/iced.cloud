@@ -12,7 +12,7 @@
 ### Goals
 1. **Harvest-Now, Decrypt-Later (HNDL) Confidentiality:** Session traffic keys combine an ephemeral classical **X25519** shared secret with an ephemeral post-quantum **ML-KEM-768** (NIST FIPS 203) shared secret via **HKDF-SHA-384** with domain separation and full handshake transcript binding.
 2. **Password-Authenticated Peer Verification:** Host and Receiver authenticate using peer-to-peer **SPAKE2** over the Ed25519 group using the user-supplied PIN/password without ever sending the PIN, password, or a server-verifiable hash to the signaling server.
-3. **Host-Approved Per-Peer Isolation:** Each Receiver establishes an independent session with fresh ephemeral keys. No file manifest, metadata, or ICE/SDP is exchanged until PAKE succeeds and Host explicitly approves that peer.
+3. **Host-Approved Per-Peer Isolation:** Each Receiver establishes an independent session with fresh ephemeral keys. No file manifest, metadata, or ICE/SDP is exchanged until PAKE succeeds and Host explicitly approves that peer. The only exception is a receiver that returns to a transfer the Host already approved, see [Phase B](#phase-b--returning-to-an-approved-transfer).
 4. **Integrity, Ordering, & Anti-Replay:** Every manifest, control frame, and file chunk is encrypted with **XChaCha20-Poly1305** using direction-separated, purpose-separated keys, deterministic non-repeating nonces derived from monotonic 64-bit sequence numbers, and structured AAD.
 5. **Downgrade Prevention:** Protocol version (`1`), suite ID (`0x0001`), room ID, host peer ID, receiver peer ID, and all handshake public payloads are hashed into a running SHA-384 transcript digest bound into key derivation and mutual key confirmation MACs. No fallback to classical-only mode exists.
 
@@ -107,6 +107,16 @@ The SPAKE2 identities are `"host|" || ctx` and `"receiver|" || ctx`.
      - `lane_root` (48 bytes): `"iced.cloud/v1/lane-root"` (used exclusively by the parent control session to derive independent parallel bulk lanes)
    - Ephemeral private keys (`x25519_sk`, `mlkem_dk`, `ss_*`) are immediately zeroized. HKDF keeps the `PRK` as its keyed state, which is zeroized when it is dropped, at the latest with the handshake object.
    - Peer enters `AwaitingHostApproval`. Host displays peer metadata + **SAS fingerprint**. Only after Host clicks **Send** does signaling unlock SDP/ICE exchange.
+
+### Phase B — Returning to an Approved Transfer
+
+A receiver whose connection broke gets back in without another click by the Host and without a new comparison of the SAS. It must complete Phase A again, including the PIN/password, and then prove that it holds the resume ticket of the approved transfer.
+
+- **Ticket:** 256 random bits (64 hexadecimal digits) that Host creates for each connection and sends over the encrypted control lane after approval. Both pages keep it in memory only. The signaling server never sees it.
+- **Proof:** the receiver sends `SHA-256("iced.cloud/p2p-resume-proof/v1:" || ticket || ":" || session_id_hex)` through signaling. `session_id` comes from the new handshake, so a proof is useless in any other session, and somebody between the two peers, whose two sessions have different identifiers, cannot pass it on. Host compares it in constant time.
+- **Lifetime:** a ticket is valid while its connection exists and for 10 minutes after that. It admits one connection at a time: Host closes the previous connection when the ticket is used again.
+- **Revocation:** a completed or cancelled transfer, rejecting the peer, and closing or reloading the Host's page end it at once.
+- Without a valid proof, the receiver waits for the Host's click like any other, and the transfer starts from the beginning.
 
 ## 4. Record & File Chunk Encryption Format
 
