@@ -14,8 +14,9 @@ use iced_links::{CreateLinkRequest, ResolveLinkRequest};
 use iced_reputation::{LocalDenylistProvider, ReputationEngine};
 use iced_security::pow::solve_pow;
 use iced_storage::{
-    AdminRepository, DynamicPowSettings, EphemeralStore, PgAccountRepository, PgAdminRepository,
-    PgLinkRepository, RuntimePowSettings, ValkeyEphemeralStore,
+    AbuseReportInput, AdminRepository, AnalyticsEvent, AnalyticsGranularity, CreateLinkRecord,
+    DynamicPowSettings, EphemeralStore, LinkPolicyUpdate, LinkRepository, PgAccountRepository,
+    PgAdminRepository, PgLinkRepository, RuntimePowSettings, ValkeyEphemeralStore,
 };
 use sqlx::postgres::PgPoolOptions;
 use std::net::{IpAddr, Ipv4Addr};
@@ -731,4 +732,290 @@ async fn real_valkey_postgres_multi_replica_a_b_c_signaling_cas_rotation_pow_syn
         "replica must run cleanup and release lock cleanly when unlocked"
     );
     assert!(valkey.get("lock:cleanup:main").await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn real_postgres_failing_cleanup_is_reported_although_the_leader_lock_works() {
+    let Some((pool, _valkey)) = connect_real_stack().await else {
+        return;
+    };
+    // The maintenance database has advisory locks, but none of the tables
+    let empty = PgPoolOptions::new()
+        .connect_with((*pool.connect_options()).clone().database("postgres"))
+        .await
+        .unwrap();
+    let clock = Arc::new(SystemClock);
+    let ephemeral: Arc<dyn EphemeralStore> =
+        Arc::new(iced_storage::MemoryEphemeralStore::new(clock.clone()));
+    let state = AppState::assemble(
+        Arc::new(AppConfig::for_testing()),
+        clock,
+        Arc::new(PgLinkRepository::new(empty.clone())),
+        Arc::new(PgAccountRepository::new(empty.clone())),
+        Arc::new(PgAdminRepository::new(empty)),
+        ephemeral.clone(),
+        Arc::new(TestGeoIpProvider::new()),
+        Arc::new(TestIpIntelligence::default()),
+        Arc::new(ReputationEngine::new(vec![], ephemeral, false)),
+        Arc::new(RuntimePowSettings::new(
+            DynamicPowSettings::testing_default(8),
+        )),
+    )
+    .unwrap();
+
+    assert!(state.run_cleanup_cycle_as_leader(1).await);
+    let metrics = state
+        .metrics
+        .render_prometheus(&state.signaling.metrics_snapshot().await, 0);
+    assert!(metrics.contains("iced_cleanup_runs_total{outcome=\"failed\"} 1"));
+    assert!(metrics.contains("iced_cleanup_runs_total{outcome=\"success\"} 0"));
+}
+
+/// Store a link with a made-up envelope that lives for a day, and return its ID.
+async fn insert_link(repo: &PgLinkRepository, expires_in: chrono::Duration) -> String {
+    let id = iced_common::generate_public_id();
+    let now = Utc::now();
+    repo.reserve_issued_id(&id, iced_common::ResourceType::Link)
+        .await
+        .unwrap();
+    repo.create_link(CreateLinkRecord {
+        id: id.clone(),
+        owner_user_id: None,
+        envelope: iced_security::EncryptedUrlEnvelope {
+            destination_ciphertext: vec![1; 32],
+            destination_nonce: vec![2; 24],
+            wrapped_dek: vec![3; 48],
+            wrapped_dek_nonce: vec![4; 24],
+            kek_version: 1,
+        },
+        destination_scheme: "https".into(),
+        admin_verifier: vec![5; 32],
+        geo_allow_countries: vec![],
+        geo_block_countries: vec![],
+        block_tor: false,
+        block_vpn: false,
+        allowed_os: iced_common::OsPlatform::all(),
+        allow_tracking_params: false,
+        allowed_attribution_keys: vec![],
+        created_at: now,
+        expires_at: now + expires_in,
+        max_expires_at: now + chrono::Duration::days(1),
+        max_opens: None,
+        reputation_verdict: iced_common::ReputationVerdict::Safe,
+    })
+    .await
+    .unwrap();
+    id
+}
+
+#[tokio::test]
+async fn real_postgres_policy_edits_respect_expiry_and_wipe_finished_links() {
+    let Some((pool, _valkey)) = connect_real_stack().await else {
+        return;
+    };
+    let repo = PgLinkRepository::new(pool.clone());
+
+    let id = insert_link(&repo, chrono::Duration::minutes(5)).await;
+    let late = Utc::now() + chrono::Duration::minutes(6);
+    let revive = LinkPolicyUpdate {
+        expires_at: Some(late + chrono::Duration::hours(1)),
+        ..Default::default()
+    };
+    assert!(repo.update_policies(&id, late, revive).await.is_err());
+
+    let id = insert_link(&repo, chrono::Duration::hours(1)).await;
+    sqlx::query("UPDATE links SET successful_opens = 3 WHERE id = $1")
+        .bind(&id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let max_opens = |n| LinkPolicyUpdate {
+        max_opens: Some(Some(n)),
+        ..Default::default()
+    };
+    let edited = repo
+        .update_policies(&id, Utc::now(), max_opens(3))
+        .await
+        .unwrap();
+    assert_eq!(edited.status, iced_common::LinkStatus::Expired);
+    let (status, wiped): (String, bool) = sqlx::query_as(
+        "SELECT status, num_nonnulls(destination_ciphertext, destination_nonce, wrapped_dek, wrapped_dek_nonce) = 0 FROM links WHERE id = $1",
+    )
+    .bind(&id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!((status.as_str(), wiped), ("expired", true));
+    assert!(repo
+        .update_policies(&id, Utc::now(), max_opens(9))
+        .await
+        .is_err());
+}
+
+#[tokio::test]
+async fn real_postgres_analytics_deduplicate_labels_and_cap_their_number() {
+    let Some((pool, _valkey)) = connect_real_stack().await else {
+        return;
+    };
+    let repo = Arc::new(PgLinkRepository::new(pool.clone()));
+    let id = insert_link(&repo, chrono::Duration::hours(1)).await;
+    let open = |referrer: String, attribution: Vec<(String, String)>| {
+        let repo = repo.clone();
+        let event = AnalyticsEvent {
+            link_id: id.clone(),
+            timestamp: Utc::now(),
+            successful_open: true,
+            allowed_request: true,
+            blocked_request: false,
+            rejected_bot: false,
+            country: Some("DE".into()),
+            os: None,
+            browser_family: None,
+            device_category: None,
+            referrer_host: Some(referrer),
+            is_direct: false,
+            attribution,
+        };
+        async move { repo.record_analytics(event).await }
+    };
+
+    // `Source=X` and `source=x` arrive here as the same pair
+    let pair = ("source".to_string(), "x".to_string());
+    open("first.example".into(), vec![pair.clone(), pair])
+        .await
+        .expect("a repeated pair must not lose the event");
+
+    // Fill up to one label below the cap, then race new labels against it
+    sqlx::query(
+        "INSERT INTO link_analytics_dimensions (link_id, dimension, label, count)
+         SELECT $1, 'referrer', 'r' || i || '.example', 5 FROM generate_series(1, 498) i",
+    )
+    .bind(&id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let racers: Vec<_> = (0..8)
+        .map(|i| tokio::spawn(open(format!("late{i}.example"), vec![])))
+        .collect();
+    for r in racers {
+        r.await.unwrap().unwrap();
+    }
+    open("r7.example".into(), vec![]).await.unwrap();
+
+    let sum = repo
+        .get_analytics(&id, AnalyticsGranularity::Hour)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(sum.total_successful_opens, 10);
+    assert_eq!(sum.countries[0].count, 10);
+    assert_eq!(sum.attribution[0].count, 1);
+    assert_eq!(sum.referrers.len(), 501, "500 labels plus `other`");
+    let count = |label: &str| {
+        sum.referrers
+            .iter()
+            .find(|r| r.label == label)
+            .unwrap()
+            .count
+    };
+    assert_eq!(count("other"), 7);
+    assert_eq!(count("r7.example"), 6);
+}
+
+#[tokio::test]
+async fn real_postgres_abuse_reports_expire_lose_the_reporter_and_share_one_cap() {
+    let Some((pool, _valkey)) = connect_real_stack().await else {
+        return;
+    };
+    let repo = Arc::new(PgLinkRepository::new(pool.clone()));
+    let now = Utc::now();
+    sqlx::query("TRUNCATE abuse_reports")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let insert = |resource: &'static str,
+                  status: &'static str,
+                  reporter: &'static str,
+                  days: i64| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query(
+                "INSERT INTO abuse_reports (resource_id, resource_type, category, status, reporter_ip_hash, created_at, updated_at)
+                 VALUES ($1, 'room', 'spam', $2, $3, $4, $4)",
+            )
+            .bind(resource)
+            .bind(status)
+            .bind(reporter)
+            .bind(now - chrono::Duration::days(days))
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+    };
+    for status in ["open", "reviewing", "actioned", "dismissed"] {
+        insert("zzzzzz1", status, "h1", 91).await;
+    }
+    insert("zzzzzz2", "dismissed", "h1", 31).await;
+    for reporter in ["h1", "h1", "h2"] {
+        insert("zzzzzz3", "open", reporter, 2).await;
+    }
+    insert("zzzzzz3", "open", "h3", 0).await;
+
+    repo.purge_abuse_reports(now).await.unwrap();
+
+    let left: Vec<(String, String)> = sqlx::query_as(
+        "SELECT resource_id, reporter_ip_hash FROM abuse_reports WHERE resource_id LIKE 'zzzzzz%' ORDER BY created_at",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(left.len(), 4, "{left:?}");
+    assert!(left.iter().all(|(id, _)| id == "zzzzzz3"));
+    let hashes: Vec<&str> = left.iter().map(|(_, h)| h.as_str()).collect();
+    assert!(
+        !hashes.contains(&"h1") && !hashes.contains(&"h2"),
+        "{left:?}"
+    );
+    assert!(hashes.contains(&"h3"));
+    let distinct: std::collections::HashSet<_> = hashes.iter().collect();
+    assert_eq!(distinct.len(), 3, "moderators still see three reporters");
+
+    // One free slot: concurrent reports about different resources must not both take it
+    sqlx::query("TRUNCATE abuse_reports")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO abuse_reports (resource_id, resource_type, category)
+         SELECT 'zzzzzz4', 'room', 'spam' FROM generate_series(1, 99999)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let racers: Vec<_> = (0..8)
+        .map(|i| {
+            let repo = repo.clone();
+            tokio::spawn(async move {
+                repo.create_abuse_report(AbuseReportInput {
+                    resource_id: format!("yyyyyy{}", i + 1),
+                    resource_type: iced_common::ResourceType::Room,
+                    category: "spam".into(),
+                    details: String::new(),
+                    reporter_ip_hash: "h".into(),
+                })
+                .await
+                .unwrap()
+                .is_some()
+            })
+        })
+        .collect();
+    let mut stored = 0;
+    for r in racers {
+        stored += usize::from(r.await.unwrap());
+    }
+    sqlx::query("TRUNCATE abuse_reports")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(stored, 1);
 }

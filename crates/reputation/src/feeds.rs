@@ -160,6 +160,15 @@ impl ThreatFeedStore {
         self.snapshot.store(Arc::new(next));
     }
 
+    /// Undo `add_blocked_domain`, like a feed that drops a wrong entry.
+    pub fn remove_blocked_domain(&self, domain: &str) {
+        self.manual_domains.lock().unwrap().remove(domain);
+        let mut next = (**self.snapshot.load()).clone();
+        next.generation += 1;
+        next.blocked_suffixes.remove(domain);
+        self.snapshot.store(Arc::new(next));
+    }
+
     pub fn add_blocked_url(&self, raw_url: &str) {
         if let Ok(parsed) = Url::parse(raw_url) {
             let hash = sha256_bytes(&canonicalize_url(&parsed));

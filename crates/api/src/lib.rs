@@ -278,15 +278,23 @@ impl AppState {
         let (mut wiped_urls, mut purged_links, mut purged_domains, mut purged_abuse) =
             (0u64, 0u64, 0u64, 0u64);
 
-        if let Ok((wiped, deleted)) = self.links.run_cleanup().await {
-            wiped_urls = wiped;
-            purged_links = deleted;
-            if wiped > 0 || deleted > 0 {
-                tracing::info!(
-                    wiped_urls = wiped,
-                    purged_links = deleted,
-                    "Expiration cleanup cycle (leader)"
-                );
+        let mut failed = false;
+
+        match self.links.run_cleanup().await {
+            Ok((wiped, deleted)) => {
+                wiped_urls = wiped;
+                purged_links = deleted;
+                if wiped > 0 || deleted > 0 {
+                    tracing::info!(
+                        wiped_urls = wiped,
+                        purged_links = deleted,
+                        "Expiration cleanup cycle (leader)"
+                    );
+                }
+            }
+            Err(e) => {
+                failed = true;
+                tracing::error!(error = %e, "Failed to wipe or purge expired links");
             }
         }
 
@@ -307,19 +315,27 @@ impl AppState {
                     }
                 }
                 Err(e) => {
+                    failed = true;
                     tracing::warn!(error = %e, "Failed to purge stale domain reputation cache");
                 }
             }
-            if let Ok(purged) = self.links.purge_old_closed_abuse_reports(30).await {
-                purged_abuse = purged;
-                if purged > 0 {
-                    tracing::info!(
-                        purged_abuse_reports = purged,
-                        "Purged closed abuse reports older than 30 days (leader)"
-                    );
+            match self.links.purge_abuse_reports().await {
+                Ok(purged) => {
+                    purged_abuse = purged;
+                    if purged > 0 {
+                        tracing::info!(
+                            purged_abuse_reports = purged,
+                            "Purged abuse reports past their retention (leader)"
+                        );
+                    }
+                }
+                Err(e) => {
+                    failed = true;
+                    tracing::error!(error = %e, "Failed to purge abuse reports");
                 }
             }
         }
+        self.metrics.record_cleanup_run(!failed);
 
         self.metrics
             .record_cleanup_counts(wiped_urls, purged_links, purged_domains, purged_abuse);

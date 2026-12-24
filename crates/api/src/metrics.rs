@@ -23,6 +23,8 @@ pub struct AppMetrics {
 
     cleanup_leader_acquired: AtomicU64,
     cleanup_leader_skipped: AtomicU64,
+    cleanup_succeeded: AtomicU64,
+    cleanup_failed: AtomicU64,
     cleanup_wiped_urls: AtomicU64,
     cleanup_purged_links: AtomicU64,
     cleanup_purged_domains: AtomicU64,
@@ -52,6 +54,8 @@ impl AppMetrics {
             pow_sync_pg_reconcile: AtomicU64::new(0),
             cleanup_leader_acquired: AtomicU64::new(0),
             cleanup_leader_skipped: AtomicU64::new(0),
+            cleanup_succeeded: AtomicU64::new(0),
+            cleanup_failed: AtomicU64::new(0),
             cleanup_wiped_urls: AtomicU64::new(0),
             cleanup_purged_links: AtomicU64::new(0),
             cleanup_purged_domains: AtomicU64::new(0),
@@ -104,6 +108,15 @@ impl AppMetrics {
             self.cleanup_leader_acquired.fetch_add(1, Ordering::Relaxed);
         } else {
             self.cleanup_leader_skipped.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Outcome of the work itself; `record_cleanup_leader` only says who does it.
+    pub fn record_cleanup_run(&self, succeeded: bool) {
+        if succeeded {
+            self.cleanup_succeeded.fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.cleanup_failed.fetch_add(1, Ordering::Relaxed);
         }
     }
 
@@ -298,6 +311,19 @@ impl AppMetrics {
         out.push_str(&format!(
             "iced_cleanup_leader_total{{outcome=\"skipped\"}} {}\n",
             self.cleanup_leader_skipped.load(Ordering::Relaxed)
+        ));
+
+        out.push_str(
+            "# HELP iced_cleanup_runs_total Finished background cleanup cycles by outcome.\n",
+        );
+        out.push_str("# TYPE iced_cleanup_runs_total counter\n");
+        out.push_str(&format!(
+            "iced_cleanup_runs_total{{outcome=\"success\"}} {}\n",
+            self.cleanup_succeeded.load(Ordering::Relaxed)
+        ));
+        out.push_str(&format!(
+            "iced_cleanup_runs_total{{outcome=\"failed\"}} {}\n",
+            self.cleanup_failed.load(Ordering::Relaxed)
         ));
 
         out.push_str(

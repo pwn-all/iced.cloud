@@ -167,8 +167,17 @@ pub struct UpdateLinkPolicyRequest {
     pub block_vpn: Option<bool>,
     pub allowed_os: Option<Vec<OsPlatform>>,
     pub expires_at: Option<DateTime<Utc>>,
+    /// Missing keeps the limit, `null` removes it.
+    #[serde(default, deserialize_with = "present_or_null")]
     pub max_opens: Option<Option<i64>>,
     pub allowed_attribution_keys: Option<Vec<String>>,
+}
+
+/// Serde reads `null` as a missing field unless told otherwise.
+fn present_or_null<'de, D: serde::Deserializer<'de>>(
+    de: D,
+) -> Result<Option<Option<i64>>, D::Error> {
+    Option::deserialize(de).map(Some)
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -727,24 +736,22 @@ impl LinkService {
 
         // Reject known preview/scraper bots without consuming open limit
         if client_env.is_known_bot {
-            let _ = self
-                .repo
-                .record_analytics(AnalyticsEvent {
-                    link_id: req.id.clone(),
-                    timestamp: now,
-                    successful_open: false,
-                    allowed_request: false,
-                    blocked_request: true,
-                    rejected_bot: true,
-                    country: None,
-                    os: None,
-                    browser_family: None,
-                    device_category: None,
-                    referrer_host: None,
-                    is_direct: false,
-                    attribution: vec![],
-                })
-                .await;
+            self.record_analytics(AnalyticsEvent {
+                link_id: req.id.clone(),
+                timestamp: now,
+                successful_open: false,
+                allowed_request: false,
+                blocked_request: true,
+                rejected_bot: true,
+                country: None,
+                os: None,
+                browser_family: None,
+                device_category: None,
+                referrer_host: None,
+                is_direct: false,
+                attribution: vec![],
+            })
+            .await;
             return Err(ApiError::new(
                 ErrorCode::PowRequired,
                 "Automated preview or bot requests are not permitted to resolve links.",
@@ -838,7 +845,7 @@ impl LinkService {
         }
 
         // 7b. Defense-in-depth BEFORE consuming open: peek-decrypt, re-validate syntax/DNS, and run
-        // fast local threat-feed + heuristic recheck so newly-compromised links are blocked WITHOUT
+        // fast local threat-feed + heuristic recheck so newly-compromised links are refused WITHOUT
         // burning a one-time open or returning a malicious URL!
         let peek_envelope = link
             .envelope
@@ -856,20 +863,17 @@ impl LinkService {
         let validated_dest = match validate_destination_url(&peeked_dest, &self.own_public_host) {
             Ok(v) => v,
             Err(_) => {
-                let _ = self.repo.mark_malicious(&req.id).await;
                 return Err(ApiError::new(
                     ErrorCode::UnsafeDestination,
-                    "This link has been disabled because its destination violates security policy.",
+                    "This link cannot be opened because its destination violates security policy.",
                 ));
             }
         };
+        // A refusal below applies to this visit only. DNS answers and feed entries can be wrong for
+        // a while, and nobody could undo a stored block; moderators block links permanently.
         if self.config.production_mode {
             match verify_dns_dual_public(&validated_dest.url).await {
                 Ok(_) => {}
-                Err(e) if e.code == ErrorCode::UnsafeDestination => {
-                    let _ = self.repo.mark_malicious(&req.id).await;
-                    return Err(e);
-                }
                 Err(e) if e.code == ErrorCode::InvalidUrl => {
                     return Err(ApiError::new(ErrorCode::UnsafeDestination, e.message));
                 }
@@ -879,10 +883,9 @@ impl LinkService {
 
         let live_local_rep = self.reputation.assess_local(&validated_dest.url).await;
         if live_local_rep.verdict == ReputationVerdict::Malicious {
-            let _ = self.repo.mark_malicious(&req.id).await;
             return Err(ApiError::new(
                 ErrorCode::UnsafeDestination,
-                "This link has been disabled because its destination is flagged as unsafe (phishing or malware).",
+                "This link cannot be opened because its destination is flagged as unsafe (phishing or malware).",
             ));
         }
 
@@ -939,24 +942,22 @@ impl LinkService {
         let attribution =
             sanitize_attribution_params(&req.attribution, &link.allowed_attribution_keys);
 
-        let _ = self
-            .repo
-            .record_analytics(AnalyticsEvent {
-                link_id: req.id.clone(),
-                timestamp: now,
-                successful_open: true,
-                allowed_request: true,
-                blocked_request: false,
-                rejected_bot: false,
-                country: detected_country.map(|c| c.as_str().to_string()),
-                os: Some(client_env.os.as_str().to_string()),
-                browser_family: Some(client_env.browser_family),
-                device_category: Some(client_env.device_category.as_str().to_string()),
-                referrer_host,
-                is_direct,
-                attribution,
-            })
-            .await;
+        self.record_analytics(AnalyticsEvent {
+            link_id: req.id.clone(),
+            timestamp: now,
+            successful_open: true,
+            allowed_request: true,
+            blocked_request: false,
+            rejected_bot: false,
+            country: detected_country.map(|c| c.as_str().to_string()),
+            os: Some(client_env.os.as_str().to_string()),
+            browser_family: Some(client_env.browser_family),
+            device_category: Some(client_env.device_category.as_str().to_string()),
+            referrer_host,
+            is_direct,
+            attribution,
+        })
+        .await;
 
         Ok(ResolveLinkResponse {
             destination_url,
@@ -966,25 +967,29 @@ impl LinkService {
         })
     }
 
+    async fn record_analytics(&self, event: AnalyticsEvent) {
+        if let Err(e) = self.repo.record_analytics(event).await {
+            tracing::warn!(error = %e, "Analytics event was not recorded");
+        }
+    }
+
     async fn record_blocked(&self, link_id: &str, now: DateTime<Utc>) {
-        let _ = self
-            .repo
-            .record_analytics(AnalyticsEvent {
-                link_id: link_id.to_string(),
-                timestamp: now,
-                successful_open: false,
-                allowed_request: false,
-                blocked_request: true,
-                rejected_bot: false,
-                country: None,
-                os: None,
-                browser_family: None,
-                device_category: None,
-                referrer_host: None,
-                is_direct: false,
-                attribution: vec![],
-            })
-            .await;
+        self.record_analytics(AnalyticsEvent {
+            link_id: link_id.to_string(),
+            timestamp: now,
+            successful_open: false,
+            allowed_request: false,
+            blocked_request: true,
+            rejected_bot: false,
+            country: None,
+            os: None,
+            browser_family: None,
+            device_category: None,
+            referrer_host: None,
+            is_direct: false,
+            attribution: vec![],
+        })
+        .await;
     }
 
     /// Exchange `(link_id, admin_secret)` for a short-lived capability management session.
@@ -1266,6 +1271,7 @@ impl LinkService {
             .repo
             .update_policies(
                 &existing.id,
+                self.clock.now(),
                 LinkPolicyUpdate {
                     status: req.status,
                     geo_allow_countries: next_allow,
@@ -1711,18 +1717,14 @@ impl LinkService {
         self.repo
             .purge_expired(self.clock.now())
             .await
-            .map_err(|_| ApiError::new(ErrorCode::InternalError, "Cleanup failed."))
+            .map_err(|e| ApiError::new(ErrorCode::InternalError, format!("Cleanup failed: {e}")))
     }
 
-    pub async fn purge_old_closed_abuse_reports(
-        &self,
-        retention_days: u64,
-    ) -> Result<u64, ApiError> {
-        let cutoff = self.clock.now() - Duration::days(retention_days.max(1) as i64);
+    pub async fn purge_abuse_reports(&self) -> Result<u64, ApiError> {
         self.repo
-            .purge_old_closed_abuse_reports(cutoff)
+            .purge_abuse_reports(self.clock.now())
             .await
-            .map_err(|_| ApiError::new(ErrorCode::InternalError, "Abuse cleanup failed."))
+            .map_err(|e| ApiError::new(ErrorCode::InternalError, format!("Cleanup failed: {e}")))
     }
 }
 
@@ -2320,7 +2322,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn malicious_after_creation_blocks_resolve_without_consuming_open() {
+    async fn listed_after_creation_is_refused_without_consuming_open_until_delisted() {
         let f = build_fixture();
         let ip: IpAddr = "198.51.100.10".parse().unwrap();
 
@@ -2331,49 +2333,109 @@ mod tests {
         // Domain becomes malicious in local threat feeds AFTER link creation!
         f.feeds.add_blocked_domain("later-compromised.example");
 
-        let hdrs = RequestHeadersContext {
-            client_ip: ip,
-            user_agent: Some("Mozilla/5.0 (Linux) Firefox/131.0"),
-            sec_ch_ua_platform: Some("\"Linux\""),
-            sec_ch_ua_mobile: Some("?0"),
+        let open = || async {
+            let hdrs = || RequestHeadersContext {
+                client_ip: ip,
+                user_agent: Some("Mozilla/5.0 (Linux) Firefox/131.0"),
+                sec_ch_ua_platform: Some("\"Linux\""),
+                sec_ch_ua_mobile: Some("?0"),
+            };
+            let ch = f
+                .service
+                .issue_pow_challenge(&created.id, "s1", hdrs())
+                .await
+                .unwrap();
+            f.service
+                .resolve_link(
+                    ResolveLinkRequest {
+                        id: created.id.clone(),
+                        pow: solve_pow(&ch),
+                        client_session: "s1".into(),
+                        referrer: None,
+                        attribution: BTreeMap::new(),
+                        platform_hint: None,
+                    },
+                    hdrs(),
+                )
+                .await
         };
-        let ch = f
+        assert_eq!(open().await.unwrap_err().code, ErrorCode::UnsafeDestination);
+
+        // Refused without using up the open, and only for as long as the feed lists the domain
+        let stored = f.repo.get_link(&created.id).await.unwrap().unwrap();
+        assert_eq!(stored.status, LinkStatus::Active);
+        assert_eq!(stored.successful_opens, 0);
+        f.feeds.remove_blocked_domain("later-compromised.example");
+        assert!(open().await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn policy_edits_cannot_revive_a_finished_link_or_keep_its_destination() {
+        let f = build_fixture();
+        let ip: IpAddr = "198.51.100.10".parse().unwrap();
+        let edit = |id: String, body: serde_json::Value| {
+            let f = &f;
+            async move {
+                let link = f.repo.get_link(&id).await.unwrap().unwrap();
+                f.service
+                    .update_policies(&link, serde_json::from_value(body).unwrap())
+                    .await
+            }
+        };
+
+        // Expired, but the cleanup worker has not run yet
+        let mut req = default_create_req("https://example.org/expired");
+        req.expires_at = Some(f.clock.now() + Duration::minutes(5));
+        let expired = f.service.create_link(req, None, ip).await.unwrap();
+        f.clock.advance(Duration::minutes(6));
+        let later = f.clock.now() + Duration::hours(1);
+        assert_eq!(
+            edit(expired.id, serde_json::json!({ "expires_at": later }))
+                .await
+                .unwrap_err()
+                .code,
+            ErrorCode::PolicyConflict
+        );
+
+        // Lowering the limit to the opens already used finishes the link at once
+        let link = f
             .service
-            .issue_pow_challenge(
-                &created.id,
-                "s1",
-                RequestHeadersContext {
-                    client_ip: ip,
-                    user_agent: Some("Mozilla/5.0 (Linux) Firefox/131.0"),
-                    sec_ch_ua_platform: Some("\"Linux\""),
-                    sec_ch_ua_mobile: Some("?0"),
-                },
-            )
+            .create_link(default_create_req("https://example.org/used"), None, ip)
             .await
             .unwrap();
-        let sol = solve_pow(&ch);
-
-        let err = f
-            .service
-            .resolve_link(
-                ResolveLinkRequest {
-                    id: created.id.clone(),
-                    pow: sol,
-                    client_session: "s1".into(),
-                    referrer: None,
-                    attribution: BTreeMap::new(),
-                    platform_hint: None,
-                },
-                hdrs,
-            )
+        let policy = iced_storage::EvaluatedLinkPolicy {
+            geo_allow_countries: vec![],
+            geo_block_countries: vec![],
+            block_tor: false,
+            block_vpn: false,
+            allowed_os: OsPlatform::all(),
+        };
+        f.repo
+            .atomic_consume_open(&link.id, f.clock.now(), &policy, &|_| Ok("x".into()))
             .await
-            .unwrap_err();
-        assert_eq!(err.code, ErrorCode::UnsafeDestination);
+            .unwrap();
+        let info = edit(link.id.clone(), serde_json::json!({ "max_opens": 1 }))
+            .await
+            .unwrap();
+        assert_eq!(info.status, LinkStatus::Expired);
+        let stored = f.repo.get_link(&link.id).await.unwrap().unwrap();
+        assert!(stored.envelope.is_none());
+        assert!(edit(link.id, serde_json::json!({ "max_opens": 5 }))
+            .await
+            .is_err());
 
-        // Link was marked malicious AND successful_opens remained 0 (open NOT consumed!)
-        let stored = f.repo.get_link(&created.id).await.unwrap().unwrap();
-        assert_eq!(stored.status, LinkStatus::BlockedMalicious);
-        assert_eq!(stored.successful_opens, 0);
+        // `null` removes the limit, a missing field keeps it
+        let mut req = default_create_req("https://example.org/limited");
+        req.max_opens = Some(3);
+        let limited = f.service.create_link(req, None, ip).await.unwrap();
+        let info = edit(limited.id.clone(), serde_json::json!({ "block_tor": true }))
+            .await
+            .unwrap();
+        assert_eq!(info.max_opens, Some(3));
+        let info = edit(limited.id, serde_json::json!({ "max_opens": null }))
+            .await
+            .unwrap();
+        assert_eq!(info.max_opens, None);
     }
 
     #[tokio::test]
@@ -2587,11 +2649,12 @@ mod tests {
         );
 
         // 5. Once blocked malicious, owner cannot reactivate via update_policies (C4 guard)
-        assert!(f.repo.mark_malicious(&created.id).await.unwrap());
+        f.repo.block_link(&created.id).await;
         let conflict = f
             .repo
             .update_policies(
                 &created.id,
+                f.clock.now(),
                 LinkPolicyUpdate {
                     status: Some(LinkStatus::Active),
                     geo_allow_countries: None,
@@ -2622,6 +2685,7 @@ mod tests {
         f.repo
             .update_policies(
                 &created.id,
+                f.clock.now(),
                 LinkPolicyUpdate {
                     status: None,
                     geo_allow_countries: None,
@@ -2660,6 +2724,7 @@ mod tests {
         f.repo
             .update_policies(
                 &created.id,
+                f.clock.now(),
                 LinkPolicyUpdate {
                     status: None,
                     geo_allow_countries: Some(vec!["DE".into()]),

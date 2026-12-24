@@ -1,10 +1,10 @@
 use async_trait::async_trait;
-use chrono::{DateTime, Timelike, Utc};
+use chrono::{DateTime, Duration, Timelike, Utc};
 use iced_common::{LinkStatus, OsPlatform, ReputationVerdict, ResourceType};
 use iced_security::EncryptedUrlEnvelope;
 use serde::{Deserialize, Serialize};
 use sqlx::{pool::PoolConnection, PgPool, Postgres, Row};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use thiserror::Error;
 use tokio::sync::Mutex;
 use uuid::Uuid;
@@ -67,7 +67,68 @@ pub struct LinkRecord {
     pub reputation_checked_at: DateTime<Utc>,
 }
 
-#[derive(Debug, Clone)]
+impl LinkRecord {
+    fn is_finished(&self, now: DateTime<Utc>) -> bool {
+        self.expires_at <= now
+            || self
+                .max_opens
+                .is_some_and(|max| self.successful_opens >= max)
+    }
+
+    /// Apply an owner's edit; see `LinkRepository::update_policies`.
+    fn apply_update(
+        &mut self,
+        now: DateTime<Utc>,
+        update: LinkPolicyUpdate,
+    ) -> Result<(), StorageError> {
+        // Owners can NEVER overwrite `BlockedMalicious` / `Expired` / `Deleted`!
+        if !matches!(self.status, LinkStatus::Active | LinkStatus::Paused) || self.is_finished(now)
+        {
+            return Err(StorageError::Conflict(
+                "Expired, blocked or deleted links cannot be modified.".into(),
+            ));
+        }
+        if let Some(st) = update.status {
+            if !matches!(st, LinkStatus::Active | LinkStatus::Paused) {
+                return Err(StorageError::Conflict(
+                    "Link status cannot be modified in its current state.".into(),
+                ));
+            }
+            self.status = st;
+        }
+        if let Some(ga) = update.geo_allow_countries {
+            self.geo_allow_countries = ga;
+        }
+        if let Some(gb) = update.geo_block_countries {
+            self.geo_block_countries = gb;
+        }
+        if let Some(bt) = update.block_tor {
+            self.block_tor = bt;
+        }
+        if let Some(bv) = update.block_vpn {
+            self.block_vpn = bv;
+        }
+        if let Some(os) = update.allowed_os {
+            self.allowed_os = os;
+        }
+        if let Some(exp) = update.expires_at {
+            self.expires_at = exp.min(self.max_expires_at);
+        }
+        if let Some(mo) = update.max_opens {
+            self.max_opens = mo;
+        }
+        if let Some(ak) = update.allowed_attribution_keys {
+            self.allowed_attribution_keys = ak;
+        }
+        if self.is_finished(now) {
+            self.status = LinkStatus::Expired;
+            self.envelope = None;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Default)]
 pub struct LinkPolicyUpdate {
     pub status: Option<LinkStatus>,
     pub geo_allow_countries: Option<Vec<String>>,
@@ -163,6 +224,15 @@ pub struct AbuseReportInput {
 
 pub const MAX_STORED_REPORTS_PER_RESOURCE: i64 = 100;
 pub const MAX_STORED_REPORTS_GLOBAL: i64 = 100_000;
+/// Every report goes after this many days, whatever its status.
+const ABUSE_REPORT_RETENTION_DAYS: i64 = 90;
+/// Reports closed by a moderator go this many days after their last change.
+const CLOSED_ABUSE_REPORT_RETENTION_DAYS: i64 = 30;
+/// Length of the longest per-reporter limit; afterwards the hash has no use.
+const REPORTER_HASH_RETENTION_HOURS: i64 = 24;
+/// Distinct labels kept per link and dimension; further ones are counted as `other`.
+const MAX_LABELS_PER_DIMENSION: i64 = 500;
+const OTHER_LABEL: &str = "other";
 
 /// Fixed 64-bit PostgreSQL session advisory lock key (`"icedclnu"` in ASCII).
 const PG_CLEANUP_ADVISORY_LOCK_KEY: i64 = 0x6963_6564_636c_6e75;
@@ -236,9 +306,13 @@ pub trait LinkRepository: Send + Sync {
         now: DateTime<Utc>,
     ) -> Result<bool, StorageError>;
 
+    /// Apply an owner's edit. A link that is already expired or used up at `now` cannot be edited
+    /// (it may only be waiting for cleanup); an edit that itself expires or uses up the link wipes
+    /// the destination in the same transaction.
     async fn update_policies(
         &self,
         id: &str,
+        now: DateTime<Utc>,
         update: LinkPolicyUpdate,
     ) -> Result<LinkRecord, StorageError>;
 
@@ -259,8 +333,6 @@ pub trait LinkRepository: Send + Sync {
         Ok(Some(CleanupAdvisoryLockGuard::Noop))
     }
 
-    async fn mark_malicious(&self, id: &str) -> Result<bool, StorageError>;
-
     async fn record_analytics(&self, event: AnalyticsEvent) -> Result<(), StorageError>;
     async fn get_analytics(
         &self,
@@ -280,11 +352,9 @@ pub trait LinkRepository: Send + Sync {
         report: AbuseReportInput,
     ) -> Result<Option<Uuid>, StorageError>;
 
-    /// Purge closed (`actioned` / `dismissed`) abuse reports older than `cutoff` in bounded batches.
-    async fn purge_old_closed_abuse_reports(
-        &self,
-        cutoff: DateTime<Utc>,
-    ) -> Result<u64, StorageError>;
+    /// Replace reporter hashes older than `REPORTER_HASH_RETENTION_HOURS` and purge abuse reports
+    /// past their retention (closed ones earlier than open ones) in bounded batches.
+    async fn purge_abuse_reports(&self, now: DateTime<Utc>) -> Result<u64, StorageError>;
 
     /// Periodic cleanup: wipe destination ciphertexts past `expires_at`,
     /// and delete links + analytics past `max_expires_at` (preserving `issued_ids`).
@@ -649,6 +719,7 @@ impl LinkRepository for PgLinkRepository {
     async fn update_policies(
         &self,
         id: &str,
+        now: DateTime<Utc>,
         update: LinkPolicyUpdate,
     ) -> Result<LinkRecord, StorageError> {
         let mut tx = self
@@ -681,49 +752,8 @@ impl LinkRepository for PgLinkRepository {
 
         let mut current = row_to_link(&row);
 
-        // Enforce status invariants atomically inside the FOR UPDATE transaction:
-        // owners can NEVER overwrite `BlockedMalicious` / `Expired` / `Deleted`!
-        if let Some(st) = update.status {
-            if !matches!(current.status, LinkStatus::Active | LinkStatus::Paused)
-                || !matches!(st, LinkStatus::Active | LinkStatus::Paused)
-            {
-                return Err(StorageError::Conflict(
-                    "Link status cannot be modified in its current state.".into(),
-                ));
-            }
-            current.status = st;
-        } else if matches!(
-            current.status,
-            LinkStatus::BlockedMalicious | LinkStatus::Deleted
-        ) {
-            return Err(StorageError::Conflict(
-                "Blocked or deleted links cannot be modified.".into(),
-            ));
-        }
-        if let Some(ga) = update.geo_allow_countries {
-            current.geo_allow_countries = ga;
-        }
-        if let Some(gb) = update.geo_block_countries {
-            current.geo_block_countries = gb;
-        }
-        if let Some(bt) = update.block_tor {
-            current.block_tor = bt;
-        }
-        if let Some(bv) = update.block_vpn {
-            current.block_vpn = bv;
-        }
-        if let Some(os) = update.allowed_os {
-            current.allowed_os = os;
-        }
-        if let Some(exp) = update.expires_at {
-            current.expires_at = exp.min(current.max_expires_at);
-        }
-        if let Some(mo) = update.max_opens {
-            current.max_opens = mo;
-        }
-        if let Some(ak) = update.allowed_attribution_keys {
-            current.allowed_attribution_keys = ak;
-        }
+        // Evaluated inside the FOR UPDATE transaction
+        current.apply_update(now, update)?;
 
         let os_strings: Vec<String> = current
             .allowed_os
@@ -742,7 +772,11 @@ impl LinkRepository for PgLinkRepository {
                 allowed_os = $7,
                 expires_at = $8,
                 max_opens = $9,
-                allowed_attribution_keys = $10
+                allowed_attribution_keys = $10,
+                destination_ciphertext = CASE WHEN $11 THEN NULL ELSE destination_ciphertext END,
+                destination_nonce = CASE WHEN $11 THEN NULL ELSE destination_nonce END,
+                wrapped_dek = CASE WHEN $11 THEN NULL ELSE wrapped_dek END,
+                wrapped_dek_nonce = CASE WHEN $11 THEN NULL ELSE wrapped_dek_nonce END
             WHERE id = $1
               AND status IN ('active', 'paused')
             "#,
@@ -757,6 +791,7 @@ impl LinkRepository for PgLinkRepository {
         .bind(current.expires_at)
         .bind(current.max_opens)
         .bind(&current.allowed_attribution_keys)
+        .bind(current.envelope.is_none())
         .execute(&mut *tx)
         .await
         .map_err(|e| StorageError::Database(e.to_string()))?
@@ -827,23 +862,6 @@ impl LinkRepository for PgLinkRepository {
         } else {
             Ok(None)
         }
-    }
-
-    async fn mark_malicious(&self, id: &str) -> Result<bool, StorageError> {
-        let res = sqlx::query(
-            r#"
-            UPDATE links
-            SET status = 'blocked_malicious',
-                reputation_verdict = 'malicious',
-                reputation_checked_at = NOW()
-            WHERE id = $1
-            "#,
-        )
-        .bind(id)
-        .execute(&self.pool)
-        .await
-        .map_err(|e| StorageError::Database(e.to_string()))?;
-        Ok(res.rows_affected() > 0)
     }
 
     async fn record_analytics(&self, event: AnalyticsEvent) -> Result<(), StorageError> {
@@ -943,10 +961,20 @@ impl LinkRepository for PgLinkRepository {
             }
 
             if !dim_names.is_empty() {
+                // The totals row locked above serializes events per link, so the cap holds under load
                 sqlx::query(
                     r#"
                     INSERT INTO link_analytics_dimensions (link_id, dimension, label, count)
-                    SELECT $1, d.dim, d.lbl, 1
+                    SELECT DISTINCT $1, d.dim, CASE
+                        WHEN EXISTS (
+                            SELECT 1 FROM link_analytics_dimensions k
+                            WHERE k.link_id = $1 AND k.dimension = d.dim AND k.label = d.lbl
+                        ) OR (
+                            SELECT COUNT(*) FROM link_analytics_dimensions k
+                            WHERE k.link_id = $1 AND k.dimension = d.dim
+                        ) < $4 THEN d.lbl
+                        ELSE $5
+                    END, 1
                     FROM UNNEST($2::text[], $3::text[]) AS d(dim, lbl)
                     ON CONFLICT (link_id, dimension, label) DO UPDATE SET
                         count = link_analytics_dimensions.count + 1
@@ -955,6 +983,8 @@ impl LinkRepository for PgLinkRepository {
                 .bind(&event.link_id)
                 .bind(&dim_names)
                 .bind(&dim_labels)
+                .bind(MAX_LABELS_PER_DIMENSION)
+                .bind(OTHER_LABEL)
                 .execute(&mut *tx)
                 .await
                 .map_err(|e| StorageError::Database(e.to_string()))?;
@@ -1158,9 +1188,8 @@ impl LinkRepository for PgLinkRepository {
             .await
             .map_err(|e| StorageError::Database(e.to_string()))?;
 
-        // Serialize concurrent abuse inserts for the same resource to prevent cap races
-        sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1))")
-            .bind(format!("{rt}:{}", report.resource_id))
+        // One lock for all reports: the global cap below counts across resources
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtext('abuse_reports'))")
             .execute(&mut *tx)
             .await
             .map_err(|e| StorageError::Database(e.to_string()))?;
@@ -1234,23 +1263,43 @@ impl LinkRepository for PgLinkRepository {
         Ok(Some(row.get("id")))
     }
 
-    async fn purge_old_closed_abuse_reports(
-        &self,
-        cutoff: DateTime<Utc>,
-    ) -> Result<u64, StorageError> {
+    async fn purge_abuse_reports(&self, now: DateTime<Utc>) -> Result<u64, StorageError> {
+        // Keeps reporters countable per resource without keeping anything derived from their address
+        sqlx::query(
+            r#"
+            UPDATE abuse_reports r
+            SET reporter_ip_hash = g.anonymous
+            FROM (
+                SELECT resource_type, resource_id, reporter_ip_hash,
+                       'anon:' || MIN(id::text) AS anonymous
+                FROM abuse_reports
+                WHERE created_at < $1 AND reporter_ip_hash <> '' AND reporter_ip_hash NOT LIKE 'anon:%'
+                GROUP BY resource_type, resource_id, reporter_ip_hash
+            ) g
+            WHERE r.created_at < $1
+              AND r.resource_type = g.resource_type
+              AND r.resource_id = g.resource_id
+              AND r.reporter_ip_hash = g.reporter_ip_hash
+            "#,
+        )
+        .bind(now - Duration::hours(REPORTER_HASH_RETENTION_HOURS))
+        .execute(&self.pool)
+        .await
+        .map_err(|e| StorageError::Database(e.to_string()))?;
+
         let deleted = sqlx::query(
             r#"
             DELETE FROM abuse_reports
             WHERE id IN (
                 SELECT id FROM abuse_reports
-                WHERE status IN ('actioned', 'dismissed')
-                  AND updated_at < $1
-                ORDER BY updated_at ASC
+                WHERE created_at < $1
+                   OR (status IN ('actioned', 'dismissed') AND updated_at < $2)
                 LIMIT 1000
             )
             "#,
         )
-        .bind(cutoff)
+        .bind(now - Duration::days(ABUSE_REPORT_RETENTION_DAYS))
+        .bind(now - Duration::days(CLOSED_ABUSE_REPORT_RETENTION_DAYS))
         .execute(&self.pool)
         .await
         .map_err(|e| StorageError::Database(e.to_string()))?
@@ -1374,6 +1423,14 @@ pub struct MemoryLinkRepository {
 impl MemoryLinkRepository {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// What a moderator's block does to a link, for tests without the PostgreSQL admin repository.
+    pub async fn block_link(&self, id: &str) {
+        if let Some(link) = self.state.lock().await.links.get_mut(id) {
+            link.status = LinkStatus::BlockedMalicious;
+            link.reputation_verdict = ReputationVerdict::Malicious;
+        }
     }
 }
 
@@ -1515,48 +1572,12 @@ impl LinkRepository for MemoryLinkRepository {
     async fn update_policies(
         &self,
         id: &str,
+        now: DateTime<Utc>,
         update: LinkPolicyUpdate,
     ) -> Result<LinkRecord, StorageError> {
         let mut st = self.state.lock().await;
         let link = st.links.get_mut(id).ok_or(StorageError::NotFound)?;
-        if let Some(s) = update.status {
-            if !matches!(link.status, LinkStatus::Active | LinkStatus::Paused)
-                || !matches!(s, LinkStatus::Active | LinkStatus::Paused)
-            {
-                return Err(StorageError::Conflict(
-                    "Link status cannot be modified in its current state.".into(),
-                ));
-            }
-            link.status = s;
-        } else if !matches!(link.status, LinkStatus::Active | LinkStatus::Paused) {
-            return Err(StorageError::Conflict(
-                "Expired, blocked, or deleted links cannot be modified.".into(),
-            ));
-        }
-        if let Some(ga) = update.geo_allow_countries {
-            link.geo_allow_countries = ga;
-        }
-        if let Some(gb) = update.geo_block_countries {
-            link.geo_block_countries = gb;
-        }
-        if let Some(bt) = update.block_tor {
-            link.block_tor = bt;
-        }
-        if let Some(bv) = update.block_vpn {
-            link.block_vpn = bv;
-        }
-        if let Some(os) = update.allowed_os {
-            link.allowed_os = os;
-        }
-        if let Some(exp) = update.expires_at {
-            link.expires_at = exp.min(link.max_expires_at);
-        }
-        if let Some(mo) = update.max_opens {
-            link.max_opens = mo;
-        }
-        if let Some(ak) = update.allowed_attribution_keys {
-            link.allowed_attribution_keys = ak;
-        }
+        link.apply_update(now, update)?;
         Ok(link.clone())
     }
 
@@ -1576,16 +1597,6 @@ impl LinkRepository for MemoryLinkRepository {
         let mut st = self.state.lock().await;
         st.analytics.remove(id);
         Ok(st.links.remove(id).is_some())
-    }
-
-    async fn mark_malicious(&self, id: &str) -> Result<bool, StorageError> {
-        let mut st = self.state.lock().await;
-        if let Some(link) = st.links.get_mut(id) {
-            link.status = LinkStatus::BlockedMalicious;
-            link.reputation_verdict = ReputationVerdict::Malicious;
-            return Ok(true);
-        }
-        Ok(false)
     }
 
     async fn record_analytics(&self, event: AnalyticsEvent) -> Result<(), StorageError> {
@@ -1625,25 +1636,27 @@ impl LinkRepository for MemoryLinkRepository {
         }
 
         if event.successful_open {
-            if let Some(c) = event.country {
-                *a.dimensions.entry(("country".into(), c)).or_default() += 1;
+            let mut labels: BTreeSet<(&str, String)> = event
+                .attribution
+                .into_iter()
+                .map(|(k, v)| ("attribution", format!("{k}={v}")))
+                .collect();
+            for (dimension, label) in [
+                ("country", event.country),
+                ("os", event.os),
+                ("browser", event.browser_family),
+                ("device", event.device_category),
+                ("referrer", event.referrer_host),
+            ] {
+                labels.extend(label.map(|l| (dimension, l)));
             }
-            if let Some(o) = event.os {
-                *a.dimensions.entry(("os".into(), o)).or_default() += 1;
-            }
-            if let Some(b) = event.browser_family {
-                *a.dimensions.entry(("browser".into(), b)).or_default() += 1;
-            }
-            if let Some(d) = event.device_category {
-                *a.dimensions.entry(("device".into(), d)).or_default() += 1;
-            }
-            if let Some(r) = event.referrer_host {
-                *a.dimensions.entry(("referrer".into(), r)).or_default() += 1;
-            }
-            for (k, v) in event.attribution {
-                *a.dimensions
-                    .entry(("attribution".into(), format!("{k}={v}")))
-                    .or_default() += 1;
+            for (dimension, label) in labels {
+                let known = a.dimensions.keys().filter(|(d, _)| d == dimension).count() as i64;
+                let mut key = (dimension.to_string(), label);
+                if known >= MAX_LABELS_PER_DIMENSION && !a.dimensions.contains_key(&key) {
+                    key.1 = OTHER_LABEL.into();
+                }
+                *a.dimensions.entry(key).or_default() += 1;
             }
         }
         Ok(())
@@ -1786,10 +1799,7 @@ impl LinkRepository for MemoryLinkRepository {
         Ok(Some(id))
     }
 
-    async fn purge_old_closed_abuse_reports(
-        &self,
-        _cutoff: DateTime<Utc>,
-    ) -> Result<u64, StorageError> {
+    async fn purge_abuse_reports(&self, _now: DateTime<Utc>) -> Result<u64, StorageError> {
         Ok(0)
     }
 
