@@ -34,7 +34,7 @@ async function relayTransfer(scenario: 'warm' | 'cold' | 'single-credit' | 'deta
 	const output = new Uint8Array(payload.length);
 	let written = 0;
 	const saver = new ReceiverFileSaver({
-		getFileHandle: async () => ({
+		getFileHandle: async (_name: string, { create }: { create: boolean }) => create ? ({
 			createWritable: async () => ({
 				write: async (bytes: Uint8Array) => {
 					output.set(bytes, written);
@@ -42,7 +42,7 @@ async function relayTransfer(scenario: 'warm' | 'cold' | 'single-credit' | 'deta
 				},
 				close: async () => {}
 			})
-		})
+		}) : Promise.reject(new DOMException('No such file', 'NotFoundError'))
 	} as unknown as FileSystemDirectoryHandle);
 	if (scenario === 'single-credit') {
 		// Simulate one chunk of remaining credit after the initial negotiation.

@@ -10,6 +10,7 @@
 		setApiBaseUrl
 	} from '@lib/api';
 	import { applyThemeMode, loadThemeMode } from '@lib/theme';
+	import { sweepStaleTempFiles } from '@lib/webrtc/opfsTemp';
 	import { appPath, stripBasePath } from '@lib/paths';
 	import {
 		OG_IMAGE_ALT,
@@ -95,6 +96,7 @@
 
 	onMount(() => {
 		currentApiBase = getApiBaseUrl();
+		void sweepStaleTempFiles();
 		const theme = loadThemeMode();
 		applyThemeMode(theme);
 		const mq = window.matchMedia('(prefers-color-scheme: light)');

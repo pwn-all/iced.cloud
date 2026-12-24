@@ -891,7 +891,7 @@ describe('Dedicated Control Plane (L0), Selective ACK Bitmap, Quarantine & Recov
 			let closed = false;
 			let aborted = false;
 			const fakeDir = {
-				getFileHandle: async () => ({
+				getFileHandle: async (_name: string, { create }: { create: boolean }) => create ? ({
 					createWritable: async () => ({
 						write: async (data: Uint8Array) => {
 							writtenBytes += data.byteLength;
@@ -903,7 +903,7 @@ describe('Dedicated Control Plane (L0), Selective ACK Bitmap, Quarantine & Recov
 							aborted = true;
 						}
 					})
-				})
+				}) : Promise.reject(new DOMException('No such file', 'NotFoundError'))
 			} as unknown as FileSystemDirectoryHandle;
 
 			const sha = () => {

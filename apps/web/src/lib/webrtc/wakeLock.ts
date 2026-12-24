@@ -22,7 +22,7 @@ interface NavigatorWithWakeLock {
 	};
 }
 
-function isIosDevice(): boolean {
+export function isIosDevice(): boolean {
 	if (typeof navigator === 'undefined') return false;
 	const ua = navigator.userAgent || '';
 	if (/iphone|ipad|ipod|crios|fxios/i.test(ua)) return true;

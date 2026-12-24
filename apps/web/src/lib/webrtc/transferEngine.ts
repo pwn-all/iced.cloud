@@ -9,6 +9,8 @@
 import type { AsyncSha256Handle, AsyncTransferSession } from '@lib/crypto/cryptoWorkerClient';
 import { delayedRelayLimit, relayPressure, updateRelayWindow, type RelayWindowState } from './relayWindow';
 import { isRelayOffer, type RelayOffer } from './relayLane';
+import { holdTempFile } from './opfsTemp';
+import { isIosDevice } from './wakeLock';
 import {
 	LONG_RELAY_RTT_MS, RELAY_QUEUE_ACK_SAMPLES, SLOW_RELAY_QUEUE_BYTES,
 	relayFileReader, tcpFeedbackDelay, tcpQueueCeiling
@@ -4296,6 +4298,9 @@ export class ReceiverFileSaver {
 	private opfsRoot: FileSystemDirectoryHandle | null = null;
 	private opfsChecked = false;
 	private currentOpfsName: string | null = null;
+	private releaseOpfsFile: (() => void) | null = null;
+	// The empty file that reserves a name in the chosen folder until close() fills it.
+	private placeholder: { dir: FileSystemDirectoryHandle; file: FileSystemFileHandle; name: string } | null = null;
 	private currentWriter: FileSystemWritableFileStream | null = null;
 	private diskBatch: Uint8Array[] = [];
 	private diskBatchBytes = 0;
@@ -4379,8 +4384,7 @@ export class ReceiverFileSaver {
 		this.onResumeTicket = opts?.onResumeTicket;
 		this.onResumeState = opts?.onResumeState;
 		this.onRelayOffer = opts?.onRelayOffer;
-		const isMobile =
-			typeof navigator !== 'undefined' && /android|iphone|ipad/i.test(navigator.userAgent);
+		const isMobile = isMobileDevice();
 		this.maxReorderBytes = isMobile ? MOBILE_MAX_REORDER_BYTES : DESKTOP_MAX_REORDER_BYTES;
 		this.initialCreditBytes = isMobile ? MOBILE_FLOW_CREDIT_BYTES : DESKTOP_FLOW_CREDIT_BYTES;
 	}
@@ -4748,8 +4752,9 @@ export class ReceiverFileSaver {
 		try {
 			const root = await navigator.storage.getDirectory();
 			const probeName = `iced_probe_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
-			const fh = await root.getFileHandle(probeName, { create: true });
+			const release = await holdTempFile(probeName);
 			try {
+				const fh = await root.getFileHandle(probeName, { create: true });
 				if (typeof fh.createWritable !== 'function') return false;
 				const w = await fh.createWritable();
 				try {
@@ -4760,6 +4765,7 @@ export class ReceiverFileSaver {
 				}
 			} finally {
 				await root.removeEntry(probeName).catch(() => {});
+				release();
 			}
 			this.opfsRoot = root;
 			return true;
@@ -4785,8 +4791,21 @@ export class ReceiverFileSaver {
 		}
 		if (this.currentOpfsName && this.opfsRoot) {
 			const name = this.currentOpfsName;
+			const release = this.releaseOpfsFile;
 			this.currentOpfsName = null;
+			this.releaseOpfsFile = null;
 			await this.opfsRoot.removeEntry(name).catch(() => {});
+			release?.();
+		}
+		if (this.placeholder) {
+			const { dir, file, name } = this.placeholder;
+			this.placeholder = null;
+			try {
+				// Another program may have written to it since. Only our empty file goes.
+				if ((await file.getFile()).size === 0) await dir.removeEntry(name);
+			} catch {
+				// Already gone, or the folder is no longer writable.
+			}
 		}
 		this.diskBatch = [];
 		this.diskBatchBytes = 0;
@@ -5099,7 +5118,7 @@ export class ReceiverFileSaver {
 					// Exported files expire independently. A folder needn't fit all at once.
 					await this.checkOpfsSpace(largestFileBytes);
 				} else {
-					const isMobile = /android|iphone|ipad/i.test(navigator.userAgent);
+					const isMobile = isMobileDevice();
 					const limit = isMobile ? FALLBACK_MAX_BYTES_MOBILE : FALLBACK_MAX_BYTES_DESKTOP;
 					if (this.manifest.total_bytes > limit) {
 						throw new Error(
@@ -5140,6 +5159,11 @@ export class ReceiverFileSaver {
 					throw new Error('Interleaved file transfer without completion frame rejected.');
 				}
 				await this.openSink(entry);
+				if (this.aborted) {
+					// abort() ran while the file was being created and could not see it.
+					await this.abortActiveWriter();
+					return;
+				}
 				this.currentFileId = entry.file_id;
 				this.currentFileBytes = 0;
 				this.expectedChunkIndex = 0;
@@ -5328,22 +5352,15 @@ export class ReceiverFileSaver {
 			for (let i = 0; i < parts.length - 1; i++) {
 				dir = await dir.getDirectoryHandle(parts[i], { create: true });
 			}
-			const fileName = parts[parts.length - 1];
-			let finalName = fileName;
-			try {
-				await dir.getFileHandle(finalName, { create: false });
-				finalName = `iced_${Date.now()}_${fileName}`;
-			} catch {
-				// File does not exist; safe to create
-			}
-			const fh = await dir.getFileHandle(finalName, { create: true });
-			this.currentWriter = await fh.createWritable();
+			this.placeholder = await reserveFileName(dir, parts[parts.length - 1]);
+			this.currentWriter = await this.placeholder.file.createWritable();
 		} else if (this.opfsRoot) {
 			// Earlier downloads may still be using quota until their object URLs expire.
 			if (this.completedFileIds.size > 0) await this.checkOpfsSpace(entry.size);
-			const tmpName = `iced_rx_${Date.now()}_${entry.file_id}`;
-			const fh = await this.opfsRoot.getFileHandle(tmpName, { create: true });
+			const tmpName = `iced_rx_${Date.now()}_${entry.file_id}_${Math.random().toString(36).slice(2, 8)}`;
+			this.releaseOpfsFile = await holdTempFile(tmpName);
 			this.currentOpfsName = tmpName;
+			const fh = await this.opfsRoot.getFileHandle(tmpName, { create: true });
 			this.currentWriter = await fh.createWritable();
 		} else {
 			this.memoryChunks = [];
@@ -5413,14 +5430,17 @@ export class ReceiverFileSaver {
 				a.remove();
 			}
 			// Hand cleanup to the timer only after export succeeds.
+			const release = this.releaseOpfsFile;
 			this.currentOpfsName = null;
+			this.releaseOpfsFile = null;
 			setTimeout(() => {
 				URL.revokeObjectURL(url);
-				void root.removeEntry(tmpName).catch(() => {});
+				void root.removeEntry(tmpName).catch(() => {}).finally(() => release?.());
 			}, 60_000);
 		} else if (this.currentWriter) {
 			await this.currentWriter.close();
 			this.currentWriter = null;
+			this.placeholder = null;
 		} else {
 			const blob = new Blob([...this.memoryParts, ...this.memoryChunks], {
 				type: entry.mime_type || 'application/octet-stream'
@@ -5439,6 +5459,39 @@ export class ReceiverFileSaver {
 		}
 		const t4 = performance.now();
 		this.finalizeSteps = [t1 - t0, t2 - t1, t3 - t2, t4 - t3].map(Math.round).join('/');
+	}
+}
+
+function isMobileDevice(): boolean {
+	return typeof navigator !== 'undefined' && (/android/i.test(navigator.userAgent) || isIosDevice());
+}
+
+/**
+ * Create an empty file under a name that is still free. Another receiver may
+ * save into the same folder, so checking and creating share one lock.
+ */
+async function reserveFileName(dir: FileSystemDirectoryHandle, fileName: string) {
+	const reserve = async () => {
+		for (let n = 0; n < 1000; n++) {
+			const name = n === 0 ? fileName : `iced_${Date.now() + n}_${fileName}`;
+			if (!(await entryExists(dir, name))) {
+				return { dir, name, file: await dir.getFileHandle(name, { create: true }) };
+			}
+		}
+		throw new Error(`No free name for "${fileName}" in the chosen folder.`);
+	};
+	return navigator.locks ? navigator.locks.request('iced_reserve_file_name', reserve) : reserve();
+}
+
+async function entryExists(dir: FileSystemDirectoryHandle, name: string): Promise<boolean> {
+	try {
+		await dir.getFileHandle(name, { create: false });
+		return true;
+	} catch (err) {
+		const kind = (err as { name?: string }).name;
+		if (kind === 'NotFoundError') return false;
+		if (kind === 'TypeMismatchError') return true;
+		throw err;
 	}
 }
 

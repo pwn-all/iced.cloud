@@ -3,6 +3,7 @@ import type { AsyncTransferSession } from '@lib/crypto/cryptoWorkerClient';
 import {
 	CHUNK_PAYLOAD_BYTES,
 	FALLBACK_MAX_BYTES_DESKTOP,
+	FALLBACK_MAX_BYTES_MOBILE,
 	FLAG_FINAL_CHUNK,
 	FRAME_CONTROL,
 	FRAME_FILE_CHUNK,
@@ -194,5 +195,15 @@ describe('Receiver OPFS storage quota', () => {
 		const memory = setup('memory');
 		await expect(memory.manifest(FALLBACK_MAX_BYTES_DESKTOP + 1)).rejects.toThrow(/in-memory/i);
 		expect(memory.estimate).not.toHaveBeenCalled();
+	});
+
+	it('gives an iPad the mobile memory limit although Safari calls itself a Mac', async () => {
+		const memory = setup('memory');
+		Object.assign(navigator, {
+			userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Safari/605.1.15',
+			platform: 'MacIntel',
+			maxTouchPoints: 5
+		});
+		await expect(memory.manifest(FALLBACK_MAX_BYTES_MOBILE + 1)).rejects.toThrow(/in-memory/i);
 	});
 });
