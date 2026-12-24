@@ -120,9 +120,9 @@
 				sent to external scanners without explicit consent.
 			</li>
 			<li>
-				<strong>Automatic Deletion:</strong> Expired destination URLs are wiped immediately upon
-				expiration or open-limit exhaustion; aggregated analytics are purged after the link's
-				original maximum lifetime. Rolling encrypted backups expire on their retention schedule.
+				<strong>Automatic Deletion:</strong> A destination URL is wiped by the open that reaches the
+				limit, or within about a minute after it expired; aggregated analytics are purged after the
+				link's original maximum lifetime.
 			</li>
 		</ul>
 	</article>

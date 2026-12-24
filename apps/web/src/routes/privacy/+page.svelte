@@ -41,7 +41,8 @@
 			<li>Issued 7-character IDs: retained strictly as bare identifiers without content to prevent old links from ever pointing to new destinations.</li>
 			<li>New file rooms allow hosted STUN and TURN by default. These services can see your IP address during connection setup. When the route shows Secure Relay, TURN, or on networks without UDP the iced.cloud WebSocket relay, forwards encrypted data and can observe transfer timing and volume. The WebSocket relay can also tell the number and size of the files. Neither stores any of it.</li>
 			<li>File sharing contents, filenames, and folder structures: never stored on iced.cloud servers.</li>
-			<li>Rate-limit IP hashes: processed via rotating keyed HMACs in volatile memory (Valkey without disk persistence) and expired automatically.</li>
+			<li>IP addresses: for rate limits, temporary bans and file rooms, the server keeps a keyed hash (HMAC) of your address in volatile memory (Valkey without disk persistence). It expires automatically. The key changes only when the operator replaces it.</li>
+			<li>Abuse reports: the ID of the reported link or room, the category, your notes and a keyed hash of your IP address are stored in the database. The hash is removed after 24 hours. The report is deleted after 90 days, or 30 days after a moderator closed it.</li>
 		</ul>
 	</article>
 
