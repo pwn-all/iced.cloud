@@ -187,7 +187,7 @@ const RELAY_MAX_REORDER_BYTES = 16 * 1024 * 1024;
 const RELAY_FLOW_CREDIT_BYTES = 16 * 1024 * 1024;
 const MAX_WIRE_FRAME_BYTES = 256 * 1024; // Hard receiver cap per incoming wire frame (anti-OOM)
 const MAX_QUEUED_RECEIVER_FRAMES = 4096; // Hard receiver cap on total queued encrypted/pending frames
-const QUEUED_WIRE_HEADROOM_BYTES = 512 * 1024; // Extra headroom over credit window + manifest cap
+const QUEUED_WIRE_HEADROOM_BYTES = 512 * 1024; // Extra headroom over two credit windows
 
 const MAX_UNACKED_FILES = 1024; // Empty files cost no credit, but two frames each in the receiver's queue
 const NO_PROGRESS_WATCHDOG_MS = 45_000; // Adaptive completion watchdog (never kills slow transfers making progress)
@@ -218,6 +218,8 @@ interface OutstandingChunkRecord {
 	attempts: number;
 	/** Delivery-rate stamp from the shared direct controller for the latest send. */
 	stamp?: DirectSendStamp;
+	/** Where the latest copy ends in the wire bytes of its lane (for receiver receipts). */
+	wireEnd?: number;
 }
 
 /** Keep the scheduler's outstanding counts in sync with retries and selective ACKs. */
@@ -245,6 +247,7 @@ class OutstandingChunks extends Map<string, OutstandingChunkRecord> {
 	move(rec: OutstandingChunkRecord, id: number): void {
 		this.adjust(rec.lastLaneId, -1);
 		rec.lastLaneId = id;
+		rec.wireEnd = undefined;
 		this.adjust(id, 1);
 	}
 
@@ -311,6 +314,7 @@ interface ActiveLane {
 	stunPrev?: { totalSec: number; responses: number };
 	/** Wire bytes sent on this lane and, per frame, where it ends (for receiver receipts). */
 	txBytes?: number;
+	rxBytes?: number;
 	rxQueue?: Array<{ end: number; stamp: DirectSendStamp; bytes: number; first: boolean }>;
 	/** Smoothed share of health checks with a full browser queue (SCTP window-limited). */
 	backlogEwma?: number;
@@ -651,6 +655,7 @@ export class HostFileSender {
 	private laneSend(lane: ActiveLane, wire: Uint8Array, rec?: OutstandingChunkRecord): void {
 		lane.dc.send(wire as unknown as ArrayBufferView<ArrayBuffer>);
 		lane.txBytes = (lane.txBytes ?? 0) + wire.byteLength;
+		if (rec) rec.wireEnd = lane.txBytes;
 		if (rec?.stamp) {
 			(lane.rxQueue ??= []).push({ end: lane.txBytes, stamp: rec.stamp, bytes: rec.bytes.byteLength, first: rec.attempts === 1 });
 			if (lane.rxQueue.length > 4096) lane.rxQueue.shift();
@@ -664,9 +669,10 @@ export class HostFileSender {
 		let any = false;
 		for (const [laneId, total] of totals) {
 			const lane = this.lanes.get(laneId);
-			const q = lane?.rxQueue;
 			// A count above what this incarnation sent belongs to an older one.
-			if (!lane || !q || lane.closed || total > (lane.txBytes ?? 0)) continue;
+			if (!lane || lane.closed || total > (lane.txBytes ?? 0)) continue;
+			lane.rxBytes = Math.max(lane.rxBytes ?? 0, total);
+			const q = lane.rxQueue ?? [];
 			while (q.length && q[0].end <= total) {
 				const f = q.shift()!;
 				this.directCc.onDelivered(f.stamp, f.bytes, now, f.first);
@@ -677,6 +683,11 @@ export class HostFileSender {
 		this.fastReceipts = true;
 		this.directCc.onAckBatchEnd(now, this.directNetInflightBytes());
 		this.syncDirectLanes();
+	}
+
+	/** The receiver's page holds this chunk, but its disk may still be busy. A copy would only fill its queue. */
+	private hasArrived(rec: OutstandingChunkRecord): boolean {
+		return (this.lanes.get(rec.lastLaneId)?.rxBytes ?? 0) >= (rec.wireEnd ?? Infinity);
 	}
 
 	private directCcSummary(): string {
@@ -1101,6 +1112,8 @@ export class HostFileSender {
 		if (this.retryKeys.has(key) || this.isChunkAlreadyConfirmed(item.fileId, item.chunkIndex)) {
 			return;
 		}
+		const rec = this.outstandingChunks.get(key);
+		if (rec && this.hasArrived(rec)) return;
 		this.retryKeys.add(key);
 		this.retryChunks.push(item);
 	}
@@ -1905,7 +1918,11 @@ export class HostFileSender {
 		for (const lane of this.lanes.values()) {
 			if (!this.isDirectCcLane(lane) || lane.closed || lane.draining || lane.health === 'quarantined' ||
 				lane.replacementRequested || lane.dc.readyState !== 'open') continue;
-			const waiting = this.outstandingChunks.count(lane.laneId) > 0 || lane.dc.bufferedAmount > 0;
+			let waiting = lane.dc.bufferedAmount > 0;
+			for (const rec of this.outstandingChunks.values()) {
+				if (waiting) break;
+				waiting = rec.lastLaneId === lane.laneId && !this.hasArrived(rec);
+			}
 			const since = Math.max(lane.lastAuthProgressAt, lane.pathStartedAt, this.progressBaselineAt);
 			if (!waiting || lane.lastAuthBytes <= lane.initialAuthBytes || now - since < stallMs ||
 				!this.hasDeliveringSibling(lane, now - stallMs)) continue;
@@ -2178,7 +2195,7 @@ export class HostFileSender {
 		for (const rec of this.outstandingChunks.values()) {
 			if (rec.fileId !== currentFileId || rec.lastLaneId <= 0) continue;
 			const owner = this.lanes.get(rec.lastLaneId);
-			if (!owner || owner.closed || rec.lastSentAt < owner.openedAt) continue;
+			if (!owner || owner.closed || rec.lastSentAt < owner.openedAt || this.hasArrived(rec)) continue;
 			const prev = oldestByLane.get(rec.lastLaneId);
 			if (prev === undefined || rec.lastSentAt < prev) {
 				oldestByLane.set(rec.lastLaneId, rec.lastSentAt);
@@ -4638,7 +4655,8 @@ export class ReceiverFileSaver {
 				new Error(`Incoming wire frame (${wire.byteLength} B) exceeds hard maximum (${MAX_WIRE_FRAME_BYTES} B).`)
 			);
 		}
-		const maxQueuedBytes = this.initialCreditBytes + MAX_MANIFEST_BYTES + QUEUED_WIRE_HEADROOM_BYTES;
+		// One credit window, and one more that a sender may repeat while the disk is busy.
+		const maxQueuedBytes = 2 * this.initialCreditBytes + QUEUED_WIRE_HEADROOM_BYTES;
 		if (
 			this.queuedFrameCount + 1 > MAX_QUEUED_RECEIVER_FRAMES ||
 			this.queuedWireBytes + wire.byteLength > maxQueuedBytes

@@ -283,8 +283,9 @@ const RX_RECEIPT_INTERVAL_MS = 5;
  * wire bytes each bulk lane has delivered to the page, before decryption.
  * The sender maps these counts onto its own per-lane send order, so its
  * rate controller sees deliveries within one path RTT instead of after the
- * receiver's crypto and feedback pipeline. Authenticated feedback still
- * decides credit, retransmission and completion.
+ * receiver's crypto and feedback pipeline. It also does not repeat what the
+ * page already holds while the disk is busy. Authenticated feedback still
+ * decides credit and completion.
  */
 export interface RttEcho {
 	channel: RTCDataChannel | null;

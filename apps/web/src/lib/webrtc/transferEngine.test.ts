@@ -870,8 +870,8 @@ describe('Dedicated Control Plane (L0), Selective ACK Bitmap, Quarantine & Recov
 		const bigFrame = new Uint8Array(200 * 1024); // 200 KiB (< 256 KiB per-frame cap)
 		let rejectedErr: Error | null = null;
 		const jobs: Promise<void>[] = [];
-		// 100 * 200 KiB = 20 MiB > 16.5 MiB desktop budget -> must reject before queueing all 100!
-		for (let i = 0; i < 100; i += 1) {
+		// 130 * 200 KiB = 25.4 MiB > 24.5 MiB desktop budget -> must reject before queueing all 130!
+		for (let i = 0; i < 130; i += 1) {
 			const p = saver.enqueueEncryptedFrame(
 				pc,
 				dc,
