@@ -622,9 +622,9 @@ async fn check_host_action_limit(
     peer: SocketAddr,
     headers: &HeaderMap,
 ) -> Result<(), ApiError> {
+    let ip = client_ip_from(state, peer, headers);
     let limiter = state.rooms.rate_limiter();
-    let ip_hash = limiter.ip_hash(client_ip_from(state, peer, headers));
-    limiter.check_window(scope, &ip_hash, 20, 60).await
+    limiter.check_client_window(scope, ip, 20, 60).await
 }
 
 async fn room_rotate_handler(

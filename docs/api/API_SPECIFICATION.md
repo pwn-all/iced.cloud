@@ -65,7 +65,7 @@ For raw API requests, omitting both fields selects `automatic_direct` with `expl
 
 | Method | Path | Auth | Purpose |
 |---|---|---|---|
-| `POST` | `/api/v1/rooms` | Public | Create room; returns `{ room_id, share_url, host_token, host_peer_id, expires_at, connection_mode, ice_servers }` |
+| `POST` | `/api/v1/rooms` | Public | Create room; returns `{ room_id, share_url, host_token, host_peer_id, expires_at, connection_mode, ice_servers }`. The host must connect within 10 minutes, or the room ends; 20 per minute and client address |
 | `POST` | `/api/v1/rooms/admission` | Public | Issue single-use admission attempt token & ephemeral `peer_id` for a Receiver (blocked if room frozen or IP banned) |
 | `POST` | `/api/v1/rooms/close` | `host_token` | Immediately destroy room state, disconnect peers, clear ephemeral metadata |
 | `POST` | `/api/v1/rooms/unlock` | `host_token` | Unfreeze room after 3-strike freeze (does **not** clear attacker IP ban) |
@@ -77,9 +77,9 @@ For raw API requests, omitting both fields selects `automatic_direct` with `expl
 ### Accounts (Passkeys / WebAuthn) & Abuse
 | Method | Path | Auth | Purpose |
 |---|---|---|---|
-| `POST` | `/api/v1/accounts/register/start` | Public | Start WebAuthn passkey registration challenge |
+| `POST` | `/api/v1/accounts/register/start` | Public | Start WebAuthn passkey registration challenge; 10 in 5 minutes and, together with `login/start`, 500 per day and client address |
 | `POST` | `/api/v1/accounts/register/finish` | Public | Verify attestation, create account, issue `HttpOnly` session cookie |
-| `POST` | `/api/v1/accounts/login/start` | Public | Start WebAuthn passkey authentication challenge |
+| `POST` | `/api/v1/accounts/login/start` | Public | Start WebAuthn passkey authentication challenge; 20 in 5 minutes and client address |
 | `POST` | `/api/v1/accounts/login/finish` | Public | Verify assertion, rotate session |
 | `POST` | `/api/v1/accounts/logout` | Account session + CSRF | Revoke current session |
 | `GET` | `/api/v1/accounts/me` | Account session | Account info + passkey metadata |

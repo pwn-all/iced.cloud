@@ -11,6 +11,8 @@ use uuid::Uuid;
 use webauthn_rs::prelude::*;
 
 pub const ACCOUNT_SESSION_TTL_SECS: u64 = 7 * 24 * 3600; // 7 days
+/// Per address. Many people can share one, but each of them signs in about once a week.
+pub const ACCOUNT_SESSIONS_PER_DAY: u64 = 500;
 pub const WEBAUTHN_CHALLENGE_TTL_SECS: u64 = 300; // 5 minutes
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -128,15 +130,23 @@ impl AccountService {
         })
     }
 
+    /// Sessions stay in the store for a week, so the short windows alone let one client fill it.
+    async fn check_session_budget(&self, client_ip: IpAddr) -> Result<(), ApiError> {
+        let scope = "acct_session_ip_24h";
+        self.rate_limiter
+            .check_client_window(scope, client_ip, ACCOUNT_SESSIONS_PER_DAY, 86_400)
+            .await
+    }
+
     pub async fn register_start(
         &self,
         req: RegisterStartRequest,
         client_ip: IpAddr,
     ) -> Result<RegisterStartResponse, ApiError> {
-        let ip_hash = self.rate_limiter.ip_hash(client_ip);
         self.rate_limiter
-            .check_window("acct_reg_ip", &ip_hash, 10, 300)
+            .check_client_window("acct_reg_ip", client_ip, 10, 300)
             .await?;
+        self.check_session_budget(client_ip).await?;
 
         let handle = sanitize_handle(&req.handle)?;
         if self
@@ -271,10 +281,10 @@ impl AccountService {
         req: LoginStartRequest,
         client_ip: IpAddr,
     ) -> Result<LoginStartResponse, ApiError> {
-        let ip_hash = self.rate_limiter.ip_hash(client_ip);
         self.rate_limiter
-            .check_window("acct_login_ip", &ip_hash, 20, 300)
+            .check_client_window("acct_login_ip", client_ip, 20, 300)
             .await?;
+        self.check_session_budget(client_ip).await?;
 
         let handle = sanitize_handle(&req.handle)?;
         let Some(user) = self

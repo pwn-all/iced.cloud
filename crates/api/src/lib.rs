@@ -753,6 +753,60 @@ mod tests {
         }
     }
 
+    /// All of these leave something in a store, and an IPv6 customer can hold 65,536 networks.
+    #[tokio::test]
+    async fn an_ipv6_site_gets_only_its_share_of_what_fills_the_stores() {
+        let (app, _state, _admin_repo) = test_app();
+        for (path, body, limit) in [
+            ("accounts/register/start", r#"{"handle":"nobody"}"#, 10),
+            ("accounts/login/start", r#"{"handle":"nobody"}"#, 20),
+            ("links", r#"{"url":"https://example.org/doc"}"#, 30),
+            (
+                "rooms/rotate",
+                r#"{"room_id":"ahJ2bG3","host_token":""}"#,
+                20,
+            ),
+        ] {
+            let mut passed = 0;
+            for network in 0..300 {
+                let req = Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/v1/{path}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::ORIGIN, "https://iced.cloud")
+                    .header("x-forwarded-for", format!("2001:db8:1:{network:x}::1"))
+                    .extension(ConnectInfo("127.0.0.1:4000".parse::<SocketAddr>().unwrap()))
+                    .body(Body::from(body))
+                    .unwrap();
+                let status = app.clone().oneshot(req).await.unwrap().status();
+                passed += usize::from(status != StatusCode::TOO_MANY_REQUESTS);
+            }
+            assert_eq!(passed, limit * iced_core::IPV6_SITE_SHARES, "{path}");
+        }
+    }
+
+    /// Account sessions stay for a week, so the limit per minute alone lets one address pile them up.
+    #[tokio::test]
+    async fn one_address_gets_a_limited_number_of_account_sessions_per_day() {
+        let (_app, state, _admin_repo) = test_app();
+        let limiter = state.rooms.rate_limiter();
+        let ip: std::net::IpAddr = "198.51.100.42".parse().unwrap();
+        for _ in 0..crate::accounts::ACCOUNT_SESSIONS_PER_DAY {
+            let scope = "acct_session_ip_24h";
+            let day = limiter.check_client_window(scope, ip, u64::MAX / 8, 86_400);
+            day.await.unwrap();
+        }
+        let request = r#"{"handle":"nobody"}"#;
+        let register = serde_json::from_str(request).unwrap();
+        let login = serde_json::from_str(request).unwrap();
+        for refused in [
+            state.accounts.register_start(register, ip).await.err(),
+            state.accounts.login_start(login, ip).await.err(),
+        ] {
+            assert_eq!(refused.unwrap().code, iced_common::ErrorCode::RateLimited);
+        }
+    }
+
     #[tokio::test]
     async fn one_client_cannot_open_signaling_sockets_without_end() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};

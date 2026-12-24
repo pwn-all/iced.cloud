@@ -27,6 +27,9 @@ pub const PEER_LEASE_TTL_SECS: u64 = 45;
 /// authenticated Host retrying `rotate_invitation(old_id, host_token)` after a lost HTTP response
 /// can idempotently recover the committed new invitation. Public accessors reject retired aliases.
 const ROTATION_RECOVERY_ALIAS_TTL_SECS: u64 = 300;
+/// Anybody can create rooms, so one whose host never connects ends soon. The page of the host first
+/// loads its crypto module, which takes minutes on a very slow line.
+const FIRST_CONNECT_SECS: u64 = 600;
 const CAS_MAX_RETRIES: usize = 16;
 
 // --- Valkey Cluster hash-tagged key helpers (`{room_uid}` ensures all per-room keys share one slot) ---
@@ -333,9 +336,16 @@ impl RoomService {
         req: CreateRoomRequest,
         client_ip: IpAddr,
     ) -> Result<CreateRoomResponse, ApiError> {
-        let ip_hash = self.rate_limiter.ip_hash(client_ip);
         self.rate_limiter
-            .check_window("room_create_ip", &ip_hash, 20, 60)
+            .check_client_window("room_create_ip", client_ip, 20, 60)
+            .await?;
+        self.rate_limiter
+            .check_window(
+                "room_create_global",
+                "global",
+                self.config.room_admit_global_per_min,
+                60,
+            )
             .await?;
 
         if req.connection_mode == ConnectionMode::SecureRelay && !req.explicit_relay_consent {
@@ -361,6 +371,8 @@ impl RoomService {
 
         let now = self.clock.now();
         let expires_at = now + Duration::seconds(ttl as i64);
+        let first_connect = FIRST_CONNECT_SECS.max(self.config.room_host_reconnect_timeout_secs);
+        let first_connect = now + Duration::seconds(first_connect as i64);
 
         let rec = RoomRecord {
             room_uid: room_uid.clone(),
@@ -375,12 +387,11 @@ impl RoomService {
             rotation_epoch: 0,
             created_at: now,
             expires_at,
-            reconnect_deadline: None,
+            reconnect_deadline: Some(first_connect.min(expires_at)),
             last_rotation: None,
         };
 
         let remaining = self.remaining_ttl(&rec);
-        let alias_ttl = self.alias_ttl(&rec);
         let state_raw = serde_json::to_string(&rec)
             .map_err(|_| ApiError::new(ErrorCode::InternalError, "Room encode failed."))?;
         let created = self
@@ -395,7 +406,7 @@ impl RoomService {
             ));
         }
         self.ephemeral
-            .set_ex(&room_alias_key(&room_id), &room_uid, alias_ttl)
+            .set_ex(&room_alias_key(&room_id), &room_uid, self.alias_ttl(&rec))
             .await
             .map_err(|_| ApiError::new(ErrorCode::ServiceUnavailable, "Room store unavailable."))?;
 
@@ -603,7 +614,6 @@ impl RoomService {
         host_peer_id: &str,
         node_id: &str,
     ) -> Result<(HostLease, Option<HostLease>), ApiError> {
-        let gen_ttl = self.config.max_room_lifetime_secs.max(3600);
         let skey = room_state_key(room_uid);
         let gkey = room_host_gen_key(room_uid);
         let lkey = room_host_lease_key(room_uid);
@@ -642,11 +652,11 @@ impl RoomService {
                 room.version = room.version.saturating_add(1);
                 let next_raw = serde_json::to_string(&room)
                     .map_err(|_| ApiError::new(ErrorCode::InternalError, "Room encode failed."))?;
-                let remaining = self.remaining_ttl(&room);
-                Some((next_raw, remaining))
+                Some((next_raw, self.remaining_ttl(&room)))
             } else {
                 None
             };
+            let room_ttl = self.remaining_ttl(&room);
 
             let claim = AtomicHostClaim {
                 state_key: skey.clone(),
@@ -657,7 +667,8 @@ impl RoomService {
                 node_id: node_id.to_string(),
                 host_peer_id: host_peer_id.to_string(),
                 lease_ttl_secs: HOST_LEASE_TTL_SECS,
-                gen_ttl_secs: gen_ttl,
+                // Outlives the room, or a later claim would start again at 1
+                gen_ttl_secs: room_ttl + HOST_LEASE_TTL_SECS,
             };
 
             match self.ephemeral.atomic_claim_host_lease(&claim).await {
@@ -673,6 +684,13 @@ impl RoomService {
                         generation,
                         host_peer_id: host_peer_id.to_string(),
                     };
+                    // Always, because the last attempt may have failed exactly here
+                    self.ephemeral
+                        .set_ex(&room_alias_key(&room.room_id), room_uid, room_ttl + 1)
+                        .await
+                        .map_err(|_| {
+                            ApiError::new(ErrorCode::ServiceUnavailable, "Room store unavailable.")
+                        })?;
                     return Ok((new_lease, prev_lease));
                 }
                 Ok(AtomicHostClaimOutcome::RoomMissing) => {
@@ -784,7 +802,7 @@ impl RoomService {
                             ApiError::new(ErrorCode::ServiceUnavailable, "Room store unavailable.")
                         })? {
                         FencedCasOutcome::Applied => {
-                            // Alias TTL is immutable until absolute room `expires_at` (never shortened on disconnect).
+                            self.expire_with_room(&room, lease).await;
                             return Ok(true);
                         }
                         FencedCasOutcome::FencedOut => return Ok(false),
@@ -807,6 +825,34 @@ impl RoomService {
             ErrorCode::ServiceUnavailable,
             "Concurrent room state contention while releasing host lease.",
         ))
+    }
+
+    /// Let the alias and the generation of a room without a host end with its state. The alias has
+    /// its own slot, so a host that came back in the meantime gets the full time again.
+    async fn expire_with_room(&self, room: &RoomRecord, lease: &HostLease) {
+        let uid = &room.room_uid;
+        let ttl = self.alias_ttl(room);
+        // Only while no later claim has raised the generation
+        let _ = self
+            .ephemeral
+            .compare_and_expire(
+                &room_host_gen_key(uid),
+                &lease.generation.to_string(),
+                ttl + HOST_LEASE_TTL_SECS,
+            )
+            .await;
+        let _ = self
+            .ephemeral
+            .compare_and_expire(&room_alias_key(&room.room_id), uid, ttl)
+            .await;
+        if let Ok(now) = self.load_active_room_by_uid(uid).await {
+            if now.reconnect_deadline.is_none() {
+                let _ = self
+                    .ephemeral
+                    .set_ex(&room_alias_key(&now.room_id), uid, self.alias_ttl(&now))
+                    .await;
+            }
+        }
     }
 
     /// Read the currently active distributed host lease (returns `None` if host offline or replica crashed & TTL expired).
@@ -964,15 +1010,6 @@ impl RoomService {
         let new_verifier =
             compute_admin_verifier(&self.config.admin_verifier_pepper, &new_room_id, host_token);
 
-        // Prepare new alias BEFORE state CAS with immutable absolute expiry TTL.
-        // Because every public accessor checks `room.room_id == public_room_id`, this alias
-        // cannot authorize access until the authoritative state CAS commits.
-        let alias_ttl = self.alias_ttl(&existing);
-        self.ephemeral
-            .set_ex(&room_alias_key(&new_room_id), &room_uid, alias_ttl)
-            .await
-            .map_err(|_| ApiError::new(ErrorCode::ServiceUnavailable, "Room store unavailable."))?;
-
         let skey = room_state_key(&room_uid);
         let zkey = room_peers_zset_key(&room_uid);
         let hkey = room_peer_data_hash_key(&room_uid);
@@ -1038,6 +1075,20 @@ impl RoomService {
                 .map_err(|_| ApiError::new(ErrorCode::InternalError, "Room encode failed."))?;
             let remaining = self.remaining_ttl(&room);
 
+            // Prepare new alias BEFORE state CAS, with the lifetime of exactly this state.
+            // Because every public accessor checks `room.room_id == public_room_id`, this alias
+            // cannot authorize access until the authoritative state CAS commits.
+            self.ephemeral
+                .set_ex(
+                    &room_alias_key(&new_room_id),
+                    &room_uid,
+                    self.alias_ttl(&room),
+                )
+                .await
+                .map_err(|_| {
+                    ApiError::new(ErrorCode::ServiceUnavailable, "Room store unavailable.")
+                })?;
+
             if self
                 .ephemeral
                 .atomic_rotate_room_and_prune(&skey, &zkey, &hkey, &raw, &next_raw, remaining)
@@ -1092,9 +1143,10 @@ impl RoomService {
         let lease_k = room_host_lease_key(&room_uid);
         let zset_k = room_peers_zset_key(&room_uid);
         let hash_k = room_peer_data_hash_key(&room_uid);
+        let gen_k = room_host_gen_key(&room_uid);
 
         self.ephemeral
-            .del_many(&[&state_k, &lease_k, &zset_k, &hash_k])
+            .del_many(&[&state_k, &lease_k, &zset_k, &hash_k, &gen_k])
             .await
             .map_err(|_| {
                 ApiError::new(
@@ -1255,9 +1307,9 @@ impl RoomService {
         (effective_exp - self.clock.now()).num_seconds().max(1) as u64
     }
 
-    /// Immutable alias TTL rounded up to absolute `room.expires_at` (never shortened by temporary reconnect deadlines).
+    /// The alias outlives the state of its room by a moment.
     fn alias_ttl(&self, room: &RoomRecord) -> u64 {
-        ((room.expires_at - self.clock.now()).num_seconds().max(1) as u64).saturating_add(1)
+        self.remaining_ttl(room) + 1
     }
 
     async fn allocate_unique_room_id(&self) -> Result<String, ApiError> {
@@ -1549,6 +1601,128 @@ mod tests {
             )
             .await
             .is_ok());
+    }
+
+    fn service() -> (RoomService, Arc<FixedClock>) {
+        let config = Arc::new(AppConfig::for_testing());
+        let clock = Arc::new(FixedClock::new(Utc::now()));
+        let ephemeral = Arc::new(MemoryEphemeralStore::new(clock.clone()));
+        let rl = Arc::new(RateLimiter::new(
+            ephemeral.clone(),
+            config.rate_limit_pepper,
+        ));
+        let repo = Arc::new(MemoryLinkRepository::new());
+        let svc = RoomService::new(config, clock.clone(), repo, ephemeral, rl);
+        (svc, clock)
+    }
+
+    async fn new_room(svc: &RoomService, ip: &str) -> Result<CreateRoomResponse, ApiError> {
+        let req = CreateRoomRequest {
+            connection_mode: ConnectionMode::LocalNetworkOnly,
+            explicit_relay_consent: false,
+            ttl_seconds: None,
+        };
+        svc.create_room(req, ip.parse().unwrap()).await
+    }
+
+    /// Anybody can create rooms, so what one leaves in the store must not outlive its host for long.
+    #[tokio::test]
+    async fn a_room_without_its_host_leaves_nothing_behind() {
+        let (svc, clock) = service();
+        let abandoned = new_room(&svc, "198.51.100.1").await.unwrap();
+        let used = new_room(&svc, "198.51.100.1").await.unwrap();
+        let uid = svc.resolve_room_uid(&used.room_id).await.unwrap();
+        let left = |id: String, uid: String| {
+            let store = svc.ephemeral().clone();
+            async move {
+                let mut left = 0;
+                for key in [
+                    room_alias_key(&id),
+                    room_state_key(&uid),
+                    room_host_gen_key(&uid),
+                    room_host_lease_key(&uid),
+                ] {
+                    left += store.get(&key).await.unwrap().is_some() as usize;
+                }
+                left
+            }
+        };
+
+        // A slow client still gets its room after several minutes, and then for its whole lifetime
+        clock.advance(Duration::seconds(590));
+        let (lease, _) = svc.claim_host_lease(&uid, "host", "node-a").await.unwrap();
+        clock.advance(Duration::seconds(20));
+        assert!(svc.load_active_room(&abandoned.room_id).await.is_err());
+        let abandoned_uid = svc.resolve_room_uid(&abandoned.room_id).await;
+        assert!(abandoned_uid.is_err(), "the alias is still there");
+        clock.advance(Duration::hours(20));
+        assert!(svc.load_active_room(&used.room_id).await.is_ok());
+
+        // The host goes and comes back in time
+        svc.release_host_lease(&uid, &lease).await.unwrap();
+        clock.advance(Duration::seconds(100));
+        let (lease, _) = svc.claim_host_lease(&uid, "host", "node-b").await.unwrap();
+        assert_eq!(lease.generation, 2);
+        let rotated = svc.rotate_invitation(&used.room_id, &used.host_token);
+        let room_id = rotated.await.unwrap().new_room_id;
+        clock.advance(Duration::hours(3));
+        assert!(svc.load_active_room(&room_id).await.is_ok());
+        assert_eq!(left(room_id.clone(), uid.clone()).await, 3);
+
+        // It goes for good
+        svc.claim_host_lease(&uid, "host", "node-b").await.unwrap();
+        let lease = svc.get_host_lease(&uid).await.unwrap().unwrap();
+        svc.release_host_lease(&uid, &lease).await.unwrap();
+        clock.advance(Duration::seconds(200));
+        assert_eq!(left(room_id, uid).await, 0);
+    }
+
+    /// The host is back before the old connection has finished its clean-up.
+    #[tokio::test]
+    async fn a_late_clean_up_does_not_shorten_the_room_of_a_host_that_is_back() {
+        let (svc, clock) = service();
+        let room = new_room(&svc, "198.51.100.1").await.unwrap();
+        let uid = svc.resolve_room_uid(&room.room_id).await.unwrap();
+        let (old, _) = svc.claim_host_lease(&uid, "host", "node-a").await.unwrap();
+        svc.release_host_lease(&uid, &old).await.unwrap();
+        let released = svc.load_active_room(&room.room_id).await.unwrap();
+        svc.claim_host_lease(&uid, "host", "node-b").await.unwrap();
+        svc.expire_with_room(&released, &old).await;
+        clock.advance(Duration::hours(1));
+        assert!(svc.load_active_room(&room.room_id).await.is_ok());
+        let (next, _) = svc.claim_host_lease(&uid, "host", "node-c").await.unwrap();
+        assert_eq!(next.generation, 3);
+    }
+
+    #[tokio::test]
+    async fn closing_a_room_deletes_all_its_keys() {
+        let (svc, _clock) = service();
+        let room = new_room(&svc, "198.51.100.1").await.unwrap();
+        let uid = svc.resolve_room_uid(&room.room_id).await.unwrap();
+        svc.claim_host_lease(&uid, "host", "node-a").await.unwrap();
+        svc.close_room(&room.room_id, &room.host_token)
+            .await
+            .unwrap();
+        for key in [
+            room_alias_key(&room.room_id),
+            room_state_key(&uid),
+            room_host_gen_key(&uid),
+            room_host_lease_key(&uid),
+        ] {
+            assert_eq!(svc.ephemeral().get(&key).await.unwrap(), None, "{key}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_ipv6_site_gets_only_its_share_of_new_rooms() {
+        let (svc, _clock) = service();
+        let mut created = 0;
+        for n in 0..400 {
+            let ip = format!("2001:db8:1:{n:x}::1");
+            created += new_room(&svc, &ip).await.is_ok() as usize;
+        }
+        assert_eq!(created, 20 * iced_core::IPV6_SITE_SHARES);
+        assert!(new_room(&svc, "2001:db8:2::1").await.is_ok());
     }
 
     #[tokio::test]

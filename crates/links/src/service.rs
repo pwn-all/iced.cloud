@@ -304,9 +304,8 @@ impl LinkService {
         owner_user_id: Option<Uuid>,
         client_ip: IpAddr,
     ) -> Result<CreateLinkResponse, ApiError> {
-        let ip_hash = self.rate_limiter.ip_hash(client_ip);
         self.rate_limiter
-            .check_window("link_create_ip", &ip_hash, 30, 60)
+            .check_client_window("link_create_ip", client_ip, 30, 60)
             .await?;
 
         // 0. Dynamic runtime Mini PoW check on link creation (editable live without restart)

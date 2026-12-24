@@ -74,7 +74,8 @@ pub struct AppConfig {
     pub max_room_lifetime_secs: u64,
     /// Reconnect timeout for host-less room cleanup in seconds.
     pub room_host_reconnect_timeout_secs: u64,
-    /// Global room admission rate limit per minute (default 12,000 = 200 rooms/s; per-IP limits still enforce strict anti-abuse).
+    /// Limit per minute for all clients together, once for new rooms and once for joining receivers
+    /// (default 12,000 = 200 per second; the limits per client are far lower).
     pub room_admit_global_per_min: u64,
     /// PostgreSQL connection pool size per `iced-api` replica (default 40).
     pub pg_max_connections: u32,
