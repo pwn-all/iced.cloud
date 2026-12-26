@@ -51,6 +51,26 @@ jobs:
           PR_TITLE="$(printf '%s' "$PR_META" | jq -r '.title')"
           echo "Found verified passing Dependabot PR #${PR_NUMBER}: ${PR_TITLE}"
 
+          # Only patch and minor updates (or a rebuilt image of the same version) in commits signed by Dependabot.
+          # Dependabot leaves the update type out of some major updates, so a missing type also waits for a person.
+          FOR_A_PERSON="$(gh api --paginate --slurp "repos/${REPO}/pulls/${PR_NUMBER}/commits?per_page=100" | jq -r '
+            [
+              .[][] | select((
+                .author.login == "dependabot[bot]" and .commit.verification.verified and
+                (.commit.message |
+                  ([scan("- dependency-name:")] | length) as $updates |
+                  ([scan("update-type: version-update:semver-(?:patch|minor)\\b")] | length) as $small |
+                  ($updates > 0 and $updates == $small) or
+                  ($updates == 1 and test("\\nBumps \\S+ from (\\S+) to \\1\\.\n"))
+                )
+              ) | not) | .sha[:12]
+            ] | join(", ")
+          ')"
+          if [ -n "$FOR_A_PERSON" ]; then
+            echo "::notice::PR #${PR_NUMBER} is not merged automatically, a person decides (${FOR_A_PERSON})."
+            exit 0
+          fi
+
           # Verify all required CI check runs on this exact commit succeeded
           REQUIRED_CHECKS='["rust-check-and-test","supply-chain-audit","real-stack-integration","frontend-check-and-test","e2e-cross-browser-webrtc","fuzz-smoke","infra-validate"]'
           CHECK_RUNS="$(gh api "repos/${REPO}/commits/${HEAD_SHA}/check-runs?per_page=100")"
