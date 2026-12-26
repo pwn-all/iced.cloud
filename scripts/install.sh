@@ -551,6 +551,16 @@ ensure_docker() {
 
 [[ "${DEPLOY_MODE}" == "docker" ]] || check_native_host
 ensure_base_packages
+
+# The checkout and the images or binaries must be the same release. A build takes "latest" from main.
+if [[ "${RELEASE_TAG}" == "latest" && "${FORCE_BUILD}" -eq 0 ]]; then
+  RELEASE_TAG="$(curl -fsSL "https://api.github.com/repos/${REPO_SLUG}/releases/latest" \
+    | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1 || true)"
+  [[ -n "${RELEASE_TAG}" ]] || err "Could not look up the latest release. Name one with --version."
+  DOCKER_TAG="${RELEASE_TAG#v}"
+  log "The latest release is ${RELEASE_TAG}"
+fi
+
 if [[ "${DEPLOY_MODE}" == "docker" ]]; then
   ensure_docker
 fi
@@ -572,7 +582,7 @@ if [[ ! -f "${INSTALL_DIR}/docker-compose.yml" ]]; then
   else
     git clone --depth 1 "${REPO_URL}" "${INSTALL_DIR}"
   fi
-elif [[ "${FORCE_BUILD}" -eq 0 && "${RELEASE_TAG}" != "latest" ]] && ! checkout_is_release; then
+elif [[ "${FORCE_BUILD}" -eq 0 ]] && ! checkout_is_release; then
   # Not updated here: an operator may have changed these files
   OTHER_FILES="$(checkout_name)"
   warn "${INSTALL_DIR} (${OTHER_FILES}) is not a checkout of ${RELEASE_TAG}. Its docker-compose.yml, Caddyfile and update scripts stay as they are. They may not fit this release, and new settings may have no effect. See \"Updating\" in docs/deployment/INSTALL.md."
@@ -582,7 +592,7 @@ ok "Working directory: ${INSTALL_DIR}"
 
 # Building from source may replace a missing download only if the checkout is the requested release
 fall_back_to_build() {
-  if [[ "${RELEASE_TAG}" != "latest" ]] && ! checkout_is_release; then
+  if ! checkout_is_release; then
     err "$1, and ${INSTALL_DIR} is not a checkout of ${RELEASE_TAG}. Pass --build to build what is there."
   fi
   warn "$1; building from source instead."
@@ -1035,13 +1045,6 @@ stage_prebuilt_release() {
   fi
 
   local tag="${RELEASE_TAG}"
-  if [[ "${tag}" == "latest" ]]; then
-    log "Resolving latest GitHub Release tag for ${REPO_SLUG}..."
-    tag="$(curl -fsSL "https://api.github.com/repos/${REPO_SLUG}/releases/latest" \
-      | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1 || true)"
-    [[ -n "${tag}" ]] || { fall_back_to_build "Could not resolve the latest release tag"; stage_local_build; return; }
-  fi
-
   INSTALLED="${tag}"
   local base_url="https://github.com/${REPO_SLUG}/releases/download/${tag}"
   local api_tar="iced-api-${tag}-linux-x86_64.tar.gz"

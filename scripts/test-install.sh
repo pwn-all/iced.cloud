@@ -64,6 +64,7 @@ case "${url}" in
   */SHA256SUMS) [[ -z "${NO_RELEASE:-}" ]] || exit 22
     (cd "$(dirname "${out}")" && cp /release/* . && sha256sum *.tar.gz > SHA256SUMS); exit ;;
   */releases/download/*) exit 0 ;;
+  */releases/latest) [[ -n "${LATEST:-}" ]] || exit 22; body="{ \"tag_name\": \"${LATEST}\" }" ;;
   */online-valid.csv.gz) echo "${url}" > /tmp/phishtank; [[ -e /tmp/feed.csv ]] || exit 22; gzip -c /tmp/feed.csv > "${out}"; exit ;;
   */urlhaus-filter-domains-online.txt) [[ -e /tmp/feed ]] || exit 22; body="$(cat /tmp/feed)" ;;
   */readyz) body="{\"status\":\"ready\"}"; [[ -z "${NOT_READY:-}" ]] || { code=503; body="{\"status\":\"degraded\"}"; } ;;
@@ -131,6 +132,11 @@ done
 check "no key is written twice" test -z "$(sed -n 's/=.*//p' "${APP}/.env" | sort | uniq -d)"
 check "nothing in .env is executed" test ! -e /tmp/executed
 check ".env stays private" test "$(stat -c %a "${APP}/.env")" = 600
+
+LATEST=v9.8.7 check "latest is accepted" run --version latest
+check "as the version of the newest release" has ICED_VERSION=9.8.7
+check "which the older files do not match" says "is not a checkout of v9.8.7"
+check "latest needs an answer from GitHub" refuses "Could not look up the latest release" --version latest
 
 check "a new domain is accepted" run --domain two.example
 check "the web address follows the domain" has "ICED_PUBLIC_BASE_URL=https://two.example"
