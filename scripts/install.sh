@@ -1082,7 +1082,9 @@ stage_local_build() {
   fi
   rustup target add wasm32-unknown-unknown
   if ! command -v wasm-bindgen >/dev/null 2>&1; then
-    cargo install --locked wasm-bindgen-cli --version 0.2.130
+    # The tool must match the library in the sources that are built, which may be an older release
+    cargo install --locked wasm-bindgen-cli \
+      --version "$(awk '/^name = "wasm-bindgen"$/ { getline; gsub(/[^0-9.]/, ""); print }' "${INSTALL_DIR}/Cargo.lock")"
   fi
   if ! command -v pnpm >/dev/null 2>&1; then
     corepack enable || npm install -g pnpm

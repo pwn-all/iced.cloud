@@ -6,7 +6,7 @@ Thank you for your interest in contributing to **iced.cloud**!
 
 ### Prerequisites
 - Rust `1.100+` with `rustfmt`, `clippy`, and target `wasm32-unknown-unknown`
-- `wasm-bindgen-cli` `0.2.130` (for building the WebAssembly crypto module)
+- `wasm-bindgen-cli` `0.2.131` (for building the WebAssembly crypto module)
 - Node.js `26+` and `pnpm` `12+`
 - Docker & Docker Compose v2 (optional, for full stack testing)
 

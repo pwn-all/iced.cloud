@@ -7,7 +7,7 @@ WORKDIR /src
 ENV CARGO_INCREMENTAL=0
 
 RUN rustup target add wasm32-unknown-unknown \
-    && cargo install wasm-bindgen-cli --version 0.2.130 --locked
+    && cargo install wasm-bindgen-cli --version 0.2.131 --locked
 
 COPY Cargo.toml Cargo.lock ./
 COPY .cargo ./.cargo
@@ -18,7 +18,7 @@ RUN sh scripts/build-web-crypto.sh /wasm-out
 
 FROM node:26.15.1-trixie-slim@sha256:a74d637856659a6f5bb7e8e815a0c9c0be1901711ae0d0279c1e8a53e8d0c27e AS web-builder
 WORKDIR /app
-RUN npm install -g pnpm@12.30.1
+RUN npm install -g pnpm@12.31.0
 
 COPY apps/web/package.json apps/web/pnpm-lock.yaml ./
 RUN pnpm install --frozen-lockfile
