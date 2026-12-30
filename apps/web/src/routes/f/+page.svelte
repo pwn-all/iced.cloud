@@ -1304,8 +1304,7 @@
 						JSON.stringify({
 							type: 'host_auth_outcome',
 							peer_id: fromPeer,
-							authenticated: false,
-							sas_code: null
+							authenticated: false
 						})
 					);
 				}
@@ -1542,7 +1541,7 @@
 		if (!hostAuthenticated || hostWs?.readyState !== WebSocket.OPEN) return;
 		confirmWithin(peerId, 10_000, () => sendHostAuthOutcome(peerId));
 		hostWs.send(JSON.stringify({
-			type: 'host_auth_outcome', peer_id: peerId, authenticated: true, sas_code: null
+			type: 'host_auth_outcome', peer_id: peerId, authenticated: true
 		}));
 	}
 

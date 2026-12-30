@@ -92,7 +92,6 @@ pub enum ClientSignal {
     HostAuthOutcome {
         peer_id: String,
         authenticated: bool,
-        sas_code: Option<String>,
     },
     /// Host -> Server: Explicitly approve a specific authenticated peer to start WebRTC & transfer.
     HostApprovePeer {
@@ -152,7 +151,6 @@ pub enum ServerSignal {
     PeerAuthUpdated {
         peer_id: String,
         stage: PeerAuthStage,
-        sas_code: Option<String>,
     },
     PeerApproved {
         peer_id: String,
@@ -231,7 +229,6 @@ struct DistributedPeerRecord {
     browser_family: String,
     os_label: String,
     stage: PeerAuthStage,
-    sas_code: Option<String>,
     sent_hello: bool,
     /// Host connection that got the ClientHello. No other one can finish this handshake.
     #[serde(default)]
@@ -1653,7 +1650,6 @@ impl SignalingHub {
                     ServerSignal::PeerAuthUpdated {
                         peer_id: p.peer_id,
                         stage: p.stage,
-                        sas_code: p.sas_code,
                     },
                 )
                 .await;
@@ -2019,7 +2015,6 @@ impl SignalingHub {
             ClientSignal::HostAuthOutcome {
                 peer_id,
                 authenticated,
-                sas_code,
             } => {
                 if authenticated {
                     let (peer, _) = self
@@ -2035,14 +2030,12 @@ impl SignalingHub {
                                 ));
                             }
                             p.stage = PeerAuthStage::AwaitingHostApproval;
-                            p.sas_code = sas_code.clone();
                             Ok(())
                         })
                         .await?;
                     let msg = ServerSignal::PeerAuthUpdated {
                         peer_id,
                         stage: PeerAuthStage::AwaitingHostApproval,
-                        sas_code,
                     };
                     self.route_to_peer(room_uid, &peer, msg.clone()).await?;
                     let _ = self.route_to_host(room_uid, &lease, msg).await;
@@ -2810,7 +2803,6 @@ mod tests {
             ClientSignal::HostAuthOutcome {
                 peer_id: peer_id.clone(),
                 authenticated: true,
-                sas_code: Some("1234-5678-ABCD".into()),
             },
         )
         .await
@@ -3027,7 +3019,6 @@ mod tests {
                 ClientSignal::HostAuthOutcome {
                     peer_id: reg_p1.peer_id.clone(),
                     authenticated: true,
-                    sas_code: Some("AAAA-BBBB-CCCC".into()),
                 },
             )
             .await
@@ -3625,7 +3616,6 @@ mod tests {
         ClientSignal::HostAuthOutcome {
             peer_id: peer_id.into(),
             authenticated,
-            sas_code: None,
         }
     }
 
@@ -4330,7 +4320,7 @@ mod tests {
         for rx in [&mut peer_rx, &mut room.host_rx] {
             assert!(matches!(
                 next(rx).await,
-                ServerSignal::PeerAuthUpdated { peer_id, stage: PeerAuthStage::AwaitingHostApproval, .. }
+                ServerSignal::PeerAuthUpdated { peer_id, stage: PeerAuthStage::AwaitingHostApproval }
                     if peer_id == peer
             ));
         }
@@ -4494,13 +4484,10 @@ mod tests {
         c.host_sends(&room, auth_outcome(&peer, true))
             .await
             .unwrap();
-        assert!(matches!(
-            next(&mut room.host_rx).await,
-            ServerSignal::PeerAuthUpdated {
-                stage: PeerAuthStage::AwaitingHostApproval,
-                ..
-            }
-        ));
+        assert_eq!(
+            serde_json::to_value(next(&mut room.host_rx).await).unwrap(),
+            serde_json::json!({"type":"peer_auth_updated","peer_id":peer,"stage":"awaiting_host_approval"})
+        );
         for bad in ["a".repeat(63), "a".repeat(65), "z".repeat(64)] {
             assert_eq!(
                 send(resume(bad)).await.unwrap_err().code,

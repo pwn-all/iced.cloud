@@ -996,7 +996,6 @@ impl EphemeralStore for ValkeyEphemeralStore {
                 browser_family = adm.browser_family,
                 os_label = adm.os_label,
                 stage = 'authenticating',
-                sas_code = cjson.null,
                 sent_hello = false,
                 sent_confirm = false,
                 sent_resume_proof = false
@@ -2010,7 +2009,6 @@ impl EphemeralStore for MemoryEphemeralStore {
             "browser_family": adm.browser_family,
             "os_label": adm.os_label,
             "stage": "authenticating",
-            "sas_code": serde_json::Value::Null,
             "sent_hello": false,
             "sent_confirm": false,
             "sent_resume_proof": false,

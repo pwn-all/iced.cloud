@@ -43,7 +43,7 @@ describe('host approval', () => {
 		const ws = await openHost();
 		await authenticate(ws);
 		expect(text()).toContain('SAS: SAS-1');
-		expect(ws.last('host_auth_outcome')).toMatchObject({ authenticated: true, sas_code: null });
+		expect(ws.last('host_auth_outcome')).toEqual({ type: 'host_auth_outcome', peer_id: 'p1', authenticated: true });
 
 		await ws.receive(joined('p2'));
 		await ws.receive({

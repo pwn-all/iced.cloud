@@ -376,8 +376,7 @@ async fn real_three_process_cluster_ws_sigkill_chaos_and_load_burst() {
         .send_json(&json!({
             "type": "host_auth_outcome",
             "peer_id": peer_id,
-            "authenticated": true,
-            "sas_code": "CAFE-BABE-0001"
+            "authenticated": true
         }))
         .await;
     let _ = host_ws.recv_json_timeout(t_ws).await; // host echo
@@ -524,8 +523,7 @@ async fn real_three_process_cluster_ws_sigkill_chaos_and_load_burst() {
         .send_json(&json!({
             "type": "host_auth_outcome",
             "peer_id": p2_id,
-            "authenticated": true,
-            "sas_code": "DEAD-BEEF-9999"
+            "authenticated": true
         }))
         .await;
     let _ = host2_ws_a.recv_json_timeout(t_ws).await;

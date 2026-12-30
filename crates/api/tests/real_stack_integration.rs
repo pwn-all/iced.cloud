@@ -503,7 +503,6 @@ async fn real_valkey_postgres_multi_replica_a_b_c_signaling_cas_rotation_pow_syn
             iced_signaling::ClientSignal::HostAuthOutcome {
                 peer_id: reg_p1.peer_id.clone(),
                 authenticated: true,
-                sas_code: Some("1111-2222-3333".into()),
             },
         )
         .await

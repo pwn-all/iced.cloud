@@ -121,7 +121,7 @@ describe('starting a room', () => {
 		expect(ws.last('crypto_server_hello')).toMatchObject({ to_peer_id: 'p1' });
 		await ws.receive(confirmed('p1'), confirmed('p1'));
 		expect(ws.sent.filter((m) => m.type === 'host_auth_outcome')).toEqual([
-			{ type: 'host_auth_outcome', peer_id: 'p1', authenticated: false, sas_code: null }
+			{ type: 'host_auth_outcome', peer_id: 'p1', authenticated: false }
 		]);
 		expect(text()).toContain('rejected');
 		expect(button('Send files')).toBeUndefined();
