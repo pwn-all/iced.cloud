@@ -1097,6 +1097,21 @@ describe('sending over the relay', () => {
 		expect(button('Send files')).toBeUndefined();
 	});
 
+	it('ends an unanswered stream three seconds after the last lane of a departed receiver closes', async () => {
+		const { ws, lanes } = await sendingStream();
+		await ws.receive({ type: 'peer_disconnected', peer_id: 'p1' });
+		lanes[0].close();
+		lanes[1].close();
+		await vi.advanceTimersByTimeAsync(1000);
+		lanes[2].close();
+		await vi.advanceTimersByTimeAsync(2999);
+		expect(button('Pause')).toBeDefined();
+		await vi.advanceTimersByTimeAsync(1);
+		expect(button('Pause')).toBeUndefined();
+		expect(text()).toContain('did not come back in time');
+		await expectReleased();
+	});
+
 	it('shows a sustained outage, clears it on recovery and ends after ten minutes offline', async () => {
 		const { lanes } = await sendingStream();
 		for (const l of lanes) l.close();
