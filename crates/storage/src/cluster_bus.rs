@@ -296,8 +296,11 @@ impl ClusterBus for MemoryClusterBus {
 
     async fn subscribe(
         &self,
-        channels: Vec<String>,
+        mut channels: Vec<String>,
     ) -> Result<ClusterSubscription, EphemeralError> {
+        // A subscription receives a message once even if it named a channel twice.
+        channels.sort_unstable();
+        channels.dedup();
         {
             let mut guard = self.channel_subs.lock().unwrap_or_else(|e| e.into_inner());
             for ch in &channels {
@@ -400,4 +403,45 @@ async fn silent_pubsub_connections_time_out_and_resubscribe() {
     })
     .await
     .unwrap();
+}
+
+#[tokio::test]
+async fn publishing_counts_each_subscriber_once_even_with_repeated_channels() {
+    let bus = MemoryClusterBus::default();
+    let mut first = bus
+        .subscribe(vec!["a".into(), "b".into(), "a".into()])
+        .await
+        .unwrap();
+    let mut second = bus.subscribe(vec!["b".into()]).await.unwrap();
+    assert_eq!(bus.publish("a", "private").await.unwrap(), 1);
+    assert_eq!(bus.publish("b", "shared").await.unwrap(), 2);
+    for (sub, channel, payload) in [(&mut first, "a", "private"), (&mut second, "b", "shared")] {
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), sub.recv())
+                .await
+                .unwrap(),
+            Some(BusEvent::Message {
+                channel: channel.into(),
+                payload: payload.into()
+            })
+        );
+    }
+    drop(first);
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while bus.publish("a", "after drop").await.unwrap() != 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("unsubscribing removes the final listener for a");
+    assert_eq!(bus.publish("b", "still live").await.unwrap(), 1);
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(2), second.recv())
+            .await
+            .unwrap(),
+        Some(BusEvent::Message {
+            channel: "b".into(),
+            payload: "still live".into()
+        })
+    );
 }
