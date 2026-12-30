@@ -163,9 +163,6 @@ pub fn compute_pow_hash(ch: &PowChallenge, nonce: u64) -> [u8; 32] {
 pub fn has_leading_zero_bits(digest: &[u8; 32], bits: u8) -> bool {
     let full_bytes = (bits / 8) as usize;
     let rem_bits = bits % 8;
-    if full_bytes > 32 {
-        return false;
-    }
     for &b in &digest[..full_bytes] {
         if b != 0 {
             return false;
