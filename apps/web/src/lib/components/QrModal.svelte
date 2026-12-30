@@ -1,5 +1,4 @@
 <script lang="ts">
-	import QRCode from 'qrcode';
 	import MaterialIcons from './MaterialIcons.svelte';
 
 	export let open = false;
@@ -22,6 +21,7 @@
 	async function generateQr(target: string) {
 		errorText = '';
 		try {
+			const { default: QRCode } = await import('qrcode');
 			const svg = await QRCode.toString(target, {
 				type: 'svg',
 				errorCorrectionLevel: 'M',
