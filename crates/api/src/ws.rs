@@ -12,7 +12,7 @@ use axum::{
 };
 use futures_util::{SinkExt, StreamExt};
 use iced_common::{error::ApiErrorEnvelope, ApiError, ErrorCode};
-use iced_rooms::HostLease;
+use iced_rooms::{HostLease, HOST_LEASE_TTL_SECS, PEER_LEASE_TTL_SECS};
 use iced_signaling::{ClientSignal, ServerSignal, MAX_SIGNALING_MSG_BYTES};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, LazyLock};
@@ -118,6 +118,7 @@ async fn handle_signaling_socket(
         return;
     };
 
+    let registered = Instant::now();
     let role = match first_msg {
         ClientSignal::AuthHost {
             room_id,
@@ -208,10 +209,17 @@ async fn handle_signaling_socket(
     let writer_state = state.clone();
     let writer_role = role.clone();
     let mut writer = tokio::spawn(async move {
-        let mut ping_interval = tokio::time::interval(WS_PING_INTERVAL);
-        ping_interval.tick().await; // skip immediate first tick
+        let ttl = match writer_role {
+            WsRole::Host { .. } => HOST_LEASE_TTL_SECS,
+            WsRole::Peer { .. } => PEER_LEASE_TTL_SECS,
+        };
+        let lifetime = Duration::from_secs(ttl);
+        let mut expires = registered + lifetime;
+        let mut deadline = expires;
+        let mut ping_interval = heartbeat(registered);
         loop {
             tokio::select! {
+                _ = tokio::time::sleep_until(deadline.into()) => break,
                 msg = out_rx.recv() => {
                     let Some(msg) = msg else { break; };
                     let is_terminal = matches!(
@@ -234,29 +242,25 @@ async fn handle_signaling_socket(
                     }
                 }
                 _ = ping_interval.tick() => {
-                    // Fail closed on lease expiry OR store error (never assume renewal succeeded!)
-                    let still_alive = match &writer_role {
-                        WsRole::Host { room_uid, lease } => {
-                            matches!(
-                                writer_state.signaling.renew_host_lease(room_uid, lease).await,
-                                Ok(true)
-                            )
-                        }
-                        WsRole::Peer { room_uid, peer_id } => {
-                            matches!(
-                                writer_state.signaling.renew_peer_lease(room_uid, peer_id).await,
-                                Ok(true)
-                            )
+                    let renewal = async {
+                        match &writer_role {
+                            WsRole::Host { room_uid, lease } => {
+                                writer_state.signaling.renew_host_lease(room_uid, lease).await
+                            }
+                            WsRole::Peer { room_uid, peer_id } => {
+                                writer_state.signaling.renew_peer_lease(room_uid, peer_id).await
+                            }
                         }
                     };
-                    if !still_alive {
+                    let Some(next) = renew_until(&mut expires, lifetime, renewal).await else {
                         let _ = tokio::time::timeout(
                             WS_SEND_DEADLINE,
                             ws_tx.send(Message::Close(None)),
                         )
                         .await;
                         break;
-                    }
+                    };
+                    deadline = next;
                     if !matches!(
                         tokio::time::timeout(
                             WS_SEND_DEADLINE,
@@ -378,4 +382,73 @@ async fn send_signal(
         Ok(Ok(())) => Ok(()),
         _ => Err(()),
     }
+}
+
+fn heartbeat(registered: Instant) -> tokio::time::Interval {
+    // Registration can spend several heartbeats replaying the roster after claiming the lease.
+    let mut ping =
+        tokio::time::interval_at((registered + WS_PING_INTERVAL).into(), WS_PING_INTERVAL);
+    ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    ping
+}
+
+async fn renew_until(
+    expires: &mut Instant,
+    lifetime: Duration,
+    renewal: impl std::future::Future<Output = Result<bool, ApiError>>,
+) -> Option<Instant> {
+    let started = Instant::now();
+    match tokio::time::timeout_at((*expires).into(), renewal).await {
+        Ok(Ok(true)) => {
+            *expires = started + lifetime;
+            Some(*expires)
+        }
+        // After a store error leave time for an in-flight write before expiry.
+        Ok(Err(_)) if Instant::now() + WS_SEND_DEADLINE < *expires => {
+            Some(*expires - WS_SEND_DEADLINE)
+        }
+        _ => None,
+    }
+}
+
+#[tokio::test]
+async fn store_errors_preserve_but_never_extend_the_signaling_lease() {
+    use std::future::{pending, ready};
+    let mut ping = heartbeat(Instant::now() - Duration::from_secs(31));
+    tokio::time::timeout(Duration::from_secs(1), ping.tick())
+        .await
+        .expect("a slow roster replay must not delay the first renewal another 15 seconds");
+    let lifetime = Duration::from_secs(HOST_LEASE_TTL_SECS);
+    let mut expires = Instant::now() + lifetime - WS_PING_INTERVAL;
+    let error = || ready(Err(ApiError::new(ErrorCode::ServiceUnavailable, "down")));
+    let cutoff = expires - WS_SEND_DEADLINE;
+    for _ in 0..2 {
+        assert_eq!(
+            renew_until(&mut expires, lifetime, error()).await,
+            Some(cutoff)
+        );
+    }
+    let renewed = renew_until(&mut expires, lifetime, ready(Ok(true)))
+        .await
+        .unwrap();
+    assert_eq!(renewed, expires);
+    assert!(renewed > cutoff + WS_SEND_DEADLINE);
+    // A server pause can delay a healthy heartbeat until four seconds before expiry.
+    let mut late = renewed - Duration::from_secs(HOST_LEASE_TTL_SECS - 4);
+    let response = async {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        Ok(true)
+    };
+    assert!(renew_until(&mut late, lifetime, response).await.is_some());
+    assert_eq!(
+        renew_until(&mut expires, lifetime, error()).await,
+        Some(renewed - WS_SEND_DEADLINE)
+    );
+    assert_eq!(
+        renew_until(&mut expires, lifetime, ready(Ok(false))).await,
+        None
+    );
+    expires = Instant::now();
+    assert_eq!(renew_until(&mut expires, lifetime, error()).await, None);
+    assert_eq!(renew_until(&mut expires, lifetime, pending()).await, None);
 }
