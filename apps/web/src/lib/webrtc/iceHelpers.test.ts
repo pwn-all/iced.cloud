@@ -91,8 +91,7 @@ describe('iceHelpers', () => {
 			connectionType: 'Direct P2P',
 			transportDetail: 'UDP',
 			rttMs: 18,
-			activeLanes: 4,
-			postQuantumActive: true
+			activeLanes: 4
 		};
 
 		expect(formatRouteBadge(tel)).toBe('Direct P2P · UDP · 18 ms · 4 lanes');
@@ -156,12 +155,11 @@ describe('asymmetric ICE gathering', () => {
 
 it('reserves the shorter grace for local STUN and relay discovery', () => {
 	const diag = { ...createEmptyIceDiag('idle', true), localSrflx: 2, localRelay: 1 };
-	const pc = { iceGatheringState: 'complete' as const };
-	expect(canShortenIceGrace(pc, diag)).toBe(true);
+	expect(canShortenIceGrace(diag)).toBe(true);
 	// Another STUN server still timing out does not hold the retry.
-	expect(canShortenIceGrace({ iceGatheringState: 'gathering' }, { ...diag, iceErrors: 2, lastErrorCode: 701 })).toBe(true);
+	expect(canShortenIceGrace({ ...diag, iceErrors: 2, lastErrorCode: 701 })).toBe(true);
 	for (const change of [{ localSrflx: 0 }, { localRelay: 0 }]) {
-		expect(canShortenIceGrace(pc, { ...diag, ...change })).toBe(false);
+		expect(canShortenIceGrace({ ...diag, ...change })).toBe(false);
 	}
 });
 

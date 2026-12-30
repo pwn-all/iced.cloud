@@ -194,7 +194,6 @@ interface OutstandingChunkRecord {
 	chunkIndex: number;
 	bytes: Uint8Array;
 	isFinal: boolean;
-	firstSentAt: number;
 	lastSentAt: number;
 	lastLaneId: number;
 	attempts: number;
@@ -337,7 +336,6 @@ export class HostFileSender {
 	private receiverAuthenticatedBytes = 0;
 	private receiverReorderBytes = 0;
 	private receiverDiskPendingBytes = 0;
-	private receiverBacklogBytes = 0;
 	private receiverContiguousFileId = 0;
 	private receiverContiguousChunkIndex = 0;
 	private currentSendingFileId = 0;
@@ -1282,7 +1280,6 @@ export class HostFileSender {
 		const drainingLaneIds: number[] = [];
 		const quarantinedLaneIds: number[] = [];
 		const laneHealthMetrics: LaneHealthMetric[] = [];
-		let bufferRatioSum = 0;
 		let suspectCount = 0;
 
 		const oldestMissingByLane = new Map<number, number>();
@@ -1333,7 +1330,6 @@ export class HostFileSender {
 				const hw = Math.max(1, lane.highWater);
 				const rawRatio = Math.min(2, this.effectiveLaneBuffered(lane) / hw);
 				rawBufSum += rawRatio;
-				bufferRatioSum += Math.max(rawRatio, demandRatio);
 			}
 		}
 		const confirmedProgress = Math.max(this.receiverAuthenticatedBytes, this.receiverConfirmedBytes);
@@ -1352,7 +1348,6 @@ export class HostFileSender {
 			quarantinedLaneIds,
 			activeLanes: activeLaneIds.length,
 			confirmedGoodputBps: this.currentGoodputBps,
-			avgLaneBufferRatio: activeLaneIds.length > 0 ? bufferRatioSum / activeLaneIds.length : 0,
 			demandRatio: Math.max(demandRatio, rawBufferRatio),
 			rawBufferRatio,
 			leadRatio,
@@ -1360,7 +1355,6 @@ export class HostFileSender {
 			flowCreditBytes: this.flowCreditBytes,
 			negotiatedMaxCreditBytes: this.negotiatedMaxCreditBytes,
 			receiverReorderBytes: this.receiverReorderBytes,
-			receiverBacklogBytes: this.receiverBacklogBytes,
 			negotiatedMaxReorderBytes: this.negotiatedMaxReorderBytes,
 			remainingBytes: Math.max(0, this.currentTotalBytes - confirmedProgress),
 			etaSeconds: this.currentEtaSeconds,
@@ -1475,7 +1469,6 @@ export class HostFileSender {
 			file_id?: number;
 			received_total?: number;
 			authenticated_total?: number;
-			backlog_bytes?: number;
 			reorder_bytes?: number;
 			disk_pending_bytes?: number;
 			current_file_id?: number;
@@ -1525,16 +1518,9 @@ export class HostFileSender {
 			}
 			if (typeof msg.reorder_bytes === 'number' && msg.reorder_bytes >= 0) {
 				this.receiverReorderBytes = msg.reorder_bytes;
-			} else if (typeof msg.backlog_bytes === 'number' && msg.backlog_bytes >= 0) {
-				this.receiverReorderBytes = msg.backlog_bytes;
 			}
 			if (typeof msg.disk_pending_bytes === 'number' && msg.disk_pending_bytes >= 0) {
 				this.receiverDiskPendingBytes = msg.disk_pending_bytes;
-			}
-			if (typeof msg.backlog_bytes === 'number' && msg.backlog_bytes >= 0) {
-				this.receiverBacklogBytes = msg.backlog_bytes;
-			} else {
-				this.receiverBacklogBytes = this.receiverReorderBytes + this.receiverDiskPendingBytes;
 			}
 
 			// Update per-lane receiver-authenticated byte counters & per-lane goodput rates
@@ -2375,7 +2361,7 @@ export class HostFileSender {
 				this.outstandingChunks.move(existing, targetLane.laneId);
 				existing.attempts += 1;
 				existing.stamp = this.isDirectCcLane(targetLane)
-					? this.directCc.onSend(now, this.directInflightBytes()) : undefined;
+					? this.directCc.onSend(now) : undefined;
 			}
 			targetLane.lastSentAt = now;
 			this.advanceLanePacing(targetLane, nextWireBytes, now);
@@ -2414,10 +2400,8 @@ export class HostFileSender {
 				const retryHw = Math.max(highWater, 256 * 1024);
 				const retryLane = this.selectReadyLane(
 					retryHw,
-					Math.floor(retryHw / 2),
 					true,
 					this.negotiatedPayloadBytes + FRAME_WIRE_OVERHEAD_BYTES,
-					true,
 					true
 				);
 				if (retryLane && await this.drainRetriesOnLane(retryLane, retryHw, Math.floor(retryHw / 2))) continue;
@@ -2526,16 +2510,6 @@ export class HostFileSender {
 				`Receiver acknowledgment mismatch (expected ${expectedFiles} files / ${expectedBytes} bytes, got ${ack.files} / ${ack.bytes}).`
 			);
 		}
-	}
-
-	private totalBufferedBytes(): number {
-		let sum = 0;
-		for (const lane of this.lanes.values()) {
-			if (!lane.closed && lane.dc.readyState === 'open') {
-				sum += lane.dc.bufferedAmount;
-			}
-		}
-		return sum;
 	}
 
 	private async waitForResumeRequest(dc: RTCDataChannel): Promise<ResumeRequestPayload | null> {
@@ -2718,10 +2692,8 @@ export class HostFileSender {
 	 */
 	private selectReadyLane(
 		highWater: number,
-		_lowWater: number,
 		allowSecondary = true,
 		wireBytes = this.negotiatedPayloadBytes + FRAME_WIRE_OVERHEAD_BYTES,
-		_enforcePacing = true,
 		ignoreOutCap = false,
 		relayPeers?: ActiveLane[]
 	): ActiveLane | null {
@@ -2913,7 +2885,7 @@ export class HostFileSender {
 			state: 'idle', transferredBytes: 0, totalBytes, progressPercent: 0,
 			currentSpeedBps: 0, averageSpeedBps: 0, etaSeconds: 0,
 			currentFileName: '', filesCompleted: 0, totalFiles: files.length,
-			connectionType: 'Connecting', postQuantumActive: true
+			connectionType: 'Connecting'
 		};
 		this.dedicatedControlLane = Boolean(options?.dedicatedControlLane);
 		this.onRequestLaneReplacement = options?.onRequestLaneReplacement;
@@ -3145,7 +3117,6 @@ export class HostFileSender {
 			if (this.cancelled) return;
 			const now = performance.now();
 			maybeRefreshConnType(now);
-			const buffered = this.totalBufferedBytes();
 			// Prefer true receiver AEAD-authenticated bytes across all lanes (eliminates multi-lane reorder sawtooth!)
 			const confirmedAuthBytes = Math.max(this.receiverAuthenticatedBytes, this.receiverConfirmedBytes);
 			const hasReceiverFeedback = confirmedAuthBytes > initialBytes;
@@ -3503,11 +3474,7 @@ export class HostFileSender {
 				transportDetail: transportLabel,
 				rttMs: cachedConn.rttMs,
 				activeLanes: this.getActiveLaneCount(),
-				senderBufferedBytes: buffered,
-				receiverBacklogBytes: this.receiverReorderBytes,
-				flowCreditBytes: this.flowCreditBytes,
-				diagDetail: hostDiag,
-				postQuantumActive: true
+				diagDetail: hostDiag
 			});
 		};
 
@@ -3525,11 +3492,7 @@ export class HostFileSender {
 			connectionType: cachedConn.connectionType,
 			transportDetail: this.resolveTransportLabel(cachedConn),
 			rttMs: cachedConn.rttMs,
-			activeLanes: this.getActiveLaneCount(),
-			senderBufferedBytes: 0,
-			receiverBacklogBytes: 0,
-			flowCreditBytes: this.flowCreditBytes,
-			postQuantumActive: true
+			activeLanes: this.getActiveLaneCount()
 		});
 
 		// A pending read cannot reach the scheduler's delivery watchdog. Use
@@ -3588,10 +3551,8 @@ export class HostFileSender {
 						const retryHw = Math.max(watermarks.high, tcpTurnNow ? RELAY_TCP_INIT_HIGH_WATER : 256 * 1024);
 						const retryLane = this.selectReadyLane(
 							retryHw,
-							Math.floor(retryHw / 2),
 							true,
 							singleWireBytes,
-							true,
 							true
 						);
 						if (retryLane) {
@@ -3639,10 +3600,8 @@ export class HostFileSender {
 					} else {
 						lane = this.selectReadyLane(
 							watermarks.high,
-							watermarks.low,
 							allowSecondary,
 							singleWireBytes,
-							true,
 							false,
 							hasCredit && withinReorder ? relayPeers : undefined
 						);
@@ -3781,7 +3740,6 @@ export class HostFileSender {
 							chunkIndex: b.chunkIndex,
 							bytes: copy,
 							isFinal: b.isFinal,
-							firstSentAt: now,
 							lastSentAt: now,
 							lastLaneId: -1,
 							attempts: 1
@@ -3801,15 +3759,11 @@ export class HostFileSender {
 				const sendNow = performance.now();
 				lane.lastSentAt = sendNow;
 				const directLane = this.isDirectCcLane(lane);
-				let directInflight = directLane ? this.directInflightBytes() : 0;
 				// Unified feedback-controlled wire pacing across ALL bulk lanes (Direct P2P, TURN UDP, TURN TCP/TLS)!
 				this.advanceLanePacing(lane, batchWireBytes, sendNow);
 				for (let i = 0; i < batch.length; i++) {
 					const b = batch[i];
-					let stamp: DirectSendStamp | undefined;
 					if (trackOutstanding && this.outstandingChunks.size < 2048) {
-						stamp = directLane ? this.directCc.onSend(sendNow, directInflight) : undefined;
-						directInflight += b.bytes.byteLength;
 						const copy = new Uint8Array(b.bytes.byteLength);
 						copy.set(b.bytes);
 						const key = `${b.fileId}:${b.chunkIndex}`;
@@ -3819,11 +3773,10 @@ export class HostFileSender {
 							chunkIndex: b.chunkIndex,
 							bytes: copy,
 							isFinal: b.isFinal,
-							firstSentAt: sendNow,
 							lastSentAt: sendNow,
 							lastLaneId: lane.laneId,
 							attempts: 1,
-							stamp
+							stamp: directLane ? this.directCc.onSend(sendNow) : undefined
 						});
 					}
 					this.laneSend(lane, wires[i], trackOutstanding ? this.outstandingChunks.get(`${b.fileId}:${b.chunkIndex}`) : undefined);
@@ -4073,10 +4026,8 @@ export class HostFileSender {
 						const retryHw = Math.max(watermarks.high, 256 * 1024);
 						const retryLane = this.selectReadyLane(
 							retryHw,
-							Math.floor(retryHw / 2),
 							true,
 							this.negotiatedPayloadBytes + FRAME_WIRE_OVERHEAD_BYTES,
-							cachedConn.connectionType === 'Secure Relay',
 							true
 						);
 						if (retryLane) {
@@ -4145,7 +4096,6 @@ export class HostFileSender {
 			transportDetail: this.resolveTransportLabel(connDetails),
 			rttMs: connDetails.rttMs,
 			activeLanes: this.getActiveLaneCount(),
-			postQuantumActive: true,
 			diagDetail: this.receiverDoneDiag ?? undefined
 		});
 	}
@@ -4796,7 +4746,6 @@ export class ReceiverFileSaver {
 			authenticated_total: this.authenticatedBytes,
 			reorder_bytes: this.reorderBytes,
 			disk_pending_bytes: this.diskBatchBytes,
-			backlog_bytes: this.diskBatchBytes + this.reorderBytes,
 			current_file_id: this.currentFileId,
 			contiguous_chunk_index: this.expectedChunkIndex,
 			...(sack ? { sack_base: sack.base, sack_bitmap: sack.bitmapB64 } : {}),
@@ -5047,9 +4996,7 @@ export class ReceiverFileSaver {
 			connectionType: connDetails.connectionType,
 			transportDetail: connDetails.transportDetail,
 			rttMs: connDetails.rttMs,
-			activeLanes: this.activeLaneCount,
-			receiverBacklogBytes: 0,
-			postQuantumActive: true
+			activeLanes: this.activeLaneCount
 		});
 	}
 
@@ -5305,9 +5252,7 @@ export class ReceiverFileSaver {
 					transportDetail: this.cachedConn.transportDetail,
 					rttMs: this.cachedConn.rttMs,
 					activeLanes: this.activeLaneCount,
-					receiverBacklogBytes: this.diskBatchBytes + this.reorderBytes,
-					diagDetail: rxDiag,
-					postQuantumActive: true
+					diagDetail: rxDiag
 				});
 				this.lastProgressAt = now;
 			}

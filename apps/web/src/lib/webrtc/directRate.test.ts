@@ -41,7 +41,7 @@ describe('direct rate controller', () => {
 	it('ignores confirmations faster than the ICE round trip', () => {
 		const cc = new DirectRateController();
 		cc.setPathRtt(100);
-		const stamp = cc.onSend(0, 0);
+		const stamp = cc.onSend(0);
 		cc.onDelivered(stamp, FRAME, 10, true);
 		cc.onAckBatchEnd(10, 0);
 		expect(cc.baseRttMs()).toBe(100);
@@ -52,7 +52,7 @@ describe('direct rate controller', () => {
 		const cc = r.controller;
 		const before = cc.snapshot().btlBwBps;
 		cc.markAppLimited(0);
-		const s1 = cc.onSend(3_001, 0);
+		const s1 = cc.onSend(3_001);
 		cc.onDelivered(s1, FRAME, 3_200, true);
 		cc.onAckBatchEnd(3_200, 0);
 		expect(cc.snapshot().btlBwBps).toBeGreaterThanOrEqual(before * 0.99);
@@ -64,7 +64,7 @@ describe('direct rate controller', () => {
 		const before = cc.snapshot().btlBwBps;
 		cc.onLossSignal();
 		// Close the round with a frame that is confirmed a round later.
-		const s1 = cc.onSend(3_001, FRAME);
+		const s1 = cc.onSend(3_001);
 		cc.onDelivered(s1, FRAME, 3_040, true);
 		cc.onAckBatchEnd(3_040, 0);
 		const after = cc.snapshot().btlBwBps;

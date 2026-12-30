@@ -41,9 +41,7 @@ export const ANDROID_ICE_CHECK_MS = 1_200;
 // and one relayed candidate prove that. Another STUN server timing out
 // (701, often an unreachable IPv6 or a blocked public server) neither
 // disproves it nor should hold the retry until gathering completes.
-export function canShortenIceGrace(
-	_pc: Pick<RTCPeerConnection, 'iceGatheringState'>, diag: IceDiagSummary
-): boolean {
+export function canShortenIceGrace(diag: IceDiagSummary): boolean {
 	return diag.localSrflx > 0 && diag.localRelay > 0;
 }
 

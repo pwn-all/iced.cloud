@@ -220,7 +220,7 @@ export function simulateDirectLanes(o: SimOptions): SimResult {
 				}
 			}
 			if (!best) break;
-			const stamp = cc.onSend(now, netInflight());
+			const stamp = cc.onSend(now);
 			const f: Frame = {
 				id: nextFrame++, bytes: frameBytes, packetsLeft: packetsPerFrame, packetsDone: 0,
 				stamp, lane: lanes.indexOf(best), lost: false

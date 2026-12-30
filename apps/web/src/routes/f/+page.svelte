@@ -1924,7 +1924,7 @@
 						if (opened || escalated) return;
 						// Neighbours connect well before the first check, even without an outside address.
 						const noPath = relayReady() ? missingUdpPath(pc, diag)
-							: canLeaveUdp() && canShortenIceGrace(pc, diag) && noRemoteIcePath(pc, diag);
+							: canLeaveUdp() && canShortenIceGrace(diag) && noRemoteIcePath(pc, diag);
 						if (early && !noPath) {
 							emptyRemoteTimers.set(peerId, setTimeout(() => check(false),
 								EMPTY_REMOTE_ICE_GRACE_MS - ANDROID_ICE_CHECK_MS));

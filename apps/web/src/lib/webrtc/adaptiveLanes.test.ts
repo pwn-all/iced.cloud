@@ -16,11 +16,11 @@ function makeSnapshot(overrides: Partial<LaneScalingSnapshot> = {}): LaneScaling
 		quarantinedLaneIds: [],
 		activeLanes: 2,
 		confirmedGoodputBps: 600_000,
-		avgLaneBufferRatio: 0.75,
+		demandRatio: 0.75,
+		rawBufferRatio: 0.75,
 		flowCreditBytes: 5 * 1024 * 1024,
 		negotiatedMaxCreditBytes: 6 * 1024 * 1024,
 		receiverReorderBytes: 400 * 1024,
-		receiverBacklogBytes: 400 * 1024,
 		negotiatedMaxReorderBytes: 4 * 1024 * 1024,
 		remainingBytes: 100 * 1024 * 1024,
 		etaSeconds: 160,
@@ -196,7 +196,6 @@ describe('AdaptiveLaneController', () => {
 			t
 		);
 		expect(down).toMatchObject({ type: 'scale_down', laneId: 4, targetLanes: 3, reason: 'no_goodput_gain' });
-		expect(ctrl.getSoftMaxLanes()).toBe(3);
 
 		// Does NOT thrash during 8s no-gain cooldown
 		t = 38_000;
@@ -263,7 +262,6 @@ describe('AdaptiveLaneController', () => {
 			reason: 'no_goodput_gain'
 		});
 		expect(ctrl.getDiagSummary(8_000)).toContain('swap_out:L2(keep_L3)');
-		expect(ctrl.getSoftMaxLanes()).toBe(2);
 	});
 
 	it.each(['Direct P2P', 'Local network'] as const)('keeps the minimum lanes under reorder pressure on %s', connectionType => {
@@ -295,16 +293,14 @@ describe('AdaptiveLaneController', () => {
 		let t = 1_000;
 		ctrl.step(makeSnapshot({ rttMs: 150, activeLaneIds: [1, 2, 3], activeLanes: 3 }), t);
 		t = 8_000; // warmup done
-		// High disk backlog alone (pure reorder = 200K) must NOT trigger false scale-down!
 		expect(
 			ctrl.step(
 				makeSnapshot({
 					rttMs: 150,
 					activeLaneIds: [1, 2, 3],
 					activeLanes: 3,
-					avgLaneBufferRatio: 0.1,
+					demandRatio: 0.1, rawBufferRatio: 0.1,
 					receiverReorderBytes: 200 * 1024,
-					receiverBacklogBytes: 3.5 * 1024 * 1024,
 					negotiatedMaxReorderBytes: 4 * 1024 * 1024,
 					laneHealthMetrics: metrics
 				}),
@@ -417,7 +413,6 @@ describe('AdaptiveLaneController', () => {
 				21_000
 			).type
 		).toBe('noop');
-		expect(ctrl.getSoftMaxLanes()).toBe(5);
 	});
 
 	it('refuses to scale up when remaining bytes/ETA are small or lanes are not transport-saturated', () => {
@@ -429,8 +424,7 @@ describe('AdaptiveLaneController', () => {
 		});
 
 		ctrl.step(makeSnapshot({ rttMs: 100 }), 1_000);
-		// Not saturated (avgLaneBufferRatio = 0.1)
-		expect(ctrl.step(makeSnapshot({ rttMs: 100, avgLaneBufferRatio: 0.1 }), 8_000).type).toBe('noop');
+		expect(ctrl.step(makeSnapshot({ rttMs: 100, demandRatio: 0.1, rawBufferRatio: 0.1 }), 8_000).type).toBe('noop');
 		// Almost done (remainingBytes = 3 MiB)
 		expect(
 			ctrl.step(makeSnapshot({ rttMs: 100, remainingBytes: 3 * 1024 * 1024, etaSeconds: 5 }), 11_000).type
@@ -449,7 +443,6 @@ describe('AdaptiveLaneController', () => {
 		expect(up).toMatchObject({ type: 'scale_up', laneId: 3 });
 
 		ctrl.notifyLaneOpenFailed(3, 9_000);
-		expect(ctrl.getSoftMaxLanes()).toBe(2);
 		expect(ctrl.step(makeSnapshot({ rttMs: 100 }), 15_000).type).toBe('noop');
 	});
 
@@ -472,7 +465,6 @@ describe('AdaptiveLaneController', () => {
 					activeLaneIds: [1, 2, 3],
 					activeLanes: 3,
 					confirmedGoodputBps: 950_000,
-					avgLaneBufferRatio: 0.98,
 					demandRatio: 0.98,
 					rawBufferRatio: 0.25
 				}),
@@ -845,17 +837,12 @@ describe('Android TCP delivery beyond the six initial associations', () => {
 	});
 });
 
-it('changes the lane budget only for confirmed route changes', () => {
+it('raises the lane budget when a local route switches to TURN', () => {
 	const ctrl = new AdaptiveLaneController({
 		connectionType: 'Local network', isIos: false, isAndroid: false, totalBytes: 120 * 1024 * 1024
 	});
 	ctrl.updateConnectionType('Secure Relay');
 	expect(ctrl.getLimits().hardMaxLanes).toBe(8);
-	expect(ctrl.getSoftMaxLanes()).toBe(8);
-	ctrl.updateConnectionType('Local network');
-	expect(ctrl.getSoftMaxLanes()).toBe(2);
-	ctrl.updateConnectionType('Unknown');
-	expect(ctrl.getSoftMaxLanes()).toBe(2);
 });
 
 it('backs off a quarantined probe without closing a healthy incumbent', () => {
@@ -865,7 +852,6 @@ it('backs off a quarantined probe without closing a healthy incumbent', () => {
 	ctrl.step(makeSnapshot(), 1000);
 	expect(ctrl.step(makeSnapshot(), 5000)).toMatchObject({ type: 'scale_up', laneId: 3 });
 	expect(ctrl.step(makeSnapshot({ quarantinedLaneIds: [3] }), 6000)).toEqual({ type: 'noop' });
-	expect(ctrl.getSoftMaxLanes()).toBe(2);
 	expect(ctrl.getDiagSummary(6000)).toContain('abort:L3(probed_quarantined)');
 	expect(ctrl.step(makeSnapshot(), 12000)).toEqual({ type: 'noop' });
 });

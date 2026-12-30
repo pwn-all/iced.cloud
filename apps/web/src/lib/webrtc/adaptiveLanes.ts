@@ -34,11 +34,10 @@ export interface LaneScalingSnapshot {
 	quarantinedLaneIds?: number[];
 	activeLanes: number;
 	confirmedGoodputBps: number;
-	avgLaneBufferRatio: number;
 	/** True scheduler demand ratio (pace + buffer + outstanding waits / window); used for scale-UP. */
-	demandRatio?: number;
+	demandRatio: number;
 	/** True instantaneous mean (buffered + reserved) / highWater across active bulk lanes; used for congestion scale-DOWN. */
-	rawBufferRatio?: number;
+	rawBufferRatio: number;
 	/** Current reorder lead fraction (`leadChunks / maxLeadChunks`), `0..1`. */
 	leadRatio?: number;
 	/** Cumulative local socket discards across all lane incarnations. */
@@ -46,8 +45,7 @@ export interface LaneScalingSnapshot {
 	flowCreditBytes: number;
 	negotiatedMaxCreditBytes: number;
 	/** Pure receiver out-of-order reassembly bytes (excludes normal disk write coalescing). */
-	receiverReorderBytes?: number;
-	receiverBacklogBytes: number;
+	receiverReorderBytes: number;
 	negotiatedMaxReorderBytes: number;
 	remainingBytes: number;
 	etaSeconds: number;
@@ -264,10 +262,6 @@ export class AdaptiveLaneController {
 		return { ...this.limits };
 	}
 
-	getSoftMaxLanes(): number {
-		return this.softMaxLanes;
-	}
-
 	getDiagSummary(nowMs: number): string {
 		const cdSec =
 			this.nextProbeAllowedAtMs > nowMs
@@ -365,12 +359,7 @@ export class AdaptiveLaneController {
 
 		this.updateConnectionType(snapshot.connectionType);
 		this.lastRttMs = snapshot.rttMs;
-		const demandRatio =
-			typeof snapshot.demandRatio === 'number' ? snapshot.demandRatio : snapshot.avgLaneBufferRatio;
-		const rawBufRatio =
-			typeof snapshot.rawBufferRatio === 'number'
-				? snapshot.rawBufferRatio
-				: snapshot.avgLaneBufferRatio;
+		const { demandRatio, rawBufferRatio: rawBufRatio } = snapshot;
 		this.lastDemandRatio = demandRatio;
 		this.lastBufRatio = rawBufRatio;
 		const evalWindowMs = computeEvalIntervalMs(snapshot.rttMs);
@@ -401,13 +390,9 @@ export class AdaptiveLaneController {
 		}
 
 		// Pure reorder pressure (excludes normal 1 MiB sequential disk-write coalescing!)
-		const pureReorderBytes =
-			typeof snapshot.receiverReorderBytes === 'number'
-				? snapshot.receiverReorderBytes
-				: snapshot.receiverBacklogBytes;
 		const backlogRatio =
 			snapshot.negotiatedMaxReorderBytes > 0
-				? pureReorderBytes / snapshot.negotiatedMaxReorderBytes
+				? snapshot.receiverReorderBytes / snapshot.negotiatedMaxReorderBytes
 				: 0;
 		const leadRatio = typeof snapshot.leadRatio === 'number' ? snapshot.leadRatio : 0;
 		const isContaminated = Boolean(

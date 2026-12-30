@@ -56,7 +56,7 @@ export function encodeReceivedBitmap(
 	expectedChunkIndex: number,
 	reorderMap: ReadonlyMap<number, unknown>,
 	maxSpanChunks = MAX_SACK_BITMAP_CHUNKS
-): { base: number; bitmapB64: string; bitCount: number } | null {
+): { base: number; bitmapB64: string } | null {
 	if (reorderMap.size === 0 || maxSpanChunks <= 0) return null;
 	const span = Math.min(maxSpanChunks, MAX_SACK_BITMAP_CHUNKS);
 	let maxOff = -1;
@@ -81,7 +81,7 @@ export function encodeReceivedBitmap(
 	}
 	const bitmapB64 =
 		typeof btoa === 'function' ? btoa(bin) : Buffer.from(buf).toString('base64');
-	return { base: expectedChunkIndex, bitmapB64, bitCount: maxOff + 1 };
+	return { base: expectedChunkIndex, bitmapB64 };
 }
 
 /** Decode a base64 Selective ACK bitmap into raw bytes (returns empty array on malformed input). */
@@ -254,8 +254,7 @@ export interface TransferTelemetry {
 	receiverBacklogBytes?: number;
 	flowCreditBytes?: number;
 	diagDetail?: string;
-	postQuantumActive: boolean;
-	errorMessage?: string;
+	postQuantumActive?: boolean;
 }
 
 export interface ResumeCheckpoint {

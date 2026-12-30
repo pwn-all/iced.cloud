@@ -218,7 +218,7 @@ describe('bulk ICE route isolation', () => {
 			if (mode === 'drain') Object.assign(lane.dc, { bufferedAmount: 49086 });
 			if (mode === 'pending') sender['outstandingChunks'].set('1:0', {
 				key: '1:0', fileId: 1, chunkIndex: 0, bytes: Uint8Array.of(1), isFinal: false,
-				firstSentAt: t, lastSentAt: t, lastLaneId: 6, attempts: 1
+				lastSentAt: t, lastLaneId: 6, attempts: 1
 			});
 			if (mode === 'complete') Object.assign(sender, {
 				fileTransitionActive: true, currentTotalBytes: 1024, receiverConfirmedBytes: 1024
@@ -252,7 +252,7 @@ describe('bulk ICE route isolation', () => {
 			if (mode === 'reserved') lane.reservedWireBytes = 16362;
 			if (mode === 'outstanding') sender['outstandingChunks'].set('1:0', {
 				key: '1:0', fileId: 1, chunkIndex: 0, bytes: Uint8Array.of(1), isFinal: false,
-				firstSentAt: t, lastSentAt: t, lastLaneId: 1, attempts: 1
+				lastSentAt: t, lastLaneId: 1, attempts: 1
 			});
 			vi.advanceTimersByTime(420);
 			const feedback = { type: 'progress', lane_auth_bytes: { 1: mode === 'stale' ? 16320 : 32640 } };
@@ -272,7 +272,7 @@ describe('bulk ICE route isolation', () => {
 	it('counts ownership through retry, orphaning, replacement, ACK and clear', () => {
 		const chunks = new HostFileSender()['outstandingChunks'];
 		const rec = { key: '1:0', lastLaneId: 1, fileId: 1, chunkIndex: 0, bytes: Uint8Array.of(1),
-			firstSentAt: 0, lastSentAt: 0, attempts: 1, isFinal: false };
+			lastSentAt: 0, attempts: 1, isFinal: false };
 		chunks.set(rec.key, rec);
 		chunks.move(rec, -1);
 		expect(chunks.count(1)).toBe(0);

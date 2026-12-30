@@ -26,8 +26,6 @@ export type DirectRateMode = 'startup' | 'drain' | 'cruise';
 
 export interface DirectSendStamp {
 	delivered: number;
-	deliveredTime: number;
-	firstSentTime: number;
 	sentTime: number;
 	appLimited: boolean;
 }
@@ -91,8 +89,6 @@ interface BwSample {
 export class DirectRateController {
 	private mode: DirectRateMode = 'startup';
 	private delivered = 0;
-	private deliveredTime = 0;
-	private firstSentTime = 0;
 	private appLimitedUntil = 0;
 	private bwSamples: BwSample[] = [];
 	private btlBw = 0;
@@ -144,17 +140,10 @@ export class DirectRateController {
 		}
 	}
 
-	onSend(now: number, inflightBytes: number): DirectSendStamp {
-		if (inflightBytes <= 0) {
-			// Restart the rate interval after an idle period so idle time is not counted.
-			this.firstSentTime = now;
-			this.deliveredTime = now;
-		}
+	onSend(now: number): DirectSendStamp {
 		if (this.appLimitedUntil > 0 && this.delivered >= this.appLimitedUntil) this.appLimitedUntil = 0;
 		return {
 			delivered: this.delivered,
-			deliveredTime: this.deliveredTime,
-			firstSentTime: this.firstSentTime,
 			sentTime: now,
 			appLimited: this.appLimitedUntil > 0
 		};
@@ -182,7 +171,6 @@ export class DirectRateController {
 	/** One newly confirmed frame. Call `onAckBatchEnd` after the feedback message. */
 	onDelivered(stamp: DirectSendStamp | undefined, bytes: number, now: number, firstAttempt: boolean): void {
 		this.delivered += bytes;
-		this.deliveredTime = now;
 		if (!stamp) return;
 		if (firstAttempt) {
 			// bufferedAmount falls when dcSCTP accepts a message, not when it leaves,

@@ -379,7 +379,6 @@ describe('Dedicated Control Plane (L0), Selective ACK Bitmap, Quarantine & Recov
 		const enc = encodeReceivedBitmap(100, reorder, 512);
 		expect(enc).not.toBeNull();
 		expect(enc!.base).toBe(100);
-		expect(enc!.bitCount).toBe(257);
 
 		const dec = decodeReceivedBitmap(enc!.bitmapB64);
 		expect(isBitmapBitSet(dec, 0)).toBe(false); // 100 missing
@@ -1094,7 +1093,7 @@ describe('high latency TURN feedback', () => {
 			state: 'transferring', transferredBytes: 439, totalBytes: 1024, progressPercent: 42.9,
 			currentSpeedBps: 1936 * 1024, averageSpeedBps: 3200 * 1024, etaSeconds: 315,
 			currentFileName: '', filesCompleted: 0, totalFiles: 1, connectionType: 'Secure Relay',
-			postQuantumActive: true, diagDetail: 'out=67'
+			diagDetail: 'out=67'
 		};
 		sender.markTransportLost();
 		sender.cancel();

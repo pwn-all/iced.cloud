@@ -123,7 +123,7 @@ describe('relay feedback', () => {
 			const key = '1:' + i;
 			host['outstandingChunks'].set(key, {
 				key, fileId: 1, chunkIndex: i, bytes: new Uint8Array(chunk), isFinal: false,
-				firstSentAt: 0, lastSentAt: 0, lastLaneId: 1, attempts: 1
+				lastSentAt: 0, lastLaneId: 1, attempts: 1
 			});
 			if (i > 0) await receive(i);
 		}

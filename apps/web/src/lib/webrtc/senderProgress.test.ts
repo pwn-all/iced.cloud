@@ -29,7 +29,7 @@ function feedback(sender: HostFileSender, message: object) {
 function missingChunk(laneId: number) {
 	return {
 		key: '1:0', fileId: 1, chunkIndex: 0, bytes: Uint8Array.of(1), isFinal: true,
-		firstSentAt: performance.now(), lastSentAt: performance.now(), lastLaneId: laneId, attempts: 1
+		lastSentAt: performance.now(), lastLaneId: laneId, attempts: 1
 	};
 }
 
@@ -163,7 +163,7 @@ describe('sender delivery watchdog', () => {
 		for (let i = 0; i * CHUNK_PAYLOAD_BYTES < size; i++) {
 			const bytes = new Uint8Array(CHUNK_PAYLOAD_BYTES);
 			const rec = { ...missingChunk(1), key: '1:' + i, chunkIndex: i, bytes,
-				stamp: sender['directCc'].onSend(performance.now(), i * bytes.length) };
+				stamp: sender['directCc'].onSend(performance.now()) };
 			sender['outstandingChunks'].set(rec.key, rec);
 			sender['laneSend'](stalled, bytes, rec);
 		}
@@ -293,7 +293,7 @@ describe('sender delivery watchdog', () => {
 		const lane = sender['lanes'].get(1)!;
 		const delivered = vi.spyOn(sender['directCc'], 'onDelivered');
 		const send = (i: number) => {
-			const rec = { ...missingChunk(1), key: '1:' + i, chunkIndex: i, stamp: sender['directCc'].onSend(performance.now(), 0) };
+			const rec = { ...missingChunk(1), key: '1:' + i, chunkIndex: i, stamp: sender['directCc'].onSend(performance.now()) };
 			sender['outstandingChunks'].set(rec.key, rec);
 			sender['laneSend'](lane, rec.bytes, rec);
 		};
@@ -395,7 +395,7 @@ describe('sender delivery watchdog', () => {
 			expect(sender['retryChunks']).toHaveLength(1);
 		};
 		await stall(0);
-		expect(sender['selectReadyLane'](65536, 0)).toBe(sibling);
+		expect(sender['selectReadyLane'](65536)).toBe(sibling);
 		await sender['drainRetriesOnLane'](sibling, 65536, 0);
 		expect(sender['outstandingChunks'].count(1)).toBe(0);
 		if (progressed) await feedback(sender, { type: 'progress', lane_auth_bytes: { 1: 1 } });
@@ -404,7 +404,7 @@ describe('sender delivery watchdog', () => {
 		evaluate();
 		expect(replace).not.toHaveBeenCalled();
 		sibling.nextSendAllowedAt = performance.now() + 1;
-		expect(sender['selectReadyLane'](65536, 0)).toBe(owner);
+		expect(sender['selectReadyLane'](65536)).toBe(owner);
 		await stall(2);
 		if (progressed) expect(replace).not.toHaveBeenCalled();
 		else expect(replace).toHaveBeenCalledWith(1, 'direct_stall');
@@ -818,7 +818,7 @@ describe('TURN TCP frontier recovery', () => {
 		evaluate();
 		expect(sender['retryChunks'].map(r => r.chunkIndex)).toEqual([0, 5]);
 		expect(owner.health).toBe('healthy');
-		expect(sender['selectReadyLane'](65536, 0, true, 43, true, true)).toBe(sibling);
+		expect(sender['selectReadyLane'](65536, true, 43, true)).toBe(sibling);
 		const credit = sender['flowCreditBytes'];
 		for (let i = 0; i < 2; i++) {
 			await sender['drainRetriesOnLane'](sibling, 65536, 0);
@@ -848,7 +848,7 @@ describe('TURN TCP frontier recovery', () => {
 		evaluate();
 		expect(sender['retryChunks'].map(r => r.chunkIndex)).toEqual([0, 5]);
 		expect(sender['deferFrontierOwner'](other, performance.now())).toBe(true);
-		expect(sender['selectReadyLane'](65536, 0, true, 43, true, true)).toBe(sibling);
+		expect(sender['selectReadyLane'](65536, true, 43, true)).toBe(sibling);
 		sibling.closed = true;
 		expect(sender['deferFrontierOwner'](other, performance.now())).toBe(false);
 		expect(sender['deferFrontierOwner'](owner, performance.now())).toBe(false);
