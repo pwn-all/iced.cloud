@@ -93,7 +93,7 @@ struct RoomPairs {
 }
 
 /// A paired socket travels with its own socket count and the pair slot.
-type Handoff = (WebSocket, SocketGuard, PairGuard);
+type Handoff = Result<(WebSocket, SocketGuard, PairGuard), &'static str>;
 
 struct Pending {
     id: u64,
@@ -289,8 +289,8 @@ async fn handle_relay_socket(
         // Second arrival: hand this socket to the waiting task, which then
         // owns its guards. If that task is gone, free the slot before replying.
         Join::Handoff(tx, pair_guard) => {
-            if let Err((socket, socket_guard, pair_guard)) =
-                tx.send((socket, socket_guard, pair_guard))
+            if let Err(Ok((socket, socket_guard, pair_guard))) =
+                tx.send(Ok((socket, socket_guard, pair_guard)))
             {
                 drop(pair_guard);
                 reject(&state.metrics, socket, "pair_expired").await;
@@ -305,7 +305,7 @@ async fn handle_relay_socket(
             let mut alive = true;
             let outcome = loop {
                 tokio::select! {
-                    handed = &mut rx => break handed.ok(),
+                    handed = &mut rx => break Some(handed.unwrap_or(Err("pair_expired"))),
                     _ = &mut deadline => break None,
                     msg = socket.next() => match msg {
                         Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
@@ -322,7 +322,7 @@ async fn handle_relay_socket(
             rx.close();
             let outcome = outcome.or_else(|| rx.try_recv().ok());
             match outcome {
-                Some((other, other_guard, mut pair_guard)) if alive => {
+                Some(Ok((other, other_guard, mut pair_guard))) if alive => {
                     // The room may have closed after its host was verified, but before
                     // `close_room` could find this pair
                     if room_is_finished(&state.rooms, &pair_guard.room.uid).await {
@@ -336,13 +336,14 @@ async fn handle_relay_socket(
                     drop(pair_guard);
                     drop(other_guard);
                 }
-                Some((other, other_guard, pair_guard)) => {
+                Some(Ok((other, other_guard, pair_guard))) => {
                     drop(pair_guard);
                     reject(&state.metrics, other, "pair_expired").await;
                     drop(other_guard);
                 }
+                Some(Err(reason)) if alive => reject(&state.metrics, socket, reason).await,
                 None if alive => reject(&state.metrics, socket, "pair_timeout").await,
-                None => {}
+                _ => {}
             }
         }
     }
@@ -373,15 +374,19 @@ fn join(
     reg.pending
         .retain(|_, p| now.duration_since(p.since) < RELAY_PAIR_TIMEOUT && !p.tx.is_closed());
     if let Some(other) = reg.pending.remove(&key) {
+        let refuse = |tx: oneshot::Sender<Handoff>, reason| {
+            let _ = tx.send(Err(reason));
+            Join::Reject(reason)
+        };
         if other.side == side {
-            return Join::Reject("ticket_conflict");
+            return refuse(other.tx, "ticket_conflict");
         }
         let Some(room) = room.or(other.room) else {
-            return Join::Reject("ticket_conflict");
+            return refuse(other.tx, "ticket_conflict");
         };
         let in_room = reg.pairs_per_room.get(&room.uid).map_or(0, |p| p.count);
         if reg.pairs >= max_pairs || in_room >= RELAY_MAX_PAIRS_PER_ROOM {
-            return Join::Reject("relay_busy");
+            return refuse(other.tx, "relay_busy");
         }
         reg.pairs += 1;
         let pairs = reg
@@ -628,10 +633,7 @@ mod tests {
             let host = join(ticket, Side::Host, v4(7), Some(room("full")));
             if n == RELAY_MAX_PAIRS_PER_ROOM {
                 assert!(matches!(host, Join::Reject("relay_busy")));
-                assert!(matches!(
-                    rx.try_recv(),
-                    Err(oneshot::error::TryRecvError::Closed)
-                ));
+                assert!(matches!(rx.try_recv(), Ok(Err("relay_busy"))));
                 assert!(!registry().pending.contains_key(&ticket));
             } else if let Join::Handoff(_, guard) = host {
                 guards.push(guard);
