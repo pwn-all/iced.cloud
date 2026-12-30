@@ -4223,8 +4223,13 @@ export class HostFileSender {
 							await this.waitIfPaused();
 							continue;
 						}
-						if (this.receiverProgressTimedOut(performance.now())) {
+						const now = performance.now();
+						if (this.receiverProgressTimedOut(now)) {
 							throw new Error('Transfer stalled (no progress for 45s).');
+						}
+						if (now >= this.nextHealthCheckAt) {
+							this.nextHealthCheckAt = now + 50;
+							this.evaluateLaneHealthAndRecovery(now, item.fileId, 0, true);
 						}
 						const retryHw = Math.max(watermarks.high, 256 * 1024);
 						const retryLane = this.selectReadyLane(

@@ -233,6 +233,30 @@ describe('receiver limits', () => {
 	const sent = (dc: ReturnType<typeof channel>, type: number) =>
 		dc.send.mock.calls.filter(([[t]]) => t === type).length;
 
+	it('recovers a queued retry before FileComplete when the remaining lane is stuck', async () => {
+		const sender = new HostFileSender();
+		const dc = channel();
+		const lost = channel();
+		const stuck = channel();
+		sender.attachLane(1, pc, lost as unknown as RTCDataChannel, session);
+		sender.attachLane(2, pc, stuck as unknown as RTCDataChannel, session);
+		stuck.bufferedAmount = 1024 * 1024;
+		sender['lanes'].get(2)!.lastSentAt = performance.now();
+		lost.send.mockImplementation(() => sender.detachLane(1));
+		await feedback(sender, { type: 'manifest_ready' });
+		const done = sender.sendFiles(pc, dc as unknown as RTCDataChannel, session, items([1]), () => {},
+			{ dedicatedControlLane: true });
+		await vi.advanceTimersByTimeAsync(1_000);
+		expect(sender['retryChunks']).toHaveLength(1);
+		expect(sent(dc, FRAME_FILE_COMPLETE)).toBe(0);
+		await vi.advanceTimersByTimeAsync(11_500);
+		expect(sent(dc, FRAME_FILE_CHUNK)).toBe(1);
+		expect(sent(dc, FRAME_FILE_COMPLETE)).toBe(1);
+		await feedback(sender, { type: 'file_complete_ack', file_id: 1 });
+		await feedback(sender, { type: 'transfer_complete_ack', files: 1, bytes: 1 });
+		await done;
+	});
+
 	it('sends no file data until the receiver is ready, and gives up after 45 s', async () => {
 		const sender = new HostFileSender();
 		const dc = channel();
