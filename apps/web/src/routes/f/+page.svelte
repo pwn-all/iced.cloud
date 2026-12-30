@@ -35,6 +35,7 @@
 		ANDROID_ICE_CHECK_MS,
 		canShortenIceGrace,
 		noRemoteIcePath,
+		missingUdpPath,
 		hostControlState,
 		createEmptyIceDiag as makeEmptyIceDiag,
 		failedStagesForWinner,
@@ -1742,9 +1743,7 @@
 			pc = new RTCPeerConnection(rtcCfg);
 			hostPcs.set(peerId, pc);
 			hostPendingIce.set(peerId, []);
-			// The sender may gather healthy UDP candidates while a roaming
-			// receiver has none. Start a separate grace period at the answer,
-			// without replacing the normal ICE timeout or extending DTLS.
+			// Count from the answer so signaling delays do not eat into the LAN check.
 			if (canFallbackTcpTurn) {
 				pc.addEventListener('signalingstatechange', () => {
 					if (hostPcs.get(peerId) !== pc || opened || escalated ||
@@ -1754,12 +1753,13 @@
 						if (hostPcs.get(peerId) !== pc) return;
 						emptyRemoteTimers.delete(peerId);
 						if (opened || escalated) return;
-						if (early && !canShortenIceGrace(pc, diag)) {
+						if (early && (!canShortenIceGrace(pc, diag) || !noRemoteIcePath(pc, diag))) {
 							emptyRemoteTimers.set(peerId, setTimeout(() => check(false),
 								EMPTY_REMOTE_ICE_GRACE_MS - ANDROID_ICE_CHECK_MS));
 							return;
 						}
-						if (noRemoteIcePath(pc, diag)) escalateOrFail();
+						// Keep checking the current route if we cannot send a new offer.
+						if (hostWs?.readyState === WebSocket.OPEN && (early || missingUdpPath(pc, diag))) escalateOrFail();
 					};
 					// Any receiver signals its host candidates right behind the
 					// answer, so the early check applies to every platform.

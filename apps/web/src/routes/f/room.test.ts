@@ -141,6 +141,7 @@ class FakePeerConnection extends EventTarget {
 	channels: FakeChannel[] = [];
 	ondatachannel: ((ev: { channel: FakeChannel }) => void) | null = null;
 	onconnectionstatechange: (() => void) | null = null;
+	onicecandidate: ((ev: { candidate: { candidate: string; toJSON(): object } }) => void) | null = null;
 	oniceconnectionstatechange: (() => void) | null = null;
 
 	constructor(readonly config: RTCConfiguration) {
@@ -2028,10 +2029,40 @@ describe('connection deadline of the host', () => {
 		});
 		await authenticate(ws);
 		await click('Send files');
+		const pc = lastRoom();
+		await ws.receive({ type: 'rtc_answer', from_peer_id: 'p1', sdp: 'v=0' });
+		pc.dispatchEvent(new Event('signalingstatechange'));
+		await vi.advanceTimersByTimeAsync(4_200);
 		ws.close();
-		await vi.advanceTimersByTimeAsync(20_000);
+		await vi.advanceTimersByTimeAsync(800);
+		expect(pc.connectionState).not.toBe('closed');
+		await vi.advanceTimersByTimeAsync(15_000);
 		expect(FakePeerConnection.rooms).toHaveLength(1);
 		expect(alertText()).toContain('has to join again');
+	});
+
+	it('tries TCP after 4.5 seconds when only mDNS candidates arrive from the receiver', async () => {
+		const ws = await openHost({
+			iceServers: [{ urls: ['turn:turn.example', 'turns:turn.example'], username: 'u', credential: 'c' }]
+		});
+		await authenticate(ws);
+		await click('Send files');
+		const pc = lastRoom();
+		for (const type of ['srflx', 'relay']) {
+			const candidate = 'candidate:1 1 udp 1 203.0.113.5 5000 typ ' + type;
+			pc.onicecandidate!({ candidate: { candidate, toJSON: () => ({ candidate }) } });
+		}
+		await ws.receive({ type: 'rtc_answer', from_peer_id: 'p1', sdp: 'v=0' });
+		pc.iceConnectionState = 'checking';
+		pc.dispatchEvent(new Event('signalingstatechange'));
+		await ws.receive({
+			type: 'rtc_ice_candidate', from_peer_id: 'p1',
+			candidate: { candidate: 'candidate:1 1 udp 1 receiver.local 5000 typ host' }
+		});
+		await vi.advanceTimersByTimeAsync(4_499);
+		expect(ws.last('rtc_offer')?.stage).toBe('auto');
+		await vi.advanceTimersByTimeAsync(1);
+		expect(ws.last('rtc_offer')?.stage).toBe('turn_tls');
 	});
 
 	it('still falls back in time when late UDP candidates cancel the early fallback', async () => {

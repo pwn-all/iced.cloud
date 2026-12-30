@@ -29,8 +29,7 @@ export interface IceDiagSummary {
 	workerBacked: boolean;
 }
 
-// Preserve the normal ICE/DTLS deadlines as soon as the remote side
-// supplies any candidate, including a candidate embedded in the answer.
+// Allow time for LAN candidates even when STUN and TURN are silent.
 export const EMPTY_REMOTE_ICE_GRACE_MS = 4_500;
 // The receiver signals its host candidates right behind the answer on the
 // same socket. A phone on cellular data with UDP disabled sends none, and
@@ -58,6 +57,15 @@ export function noRemoteIcePath(
 		(pc.iceConnectionState === 'new' || pc.iceConnectionState === 'checking') &&
 		diag.remoteHost + diag.remoteMdns + diag.remoteSrflx + diag.remoteRelay === 0 &&
 		diag.localHost + diag.localSrflx + diag.localRelay > 0;
+}
+
+export function missingUdpPath(pc: RTCPeerConnection, diag: IceDiagSummary): boolean {
+	if (pc.iceConnectionState !== 'new' && pc.iceConnectionState !== 'checking') return false;
+	if (pc.connectionState === 'connected' || pc.connectionState === 'closed') return false;
+	// Candidates in the offer or answer need not arrive separately.
+	const path = /^a=candidate:.*\btyp\s+(?:srflx|prflx|relay)\b/im;
+	return (diag.localSrflx + diag.localRelay === 0 && !path.test(pc.localDescription?.sdp ?? '')) ||
+		(diag.remoteSrflx + diag.remoteRelay === 0 && !path.test(pc.remoteDescription?.sdp ?? ''));
 }
 
 // A data channel can still report "open" after its underlying ICE pair
