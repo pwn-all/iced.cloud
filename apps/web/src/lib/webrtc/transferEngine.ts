@@ -5564,7 +5564,7 @@ export class ReceiverFileSaver {
 	}
 }
 
-function isMobileDevice(): boolean {
+export function isMobileDevice(): boolean {
 	return typeof navigator !== 'undefined' && (/android/i.test(navigator.userAgent) || isIosDevice());
 }
 

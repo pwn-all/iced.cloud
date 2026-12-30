@@ -1401,6 +1401,29 @@ describe('receiver resume', () => {
 		return connect(await handshake());
 	}
 
+	it('retries in a hidden desktop tab and saves the checkpoint while offline or hidden on a phone', async () => {
+		const { dc } = await receiving();
+		const visibility = vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('hidden');
+		dc.close();
+		await settle();
+		await vi.advanceTimersByTimeAsync(1200);
+		expect(FakeSocket.all).toHaveLength(2);
+
+		vi.spyOn(navigator, 'userAgent', 'get').mockReturnValue('Android');
+		lastSocket().close();
+		await vi.advanceTimersByTimeAsync(650_000);
+		expect(text()).toContain('Connection interrupted');
+		const online = vi.spyOn(navigator, 'onLine', 'get').mockReturnValue(false);
+		visibility.mockReturnValue('visible');
+		document.dispatchEvent(new Event('visibilitychange'));
+		await vi.advanceTimersByTimeAsync(650_000);
+		expect(FakeSocket.all).toHaveLength(2);
+		online.mockReturnValue(true);
+		window.dispatchEvent(new Event('online'));
+		await settle();
+		await finish(await connect(await handshake()));
+	});
+
 	it('waits more than three minutes while the host checks a large partial file', async () => {
 		await interrupted();
 		const dc = await connectAfter(0);

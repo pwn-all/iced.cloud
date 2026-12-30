@@ -60,6 +60,7 @@
 		getPendingHostRoom,
 		getSessionHostRoomMeta,
 		HostFileSender,
+		isMobileDevice,
 		openRttChannel,
 		openRttEcho,
 		type RttEcho,
@@ -265,7 +266,6 @@
 	let receiverReconnectTimer: ReturnType<typeof setTimeout> | null = null;
 	let receiverGraceTimer: ReturnType<typeof setTimeout> | null = null;
 	let receiverGraceEndsAt = 0;
-	/** What is left of the reconnect window while the host checks the partial file. */
 	let receiverGraceLeftMs: number | null = null;
 	let receiverReconnectAttempts = 0;
 	let receiverRateLimitedUntil = 0;
@@ -2496,14 +2496,19 @@
 
 	function attemptReceiverReconnect() {
 		if (receiverStage !== 'reconnecting' || receiverReconnectInFlight || receiverSuspending) return;
+		if (navigator.onLine === false || (isMobileDevice() && document.visibilityState !== 'visible')) {
+			receiverGraceLeftMs ??= Math.max(0, receiverGraceEndsAt - performance.now());
+			clearTimeout(receiverGraceTimer ?? undefined);
+			receiverGraceTimer = null;
+			return;
+		}
+		continueReconnectWindow();
 		// Online events and Retry now can bypass the normal backoff.
 		const wait = receiverRateLimitedUntil - performance.now();
 		if (wait > 0) {
 			scheduleReceiverReconnect(Math.ceil(wait));
 			return;
 		}
-		// Wait until screen is awake and network is back so we don't burn admission attempts while asleep
-		if (document.visibilityState !== 'visible' || navigator.onLine === false) return;
 		clearTimeout(receiverReconnectTimer ?? undefined);
 		receiverReconnectTimer = null;
 		receiverReconnectInFlight = true;
@@ -3992,7 +3997,7 @@
 			</p>
 		{:else if receiverStage === 'reconnecting'}
 			<div class="alert alert-warning" role="status">
-				{#if receiverGraceLeftMs !== null}
+				{#if receiverGraceLeftMs !== null && receiverGraceTimer}
 					<strong>Connected again</strong> — the host is checking the part you already have. This takes a while for a
 					large file. Then the transfer resumes
 				{:else}
