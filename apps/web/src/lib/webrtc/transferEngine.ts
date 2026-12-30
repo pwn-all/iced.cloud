@@ -4179,6 +4179,8 @@ export class ReceiverFileSaver {
 	private authenticatedBytes = 0;
 	private perLaneAuthenticatedBytes = new Map<number, number>();
 	private completedFileIds = new Set<number>();
+	private closing: Promise<void>[] = [];
+	private closingBytes = 0;
 
 	// Multi-lane bounded reorder buffer (strictly byte-bounded to protect mobile RAM)
 	private reorderMap = new Map<number, Uint8Array>();
@@ -4310,8 +4312,8 @@ export class ReceiverFileSaver {
 	}
 
 	fileCloseAllowanceMs(): number {
-		return this.currentFileBytes === this.entryById.get(this.currentFileId)?.size
-			? this.currentFileBytes / FILE_CLOSE_BYTES_PER_MS : 0;
+		const full = this.currentFileBytes === this.entryById.get(this.currentFileId)?.size;
+		return (this.closingBytes + (full ? this.currentFileBytes : 0)) / FILE_CLOSE_BYTES_PER_MS;
 	}
 
 	isSuspended(): boolean {
@@ -4407,6 +4409,7 @@ export class ReceiverFileSaver {
 	}
 
 	async resetForFreshTransfer(): Promise<void> {
+		if (this.closing.length) await this.sinkQueue;
 		await this.abortActiveWriter();
 		this.manifest = null;
 		this.entryById.clear();
@@ -4436,7 +4439,10 @@ export class ReceiverFileSaver {
 	}
 
 	async abort(): Promise<void> {
-		if (this.aborted) return;
+		if (this.aborted) {
+			await Promise.allSettled(this.closing);
+			return;
+		}
 		this.aborted = true;
 		this.suspending = false;
 		this.suspended = false;
@@ -4448,6 +4454,7 @@ export class ReceiverFileSaver {
 		this.queuedWireBytes = 0;
 		this.queuedFrameCount = 0;
 		await this.abortActiveWriter();
+		await Promise.allSettled(this.closing);
 	}
 
 	private maybeRefreshConnType(pc: RTCPeerConnection, now: number): void {
@@ -4632,6 +4639,10 @@ export class ReceiverFileSaver {
 				await oldest();
 				return this.checkOpfsSpace(requiredBytes);
 			}
+			if (this.closing.length && !this.aborted) {
+				await this.closing[0];
+				return this.checkOpfsSpace(requiredBytes);
+			}
 			throw new Error(
 				`Insufficient browser storage quota. A file needs ${requiredBytes.toLocaleString()} bytes, but only about ${available.toLocaleString()} bytes are available. ${OPFS_QUOTA_HELP}`
 			);
@@ -4678,10 +4689,10 @@ export class ReceiverFileSaver {
 		this.memoryChunkBytes = 0;
 	}
 
-	private async removePlaceholder(): Promise<void> {
-		if (!this.placeholder) return;
-		const { dir, file, name } = this.placeholder;
-		this.placeholder = null;
+	private async removePlaceholder(placeholder = this.placeholder): Promise<void> {
+		if (!placeholder) return;
+		const { dir, file, name } = placeholder;
+		if (placeholder === this.placeholder) this.placeholder = null;
 		try {
 			// Another program may have written to it since. Only our empty file goes.
 			if ((await file.getFile()).size === 0) await dir.removeEntry(name);
@@ -4804,17 +4815,27 @@ export class ReceiverFileSaver {
 		this.reorderBytes = 0;
 	}
 
-	private async finishFile(entry: FileManifestEntry): Promise<number> {
-		const finalizeStart = performance.now();
-		await this.closeSink(entry);
-		const finalizeMs = Math.round(performance.now() - finalizeStart);
+	private async finishFile(entry: FileManifestEntry, onSaved?: () => void): Promise<number> {
+		const t0 = performance.now();
+		const t1 = await this.verifySink(entry);
+		if (this.aborted) return 0;
+		const closed = this.closeSink(entry, this.closing.at(-1), t0, t1).then(() => {
+			this.closing.shift();
+			this.closingBytes -= entry.size;
+			if (this.aborted) return;
+			this.completedFileIds.add(entry.file_id);
+			onSaved?.();
+		});
+		this.closing.push(closed);
+		this.closingBytes += entry.size;
+		closed.catch(() => {});
 		this.currentFileId = 0;
 		this.currentFileBytes = 0;
 		this.expectedChunkIndex = 0;
 		this.pendingFileCompleteId = 0;
-		this.completedFileIds.add(entry.file_id);
-
-		return finalizeMs;
+		if (!onSaved) await closed;
+		else if (this.closing.length >= 4) await this.closing[0];
+		return Math.round(performance.now() - t0);
 	}
 
 	get streamPosition(): number {
@@ -4830,6 +4851,7 @@ export class ReceiverFileSaver {
 		bytes: Uint8Array, validateManifestJson: (json: string) => Promise<void>,
 		onManifest: (m: FileManifest) => void, onSaved?: () => void
 	): Promise<void> {
+		if (this.aborted || this.suspending) return Promise.resolve();
 		this.sinkQueue = this.consumeStream(bytes, validateManifestJson, onManifest, onSaved).catch(async (err) => {
 			await this.abort();
 			throw this.opfsRoot && isQuotaExceeded(err) ? opfsQuotaError(err) : err;
@@ -4839,7 +4861,7 @@ export class ReceiverFileSaver {
 
 	private async consumeStream(
 		bytes: Uint8Array, validateManifestJson: (json: string) => Promise<void>,
-		onManifest: (m: FileManifest) => void, onSaved?: () => void
+		onManifest: (m: FileManifest) => void, onSaved = () => {}
 	): Promise<void> {
 		let offset = 0;
 		if (this.suspended) {
@@ -4870,10 +4892,10 @@ export class ReceiverFileSaver {
 		if (bytes.length - offset > total_bytes - this.transferredBytes) {
 			throw new Error('Stream exceeded declared manifest size.');
 		}
-		while (!this.aborted && this.streamSaved < entries.length) {
-			const entry = entries[this.streamSaved];
+		for (let i = this.streamSaved; !this.aborted && i < entries.length; i++) {
+			const entry = entries[i];
 			if (!this.currentFileId) {
-				if (entry.size && offset === bytes.length) return;
+				if (entry.size && offset === bytes.length) break;
 				await this.beginFile(entry);
 				if (this.aborted) return;
 			}
@@ -4882,10 +4904,11 @@ export class ReceiverFileSaver {
 				await this.writeContiguousChunk(entry, count === bytes.length ? bytes : bytes.subarray(offset, offset + count));
 				offset += count;
 			}
-			if (this.currentFileBytes < entry.size || this.aborted) return;
-			await this.finishFile(entry);
-			if (!this.aborted) onSaved?.();
+			if (this.currentFileBytes < entry.size || this.aborted) break;
+			await this.finishFile(entry, onSaved);
 		}
+		// This frame is the last chance to report a disk error if the host pauses.
+		await this.closing.at(-1);
 	}
 
 	private async writeContiguousChunk(entry: FileManifestEntry, chunk: Uint8Array): Promise<void> {
@@ -4929,6 +4952,7 @@ export class ReceiverFileSaver {
 	): Promise<void> {
 		if (!this.manifest) return;
 		const finalizeMs = await this.finishFile(entry);
+		if (this.aborted) return;
 
 		const completedAll =
 			this.completedFileIds.size === this.manifest.entries.length &&
@@ -5325,7 +5349,7 @@ export class ReceiverFileSaver {
 			if (!this.aborted && saved !== entry.relative_path) this.onRenamed?.(entry.relative_path, saved);
 		} else if (this.opfsRoot) {
 			// Earlier downloads may still be using quota until their object URLs expire.
-			if (this.completedFileIds.size > 0) await this.checkOpfsSpace(entry.size);
+			if (this.completedFileIds.size || this.closing.length) await this.checkOpfsSpace(entry.size);
 			const tmpName = `iced_rx_${Date.now()}_${entry.file_id}_${Math.random().toString(36).slice(2, 8)}`;
 			this.releaseOpfsFile = await holdTempFile(tmpName);
 			this.currentOpfsName = tmpName;
@@ -5338,8 +5362,7 @@ export class ReceiverFileSaver {
 		}
 	}
 
-	private async closeSink(entry: FileManifestEntry): Promise<void> {
-		const t0 = performance.now();
+	private async verifySink(entry: FileManifestEntry): Promise<number> {
 		// 1. Flush any trailing coalesced disk batch FIRST while `fileHasher` is still alive
 		//    so the final bytes are included in the incremental SHA-256 digest!
 		if (this.currentWriter) {
@@ -5370,30 +5393,56 @@ export class ReceiverFileSaver {
 		const hasher = this.fileHasher;
 		this.fileHasher = null;
 		void hasher?.free().catch(() => {});
+		return t1;
+	}
 
-		// 3. Commit and present file to user
+	private async closeSink(entry: FileManifestEntry, previous: Promise<void> | undefined, t0: number, t1: number) {
 		const t2 = performance.now();
-		let t3 = t2;
-		if (this.currentWriter && this.currentOpfsName && this.opfsRoot) {
-			const tmpName = this.currentOpfsName;
-			const root = this.opfsRoot;
-			await this.currentWriter.close();
-			this.currentWriter = null;
-			t3 = performance.now();
+		const writer = this.currentWriter, placeholder = this.placeholder;
+		const root = this.opfsRoot, tmpName = this.currentOpfsName, release = this.releaseOpfsFile;
+		let blob = writer ? null : new Blob([...this.memoryParts, ...this.memoryChunks], {
+			type: entry.mime_type || 'application/octet-stream'
+		});
+		this.currentWriter = this.placeholder = this.currentOpfsName = this.releaseOpfsFile = null;
+		this.memoryChunks = [];
+		this.memoryParts = [];
+		this.memoryChunkBytes = 0;
 
-			const fh = await root.getFileHandle(tmpName, { create: false });
-			const diskFile = await fh.getFile();
-			const url = URL.createObjectURL(diskFile);
-			try {
-				await saveAsDownload(url, entry.relative_path, () => !this.aborted);
-			} catch (err) {
-				URL.revokeObjectURL(url);
-				throw err;
+		let t3 = t2;
+		let url: string | undefined;
+		let committed = false;
+		try {
+			await writer?.close();
+			committed = true;
+			t3 = performance.now();
+			// Only closes run in parallel. Downloads and saved counts follow manifest order.
+			await previous;
+			if (this.aborted) return;
+			if (root && tmpName) {
+				const fh = await root.getFileHandle(tmpName, { create: false });
+				blob = await fh.getFile();
 			}
-			// Only successful exports can make room for a later file.
-			const release = this.releaseOpfsFile;
-			this.currentOpfsName = null;
-			this.releaseOpfsFile = null;
+			if (blob) {
+				url = URL.createObjectURL(blob);
+				await saveAsDownload(url, entry.relative_path, () => !this.aborted);
+			}
+		} catch (err) {
+			if (!committed) {
+				await writer?.abort().catch(() => {});
+				await this.removePlaceholder(placeholder);
+			}
+			if (url) URL.revokeObjectURL(url);
+			url = undefined;
+			throw err;
+		} finally {
+			if (this.aborted && url) URL.revokeObjectURL(url);
+			if (root && tmpName && (!url || this.aborted)) {
+				await root.removeEntry(tmpName).catch(() => {});
+				release?.();
+			}
+		}
+		if (this.aborted) return;
+		if (root && tmpName && url) {
 			const exported = this.exportedOpfsFiles;
 			let removal: Promise<void> | undefined;
 			const cleanup = () => {
@@ -5408,19 +5457,7 @@ export class ReceiverFileSaver {
 			};
 			const timer = setTimeout(cleanup, 60_000);
 			exported.add(cleanup);
-		} else if (this.currentWriter) {
-			await this.currentWriter.close();
-			this.currentWriter = null;
-			this.placeholder = null;
-		} else {
-			const blob = new Blob([...this.memoryParts, ...this.memoryChunks], {
-				type: entry.mime_type || 'application/octet-stream'
-			});
-			this.memoryChunks = [];
-			this.memoryParts = [];
-			this.memoryChunkBytes = 0;
-			const url = URL.createObjectURL(blob);
-			await saveAsDownload(url, entry.relative_path, () => !this.aborted);
+		} else if (url) {
 			setTimeout(() => URL.revokeObjectURL(url), 5000);
 		}
 		const t4 = performance.now();

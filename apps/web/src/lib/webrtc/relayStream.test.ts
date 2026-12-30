@@ -87,7 +87,7 @@ describe('stream saver', () => {
 		const stream = new Uint8Array(header.length + start);
 		stream.set(header);
 		stream.set(data.subarray(0, start), header.length);
-		const step = payload === 16_320 ? 12_000 : stream.length;
+		const step = payload === 16_320 ? 12_000 : 30_000;
 		for (let i = 0; i < stream.length; i += step) {
 			await saver.acceptStream(stream.subarray(i, i + step), validate, noop);
 		}
@@ -118,6 +118,81 @@ describe('stream saver', () => {
 		await done;
 		expect(Buffer.compare(await files.get('file-0')!.bytes(), data)).toBe(0);
 		expect(files.get('file-1')?.size).toBe(0);
+	});
+
+	it('reports a background close error even if the host pauses before the next frame', async () => {
+		const p = receive();
+		const gate = Promise.withResolvers<void>();
+		p.close.mockImplementationOnce(() => gate.promise);
+		const list = prefix(selection(new Uint8Array(1), new Uint8Array(2)));
+		await p.push(0, list);
+		await p.push(list.length, Uint8Array.of(1, 2));
+		expect(p.saver.streamBytes).toBe(2);
+		gate.reject(new Error('disk'));
+		await vi.advanceTimersByTimeAsync(0);
+		expect(p.onError).toHaveBeenCalledWith(new Error('disk'));
+		expect(p.saver.streamSaved).toBe(0);
+	});
+
+	it('bounds concurrent closes and reports only the saved prefix', async () => {
+		const p = receive();
+		const first = Promise.withResolvers<void>();
+		p.close.mockImplementationOnce(() => first.promise);
+		const list = prefix(selection(...Array.from({ length: 5 }, () => new Uint8Array(1))));
+		await p.push(0, list);
+		await p.push(list.length, Uint8Array.of(0, 1, 2, 3, 4));
+		expect(p.close).toHaveBeenCalledTimes(4);
+		expect(p.files.size).toBe(3);
+		expect(p.saver.streamSaved).toBe(0);
+		expect(p.socket.controls().at(-1).saved).toBe(0);
+		first.resolve();
+		await vi.advanceTimersByTimeAsync(0);
+		expect(p.onError).not.toHaveBeenCalled();
+		expect(p.socket.controls().filter(c => c.saved).map(c => c.saved)).toEqual([1, 2, 3, 4, 5]);
+		expect(p.files.size).toBe(5);
+		expect(p.onProgress.mock.lastCall![0].state).toBe('completed');
+	});
+
+	it('keeps new stream frames out of a checkpoint while suspension drains the sink', async () => {
+		const { saver, files } = disk();
+		await saver.acceptStream(prefix(selection(new Uint8Array(1))), validate, noop);
+		const checkpoint = saver.suspendForReconnect();
+		await saver.acceptStream(Uint8Array.of(1), validate, noop);
+		expect(await checkpoint).toMatchObject({ byteOffset: 0, transferredBytes: 0 });
+		expect(files.size).toBe(0);
+	});
+
+	it('waits for the saved prefix before checkpointing the next open writer', async () => {
+		const { saver, close } = disk();
+		const first = Promise.withResolvers<void>();
+		close.mockImplementationOnce(() => first.promise);
+		await saver.acceptStream(prefix(selection(new Uint8Array(1), new Uint8Array(2))), validate, noop);
+		const writing = saver.acceptStream(Uint8Array.of(1, 2), validate, noop);
+		await vi.advanceTimersByTimeAsync(0);
+		expect(saver.streamBytes).toBe(2);
+		expect(saver.streamSaved).toBe(0);
+		const suspended = vi.fn();
+		const checkpoint = saver.suspendForReconnect().then(cp => { suspended(); return cp; });
+		await vi.advanceTimersByTimeAsync(0);
+		expect(suspended).not.toHaveBeenCalled();
+		first.resolve();
+		await writing;
+		expect(await checkpoint).toMatchObject({ completedFileIds: [1], currentFileId: 2, byteOffset: 1 });
+	});
+
+	it('does not confirm a later save past a failed close', async () => {
+		const p = receive();
+		const first = Promise.withResolvers<void>();
+		p.close.mockImplementationOnce(() => first.promise);
+		const list = prefix(selection(new Uint8Array(1), new Uint8Array(1)));
+		await p.push(0, list);
+		await p.push(list.length, Uint8Array.of(1, 2));
+		expect(p.files.size).toBe(1);
+		first.reject(new Error('disk'));
+		await vi.advanceTimersByTimeAsync(0);
+		expect(p.onError).toHaveBeenCalledWith(new Error('disk'));
+		expect(p.saver.streamSaved).toBe(0);
+		expect(p.socket.controls().at(-1)).toEqual({ type: 'cancel' });
 	});
 
 	it('continues a WebRTC checkpoint with the same open writer', async () => {
@@ -802,6 +877,22 @@ describe('stream boundaries', () => {
 		await vi.advanceTimersByTimeAsync(0);
 		expect(p.files.size).toBe(1);
 		expect(p.saver.isSuspended()).toBe(true);
+	});
+
+	it.each(['abort', 'resetForFreshTransfer'] as const)('waits for detached writers on %s', async method => {
+		const { saver, close } = disk();
+		const gate = Promise.withResolvers<void>();
+		close.mockImplementationOnce(() => gate.promise);
+		await saver.acceptStream(prefix(selection(new Uint8Array(1), new Uint8Array(1))), validate, noop);
+		const writing = saver.acceptStream(Uint8Array.of(1), validate, noop);
+		await vi.advanceTimersByTimeAsync(0);
+		const stopped = vi.fn();
+		const stop = saver[method]().then(stopped);
+		await vi.advanceTimersByTimeAsync(0);
+		expect(stopped).not.toHaveBeenCalled();
+		gate.resolve();
+		await Promise.all([writing, stop]);
+		expect(saver.streamSaved).toBe(0);
 	});
 
 	it('rejects a separate frame beyond the manifest, even if it arrived before the list', async () => {

@@ -125,6 +125,33 @@ describe('Receiver OPFS storage quota', () => {
 		expect(rx.estimate).toHaveBeenCalledTimes(3);
 	});
 
+	it('exports concurrent stream closes in order and counts downloads only after the click', async () => {
+		vi.useFakeTimers();
+		vi.stubGlobal('URL', { createObjectURL: () => 'blob:test', revokeObjectURL: vi.fn() });
+		const names: string[] = [];
+		vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(function (this: HTMLAnchorElement) {
+			names.push(this.download);
+		});
+		const rx = setup();
+		Object.assign(navigator, { userAgent: 'Chrome/160' });
+		await rx.manifest(...Array(12).fill(1));
+		const gate = Promise.withResolvers<void>();
+		rx.writer.close.mockImplementationOnce(() => gate.promise);
+		const done = rx.saver.acceptStream(new Uint8Array(12), async () => {}, () => {});
+		await vi.advanceTimersByTimeAsync(0);
+		expect(rx.writer.close).toHaveBeenCalledTimes(4);
+		expect(names).toEqual([]);
+		gate.resolve();
+		await vi.advanceTimersByTimeAsync(500);
+		expect(names).toHaveLength(10);
+		expect(rx.saver.streamSaved).toBe(10);
+		await vi.advanceTimersByTimeAsync(1000);
+		await done;
+		expect(rx.saver.streamSaved).toBe(12);
+		expect(names).toEqual(Array.from({ length: 12 }, (_, i) => i + '.txt'));
+		await vi.advanceTimersByTimeAsync(60_000);
+	});
+
 	it('reclaims only the oldest exported file when it makes room for the next one', async () => {
 		vi.useFakeTimers();
 		vi.stubGlobal('URL', { createObjectURL: () => 'blob:test', revokeObjectURL: vi.fn() });
