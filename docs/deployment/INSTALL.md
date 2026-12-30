@@ -57,6 +57,8 @@ curl -fsSL https://raw.githubusercontent.com/pwn-all/iced.cloud/main/scripts/ins
 | **`large`** | `4–8 vCPU`, `6–16 GiB` | `3072M` / `≤ 4.0` | `512M` / `384 MB` | `1536M` / `512 MB` / `60` | `768mb` | `262,144` |
 | **`xl`** | `8+ vCPU`, `> 16 GiB` | `20% RAM (4–8G)` | `768M` / `512 MB` | `15% RAM (2–4G)` / `100` | `2048mb` | `262,144` |
 
+The installer reserves half of the smaller of the API and Caddy memory limits for relay queues and budgets 6 MiB per running pair. It sets `ICED_RELAY_MAX_PAIRS` to 21, 42 or 128 for small, medium or large, and caps the calculated value at 512. A transfer normally uses three pairs. A manual setting overrides automatic sizing.
+
 ### What `install.sh` automates out of the box
 
 - **Docker or Native Binary:** Installs Docker Engine + Compose v2 (`--mode docker`) OR local PostgreSQL + Valkey + Node.js 26 + Caddy + `systemd` units that run without root rights (`--mode binary`).
@@ -140,6 +142,6 @@ Checksums verify the local files against the manifest. The [release workflow](..
 gh attestation verify oci://ghcr.io/pwn-all/iced.cloud/api:1.2.0 --repo pwn-all/iced.cloud
 ```
 
-The standalone frontend can connect to a different API. Select **Backend** in the footer and configure `ICED_ALLOWED_ORIGINS` on that deployment to include the frontend origin.
+The standalone frontend can connect to a different API deployment of the same version. Select **Backend** in the footer and configure `ICED_ALLOWED_ORIGINS` on that deployment to include the frontend origin.
 
 Session cookies are `SameSite=Strict`, so browsers send them only if both share one registrable domain, for example `app.example.com` and `api.example.com`. From any other site the frontend can create and open links and share files, but managing links, accounts and the admin panel do not work.

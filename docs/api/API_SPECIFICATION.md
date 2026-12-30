@@ -6,7 +6,7 @@
 
 ## 1. Uniform Error Envelope
 
-Every error response of an endpoint uses:
+REST handlers and signaling upgrade refusals return errors in this envelope. The relay uses HTTP status codes before upgrade.
 ```json
 {
   "error": {
@@ -52,7 +52,7 @@ Opening a link always needs a proof of work. Creating a link and reporting abuse
 |---|---|---|---|
 | `POST` | `/api/v1/manage/session` | `id` + `admin_secret` | Constant-time HMAC verifier check (3-strike IP ban 15m/1h/24h); sets short-lived `HttpOnly` session cookie + returns CSRF token |
 | `GET` | `/api/v1/manage/links/{id}` | Mgmt session OR owner account | Fetch policy, status, remaining opens, remaining lifetime (never plaintext admin secret) |
-| `GET` | `/api/v1/manage/links/{id}/analytics` | Mgmt session OR owner account | Fetch aggregated analytics (totals, hourly timeline, countries, OS, browser families, device categories, referrers, allowed attribution) |
+| `GET` | `/api/v1/manage/links/{id}/analytics` | Mgmt session OR owner account | Fetch aggregated analytics (totals, minute, hour or day timeline, countries, OS, browser families, device categories, referrers, allowed attribution) |
 | `PATCH` | `/api/v1/manage/links/{id}` | Mgmt session + CSRF OR owner | Update geo/Tor/VPN/OS policies, active/paused toggle, or change expiration/max_opens (cannot exceed original `max_expires_at`). Missing fields stay unchanged; `"max_opens": null` removes the limit. A link that has expired or used up its opens can no longer be changed (`POLICY_CONFLICT`) |
 | `DELETE` | `/api/v1/manage/links/{id}` | Mgmt session + CSRF OR owner | Permanently delete destination URL, policies, verifier, and analytics (keeps only minimal ID in `issued_ids`) |
 | `POST` | `/api/v1/manage/links/{id}/rotate-key` | Mgmt session + CSRF OR owner | Generate new 44-char Base58 admin secret, replace verifier, invalidate all prior management sessions except the one that sent this request. If the answer gets lost, send the request again with the same session; the last key counts. Two rotations at the same moment: one gets `POLICY_CONFLICT` |
@@ -61,22 +61,45 @@ Opening a link always needs a proof of work. Creating a link and reporting abuse
 
 The web app sends `{"connection_mode":"automatic_direct","explicit_relay_consent":true}` by default. This allows the API to include configured TURN URLs alongside STUN and lets the room use the WebSocket relay. Turning relays off or choosing custom servers sets the flag to `false`. The host adds custom servers locally.
 
-For raw API requests, omitting both fields selects `automatic_direct` with `explicit_relay_consent=false`. Configured STUN servers remain available. The `local_network_only` mode returns an empty ICE list. The separate `secure_relay` mode requires both the flag and a configured TURN server.
+For raw API requests, omitting both fields selects `automatic_direct` with `explicit_relay_consent=false`. Configured STUN servers remain available. The `local_network_only` mode returns an empty ICE list and `direct_p2p_only` returns only STUN. The WebSocket relay checks the consent flag independently of the ICE list. The separate `secure_relay` mode requires both the flag and a configured TURN server.
 
 | Method | Path | Auth | Purpose |
 |---|---|---|---|
-| `POST` | `/api/v1/rooms` | Public | Create room; returns `{ room_id, share_url, host_token, host_peer_id, expires_at, connection_mode, ice_servers }`. The host must connect within 10 minutes, or the room ends; 20 per minute and client address |
-| `POST` | `/api/v1/rooms/admission` | Public | Issue single-use admission attempt token & ephemeral `peer_id` for a Receiver, with `ice_servers` and the required boolean `hosted_relay` (host consent, independent of TURN availability) (blocked if room frozen or IP banned) |
+| `POST` | `/api/v1/rooms` | Public | Create room; returns `{ room_id, share_url, host_token, host_peer_id, state, expires_at, connection_mode, ice_servers }`. Up to 20 creations per minute per client address |
+| `POST` | `/api/v1/rooms/admission` | Public | Issue a single-use admission token valid for 120 s and ephemeral `peer_id` for a Receiver, with `ice_servers` and the required boolean `hosted_relay` (host consent, independent of TURN availability) (12 per minute per client address and 30 per minute per room, blocked if room frozen or IP banned) |
 | `POST` | `/api/v1/rooms/close` | `host_token` | Immediately destroy room state, disconnect peers, clear ephemeral metadata |
 | `POST` | `/api/v1/rooms/unlock` | `host_token` | Unfreeze room after 3-strike freeze (does **not** clear attacker IP ban) |
 | `POST` | `/api/v1/rooms/rotate` | `host_token` | Return the 7-character `new_room_id` and `new_share_url`, revoking old ID for new joins while keeping active approved transfers intact. Receivers connected at that moment get the new ID over the encrypted channel; 20 per minute and client address |
 | `POST` | `/api/v1/rooms/ice` | `host_token` | Fresh ICE servers with new short-lived TURN credentials for the host; 20 per minute and client address |
-| `WS` | `/api/v1/signaling` | `host_token` or `admission_token` | Room-isolated WebSocket signaling with strict state gating (PAKE/PQ messages allowed during auth; SDP/ICE strictly gated on Host approval). Limits: 128 sockets per IPv4 address or IPv6 /64 and 1,024 per IPv6 /48 (HTTP 429), and 50 messages per second after a burst of 1,024; faster senders are slowed down. For a host, `UNAUTHORIZED` is final: the token is wrong or a newer connection has taken over. The web client still tries once more within 60 seconds, because older servers also used this code for short outages. After `SERVICE_UNAVAILABLE` or a closed socket it connects again |
-| `WS` | `/api/v1/relay` | `host_token` plus a 256-bit ticket (host); the same ticket (receiver) | Byte relay for full transfers (three lanes per session) in rooms with `explicit_relay_consent`. The first text message is `{"role":"host","room_id","host_token","ticket","early","n"}` or `{"role":"peer","ticket","n"}`, where `early` marks a pair waiting for Send and `n` is the next lane key incarnation. The server answers `{"paired":true,"n":<max>,"rtt_ms":[host,receiver]}`, omitting `rtt_ms` when both share the same IPv4 address or IPv6 /64 prefix. While an `early` pair waits with no binary data and the receiver is at least 30 ms away, the server sends up to 240 KiB of filler text per lane in steps of 16, 32, 64 and 128 KiB (each after a pong, stopping early on slow lines or once binary data arrives) to open the TCP window; clients ignore the content of text frames after pairing. The server forwards no text either. It answers a text message of the host with an empty one, so that a host can open the window of its own connection in the same way. Both sockets then carry end-to-end sealed binary frames of at most 256 KiB (the web client sends up to 65,536 bytes). A pair starts running on its first binary frame or immediately for `early: false` (the host dialled after Send). Either event closes all remaining waiting pairs if it takes the last running place. A new hello with the ticket of a waiting socket of the same side replaces it; with the ticket of a running pair it ends that pair so the other side dials again. Limits: 128 sockets per IPv4 address or IPv6 /64 and 1,024 per IPv6 /48, 64 pairs per room, 512 running pairs per API process by default (`ICED_RELAY_MAX_PAIRS`, 1 to 4,096). Waiting pairs count as a quarter of a running pair and are admitted while `4 * running + waiting < 2 * ICED_RELAY_MAX_PAIRS`. A pair ends after 5 minutes without binary data, after 60 s idle once data has flowed, after a 30 s write timeout, when its room closes or expires, or within 30 seconds after a disconnected host missed its reconnect deadline. `ICED_RELAY_DISABLED=1` returns 404. |
+| `WS` | `/api/v1/signaling` | `host_token` or `admission_token` | Room authentication, approval and WebRTC negotiation |
+| `WS` | `/api/v1/relay` | Host token and a shared ticket | Full encrypted transfers in rooms with `explicit_relay_consent` |
 
-Each browser computes the SAS locally. The host sends `host_auth_outcome` with `peer_id` and `authenticated`. The server reports `peer_auth_updated` with `peer_id` and `stage`.
+Both WebSocket endpoints check the origin and separately limit open sockets to 128 per IPv4 address or IPv6 /64 and 1,024 per IPv6 /48. The upgrade returns HTTP 403 for a disallowed origin or 429 at the socket limit.
+
+#### Signaling
+
+Send `auth_host` with `room_id` and `host_token`, or `auth_peer` with `room_id` and `admission_token`, as the first JSON text message within 15 s. The server allows 50,000 sockets per process, 32 KiB per message and 50 incoming messages per second after a burst of 1,024. It slows down faster senders.
+
+A signaling error carries `type: "error"`, `code` and `message`. A wrong host token or takeover by a newer host connection returns `UNAUTHORIZED`. The host page immediately stops accepting joins and reconnecting. Running transfers can continue. On an unexpected socket close the page reconnects. A temporary store failure returns `SERVICE_UNAVAILABLE`.
+
+After authentication the server processes messages in order on each socket. If a store check fails with `SERVICE_UNAVAILABLE`, it retries every 250 ms for up to 15 s from receipt, including the initial compare-and-set. These retries stop before dispatch. A timed-out handshake ends the admission without a failed PIN attempt. The first pong follows the host roster replay. During a slow check the server also sends pongs to keep the page connected.
+
+The host normally has `ICED_ROOM_HOST_RECONNECT_SECS` (default 120 s) to reconnect after disconnecting. For the first connection and after a graceful API shutdown the window is at least 10 minutes. All windows end at room expiry.
+
+The receiver sends `crypto_client_hello`, the host replies with `crypto_server_hello` and the receiver sends `crypto_client_confirm`. Each browser computes the SAS locally. The host sends `host_auth_outcome` with `peer_id` and `authenticated`. Success produces `peer_auth_updated` with `peer_id` and `stage`. Failure removes the receiver. A returning receiver can send one `crypto_resume_proof` after authentication. The host sends `host_approve_peer` or `host_reject_peer` with the receiver's `peer_id`.
 
 After approval, only the host sends `rtc_offer` (with `stage` set to `auto` or `turn_tls`) and only the receiver sends `rtc_answer`. Both sides send `rtc_ice_candidate`. All three messages require `attempt_id` and `lane_id`. Lane 0 is the primary lane. Bulk lanes 1–8 also require a positive `lane_incarnation` that increases with each replacement.
+
+#### WebSocket relay
+
+Both pages derive one 256-bit ticket per lane from the session and lane number. Each of the three lanes pairs independently. Send a text hello of at most 1,024 bytes within 10 s. The first side then waits up to 12 s for the other. The ticket is 64 hex digits.
+
+- The host sends `role: "host"`, `room_id`, `host_token`, `ticket`, `early` and `n`. The receiver sends `role: "peer"`, `ticket` and `n`.
+- Each side proposes its next lane key incarnation `n`. The server returns `paired: true`, the larger `n` and the two round trips in `rtt_ms` (host first). It omits the distances for a shared IPv4 address or IPv6 /64. A refusal carries `error`, for example `relay_busy`. A new hello replaces a pending socket on the same side or ends the existing pair with that ticket.
+- While the host compares the code (`early: true`), a pair waits until the first binary frame. After Send (`early: false`) a new pair runs immediately. Either event closes all remaining waiting pairs if it takes the last running place.
+- The server sends a waiting receiver at least 30 ms away up to 240 KiB of filler text per lane in steps of 16, 32, 64 and 128 KiB. Each step waits for the previous step's marked pong. Slow replies or binary data stop the warm-up. The server answers host text with empty text and forwards only sealed binary frames (up to 256 KiB).
+- Each process allows 64 pairs per room and `ICED_RELAY_MAX_PAIRS` running pairs overall (default 512, range 1–4,096). Waiting pairs count as a quarter of a running pair and are admitted while `4 * running + waiting < 2 * ICED_RELAY_MAX_PAIRS`. The socket limit is `2 * ICED_RELAY_MAX_PAIRS + 1024`.
+- A pair ends after 5 minutes without its first binary frame, 60 s idle thereafter, a 30 s write timeout or room closure or expiry. The server also checks for ended rooms every 30 s and after a store reconnect. `ICED_RELAY_DISABLED=1` returns 404.
 
 ### Accounts (Passkeys / WebAuthn) & Abuse
 | Method | Path | Auth | Purpose |
