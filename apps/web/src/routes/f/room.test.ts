@@ -1467,9 +1467,11 @@ describe('receiving over the relay', () => {
 		expect(lastSocket()).toBe(ws);
 		expect(abort).not.toHaveBeenCalled();
 		expect(text()).toContain('Files 0/1');
+		expect(button('Cancel & discard')).toBeDefined();
 		finish();
 		await settle();
 		expect(text()).toContain('Files 1/1');
+		expect(button('Cancel & discard')).toBeUndefined();
 	});
 
 	it('rejoins with the delivered ticket when only the server answers and saves the rest', async () => {
