@@ -2518,7 +2518,7 @@
 		void joinRoomAsReceiver(true);
 	}
 
-	async function joinRoomAsReceiver(isReconnect = false) {
+	async function joinRoomAsReceiver(isReconnect = false, retriedAdmission = false) {
 		if (!isReconnect) {
 			receiverUserCancelled = false;
 			receiverRoomEnded = '';
@@ -2872,6 +2872,14 @@
 								// PIN is final: repeating it would block this network.
 								if (msg.code === 'ROOM_FROZEN') showRoomFrozen();
 								retryUnlessConnected();
+							} else if (
+								receiverStage === 'authenticating' && !retriedAdmission &&
+								!admitted && msg.code === 'AUTHENTICATION_FAILED'
+							) {
+								// Admission and the socket may have taken different IP routes.
+								clearReceiverPingTimer();
+								ws.close();
+								void joinRoomAsReceiver(false, true);
 							} else if (msg.code === 'ROOM_FROZEN') {
 								clearReceiverReconnectTimers();
 								closeReceiverPc();

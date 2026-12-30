@@ -1631,6 +1631,26 @@ describe('receiver resume', () => {
 });
 
 describe('receiver that hears nothing', () => {
+	it('repeats a refused first admission only once with a fresh token', async () => {
+		fetchMock.mockImplementation(async () => json(ADMISSION));
+		await open();
+		await submitPin();
+		const refused = { type: 'error', code: 'AUTHENTICATION_FAILED', message: 'Admission token does not match connecting client.' };
+		const first = lastSocket();
+		first.open();
+		fetchMock.mockResolvedValueOnce(json({ ...ADMISSION, admission_token: 'fresh' }));
+		const error = first.receive(refused);
+		first.close();
+		await error;
+		expect(lastSocket()).not.toBe(first);
+		lastSocket().open();
+		expect(lastSocket().last('auth_peer')?.admission_token).toBe('fresh');
+		await lastSocket().receive(refused);
+		expect(atForm()).toBe(true);
+		expect(alertText()).toContain(refused.message);
+		expect(fetchMock).toHaveBeenCalledTimes(2);
+	});
+
 	it('returns to the form and aborts a first admission that never finishes', async () => {
 		fetchMock.mockImplementationOnce(() => new Promise<Response>(() => {}));
 		await open();
