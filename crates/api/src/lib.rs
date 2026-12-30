@@ -473,6 +473,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn container_stays_live_when_postgres_is_unavailable() {
+        let (app, _, _) = test_app_with(
+            Arc::new(iced_storage::PgLinkRepository::new(unreachable_pg())),
+            Arc::new(MemoryAccountRepository::new()),
+        );
+        let probe = include_str!("../../../infrastructure/docker/Dockerfile.api")
+            .split_whitespace()
+            .find_map(|word| word.strip_prefix("http://127.0.0.1:8080"))
+            .unwrap();
+        for (path, expected) in [
+            (probe, StatusCode::OK),
+            ("/readyz", StatusCode::SERVICE_UNAVAILABLE),
+        ] {
+            let req = with_peer(Request::get(path).body(Body::empty()).unwrap());
+            assert_eq!(app.clone().oneshot(req).await.unwrap().status(), expected);
+        }
+    }
+
+    #[tokio::test]
     async fn database_outage_is_not_counted_as_a_wrong_admin_secret() {
         let (_app, state, _admin_repo) = test_app_with(
             Arc::new(iced_storage::PgLinkRepository::new(unreachable_pg())),
