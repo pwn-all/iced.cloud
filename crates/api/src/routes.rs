@@ -222,8 +222,13 @@ async fn healthz_handler() -> impl IntoResponse {
 }
 
 async fn readyz_handler(State(state): State<Arc<AppState>>) -> Response {
-    let db_ok = state.link_repo.health_check().await.is_ok();
-    let vk_ok = state.ephemeral.ping().await.is_ok();
+    let limit = std::time::Duration::from_secs(2);
+    let (db, vk) = tokio::join!(
+        tokio::time::timeout(limit, state.link_repo.health_check()),
+        tokio::time::timeout(limit, state.ephemeral.ping()),
+    );
+    let db_ok = matches!(db, Ok(Ok(())));
+    let vk_ok = matches!(vk, Ok(Ok(())));
     let geoip_loaded = state.geoip.is_available();
     let feed_stats = state.reputation.feed_stats();
     if db_ok && vk_ok {

@@ -484,6 +484,27 @@ mod tests {
             .unwrap()
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn readiness_reports_a_silent_postgres_before_the_probe_times_out() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let pool = sqlx::PgPool::connect_lazy(&format!("postgres://iced:x@{addr}/none")).unwrap();
+        let (app, _, _) = test_app_with(
+            Arc::new(iced_storage::PgLinkRepository::new(pool)),
+            Arc::new(MemoryAccountRepository::new()),
+        );
+        let req = with_peer(Request::get("/readyz").body(Body::empty()).unwrap());
+        let res = tokio::time::timeout(std::time::Duration::from_secs(3), app.oneshot(req))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body = res.into_body().collect().await.unwrap().to_bytes();
+        let status: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(status["postgres"], false);
+        assert_eq!(status["valkey"], true);
+    }
+
     #[tokio::test]
     async fn container_stays_live_when_postgres_is_unavailable() {
         let (app, _, _) = test_app_with(
