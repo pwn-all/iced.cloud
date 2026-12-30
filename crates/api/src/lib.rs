@@ -1067,7 +1067,7 @@ mod tests {
 
         // A receiver on another replica can still be gathering candidates.
         let ice = iced_signaling::ClientSignal::RtcIceCandidate {
-            to_peer_id: room.host_peer_id,
+            to_peer_id: room.host_peer_id.clone(),
             candidate: serde_json::json!({"candidate": "late"}),
             attempt_id: Some(1),
             lane_id: None,
@@ -1078,6 +1078,24 @@ mod tests {
             .handle_peer_signal(&uid, &connecting_id, ice)
             .await
             .unwrap();
+
+        let answer = |lane| iced_signaling::ClientSignal::RtcAnswer {
+            to_peer_id: room.host_peer_id.clone(),
+            sdp: "answer".into(),
+            attempt_id: Some(1),
+            lane_id: Some(lane),
+            lane_incarnation: None,
+        };
+        let send = |lane| {
+            state
+                .signaling
+                .handle_peer_signal(&uid, &connecting_id, answer(lane))
+        };
+        send(1).await.unwrap();
+        assert_eq!(
+            send(0).await.unwrap_err().code,
+            iced_common::ErrorCode::RoomUnavailable
+        );
     }
 
     #[tokio::test]

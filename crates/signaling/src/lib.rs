@@ -2195,15 +2195,23 @@ impl SignalingHub {
     ) -> Result<(), ApiError> {
         // Verify authoritative room state is still active on every peer signal (R7).
         let _room = self.room_service.load_active_room_by_uid(room_uid).await?;
+        // A late candidate or secondary answer must not tear down the primary channel.
+        let optional = matches!(
+            signal,
+            ClientSignal::RtcIceCandidate { .. }
+                | ClientSignal::RtcAnswer {
+                    lane_id: Some(1..=MAX_PARALLEL_LANE_ID),
+                    ..
+                }
+        );
         let Some(host_lease) = self.room_service.get_host_lease(room_uid).await? else {
-            // Late candidates must not close a receiver while its channel is still opening.
-            if matches!(signal, ClientSignal::RtcIceCandidate { .. }) {
-                return Ok(());
+            if optional {
+                return self.verify_peer_is_approved(room_uid, peer_id).await;
             }
             return Err(ApiError::new(ErrorCode::RoomUnavailable, "Host offline."));
         };
 
-        match signal {
+        let result = match signal {
             ClientSignal::CryptoClientHello { payload } => {
                 let _ = self
                     .mutate_peer_cas(room_uid, peer_id, None, |p| {
@@ -2390,10 +2398,6 @@ impl SignalingHub {
                     },
                 )
                 .await
-                .or_else(|e| match e.code {
-                    ErrorCode::RoomUnavailable => Ok(()),
-                    _ => Err(e),
-                })
             }
             ClientSignal::Ping => Ok(()),
             // Peer can NEVER spoof Host commands!
@@ -2401,6 +2405,10 @@ impl SignalingHub {
                 ErrorCode::Forbidden,
                 "Privileged host command rejected for peer connection.",
             )),
+        };
+        match result {
+            Err(e) if optional && e.code == ErrorCode::RoomUnavailable => Ok(()),
+            other => other,
         }
     }
 
