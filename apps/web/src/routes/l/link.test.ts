@@ -313,3 +313,150 @@ describe('managing a link', () => {
 		expect(text()).not.toContain(NEW_KEY.admin_url);
 	});
 });
+
+describe('public destination checks', () => {
+	async function resolve() {
+		await open('/l?campaign=summer#abcdefg');
+		await pending('/challenge').reply({ challenge_id: 'c' });
+		FakeWorker.all[0].solve();
+		await settle();
+		return pending('/resolve');
+	}
+
+	it('shows a melted page without submitting a malformed private link', async () => {
+		await open('/l#abcdefg!short');
+		expect(text()).toContain('This link has melted.');
+		expect(requests).toHaveLength(0);
+	});
+
+	it.each([
+		['GEO_BLOCKED', 'This link is not available in your region.'],
+		['TOR_BLOCKED', 'Access Restricted'],
+		['VPN_BLOCKED', 'Access Restricted'],
+		['DEVICE_BLOCKED', 'Access Restricted'],
+		['UNSAFE_DESTINATION', 'Unsafe Destination Blocked'],
+		['REPUTATION_CHECK_UNAVAILABLE', 'Service Temporarily Unavailable'],
+		['LINK_EXPIRED', 'This link has melted.']
+	])('explains a %s refusal without offering to continue', async (code, heading) => {
+		const request = await resolve();
+		await request.reply({ error: { code, message: 'Refused by policy' } }, 403);
+		expect(document.querySelector('h1')?.textContent).toBe(heading);
+		if (heading === 'Access Restricted') expect(text()).toContain('Refused by policy');
+		expect(document.querySelector('a')?.getAttribute('href')).toBe('/');
+		expect(document.querySelectorAll('a')).toHaveLength(1);
+	});
+
+	it.each([
+		['invalid', 'Invalid destination URL received.'],
+		['ftp://example.org/', 'Blocked disallowed destination protocol.']
+	])('refuses %s even when the server reports success', async (destination_url, detail) => {
+		await (await resolve()).reply({ destination_url, warning_http: false });
+		expect(text()).toContain('Unsafe Destination Blocked');
+		expect(text()).toContain(detail);
+		expect(document.querySelector('a')?.getAttribute('href')).toBe('/');
+	});
+
+	it.each([true, false])('requires explicit consent for HTTP with suspicious warning = %s', async (suspicious) => {
+		const request = await resolve();
+		const challenge = JSON.parse(String(pending('/challenge').init.body));
+		expect(JSON.parse(String(request.init.body))).toMatchObject({
+			id: 'abcdefg', pow: { nonce: 1 }, attribution: { campaign: 'summer' }, client_session: challenge.client_session
+		});
+		const destination_url = 'http://example.org/path';
+		await request.reply({
+			destination_url, warning_http: false, warning_suspicious: suspicious, warning_reasons: ['Unusual domain']
+		});
+		expect(text()).toContain(suspicious ? 'Potentially Risky Destination' : 'Unencrypted HTTP Destination');
+		if (suspicious) expect(text()).toContain('Unusual domain');
+		expect(document.querySelector('code')?.textContent).toBe(destination_url);
+		expect(document.querySelector('a[rel="noopener noreferrer"]')?.getAttribute('href')).toBe(destination_url);
+		expect(location.hash).toBe('#abcdefg');
+	});
+
+	it('redirects a clean HTTPS link and shows a retryable service failure on network loss', async () => {
+		await (await resolve()).reply({ destination_url: 'https://iced.test/l?campaign=summer#hijkmnp', warning_http: false });
+		expect(location.hash).toBe('#hijkmnp');
+		await settle();
+		expect(JSON.parse(String(pending('/challenge').init.body)).id).toBe('hijkmnp');
+		await pending('/challenge').lose();
+		expect(text()).toContain('Service temporarily unavailable.');
+	});
+});
+
+describe('private management access', () => {
+	const secret = 'a'.repeat(44);
+	const press = async (label: string) => {
+		[...document.querySelectorAll('button')].find(b => b.textContent!.trim() === label)!.click();
+		await settle();
+	};
+
+	it('exchanges the private fragment once, copies only the public link and authenticates edits', async () => {
+		const writeText = vi.fn().mockRejectedValueOnce(new Error('blocked')).mockResolvedValue(undefined);
+		vi.stubGlobal('navigator', { clipboard: { writeText } });
+		await open('/l#abcdefg!' + secret);
+		const session = pending('/manage/session');
+		expect(session.init.method).toBe('POST');
+		expect(JSON.parse(String(session.init.body))).toEqual({ id: 'abcdefg', admin_secret: secret });
+		await session.reply({ csrf_token: 'csrf-token' });
+		expect(location.href).toBe('https://iced.test/l?manage=1#abcdefg');
+		expect(sessionStorage.getItem('iced_mgmt_csrf_abcdefg')).toBe('csrf-token');
+		expect(pending('/challenge')).toBeUndefined();
+		await pending('granularity=hour').reply(stats(0));
+		await requests.find(r => r.path.endsWith('/links/abcdefg'))!.reply({ ...LINK, max_opens: 10, remaining_opens: 3 });
+		expect(text()).toContain('3 / 10 opens left');
+		await press('Copy Link');
+		expect(text()).toContain('Unable to access clipboard.');
+		await press('Copy Link');
+		expect(writeText).toHaveBeenLastCalledWith('https://iced.test/l#abcdefg');
+		expect(text()).toContain('Copied');
+		await press('Linux');
+		await press('Save Changes');
+		const patch = requests.at(-1)!;
+		expect(patch.init.method).toBe('PATCH');
+		expect(patch.init.headers).toMatchObject({ 'X-CSRF-Token': 'csrf-token' });
+		expect(JSON.parse(String(patch.init.body)).allowed_os).toEqual(['linux']);
+		await patch.reply({ error: { code: 'INVALID', message: 'Policy rejected' } }, 400);
+		expect(text()).toContain('Policy rejected');
+		expect(text()).not.toContain('Access policies updated');
+	});
+
+	it.each([true, false])('does not open the public destination when management fails (reload = %s)', async reload => {
+		await open(reload ? '/l?manage=1#abcdefg' : '/l#abcdefg!' + secret);
+		await requests[0].reply({ error: { code: 'UNAUTHORIZED', message: 'Access denied.' } }, 401);
+		expect(text()).toContain('Access denied.');
+		if (reload) expect(text()).toContain('Re-open your private management link');
+		expect(pending('/challenge')).toBeUndefined();
+		expect(document.querySelector('[title="Refresh analytics"]')).toBeNull();
+	});
+
+	it('combines duplicate buckets, skips malformed dates and switches platform breakdowns', async () => {
+		await open('/l?manage=1#abcdefg');
+		await requests[0].reply(LINK);
+		const now = new Date().toISOString();
+		await pending('granularity=hour').reply({
+			...stats(8), blocked_requests: 2, rejected_bot_requests: 1,
+			timeseries: [
+				{ bucket_start: now, successful_opens: 1, blocked_requests: 1 },
+				{ bucket_hour: now, successful_opens: 2, blocked_requests: 1 },
+				{ bucket_start: 'invalid', successful_opens: 999, blocked_requests: 999 }
+			],
+			countries: [{ label: 'CA', count: 6 }],
+			operating_systems: [{ label: 'Linux', count: 3 }, { label: 'linux', count: 1 }],
+			browsers: [{ label: 'Firefox', count: 5 }], devices: [{ label: 'mobile', count: 7 }],
+			referrers: [{ label: 'news.example', count: 2 }], attribution: [{ label: 'summer', count: 3 }]
+		});
+		expect(text()).toContain('3 opens · 2 blocked');
+		expect(text()).toContain('80% allowed');
+		expect(document.querySelector('.country-row')?.textContent).toMatch(/Canada\s*75%/);
+		expect([...document.querySelectorAll('.source-row')].map(row => row.textContent?.replace(/\s/g, '')))
+			.toEqual(['news.example2', 'summer3']);
+		const legend = () => document.querySelector('.radar-legend')?.textContent?.replace(/\s/g, '');
+		expect(legend()).toContain('Linux4100%');
+		await press('Browsers');
+		expect(legend()).toContain('Firefox5100%');
+		await press('Devices');
+		expect(legend()).toContain('Mobile7100%');
+		await press('OS');
+		expect(legend()).toContain('Linux4100%');
+	});
+});
