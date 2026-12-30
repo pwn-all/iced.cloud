@@ -1024,9 +1024,24 @@ describe('host choosing the relay', () => {
 		lastSocket().open();
 		await lastSocket().receive({ type: 'authenticated' }, joined('p1', 'approved'));
 		await vi.advanceTimersByTimeAsync(2100);
-		expect(pc.connectionState).not.toBe('closed');
 		expect(lanes.length).toBeGreaterThan(dialled);
-		const lane = await pair(lanes.at(-1)!, near);
+		// A distant phone needs a while for a connection from the start.
+		await vi.advanceTimersByTimeAsync(5000);
+		expect(pc.connectionState).not.toBe('closed');
+		const lane = await pair(lanes.findLast((l) => !l.readyState)!, near);
+		expect(lane.data[0]?.at).toBe(0);
+	});
+
+	it('knows that it is offline before its connection to the server does', async () => {
+		const { pc, lanes } = await offer(1024, 0);
+		const online = vi.spyOn(navigator, 'onLine', 'get').mockReturnValue(false);
+		window.dispatchEvent(new Event('offline'));
+		await vi.advanceTimersByTimeAsync(16_000);
+		expect(pc.connectionState).not.toBe('closed');
+		online.mockReturnValue(true);
+		window.dispatchEvent(new Event('online'));
+		await vi.advanceTimersByTimeAsync(100);
+		const lane = await pair(lanes.findLast((l) => !l.readyState)!, near);
 		expect(lane.data[0]?.at).toBe(0);
 	});
 
@@ -1579,6 +1594,18 @@ describe('receiving over the relay', () => {
 		expect(atForm()).toBe(true);
 		expect(alertText()).toContain('The host left before the first file arrived');
 		await expectReleased();
+	});
+
+	it.each(['online', 'signaling'])('replaces prepared lanes that only look open after a change of network, noticed by %s', async (by) => {
+		const { ws } = await relayReceiver();
+		await ws.receive(approved, offer);
+		const before = FakeSocket.relays.length;
+		if (by === 'online') window.dispatchEvent(new Event('online'));
+		else ws.close();
+		await vi.advanceTimersByTimeAsync(100);
+		const next = await pair(FakeSocket.relays.slice(before).find((l) => !l.readyState)!);
+		await overRelay(next, ticket, first);
+		expect(text()).toContain('a.bin');
 	});
 
 	it('keeps a partial file list through a long outage of its own', async () => {

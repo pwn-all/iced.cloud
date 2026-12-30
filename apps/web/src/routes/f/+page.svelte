@@ -110,6 +110,8 @@
 	const SIMULTANEOUS_ICE_TIMEOUT_MS = 12_000;
 	/** After the offer. A distant receiver needs about a second to pair at the relay. */
 	const RELAY_GRACE_MS = 2_000;
+	/** The same after an outage of the host: both pages have to dial from the start. */
+	const RELAY_RETURN_MS = 10_000;
 	/** So long after the answer a relay that is ready takes over from an ICE that found nothing:
 	 * a small transfer, one up to 64 MiB, and a larger one, which would stay on the server to its end. */
 	const NEARBY_ICE_MS = 350;
@@ -678,7 +680,7 @@
 		if (navigator.onLine === false || (ev.type === 'visibilitychange' && document.visibilityState === 'hidden')) return;
 		// Lanes that are down dial at once, and those that have gone silent start anew.
 		for (const relay of [...hostRelays.values(), receiverRelay]) {
-			if (relay && (relay.lanes.outageMs > (ev.type === 'online' ? 0 : 3_000) ||
+			if (relay && (relay.lanes.outageMs > (ev.type === 'online' ? 0 : 3_000) || (ev.type === 'online' && !relay.stream.started) ||
 				(relay.stream.started && relay.stream.silence() > 1_000))) relay.lanes.redial();
 		}
 	}
@@ -1869,9 +1871,10 @@
 			// ICE and the connection report the same failure one after the other.
 			if (opened || escalated || awaitingRelay || hostActiveAttempt.get(peerId) !== attemptId) return;
 			const wasOffline = offline;
-			offline = hostWs?.readyState !== WebSocket.OPEN;
+			// A dead connection can look open for a while.
+			offline = hostWs?.readyState !== WebSocket.OPEN || navigator.onLine === false;
 			// Without a network of its own the host waits, and gives the relay its time once that is back.
-			if (relay && (offline || wasOffline)) offeredAt = performance.now();
+			if (relay && (offline || wasOffline)) offeredAt = performance.now() + (offline ? 0 : RELAY_RETURN_MS - RELAY_GRACE_MS);
 			// An attempt from before the outage ended would only run into its time limit.
 			if (relay && !offline && wasOffline && !relayReady()) relay.lanes.redial();
 			if (relay && offline) {
@@ -2865,8 +2868,11 @@
 							: 'Signaling disconnected during authentication. Please retry.');
 					}
 					// No offer can come any more, but a connection that is being set up can still succeed.
-					// The host waits a minute for the lanes of a receiver that changes its network.
-					if (receiverStage === 'connected' && !receiverPrimaryDc) expectReceiverProgress(receiverRelay ? 60_000 : 20_000, lostReason);
+					if (receiverStage === 'connected' && !receiverPrimaryDc) {
+						// After a change of network the prepared lanes are dead, too. The host waits for new ones for a minute.
+						if (receiverRelay && !receiverRelay.stream.started) receiverRelay.lanes.redial();
+						expectReceiverProgress(receiverRelay ? 60_000 : 20_000, lostReason);
+					}
 					if (receiverStage === 'reconnecting') retryUnlessConnected();
 				});
 			};

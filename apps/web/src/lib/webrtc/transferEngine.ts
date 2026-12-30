@@ -4982,7 +4982,8 @@ export class ReceiverFileSaver {
 			this.transferredBytes === this.manifest.total_bytes;
 
 		if (primaryDc.readyState === 'open') {
-			this.clearControlFeedbackTimer();
+			// Otherwise the timer belongs to a gap in the next file.
+			if (completedAll || this.creditAccumBytes > 0) this.clearControlFeedbackTimer();
 			await this.sendPrimaryControlJson(primaryDc, primarySession, {
 				type: 'file_complete_ack',
 				file_id: entry.file_id
