@@ -278,6 +278,17 @@ describe('sender delivery watchdog', () => {
 		sender['stopRttPings']();
 	});
 
+	it('keeps WebSocket lanes unpaced when the control RTT drops into direct range', () => {
+		const sender = new HostFileSender();
+		sender['directCcEnabled'] = true;
+		sender['currentCachedConn'].connectionType = 'Direct P2P';
+		sender['currentCachedConn'].rttMs = 49;
+		sender.attachLane(1, pc, channel() as unknown as RTCDataChannel, session, true);
+		const relay = sender['lanes'].get(1)!;
+		expect(relay.pacingRateBps).toBe(0);
+		expect(relay.highWater).toBe(1024 * 1024);
+	});
+
 	it('gives an idle direct lane a full stall interval from its oldest unarrived frame', async () => {
 		const sender = new HostFileSender();
 		for (const id of [1, 2]) sender.attachLane(id, pc, channel() as unknown as RTCDataChannel, session);

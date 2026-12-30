@@ -545,7 +545,7 @@ export class HostFileSender {
 
 	/** Direct UDP bulk lanes share `directCc`. Relay and TCP lanes keep their own controllers. */
 	private isDirectCcLane(lane: ActiveLane): boolean {
-		if (!directRateSettings.enabled || !this.directCcEnabled || lane.laneId === 0) return false;
+		if (!directRateSettings.enabled || !this.directCcEnabled || lane.laneId === 0 || lane.relayWs) return false;
 		const ct = this.laneRoute(lane).connectionType;
 		return (ct === 'Local network' || ct === 'Direct P2P') && !this.laneUsesTcp(lane);
 	}
