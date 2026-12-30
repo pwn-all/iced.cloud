@@ -213,3 +213,103 @@ async fn relay_checks_host_consent_hello_size_and_both_sides_of_a_duplicate_tick
     relay_refusal(first, "ticket_conflict").await;
     relay_refusal(second, "ticket_conflict").await;
 }
+
+#[tokio::test]
+async fn closing_registration_stops_pending_signups_without_disabling_login() {
+    let app = production_app(|cfg| cfg.registration_enabled = false);
+    let account = json!({"handle":"alice"});
+    let pending = json!({"state_id":"pending","credential":{"id":"AQ","rawId":"AQ","type":"public-key",
+        "response":{"attestationObject":"AQ","clientDataJSON":"AQ"},"extensions":{}}});
+    for (path, body, status) in [
+        ("register/start", account.clone(), 403),
+        ("register/finish", pending, 403),
+        ("login/start", account, 401),
+    ] {
+        let request = Request::post(format!("/api/v1/accounts/{path}"))
+            .header(header::ORIGIN, "https://iced.cloud")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        let reply = app.clone().oneshot(with_peer(request)).await.unwrap();
+        assert_eq!(reply.status(), status);
+        let wire: Value =
+            serde_json::from_slice(&reply.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        if status == 403 {
+            assert!(wire["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("registration is temporarily disabled"));
+        } else {
+            assert_eq!(wire["error"]["code"], "AUTHENTICATION_FAILED");
+        }
+    }
+}
+
+#[test]
+fn webauthn_rejects_an_invalid_or_unrelated_origin_before_serving_requests() {
+    let (_, state, _) = test_app();
+    for (origin, message) in [
+        (
+            "missing scheme",
+            "Invalid WebAuthn RP origin configuration.",
+        ),
+        (
+            "https://unrelated.example",
+            "Invalid WebAuthn RP configuration.",
+        ),
+    ] {
+        let mut cfg = AppConfig::for_testing();
+        cfg.webauthn_rp_origin = origin.into();
+        let accounts = AccountService::new(
+            &cfg,
+            Arc::new(MemoryAccountRepository::new()),
+            state.ephemeral.clone(),
+            Arc::new(RateLimiter::new(
+                state.ephemeral.clone(),
+                cfg.rate_limit_pepper,
+            )),
+        );
+        let Err(error) = accounts else {
+            panic!("accepted {origin}")
+        };
+        assert_eq!(error.code, iced_common::ErrorCode::InternalError);
+        assert_eq!(error.message, message);
+    }
+}
+
+#[test]
+fn setup_and_login_diagnostics_never_display_credentials() {
+    let setup = admin::AdminSetupRequest {
+        password: "test-password".into(),
+        password_confirm: "test-confirm".into(),
+        setup_token: Some("test-deployment-token".into()),
+    };
+    let login = admin::AdminLoginRequest {
+        password: "test-login".into(),
+    };
+    for log in [format!("{setup:?}"), format!("{login:?}")] {
+        assert!(log.contains("[REDACTED]"));
+        assert!(!log.contains("test-"));
+    }
+}
+
+#[tokio::test]
+async fn production_without_a_bootstrap_token_cannot_initialize_the_panel() {
+    let app = production_app(|cfg| cfg.admin_setup_token = None);
+    let request = Request::post("/api/v1/admin/setup")
+        .header(header::ORIGIN, "https://iced.cloud")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            json!({"password":"Strong#Password123","password_confirm":"Strong#Password123"})
+                .to_string(),
+        ))
+        .unwrap();
+    let reply = app.oneshot(with_peer(request)).await.unwrap();
+    assert_eq!(reply.status(), 403);
+    let wire: Value =
+        serde_json::from_slice(&reply.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert!(wire["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("ICED_ADMIN_SETUP_TOKEN"));
+}
