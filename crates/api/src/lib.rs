@@ -41,6 +41,7 @@ pub struct AppState {
     pub links: Arc<LinkService>,
     pub rooms: Arc<RoomService>,
     pub signaling: Arc<SignalingHub>,
+    pub signaling_shutdown: tokio::sync::watch::Sender<bool>,
     pub accounts: Arc<AccountService>,
     pub admin_panel: Arc<AdminPanelService>,
 }
@@ -145,6 +146,7 @@ impl AppState {
             links,
             rooms,
             signaling,
+            signaling_shutdown: tokio::sync::watch::Sender::new(false),
             accounts,
             admin_panel,
         }))
@@ -943,6 +945,94 @@ mod tests {
         frame.extend([0; 4]);
         frame.extend(text.as_bytes());
         socket.write_all(&frame).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn shutdown_releases_slots_but_keeps_a_connecting_peer_on_the_roster() {
+        use tokio::io::AsyncReadExt;
+        let (app, state, _) = test_app();
+        let addr = serve(app).await;
+        let ip = WS_CLIENT.parse().unwrap();
+        let room = state
+            .rooms
+            .create_room(
+                iced_rooms::CreateRoomRequest {
+                    connection_mode: iced_common::ConnectionMode::LocalNetworkOnly,
+                    explicit_relay_consent: false,
+                    ttl_seconds: None,
+                },
+                ip,
+            )
+            .await
+            .unwrap();
+        let uid = state.rooms.resolve_room_uid(&room.room_id).await.unwrap();
+        let connect = |hello| open_websocket(addr, "/api/v1/signaling", hello);
+        let mut host = connect(serde_json::json!({
+            "type": "auth_host", "room_id": room.room_id, "host_token": room.host_token,
+        }))
+        .await;
+        host.read_u8().await.unwrap();
+        let join = || async {
+            let admission = state
+                .rooms
+                .request_admission(&room.room_id, ip, "Firefox".into(), "Linux".into())
+                .await
+                .unwrap();
+            let mut socket = connect(serde_json::json!({
+                "type": "auth_peer", "room_id": room.room_id, "admission_token": admission.admission_token,
+            })).await;
+            socket.read_u8().await.unwrap();
+            (socket, admission.peer_id)
+        };
+        let (_waiting, waiting_id) = join().await;
+        let (mut connecting, connecting_id) = join().await;
+        send_text(
+            &mut host,
+            serde_json::json!({
+                "type": "host_auth_outcome", "peer_id": connecting_id, "authenticated": true
+            }),
+        )
+        .await;
+        send_text(
+            &mut host,
+            serde_json::json!({
+                "type": "host_approve_peer", "peer_id": connecting_id
+            }),
+        )
+        .await;
+        async fn received(socket: &mut tokio::net::TcpStream, kind: &[u8]) {
+            tokio::time::timeout(Duration::from_secs(2), async {
+                let mut bytes = Vec::new();
+                while !bytes.ends_with(kind) {
+                    bytes.push(socket.read_u8().await.unwrap());
+                }
+            })
+            .await
+            .unwrap();
+        }
+        received(&mut connecting, b"peer_approved").await;
+        send_text(
+            &mut connecting,
+            serde_json::json!({
+                "type": "rtc_answer", "to_peer_id": room.host_peer_id, "sdp": "answer", "lane_id": 0
+            }),
+        )
+        .await;
+        received(&mut host, b"rtc_answer").await;
+        let peers = iced_rooms::room_peers_zset_key(&uid);
+        let data = iced_rooms::room_peer_data_hash_key(&uid);
+        let live = |id| state.ephemeral.get_live_peer(&peers, &data, id);
+        assert!(live(&waiting_id).await.unwrap().is_some());
+
+        state.signaling_shutdown.send_replace(true);
+        tokio::time::timeout(Duration::from_secs(3), state.signaling_shutdown.closed())
+            .await
+            .unwrap();
+        assert!(live(&waiting_id).await.unwrap().is_none());
+        assert!(live(&connecting_id).await.unwrap().is_some());
+        assert!(state.rooms.get_host_lease(&uid).await.unwrap().is_some());
+        let room = state.rooms.load_active_room_by_uid(&uid).await.unwrap();
+        assert!(room.reconnect_deadline.is_none());
     }
 
     #[tokio::test]

@@ -2484,7 +2484,7 @@ impl SignalingHub {
         }
     }
 
-    async fn remove_local_host(&self, room_uid: &str, lease: &HostLease) {
+    pub async fn remove_local_host(&self, room_uid: &str, lease: &HostLease) {
         let mut map = self.local_rooms.write().await;
         if let Some(local) = map.get_mut(room_uid) {
             if local
@@ -2608,6 +2608,23 @@ impl SignalingHub {
                 send_notice(&peer.tx, msg.clone());
             }
         }
+    }
+
+    pub async fn shutdown_peer(&self, room_uid: &str, peer_id: &str, connecting: bool) {
+        self.remove_local_peer(room_uid, peer_id).await;
+        if connecting {
+            return;
+        }
+        let _ = self
+            .room_service
+            .ephemeral()
+            .remove_peer(
+                &room_peers_zset_key(room_uid),
+                &room_peer_data_hash_key(room_uid),
+                peer_id,
+                None,
+            )
+            .await;
     }
 
     /// Fenced Host disconnect: removes local handle only if generation matches AND calls

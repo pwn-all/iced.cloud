@@ -222,7 +222,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     });
 
-    let router = build_router(state);
+    let shutdown = state.signaling_shutdown.clone();
+    let router = build_router(state.clone());
     // Use an explicit 4096 TCP listen backlog (capped by kernel net.core.somaxconn)
     // instead of Tokio's 128 default so burst TLS/WS proxy handshakes never overflow the accept queue.
     let tcp_sock = if config.bind_addr.is_ipv4() {
@@ -239,8 +240,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         listener.tap_io(configure_stream),
         router.into_make_service_with_connect_info::<SocketAddr>(),
     )
-    .with_graceful_shutdown(shutdown_signal())
+    .with_graceful_shutdown(async move {
+        shutdown_signal().await;
+        shutdown.send_replace(true);
+    })
     .await?;
+
+    // Axum no longer tracks upgraded sockets. Each registration holds a receiver through cleanup.
+    if tokio::time::timeout(Duration::from_secs(3), state.signaling_shutdown.closed())
+        .await
+        .is_err()
+    {
+        tracing::warn!("Timed out draining signaling leases");
+    }
 
     tracing::info!("iced.cloud API shut down cleanly");
     Ok(())

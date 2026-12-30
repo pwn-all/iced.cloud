@@ -118,6 +118,10 @@ async fn handle_signaling_socket(
         return;
     };
 
+    let mut shutdown = state.signaling_shutdown.subscribe();
+    if *shutdown.borrow() {
+        return;
+    }
     let registered = Instant::now();
     let role = match first_msg {
         ClientSignal::AuthHost {
@@ -281,9 +285,11 @@ async fn handle_signaling_socket(
 
     // Inbound loop with writer supervision, idle timeout, & per-message size enforcement
     let mut writer_finished = false;
+    let mut primary_answer = None;
     let mut budget = MessageBudget::new(Instant::now());
     loop {
         let frame = tokio::select! {
+            _ = shutdown.changed() => break,
             _ = &mut writer => {
                 writer_finished = true;
                 break;
@@ -332,10 +338,21 @@ async fn handle_signaling_socket(
                             .await
                     }
                     WsRole::Peer { room_uid, peer_id } => {
-                        state
+                        let answering = matches!(
+                            signal,
+                            ClientSignal::RtcAnswer {
+                                lane_id: None | Some(0),
+                                ..
+                            }
+                        );
+                        let result = state
                             .signaling
                             .handle_peer_signal(room_uid, peer_id, signal)
-                            .await
+                            .await;
+                        if answering && result.is_ok() {
+                            primary_answer = Some(Instant::now());
+                        }
+                        result
                     }
                 };
                 if let Err(err) = res {
@@ -361,7 +378,21 @@ async fn handle_signaling_socket(
     }
 
     // Fenced cleanup on disconnect (superseded host sockets can never clear live host lease!)
+    let shutting_down = *shutdown.borrow();
     match role {
+        WsRole::Host { room_uid, lease } if shutting_down => {
+            // A missing host lease makes late ICE terminal on other replicas. A new host replaces it.
+            state.signaling.remove_local_host(&room_uid, &lease).await;
+        }
+        WsRole::Peer { room_uid, peer_id } if shutting_down => {
+            // A missing roster entry cancels a channel still opening after the answer.
+            // Allow the browser's 12s ICE and 6s DTLS windows.
+            let connecting = primary_answer.is_some_and(|t| t.elapsed() < Duration::from_secs(18));
+            state
+                .signaling
+                .shutdown_peer(&room_uid, &peer_id, connecting)
+                .await;
+        }
         WsRole::Host { room_uid, lease } => {
             state.signaling.disconnect_host(&room_uid, &lease).await;
         }
