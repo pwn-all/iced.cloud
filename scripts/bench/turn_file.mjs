@@ -1,6 +1,7 @@
 // One end-to-end TURN TCP or direct-only browser transfer. Run against your own test deployment.
 // Browser contexts share one machine. The receiver emulates Pixel 7 UI and UA.
 import { createRequire } from 'node:module';
+import { execFileSync } from 'node:child_process';
 import { createHash, randomInt } from 'node:crypto';
 import { createReadStream } from 'node:fs';
 import { stat } from 'node:fs/promises';
@@ -16,6 +17,9 @@ const isolated = process.env.ICED_NETEM_DIR;
 // UDP-blocked link to the real internet. Keep the deployment's ICE servers
 // and stages instead of a lab relay.
 const wan = process.env.ICED_LAB_WAN === '1';
+// ICED_LAB_RECV_SSH: the browsers run on other servers (wan/launch-ssh). Any
+// route counts there, and the received file is hashed where it was saved.
+const remote = process.env.ICED_LAB_RECV_SSH;
 const loopback = (direct || !!isolated) && origin === 'http://localhost:4173';
 if (!payload || !directory || !origin || new URL(origin).origin !== origin || !(loopback || origin.startsWith('https://'))) {
 	throw new Error('Expected HTTPS origin without trailing slash, static build directory and test data file.');
@@ -31,8 +35,9 @@ if ([holdMs, secondHoldMs].some(ms => !Number.isSafeInteger(ms) || ms < 0 || ms 
 const bytes = (await stat(payload)).size;
 // One frame is enough to time a small transfer from approval to download.
 if (bytes < 16 * 1024) throw new Error('Use a test file of at least 16 KiB.');
-const build = resolve(directory);
-for (const page of ['404.html', 'f.html']) await stat(resolve(build, page));
+// "-" tests the deployed client instead of a local build.
+const build = directory === '-' ? null : resolve(directory);
+if (build) for (const page of ['404.html', 'f.html']) await stat(resolve(build, page));
 
 async function digest(file) {
 	const h = createHash('sha256');
@@ -40,10 +45,17 @@ async function digest(file) {
 	return h.digest('hex');
 }
 
+async function received(file) {
+	if (!remote) return { size: (await stat(file)).size, hash: await digest(file) };
+	const [size, hash] = execFileSync('ssh', ['-F', process.env.ICED_LAB_SSH_CONFIG, remote,
+		`stat -c %s '${file}' && sha256sum '${file}' && rm -f '${file}'`], { encoding: 'utf8' }).split(/\s+/);
+	return { size: Number(size), hash };
+}
+
 async function instrument(page, receiver) {
 	// Keep the real API and signaling. The local fixture serves assets via interception.
 	if (loopback) await page.context().grantPermissions(['local-network-access'], { origin });
-	await page.route(origin + '/**', (route) => {
+	if (build) await page.route(origin + '/**', (route) => {
 		const path = new URL(route.request().url()).pathname;
 		if (path === '/file') return route.fulfill({ path: build + '/404.html' });
 		if (path === '/f') return route.fulfill({ path: build + '/f.html' });
@@ -55,6 +67,14 @@ async function instrument(page, receiver) {
 		// ICED_LAB_NO_OPFS: receive into memory, like a browser without OPFS.
 		if (receiver && noOpfs) Object.defineProperty(StorageManager.prototype, 'getDirectory', { value: undefined, configurable: true });
 		window.pairChecks = [];
+		// First time of each step on this page's own clock. The controller may be
+		// far from both browsers, so its clock includes its own round trips.
+		window.routes = [];
+		window.marks = {};
+		const mark = (name) => { window.marks[name] ??= Date.now(); };
+		addEventListener('click', (e) => mark('click ' + e.target.closest?.('button')?.innerText.trim().slice(0, 13)), true);
+		const save = HTMLAnchorElement.prototype.click;
+		HTMLAnchorElement.prototype.click = function () { if (this.download) mark('saved'); return save.call(this); };
 		const chunks = new Set();
 		window.measuredBytes = 0;
 		window.duplicateBytes = 0;
@@ -140,7 +160,9 @@ async function instrument(page, receiver) {
 			window.WebSocket = class extends NativeWebSocket {
 				constructor(url, ...rest) {
 					super(url, ...rest);
-					if (String(url).endsWith('/relay')) this.addEventListener('message', arrivalListener());
+					if (!String(url).endsWith('/relay')) return;
+					this.addEventListener('open', () => mark('relayOpen'));
+					this.addEventListener('message', arrivalListener());
 				}
 			};
 		}
@@ -191,6 +213,8 @@ async function instrument(page, receiver) {
 					}
 					channel.addEventListener('message', arrivalListener());
 				});
+				mark('peerConnection');
+				this.addEventListener('connectionstatechange', () => mark(this.connectionState));
 				const tick = setInterval(async () => {
 					if (this.connectionState === 'closed') return clearInterval(tick);
 					if (this.connectionState !== 'connected') return;
@@ -202,6 +226,8 @@ async function instrument(page, receiver) {
 						const local = stats.get(pair?.localCandidateId);
 						const remote = stats.get(pair?.remoteCandidateId);
 						if (!local || !remote) continue;
+						window.routes.push([local.candidateType, local.relayProtocol ?? local.protocol, remote.candidateType,
+							Math.round(1000 * pair.currentRoundTripTime)].join(' '));
 						// With no ICE servers a remote host may initially appear as peer-reflexive.
 						window.pairChecks.push(direct
 							? local.protocol === 'udp' && local.candidateType === 'host' &&
@@ -234,7 +260,8 @@ const launch = (side) => chromium.launch({
 		// route instead of the namespace's loopback forwarder.
 		...(loopback ? [`--host-resolver-rules=${(side === 'iced-recv' ? process.env.ICED_LAB_RESOLVE_RECV
 			: process.env.ICED_LAB_RESOLVE_HOST) || 'MAP localhost 127.0.0.1'}`] : []),
-		'--disable-features=WebRtcHideLocalIpsWithMdns',
+		// Real browsers hide host addresses, which also decides the route label.
+		...(remote ? [] : ['--disable-features=WebRtcHideLocalIpsWithMdns']),
 		`--force-webrtc-ip-handling-policy=${(side === 'iced-recv' && process.env.ICED_LAB_RECV_IP_POLICY) ||
 			'default_public_and_private_interfaces'}`
 	]
@@ -263,6 +290,8 @@ try {
 	await host.waitForURL(/\/f#[1-9A-HJ-NP-Za-km-z]{7}$/);
 	note('room ' + (Date.now() - start) + ' ms');
 	await peer.goto(host.url());
+	// A click before hydration is lost.
+	await peer.waitForLoadState('networkidle');
 	await peer.getByPlaceholder('Enter PIN or password').fill(pin);
 	await peer.getByRole('button', { name: /Authenticate & Request Access/i }).click();
 	const badge = peer.getByText(/Session SAS:\s*[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}/);
@@ -299,15 +328,16 @@ try {
 	const file = await download.path();
 	const done = Date.now();
 	clearInterval(ticker);
-	const [{ hostPairs, dataSeals }, { maxWire, first, last, peerPairs, measuredBytes, duplicateBytes, arrivals }] = await Promise.all([
-		host.evaluate(() => ({ hostPairs: window.pairChecks, dataSeals: window.dataSeals })),
+	const [{ hostPairs, dataSeals, hostMarks, routes }, { maxWire, first, last, peerPairs, measuredBytes, duplicateBytes, arrivals, peerMarks }] = await Promise.all([
+		host.evaluate(() => ({ hostPairs: window.pairChecks, dataSeals: window.dataSeals, hostMarks: window.marks, routes: window.routes })),
 		peer.evaluate(() => ({
 			maxWire: window.maxWire, first: window.firstData, last: window.lastData, peerPairs: window.pairChecks,
-			measuredBytes: window.measuredBytes, duplicateBytes: window.duplicateBytes, arrivals: window.arrivals
+			measuredBytes: window.measuredBytes, duplicateBytes: window.duplicateBytes, arrivals: window.arrivals, peerMarks: window.marks
 		}))
 	]);
-	const routeMatched = [hostPairs, peerPairs].every((pairs) => pairs.length > 0 && pairs.every(Boolean));
-	const verified = (await stat(file)).size === bytes && await digest(file) === expected;
+	const routeMatched = !!remote || [hostPairs, peerPairs].every((pairs) => pairs.length > 0 && pairs.every(Boolean));
+	const got = await received(file);
+	const verified = got.size === bytes && got.hash === expected;
 	const bulk = last - first;
 	const ok = verified && routeMatched && bulk > 0 && measuredBytes === bytes &&
 		(!holdMs || arrivals.hold?.recoveredMs !== undefined) &&
@@ -316,9 +346,14 @@ try {
 		startWall: new Date(start).toISOString(), version: browser.version(), bytes, ok, maxWire,
 		...(direct ? { direct: routeMatched } : { relay: routeMatched }), verified, measuredBytes, duplicateBytes,
 		counts: hostPairs.length + peerPairs.length, total: done - start, fromApproval: done - approved,
-		toFirst: first - approved, bulk, tail: done - last, dataSeals, arrivals, logs: samples
+		toFirst: first - approved, bulk, tail: done - last, first, last, hostMarks, peerMarks, routes, dataSeals, arrivals, logs: samples
 	}));
 	if (!ok) process.exitCode = 1;
+} catch (error) {
+	// Say what both people would see.
+	for (const context of [browser, second].flatMap((b) => b?.contexts() ?? [])) for (const page of context.pages())
+		note('at failure: ' + await page.evaluate(() => document.body.innerText.replace(/\s+/g, ' ').slice(0, 700)).catch(() => 'page gone'));
+	throw error;
 } finally {
 	clearInterval(ticker);
 	await Promise.all([browser.close(), second?.close()]);

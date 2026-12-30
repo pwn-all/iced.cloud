@@ -1,0 +1,9 @@
+#!/bin/bash
+# Playwright starts this instead of Chromium. The browser runs on another
+# server and its debugging pipe (fds 3 and 4) travels over ssh.
+# ICED_LAB_HOST_SSH, ICED_LAB_RECV_SSH: ssh destinations. ICED_LAB_SSH_CONFIG: ssh config file.
+set -u
+to=$ICED_LAB_HOST_SSH; [ "$ICED_LAB_SIDE" = iced-recv ] && to=$ICED_LAB_RECV_SSH
+profile=
+for a in "$@"; do case $a in --user-data-dir=/tmp/playwright*) profile=${a#*=};; esac; done
+exec ssh -T -F "$ICED_LAB_SSH_CONFIG" "$to" "${ICED_LAB_PREFIX:-} ${ICED_LAB_REMOTE_CHROME@Q} ${*@Q} 3<&0 4>&1 </dev/null >/dev/null; rm -rf ${profile@Q}" <&3 >&4
