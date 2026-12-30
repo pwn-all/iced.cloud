@@ -4602,7 +4602,10 @@ export class ReceiverFileSaver {
 			if (this.aborted) return null;
 			this.reorderMap.clear();
 			this.reorderBytes = 0;
+			this.creditAccumBytes = 0;
 			this.authenticatedBytes = this.transferredBytes;
+			this.lastFeedbackAuthBytes = this.authenticatedBytes;
+			this.lastFeedbackAt = -Infinity;
 			this.perLaneAuthenticatedBytes.clear();
 			this.pendingFileCompleteId = 0;
 			this.laneDecryptQueues.clear();
@@ -5184,10 +5187,12 @@ export class ReceiverFileSaver {
 				const current = this.entryById.get(this.currentFileId);
 				if (current) await this.checkOpfsSpace(current.size - this.currentFileBytes);
 				this.suspended = false;
-				this.creditAccumBytes = 0;
-				this.authenticatedBytes = this.transferredBytes;
-				this.lastFeedbackAuthBytes = this.authenticatedBytes;
-				this.lastFeedbackAt = -Infinity;
+				// Bulk lanes can fill their initial windows before acceptance reaches L0.
+				if (this.creditAccumBytes > 0 || this.authenticatedBytes > this.lastFeedbackAuthBytes) {
+					const grant = this.creditAccumBytes;
+					this.creditAccumBytes = 0;
+					await this.sendControlFeedback(primaryDc, primarySession, grant > 0 ? 'credit' : 'progress', grant);
+				}
 				const now = performance.now();
 				this.speedSamples = [{ t: now, bytes: this.authenticatedBytes }];
 				this.lastProgressAt = 0;

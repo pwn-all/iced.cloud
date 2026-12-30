@@ -40,6 +40,22 @@ function receiver(protocol: 'tls' | 'tcp' | 'udp') {
 }
 
 describe('relay feedback', () => {
+	it('returns credit for bulk frames that beat resume acceptance', async () => {
+		const { saver, dc, session, receive, feedback } = receiver('tcp');
+		await receive(0);
+		await saver.suspendForReconnect();
+		for (let i = 1; i <= 8; i++) await receive(i);
+		expect(feedback()).toHaveLength(0);
+		await saver['handleOpenedFrame'](
+			{} as RTCPeerConnection, dc, session,
+			{ frame_type: FRAME_CONTROL, file_id: 0, seq: 0, chunk_index: 0, flags: 0 },
+			new TextEncoder().encode('{"type":"resume_accepted"}'), async () => {}, () => {}, () => {}
+		);
+		expect(feedback()).toMatchObject([{
+			type: 'credit', bytes: 8 * chunk, authenticated_total: 9 * chunk, contiguous_chunk_index: 9
+		}]);
+	});
+
 	it.each([['tcp', 40], ['tls', 40], ['udp', 150]] as const)(
 		'coalesces %s from the first pending frame for %i ms',
 		async (protocol, delay) => {
