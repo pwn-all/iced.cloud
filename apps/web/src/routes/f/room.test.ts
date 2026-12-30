@@ -922,7 +922,8 @@ async function handshake() {
 	return ws;
 }
 
-async function connect(ws: FakeSocket, attempt = 1) {
+/** Approve, offer and open the channel. The ticket is the first frame of every host. */
+async function connect(ws: FakeSocket, attempt = 1, ticket = true) {
 	await ws.receive({ type: 'peer_approved', peer_id: 'me' });
 	await ws.receive({
 		type: 'rtc_offer', from_peer_id: HOST.hostPeerId, sdp: 'v=0', stage: 'auto', attempt_id: attempt, lane_id: 0
@@ -931,6 +932,7 @@ async function connect(ws: FakeSocket, attempt = 1) {
 	lastRoom().ondatachannel!({ channel: dc });
 	dc.open();
 	await settle();
+	if (ticket) await dc.receive(control({ type: 'resume_ticket', ticket: TICKET }));
 	return dc;
 }
 
@@ -943,8 +945,7 @@ async function join() {
 
 async function receiving({ ticket = true } = {}) {
 	const ws = await join();
-	const dc = await connect(ws);
-	if (ticket) await dc.receive(control({ type: 'resume_ticket', ticket: TICKET }));
+	const dc = await connect(ws, 1, ticket);
 	await dc.receive(manifestFrame(), chunkFrame(0));
 	expect(dc.log()).toContain('manifest_ready');
 	expect(text()).toContain('Screen awake');
@@ -1453,19 +1454,59 @@ describe('control lane over the relay', () => {
 		expect(relay.frames).toEqual([]);
 	});
 
-	it('does not send over the relay when the offer could not leave', async () => {
+	it.each([undefined, 86])('does not send over the relay when the offer could not leave, gap %s', async (rtt_gap_ms) => {
 		const ws = await openHost();
 		await authenticate(ws);
+		if (rtt_gap_ms) {
+			relaySocket().open();
+			await relaySocket().receive({ paired: true, rtt_gap_ms });
+		}
 		vi.spyOn(FakePeerConnection.prototype, 'createOffer').mockImplementation(async function (this: FakePeerConnection) {
 			if (this.main) ws.readyState = FakeSocket.CLOSING;
 			return { type: 'offer', sdp: 'v=0' };
 		});
 		await click('Send files');
 		const pc = lastRoom(), relay = relaySocket();
-		relay.open();
-		await relay.receive({ paired: true });
+		if (!rtt_gap_ms) {
+			relay.open();
+			await relay.receive({ paired: true });
+		}
 		await lose(pc);
 		expect(relay.frames).toEqual([]);
+	});
+
+	it('gives ICE its full time when the prepared channel has ended meanwhile', async () => {
+		const { ws, relay } = await waitingReceiver(20, 65 * 1024 * 1024);
+		await click('Send files');
+		const pc = lastRoom();
+		relay.close();
+		await ws.receive({ type: 'rtc_answer', from_peer_id: 'p1', sdp: 'v=0' });
+		pc.iceConnectionState = 'checking';
+		pc.dispatchEvent(new Event('signalingstatechange'));
+		await ws.receive({
+			type: 'rtc_ice_candidate', from_peer_id: 'p1',
+			candidate: { candidate: 'candidate:1 1 udp 1 receiver.local 5000 typ host' }
+		});
+		await vi.advanceTimersByTimeAsync(5_000);
+		expect(pc.connectionState).not.toBe('closed');
+		expect(text()).not.toContain('blocked by NAT');
+	});
+
+	it('does not start on a prepared channel that a network change of the host has killed', async () => {
+		const { ws, relay } = await waitingReceiver(86);
+		ws.close();
+		await settle();
+		expect(relay.readyState).toBe(FakeSocket.CLOSED);
+		await vi.advanceTimersByTimeAsync(1_500);
+		const next = lastSocket();
+		next.open();
+		await next.receive({ type: 'authenticated', role: 'host' }, joined('p1', 'awaiting_host_approval'));
+		await click('Send files');
+		const fresh = FakeSocket.relays.at(-1)!;
+		expect(fresh).not.toBe(relay);
+		fresh.open();
+		await fresh.receive({ paired: true, rtt_gap_ms: 86 });
+		expect(fresh.frames).toContain('manifest');
 	});
 
 	it('goes on to TURN when an older receiver does not pair', async () => {
@@ -1559,17 +1600,21 @@ describe('control lane over the relay', () => {
 		return { ws, relay };
 	}
 
-	it('names its checkpoint once when the relay takes over while WebRTC opens', async () => {
+	it.each(['before', 'after'])('names its checkpoint once when the relay takes over %s WebRTC is ready', async (moment) => {
 		const { relay } = await returning();
 		let measured!: (stats: Map<string, object>) => void;
 		const pc = lastRoom(), dc = new FakeChannel('iced-pq-transfer');
 		Object.assign(pc, { connectionState: 'connected', getStats: () => new Promise((resolve) => { measured = resolve; }) });
 		pc.ondatachannel!({ channel: dc });
 		dc.open();
+		const ready = async () => {
+			measured(await route(0.004)());
+			await settle();
+		};
+		if (moment === 'after') await ready();
 		overRelay(relay, control({ type: 'resume_ticket', ticket: TICKET }));
 		await settle();
-		measured(await route(0.004)());
-		await settle();
+		if (moment === 'before') await ready();
 		expect(relay.frames).toEqual(['resume_request']);
 		expect(dc.log()).toEqual([]);
 	});
@@ -2069,6 +2114,36 @@ describe('receiver that joins', () => {
 		await submitPin();
 		expect(FakeSocket.all).toHaveLength(1);
 		expect(ws.types()).toEqual(['auth_peer', 'crypto_client_hello']);
+	});
+});
+
+describe('receiver whose attempt ends', () => {
+	it('returns to the form when the server is lost between the approval and the offer', async () => {
+		const ws = await join();
+		await ws.receive({ type: 'peer_approved', peer_id: 'me' });
+		ws.close();
+		await vi.advanceTimersByTimeAsync(19_000);
+		expect(atForm()).toBe(false);
+		await vi.advanceTimersByTimeAsync(1_000);
+		expect(atForm()).toBe(true);
+	});
+
+	it('resumes the next transfer although a cancelled one is still being saved', async () => {
+		const { dc } = await receiving();
+		let saved!: () => void;
+		vi.spyOn(ReceiverFileSaver.prototype, 'suspendForReconnect').mockImplementationOnce(() => new Promise((resolve) => { saved = () => resolve(null); }));
+		dc.close();
+		await settle();
+		await click('Cancel & discard');
+		await submitPin();
+		const next = await connect(await handshake());
+		await next.receive(manifestFrame(), chunkFrame(0));
+		next.close();
+		await settle();
+		expect(text()).toContain('Connection interrupted');
+		saved();
+		await settle();
+		expect(text()).toContain('Connection interrupted');
 	});
 });
 

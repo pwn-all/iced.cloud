@@ -19,11 +19,15 @@ export function openSignalingSocket(url: string): WebSocket {
 
 // The API requires authentication within 15 seconds of opening a socket.
 const MAX_AGE_MS = 10_000;
+// An upgrade that takes longer than this hangs.
+const MAX_CONNECT_MS = 3_000;
 let typing: { url: string; ws: WebSocket; at: number } | null = null;
 
 /** Called with every key of the PIN: a distant receiver then saves three round trips. */
 export function preopenSignaling(url: string): void {
-	if (typing?.url === url && typing.ws.readyState <= WebSocket.OPEN && performance.now() - typing.at < MAX_AGE_MS) return;
+	const age = performance.now() - (typing?.at ?? 0);
+	if (typing?.url === url && (typing.ws.readyState === WebSocket.OPEN ? age < MAX_AGE_MS
+		: typing.ws.readyState === WebSocket.CONNECTING && age < MAX_CONNECT_MS)) return;
 	typing?.ws.close();
 	typing = { url, ws: openSignalingSocket(url), at: performance.now() };
 }
@@ -50,7 +54,8 @@ export async function prepareReceiverSignaling<T>(
 	try {
 		const prepared = await prepare();
 		signal.throwIfAborted();
-		const expiring = openedAt !== undefined && performance.now() - openedAt >= MAX_AGE_MS;
+		// A socket that was just young enough has a few seconds left for the admission.
+		const expiring = openedAt !== undefined && performance.now() - openedAt >= MAX_AGE_MS + 3_000;
 		if (expiring || ws.readyState >= WebSocket.CLOSING) {
 			ws.close();
 			return { ws: openSignalingSocket(url), prepared };

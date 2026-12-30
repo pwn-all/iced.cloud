@@ -279,10 +279,12 @@
 	};
 	/** The host's side of the same channels, one per receiver: opened early or by its running attempt. */
 	const hostRelayControl = new Map<string, Promise<RelayChannel | null>>();
-	const openHostRelay = async (session: AsyncTransferSession, attempt: number, timeoutMs?: number) => {
+	const openHostRelay = async (session: AsyncTransferSession, attempt: number, early = false) => {
 		const { roomId, hostToken } = hostData!;
 		const ticket = await relayControlTicket(await ensureCrypto(), session.sessionIdHex, attempt);
-		return openRelay(relayUrl(signalingUrl()), { role: 'host', room_id: roomId, host_token: hostToken, ticket }, 0, timeoutMs);
+		// The receiver needs up to five round trips until it stands at the relay, too.
+		return openRelay(relayUrl(signalingUrl()), { role: 'host', room_id: roomId, host_token: hostToken, ticket, early }, 0,
+			early ? 13_000 : undefined);
 	};
 	let receiverActiveAttempt: number | null = null;
 	const receiverPendingIceByAttempt = new Map<number, RTCIceCandidateInit[]>();
@@ -307,7 +309,9 @@
 	let receiverReconnectAttempts = 0;
 	let receiverRateLimitedUntil = 0;
 	let receiverReconnectInFlight = false;
-	let receiverSuspending = false;
+	let suspendingSaver: ReceiverFileSaver | null = null;
+	/** A cancelled suspension can take a while to end. It must not hold up the next transfer. */
+	const receiverSuspending = () => suspendingSaver !== null && suspendingSaver === activeReceiverSaver;
 	let receiverSessionGen = 0;
 	let receiverUserCancelled = false;
 	let receiverProgressTimer: ReturnType<typeof setTimeout> | null = null;
@@ -1072,6 +1076,12 @@
 		ws.onclose = () => {
 			if (hostWs !== ws) return;
 			clearHostPingTimer();
+			// After a network change the prepared relay sockets are dead, too, but nobody would notice.
+			for (const [pid, early] of hostRelayControl) {
+				if (hostActiveAttempt.has(pid)) continue;
+				hostRelayControl.delete(pid);
+				void early.then((channel) => channel?.close());
+			}
 			scheduleHostReconnect();
 		};
 	}
@@ -1248,8 +1258,7 @@
 					hostLaneIncarnations.delete(fromPeer);
 					updatePeer(fromPeer, { stage: 'awaiting_host_approval', sasCode: session.sasCode });
 					if (hostData.hostedRelay !== false) {
-						// The receiver needs up to five round trips until it stands at the relay, too.
-						const early = openHostRelay(session, 1, 13_000).catch(() => null);
+						const early = openHostRelay(session, 1, true).catch(() => null);
 						hostRelayControl.set(fromPeer, early);
 						void early.then((channel) => channel && setTimeout(() => {
 							if (hostRelayControl.get(fromPeer) === early) channel.close();
@@ -1803,13 +1812,14 @@
 		let escalated = false;
 		let useRelayControl: ((waitMs?: number) => Promise<boolean>) | null = null;
 		let offeredAt = performance.now();
-		let relayPaired = false;
+		let pairedRelay: RelayChannel | null = null;
+		const relayPaired = () => pairedRelay?.readyState === 'open';
 		let awaitingRelay = false;
 		let farApart = false;
 		let udpBlocked = false;
 		let offered = false;
 		/** Whether giving up on UDP leads anywhere. An old receiver never pairs. */
-		const canLeaveUdp = () => canFallbackTcpTurn || relayPaired;
+		const canLeaveUdp = () => canFallbackTcpTurn || relayPaired();
 
 		const escalateOrFail = () => {
 			if (opened || escalated || hostActiveAttempt.get(peerId) !== attemptId) return;
@@ -1817,7 +1827,7 @@
 			// ICE and the connection report the same failure one after the other.
 			if (awaitingRelay) return;
 			// Without an offer the receiver does not listen there yet.
-			if (offered && useRelayControl && (relayPaired || graceMs > 0)) {
+			if (offered && useRelayControl && (relayPaired() || graceMs > 0)) {
 				// The relay needs no TURN.
 				udpBlocked = true;
 				const relay = useRelayControl;
@@ -1869,7 +1879,7 @@
 						emptyRemoteTimers.delete(peerId);
 						if (opened || escalated) return;
 						// Neighbours connect well before the first check, even without an outside address.
-						const noPath = relayPaired ? missingUdpPath(pc, diag)
+						const noPath = relayPaired() ? missingUdpPath(pc, diag)
 							: canLeaveUdp() && canShortenIceGrace(pc, diag) && noRemoteIcePath(pc, diag);
 						if (early && !noPath) {
 							emptyRemoteTimers.set(peerId, setTimeout(() => check(false),
@@ -1877,7 +1887,7 @@
 							return;
 						}
 						// Keep checking the current route if we cannot send a new offer.
-						if (canLeaveUdp() && (relayPaired || hostWs?.readyState === WebSocket.OPEN) &&
+						if (canLeaveUdp() && (relayPaired() || hostWs?.readyState === WebSocket.OPEN) &&
 							(early || missingUdpPath(pc, diag))) escalateOrFail();
 					};
 					// Any receiver signals its host candidates right behind the
@@ -2114,7 +2124,7 @@
 				const open = () => openHostRelay(session, attemptId);
 				relayControl = (early?.then((channel) => channel?.readyState === 'open' ? channel : open()) ?? open())
 					.then((channel) => {
-						relayPaired = true;
+						pairedRelay = channel;
 						// Two people this far apart have no short route that would be worth waiting for.
 						farApart = !resumes && (channel.rttGapMs > LOSSY_DIRECT_RTT_MS ? totalBytes <= RELAY_START_MAX_BYTES
 							: channel.rttGapMs > RELAY_START_GAP_MS && totalBytes < ADAPTIVE_STRIPE_MIN_BYTES);
@@ -2385,7 +2395,7 @@
 				})
 			);
 
-			if (farApart) void useRelayControl?.();
+			if (farApart && offered) void useRelayControl?.();
 
 			// L0 must be offered first. The manifest still gates all file data.
 			// On a forced TCP retry the relay replaces WebRTC bulk lanes.
@@ -2570,7 +2580,7 @@
 
 	/** The transfer channel closed. Before the first file the host may still offer another route. */
 	function handleReceiverChannelClosed(pc: RTCPeerConnection) {
-		if (receiverPc !== pc || receiverSuspending) return;
+		if (receiverPc !== pc || receiverSuspending()) return;
 		if (receiverStage === 'transferring') {
 			void triggerReceiverReconnect(pc);
 		} else if (receiverStage === 'connected' || receiverStage === 'reconnecting') {
@@ -2594,7 +2604,7 @@
 
 	async function triggerReceiverReconnect(failedPc: RTCPeerConnection) {
 		// P0 single-entry synchronous guard BEFORE any await (prevents concurrent pc/dc error races!)
-		if (receiverSuspending) return;
+		if (receiverSuspending()) return;
 		if (receiverRoomEnded && receiverPc === failedPc && receiverStage === 'transferring') {
 			closeReceiverPc();
 			mode = 'closed';
@@ -2636,7 +2646,7 @@
 	/** Leave this resume attempt, keep the partial file and start the next one. */
 	async function retryReceiverReconnect(delayMs = receiverBackoffMs()) {
 		// Suspending: already on the way. Not suspended: the host just accepted the partial file.
-		if (receiverSuspending || !activeReceiverSaver?.isSuspended()) return;
+		if (receiverSuspending() || !activeReceiverSaver?.isSuspended()) return;
 		receiverJoin?.abort();
 		continueReconnectWindow();
 		clearReceiverPingTimer();
@@ -2654,12 +2664,12 @@
 	async function suspendAndReconnect(delayMs: number) {
 		const saver = activeReceiverSaver;
 		if (!saver) return;
-		receiverSuspending = true;
+		suspendingSaver = saver;
 		try {
 			// Suspend saver without aborting open disk/OPFS writer so exact byte offset + SHA-256 prefix survive sleep
 			const checkpoint = await saver.suspendForReconnect();
 			// The user, the host or the end of the room may have ended the attempt meanwhile.
-			if (mode !== 'receiver' || receiverStage !== 'reconnecting') return;
+			if (mode !== 'receiver' || receiverStage !== 'reconnecting' || activeReceiverSaver !== saver) return;
 			if (!checkpoint) {
 				endReceiverAttempt('Connection lost before transfer could be checkpointed. Please restart.');
 				return;
@@ -2674,7 +2684,7 @@
 			if (receiverUserCancelled || activeReceiverSaver !== saver) return;
 			endReceiverAttempt(err instanceof Error ? err.message : 'Could not save transfer progress. Please restart.');
 		} finally {
-			receiverSuspending = false;
+			if (suspendingSaver === saver) suspendingSaver = null;
 		}
 	}
 
@@ -2702,7 +2712,7 @@
 			return;
 		}
 		continueReconnectWindow();
-		if (receiverReconnectInFlight || receiverSuspending) return;
+		if (receiverReconnectInFlight || receiverSuspending()) return;
 		// Online events and Retry now can bypass the normal backoff.
 		const wait = receiverRateLimitedUntil - performance.now();
 		if (wait > 0) {
@@ -2815,6 +2825,7 @@
 			let hs: AsyncReceiverHandshake | null = null;
 			let admitted = false;
 			let authConfirmed = false;
+			let lostReason = 'Signaling disconnected before the transfer started. Please try again.';
 			const current = () => !signal.aborted && receiverWs === ws;
 			// Only an admission gives a receiver a TURN login, and the approval or a new lane can
 			// come after its end. The rest of the new admission stays unused and expires.
@@ -2887,6 +2898,8 @@
 							? 'Signaling disconnected before host approval. Please retry.'
 							: 'Signaling disconnected during authentication. Please retry.');
 					}
+					// No offer can come any more, but a connection that is being set up can still succeed.
+					if (receiverStage === 'connected' && !receiverPrimaryDc) expectReceiverProgress(20_000, lostReason);
 					if (receiverStage === 'reconnecting') retryUnlessConnected();
 				});
 			};
@@ -3086,6 +3099,7 @@
 								noticeMsg = `${reason} The running transfer continues over the peer connection.`;
 							} else if (receiverStage === 'connected') {
 								// The peers may already have all they need to connect.
+								lostReason = reason;
 								expectReceiverProgress(15_000, reason);
 							} else if (
 								receiverStage === 'reconnecting' &&
@@ -3573,7 +3587,7 @@
 						},
 						onResumeState: (accepted) => {
 							// The answer of a connection that is being left.
-							if (receiverSuspending || activeReceiverSaver !== saver) return;
+							if (receiverSuspending() || activeReceiverSaver !== saver) return;
 							clearReceiverReconnectTimers();
 							receiverResumeCheckpoint = null;
 							if (accepted) {
@@ -3679,11 +3693,18 @@
 				receiverConnStage = winnerStage;
 				receiverFailedStages = failedStagesForWinner(winnerStage);
 				receiverStageDeadlineMs = null;
-				if (saver.isSuspended() && receiverSession) {
-					await saver.sendResumeRequest(dc, receiverSession);
-				}
 			};
-			dc.onmessage = bindPrimary(dc);
+			const deliver = bindPrimary(dc);
+			dc.onmessage = (msgEv) => {
+				dc.onmessage = deliver;
+				nameCheckpoint(dc);
+				deliver(msgEv);
+			};
+		};
+
+		/** The host speaks first, and on one channel only. A checkpoint on both would end the session. */
+		const nameCheckpoint = (dc: RTCDataChannel) => {
+			if (saver.isSuspended() && receiverSession) void saver.sendResumeRequest(dc, receiverSession).catch(() => {});
 		};
 
 		/** Returns the handler for frames of the control lane arriving on `dc`. */
@@ -3779,11 +3800,9 @@
 								unthrottledClearInterval(watch);
 								handleReceiverChannelClosed(pc);
 							}, 10_000);
-							if (!saver.isSuspended()) expectReceiverProgress(60_000, fileListLate);
-							else {
-								pauseReconnectWindow();
-								if (receiverSession) void saver.sendResumeRequest(dc, receiverSession).catch(() => {});
-							}
+							if (saver.isSuspended()) pauseReconnectWindow();
+							else expectReceiverProgress(60_000, fileListLate);
+							nameCheckpoint(dc);
 						}
 						deliver(msgEv);
 					};

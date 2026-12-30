@@ -70,6 +70,9 @@ enum RelayHello {
         room_id: String,
         host_token: String,
         ticket: String,
+        /// The pair waits for a click of the host.
+        #[serde(default)]
+        early: bool,
     },
     Peer {
         ticket: String,
@@ -86,6 +89,7 @@ enum Side {
 struct RelayRoom {
     uid: String,
     expires: Instant,
+    early: bool,
 }
 
 /// Pairs of one room. Removing the entry drops the sender, which ends them.
@@ -299,6 +303,7 @@ async fn handle_relay_socket(
             room_id,
             host_token,
             ticket,
+            early,
         } => match state.rooms.verify_host(&room_id, &host_token).await {
             // Only rooms that accepted the hosted relays may carry data here.
             Ok(room) if room.explicit_relay_consent => {
@@ -308,6 +313,7 @@ async fn handle_relay_socket(
                 let room = RelayRoom {
                     uid: room.room_uid,
                     expires: Instant::now() + left,
+                    early,
                 };
                 (Side::Host, ticket, Some(room))
             }
@@ -434,7 +440,9 @@ fn join(
             return refuse(other.tx, "ticket_conflict");
         };
         let in_room = reg.pairs_per_room.get(&room.uid).map_or(0, |p| p.count);
-        if reg.pairs >= max_pairs || in_room >= RELAY_MAX_PAIRS_PER_ROOM {
+        // People who compare a code leave half of the relay to running transfers.
+        let free = if room.early { max_pairs / 2 } else { max_pairs };
+        if reg.pairs >= free || in_room >= RELAY_MAX_PAIRS_PER_ROOM {
             return refuse(other.tx, "relay_busy");
         }
         reg.pairs += 1;
@@ -616,6 +624,7 @@ mod tests {
         RelayRoom {
             uid: uid.into(),
             expires: Instant::now() + life,
+            early: false,
         }
     }
 
@@ -699,6 +708,29 @@ mod tests {
         };
         assert!(idle(0).await.is_err());
         assert_eq!(idle(1).await, Ok("idle"));
+    }
+
+    #[tokio::test]
+    async fn waiting_pairs_take_at_most_half_of_the_relay() {
+        let _serial = PAIR_TESTS.lock().await;
+        let taken = registry().pairs;
+        let pair = |n, early, max_pairs| {
+            let _wait = super::join(key(n), Side::Peer, v4(n), None, max_pairs);
+            let room = RelayRoom {
+                early,
+                ..room("half")
+            };
+            super::join(key(n), Side::Host, v4(n + 1), Some(room), max_pairs)
+        };
+        let max_pairs = 2 * (taken + 1);
+        let Join::Handoff(_, _first) = pair(130, true, max_pairs) else {
+            panic!("half is free");
+        };
+        assert!(matches!(
+            pair(132, true, max_pairs),
+            Join::Reject("relay_busy")
+        ));
+        assert!(matches!(pair(134, false, max_pairs), Join::Handoff(..)));
     }
 
     #[tokio::test(start_paused = true)]

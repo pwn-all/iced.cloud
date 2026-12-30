@@ -83,7 +83,8 @@ function takePreconnected(url: string): WebSocket | null {
 }
 
 export type RelayHello =
-	| { role: 'host'; room_id: string; host_token: string; ticket: string }
+	/** `early`: the pair waits for a click and must leave room for running transfers. */
+	| { role: 'host'; room_id: string; host_token: string; ticket: string; early?: boolean }
 	| { role: 'peer'; ticket: string };
 
 export interface RelayOffer {

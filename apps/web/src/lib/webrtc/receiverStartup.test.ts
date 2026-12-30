@@ -5,6 +5,7 @@ const sockets: TestSocket[] = [];
 const url = 'wss://example.test/api/v1/signaling';
 
 class TestSocket extends EventTarget {
+	static readonly CONNECTING = 0;
 	static readonly OPEN = 1;
 	static readonly CLOSING = 2;
 	readyState = 0;
@@ -55,13 +56,22 @@ describe('receiver signaling startup', () => {
 		expect(sockets[0].close).toHaveBeenCalledTimes(count - 1);
 	});
 
+	it.each([[2_900, 1], [3_000, 2]])('does not wait for an upgrade that hangs since the first key: %i ms', async (age, count) => {
+		let now = 0;
+		vi.spyOn(performance, 'now').mockImplementation(() => now);
+		preopenSignaling(url);
+		now = age;
+		await prepareReceiverSignaling(url, new AbortController().signal, async () => {});
+		expect(sockets).toHaveLength(count);
+	});
+
 	it('replaces a typed socket whose time ran out during admission', async () => {
 		let now = 0;
 		vi.spyOn(performance, 'now').mockImplementation(() => now);
 		preopenSignaling(url);
 		sockets[0].readyState = 1;
 		now = 9_000;
-		const { ws } = await prepareReceiverSignaling(url, new AbortController().signal, async () => { now = 11_000; });
+		const { ws } = await prepareReceiverSignaling(url, new AbortController().signal, async () => { now = 13_000; });
 		expect(ws).toBe(sockets[1]);
 	});
 
@@ -105,7 +115,7 @@ describe('receiver signaling startup', () => {
 			sockets[0].readyState = reason === 'closed' ? 3 : 1;
 			if (reason === 'expired') {
 				sockets[0].dispatchEvent(new Event('open'));
-				now = 10_000;
+				now = 13_000;
 			}
 		});
 		const result = await prepareReceiverSignaling(url, new AbortController().signal, prepare);
