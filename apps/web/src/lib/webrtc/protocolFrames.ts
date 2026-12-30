@@ -279,6 +279,7 @@ const RTT_PROBE_BYTES = 8;
 
 const RX_RECEIPT_MAGIC = 0x69637278; // 'icrx'
 const RX_RECEIPT_INTERVAL_MS = 5;
+const CONTROL_RECEIPT_INTERVAL_MS = 100;
 
 /**
  * Receiver side of the probe channel: echoes probes and reports how many
@@ -295,14 +296,22 @@ export interface RttEcho {
 	resetLane(laneId: number): void;
 }
 
-export function openRttEcho(pc: RTCPeerConnection): RttEcho {
+export function openRttEcho(
+	pc: RTCPeerConnection,
+	sendControlReceipt?: (totals: Record<string, number>) => void
+): RttEcho {
 	const channel = openRttChannel(pc, true);
 	const totals = new Map<number, number>();
 	let timer: UnthrottledTimerHandle | null = null;
 	let lastSent = -Infinity;
 	const flush = () => {
 		timer = null;
-		if (!channel || channel.readyState !== 'open' || !totals.size || channel.bufferedAmount > 4096) return;
+		if (!totals.size) return;
+		if (channel?.readyState !== 'open') {
+			sendControlReceipt?.(Object.fromEntries(totals));
+			return;
+		}
+		if (channel.bufferedAmount > 4096) return;
 		const buf = new ArrayBuffer(5 + 9 * totals.size);
 		const view = new DataView(buf);
 		view.setUint32(0, RX_RECEIPT_MAGIC);
@@ -323,8 +332,12 @@ export function openRttEcho(pc: RTCPeerConnection): RttEcho {
 	return {
 		channel,
 		noteLaneBytes(laneId, bytes) {
-			if (!channel || laneId <= 0 || laneId > 255) return;
+			if (laneId <= 0 || laneId > 255) return;
 			totals.set(laneId, (totals.get(laneId) ?? 0) + bytes);
+			if (channel?.readyState !== 'open') {
+				if (sendControlReceipt && !timer) timer = unthrottledSetTimeout(flush, CONTROL_RECEIPT_INTERVAL_MS);
+				return;
+			}
 			const wait = RX_RECEIPT_INTERVAL_MS - (performance.now() - lastSent);
 			if (wait <= 0) {
 				unthrottledClearTimeout(timer);

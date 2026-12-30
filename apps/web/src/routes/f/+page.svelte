@@ -3491,7 +3491,9 @@
 		receiverPc = pc;
 		// Echo the sender's round-trip probes and report raw lane deliveries
 		// (see openRttEcho).
-		receiverRttEcho = openRttEcho(pc);
+		receiverRttEcho = openRttEcho(pc, (totals) => {
+			if (receiverPc === pc) activeReceiverSaver?.sendRelayReceipt(totals);
+		});
 		pc.addEventListener('icecandidateerror', (ev) => {
 			if (receiverPc !== pc) return;
 			const errEv = ev as RTCPeerConnectionIceErrorEvent;

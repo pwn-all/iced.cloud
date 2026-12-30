@@ -1710,6 +1710,7 @@ export class HostFileSender {
 			sack_base?: number;
 			sack_bitmap?: string;
 			lane_auth_bytes?: Record<string, number>;
+			lane_rx_bytes?: Record<string, number>;
 			relay_protocol?: string | null;
 			max_reorder_bytes?: number;
 			initial_credit_bytes?: number;
@@ -1737,6 +1738,14 @@ export class HostFileSender {
 			this.peerSupportsRelayWs = msg.relay_ws === 1;
 			this.onPeerReady?.({ relayWs: this.peerSupportsRelayWs });
 			this.wakeAll();
+		} else if (msg.type === 'rx_receipt' && msg.lane_rx_bytes) {
+			// Batched control receipts are too coarse for the direct rate controller.
+			const totals = new Map<number, number>();
+			for (const [id, lane] of this.lanes) {
+				const bytes = msg.lane_rx_bytes[id];
+				if (lane.relayWs && Number.isSafeInteger(bytes) && bytes >= 0) totals.set(id, bytes);
+			}
+			this.onRxReceipt(totals);
 		} else if (msg.type === 'relay_limits') {
 			// The receiver raised its limits for relay lanes. Apply them once one
 			// is attached here; it can pair on the receiver first.
@@ -4990,6 +4999,13 @@ export class ReceiverFileSaver {
 		});
 		this.controlSendQueue = job.catch(() => {});
 		return job;
+	}
+
+	sendRelayReceipt(totals: Record<string, number>): void {
+		const dc = this.activePrimaryDc;
+		const session = this.activePrimarySession;
+		if (!this.relayLimits || !dc || !session) return;
+		void this.sendPrimaryControlJson(dc, session, { type: 'rx_receipt', lane_rx_bytes: totals }).catch(() => {});
 	}
 
 	private async sendControlFeedback(
