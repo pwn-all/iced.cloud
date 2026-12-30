@@ -68,7 +68,7 @@ For a standalone client, open [GitHub Pages](https://pwn-all.github.io/iced.clou
 
 All **20 transfers of 500 MiB** passed SHA-256 in a separate high-latency test with two concurrent pairs. The [test report](docs/architecture/BENCHMARKS.md) also covers six unsuccessful attempts in the German route study.
 
-Through a copy of the service in Germany (headless Chromium on servers, click on Send to saved file, median of three runs), the WebSocket relay delivered 200 KB in **0.18 s** (Germany to US) to **0.57 s** (Brazil to Germany), 10 MB in **0.52 to 2.25 s**, and 64 MB in **1.55 s** (Germany to US, 35 s in version 1.2.0) to **4.34 s** (US to India; India to Brazil took **3.75 s**, compared with 34 s and two of three runs failing in 1.2.0). Twenty photos (87 MiB) from India to Brazil took **6.3 s** (15.5 s in 1.2.0). After an outage of 8 to 30 s, data flowed again within 1.6 to 2.2 s, and within 1.75 s after an API restart. [Rate control and relay study](docs/architecture/P2P-RATE.md)
+Between servers in Germany, the US, India and Brazil, in all twelve directions and through a server in Germany, from the click on Send to the saved file: 200 KB in **0.15 to 0.64 s** (1.0 to 3.3 s in version 1.2.0), 10 MB in **0.5 to 2.4 s** (3.3 to 16 s) and 64 MB in **1.5 to 4.6 s** (19 to more than 72 s). Twenty photos (87 MiB) from India to Brazil took **5.6 s** (15.5 s). After an outage of 8 to 30 s, data flowed again within 1 to 3 s. [Rate control and relay study](docs/architecture/P2P-RATE.md)
 
 [Direct P2P comparison](docs/architecture/P2P.md) · [Sharing services](docs/architecture/TRANSFERS.md) · [Signaling capacity](docs/architecture/CAPACITY.md) · [Feature comparison](docs/COMPARISON.md)
 

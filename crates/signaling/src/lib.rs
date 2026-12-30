@@ -1671,6 +1671,7 @@ impl SignalingHub {
         let params = AtomicAdmitParams {
             expected_room_id: room_id.to_string(),
             expected_ip_hash,
+            client_v6: peer_ip.to_canonical().is_ipv6(),
             peer_node_id: self.node_id.clone(),
             max_peers: MAX_PEERS_PER_ROOM,
             peer_lease_ttl_ms,
@@ -4817,7 +4818,9 @@ mod tests {
         assert!(
             matches!(join("198.51.100.91".parse().unwrap()).await,Err(e) if e.code==ErrorCode::AuthenticationFailed)
         );
-        assert_eq!(join(ip).await.unwrap().peer_id, admit.peer_id);
+        // The browser opened the socket over the other protocol
+        let v6 = "2001:db8::90".parse().unwrap();
+        assert_eq!(join(v6).await.unwrap().peer_id, admit.peer_id);
         hub.shutdown_peer(&room.uid, &admit.peer_id, false).await;
         assert!(matches!(join(ip).await,Err(e) if e.code==ErrorCode::AuthenticationFailed));
         assert_eq!(hub.metrics_snapshot().await.active_local_peers, 15);

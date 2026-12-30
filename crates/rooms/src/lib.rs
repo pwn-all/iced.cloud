@@ -178,6 +178,7 @@ pub struct AdmissionRecord {
     pub peer_id: String,
     pub peer_name: String,
     pub client_ip_hash: String,
+    pub client_v6: bool,
     pub browser_family: String,
     pub os_label: String,
 }
@@ -468,6 +469,7 @@ impl RoomService {
             peer_id: peer_id.clone(),
             peer_name: peer_name.clone(),
             client_ip_hash: self.rate_limiter.ip_hash(client_ip),
+            client_v6: client_ip.to_canonical().is_ipv6(),
             browser_family,
             os_label,
         };

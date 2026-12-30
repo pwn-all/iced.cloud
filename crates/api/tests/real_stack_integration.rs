@@ -637,9 +637,11 @@ async fn real_valkey_postgres_multi_replica_a_b_c_signaling_cas_rotation_pow_syn
         .await
         .unwrap();
     let (p2_tx, mut p2_rx) = tokio::sync::mpsc::channel(32);
+    // The browser asked over IPv4 and opened the socket over IPv6
+    let peer2_v6 = "2001:db8::2".parse().unwrap();
     let _reg_p2 = api_a
         .signaling
-        .register_peer(&room.room_id, &adm2.admission_token, peer2_ip, p2_tx)
+        .register_peer(&room.room_id, &adm2.admission_token, peer2_v6, p2_tx)
         .await
         .unwrap();
     let _ = tokio::time::timeout(std::time::Duration::from_secs(3), host_c_rx.recv())

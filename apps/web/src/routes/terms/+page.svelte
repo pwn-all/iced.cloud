@@ -10,7 +10,7 @@
 				<h1 class="page-title">Terms of Service &amp; Disclaimer</h1>
 			</div>
 			<p class="page-sub">
-				<span>Effective 2026-12-13</span>
+				<span>Effective 2026-12-30</span>
 				<span class="sub-sep">·</span>
 				<span>iced.cloud</span>
 			</p>

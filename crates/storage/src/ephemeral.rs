@@ -83,6 +83,9 @@ pub struct AtomicAdmitKeys {
 pub struct AtomicAdmitParams {
     pub expected_room_id: String,
     pub expected_ip_hash: String,
+    /// Browsers open each connection over IPv4 or IPv6 as they like. Two addresses of different
+    /// families cannot be compared, and the token itself is a secret that works once.
+    pub client_v6: bool,
     pub peer_node_id: String,
     pub max_peers: usize,
     pub peer_lease_ttl_ms: u64,
@@ -109,6 +112,7 @@ struct MinimalAdmitFields {
     peer_id: String,
     peer_name: String,
     client_ip_hash: String,
+    client_v6: bool,
     browser_family: String,
     os_label: String,
 }
@@ -916,7 +920,7 @@ impl EphemeralStore for ValkeyEphemeralStore {
             if adm.room_id ~= ARGV[1] then
                 return {'INVALID_ADMISSION'}
             end
-            if adm.client_ip_hash ~= ARGV[2] then
+            if adm.client_v6 == (ARGV[7] == '1') and adm.client_ip_hash ~= ARGV[2] then
                 return {'CLIENT_MISMATCH'}
             end
 
@@ -969,6 +973,7 @@ impl EphemeralStore for ValkeyEphemeralStore {
             .arg(params.max_peers)
             .arg(params.peer_lease_ttl_ms.max(1000))
             .arg(params.collection_ttl_secs.max(1))
+            .arg(u8::from(params.client_v6))
             .invoke_async(&mut c)
             .await
             .map_err(|e| EphemeralError::Backend(e.to_string()))?;
@@ -1889,7 +1894,7 @@ impl EphemeralStore for MemoryEphemeralStore {
         if adm.room_id != params.expected_room_id {
             return Ok(AtomicAdmitOutcome::InvalidAdmission);
         }
-        if adm.client_ip_hash != params.expected_ip_hash {
+        if adm.client_v6 == params.client_v6 && adm.client_ip_hash != params.expected_ip_hash {
             return Ok(AtomicAdmitOutcome::ClientMismatch);
         }
 
@@ -2240,6 +2245,7 @@ mod tests {
             "peer_id": "p1",
             "peer_name": "Peer 1",
             "client_ip_hash": "hash1",
+            "client_v6": false,
             "browser_family": "Firefox",
             "os_label": "Linux"
         })
@@ -2260,6 +2266,7 @@ mod tests {
                 &AtomicAdmitParams {
                     expected_room_id: "abc1234".into(),
                     expected_ip_hash: "hash1".into(),
+                    client_v6: false,
                     peer_node_id: "node-b".into(),
                     max_peers: 16,
                     peer_lease_ttl_ms: 10_000,
