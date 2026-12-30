@@ -156,6 +156,22 @@ describe('Receiver OPFS storage quota', () => {
 		}
 	);
 
+	it('shares the pending storage probe and reports an early quota error at the manifest', async () => {
+		vi.useFakeTimers();
+		const rx = setup();
+		expect(rx.getDirectory).toHaveBeenCalledOnce();
+		let fail!: (err: Error) => void;
+		rx.probe.close.mockImplementation(() => new Promise<void>((_, reject) => { fail = reject; }));
+		await vi.advanceTimersByTimeAsync(0);
+		const pending = expect(rx.saver['ensureOpfsSupport']()).rejects.toThrow(/storage quota/i);
+		fail(quotaError);
+		await vi.advanceTimersByTimeAsync(0);
+		await pending;
+		await expect(rx.manifest(1)).rejects.toThrow(/storage quota/i);
+		expect(rx.getDirectory).toHaveBeenCalledOnce();
+		expect(rx.sent).toEqual([]);
+	});
+
 	it('reports a probe quota failure and cleans up even if close fails', async () => {
 		const rx = setup();
 		rx.probe.close.mockRejectedValue(quotaError);

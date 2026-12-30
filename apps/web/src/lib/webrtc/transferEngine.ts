@@ -4414,7 +4414,7 @@ export class ReceiverFileSaver {
 	private expectedManifestChunkIndex = 0;
 	private dirHandle: FileSystemDirectoryHandle | null = null;
 	private opfsRoot: FileSystemDirectoryHandle | null = null;
-	private opfsChecked = false;
+	private opfsProbe?: Promise<boolean>;
 	private currentOpfsName: string | null = null;
 	private releaseOpfsFile: (() => void) | null = null;
 	private exportedOpfsFiles = new Set<() => Promise<void>>();
@@ -4510,6 +4510,8 @@ export class ReceiverFileSaver {
 		}
 	) {
 		this.dirHandle = dirHandle;
+		// The manifest awaits the same promise and reports any quota error.
+		if (!dirHandle) void this.ensureOpfsSupport().catch(() => {});
 		this.createSha256 = opts?.createSha256;
 		this.onResumeTicket = opts?.onResumeTicket;
 		this.onResumeState = opts?.onResumeState;
@@ -4891,9 +4893,11 @@ export class ReceiverFileSaver {
 		}
 	}
 
-	private async ensureOpfsSupport(): Promise<boolean> {
-		if (this.opfsChecked) return this.opfsRoot !== null;
-		this.opfsChecked = true;
+	private ensureOpfsSupport(): Promise<boolean> {
+		return this.opfsProbe ??= this.probeOpfsSupport();
+	}
+
+	private async probeOpfsSupport(): Promise<boolean> {
 		if (typeof navigator === 'undefined' || !navigator.storage?.getDirectory) {
 			return false;
 		}
