@@ -159,23 +159,15 @@ fn parse_ticket(hex_ticket: &str) -> Option<[u8; 32]> {
 struct PairGuard {
     room: RelayRoom,
     closed: watch::Receiver<()>,
-    max_pairs: usize,
 }
 
 impl PairGuard {
-    /// Completes when the room expires, when its host closes it, or when the first data took
-    /// too long. Running transfers need the place of a waiting pair once half of all are taken.
+    /// Completes when the room expires, when its host closes it, or when the first data took too long.
     async fn ended(&mut self, last: &AtomicU64) -> &'static str {
-        let max_pairs = self.max_pairs;
         let unused = async {
-            for _ in 0..RELAY_UNUSED_TIMEOUT.as_secs() / RELAY_IDLE_TIMEOUT.as_secs() {
-                tokio::time::sleep(RELAY_IDLE_TIMEOUT).await;
-                if last.load(Ordering::Relaxed) != 0 {
-                    std::future::pending::<()>().await;
-                }
-                if registry().pairs * 2 > max_pairs {
-                    break;
-                }
+            tokio::time::sleep(RELAY_UNUSED_TIMEOUT).await;
+            if last.load(Ordering::Relaxed) != 0 {
+                std::future::pending::<()>().await;
             }
         };
         tokio::select! {
@@ -455,12 +447,7 @@ fn join(
             });
         pairs.count += 1;
         let closed = pairs.closed.subscribe();
-        let guard = PairGuard {
-            room,
-            closed,
-            max_pairs,
-        };
-        return Join::Handoff(other.tx, guard);
+        return Join::Handoff(other.tx, PairGuard { room, closed });
     }
     let from_prefix = reg.pending.values().filter(|p| p.prefix == prefix).count();
     let site = ipv6_site(prefix);
@@ -734,27 +721,22 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn an_unused_pair_leaves_a_busy_server_first() {
+    async fn a_pair_that_nobody_uses_ends_and_a_used_one_does_not() {
         let _serial = PAIR_TESTS.lock().await;
-        let wait = async |n, max_pairs| {
-            let Join::Wait(_, _rx) = super::join(key(n), Side::Peer, v4(n), None, max_pairs) else {
-                panic!("first side waits");
-            };
-            let Join::Handoff(_, mut pair) = super::join(
-                key(n),
-                Side::Host,
-                v4(n + 1),
-                Some(room("unused")),
-                max_pairs,
-            ) else {
-                panic!("second side pairs");
-            };
-            let since = tokio::time::Instant::now();
-            let cause = pair.ended(&AtomicU64::new(0)).await;
-            (cause, since.elapsed())
+        let _wait = join(key(120), Side::Peer, v4(120), None);
+        let Join::Handoff(_, mut pair) =
+            join(key(120), Side::Host, v4(121), Some(room("nobody uses")))
+        else {
+            panic!("second side pairs");
         };
-        assert_eq!(wait(120, 512).await, ("unused", RELAY_UNUSED_TIMEOUT));
-        assert_eq!(wait(122, 1).await, ("unused", RELAY_IDLE_TIMEOUT));
+        let since = tokio::time::Instant::now();
+        assert_eq!(pair.ended(&AtomicU64::new(0)).await, "unused");
+        assert_eq!(since.elapsed(), RELAY_UNUSED_TIMEOUT);
+        let used = AtomicU64::new(1);
+        let wait = tokio::time::timeout(2 * RELAY_UNUSED_TIMEOUT, pair.ended(&used));
+        assert!(wait.await.is_err());
+        close_room("nobody uses");
+        assert_eq!(pair.ended(&used).await, "room_ended");
     }
 
     #[tokio::test]
@@ -857,6 +839,7 @@ mod tests {
 
     #[test]
     fn rejects_the_same_side_twice() {
+        let _serial = PAIR_TESTS.blocking_lock();
         let Join::Wait(_, _rx) = join(key(2), Side::Peer, v4(2), None) else {
             panic!("first arrival waits");
         };
@@ -873,6 +856,7 @@ mod tests {
 
     #[test]
     fn bounds_pending_sockets_per_prefix() {
+        let _serial = PAIR_TESTS.blocking_lock();
         let ip = v4(3);
         let mut held = Vec::new();
         for n in 0..RELAY_MAX_PENDING_PER_PREFIX as u8 {
@@ -895,6 +879,7 @@ mod tests {
 
     #[test]
     fn one_ipv6_site_cannot_fill_the_pending_table() {
+        let _serial = PAIR_TESTS.blocking_lock();
         let waits = |site: u16, network: u16| {
             let mut ticket = [0x51; 32];
             ticket[..2].copy_from_slice(&site.to_be_bytes());
@@ -915,6 +900,7 @@ mod tests {
 
     #[test]
     fn a_timed_out_waiter_removes_only_its_own_entry() {
+        let _serial = PAIR_TESTS.blocking_lock();
         let Join::Wait(old, rx) = join(key(3), Side::Host, v4(4), Some(room("r3"))) else {
             panic!("first arrival waits");
         };
