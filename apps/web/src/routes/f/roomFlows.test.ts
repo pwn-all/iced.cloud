@@ -582,4 +582,26 @@ describe('clipboard permissions', () => {
 		expect(alertText()).toBe('');
 		expect(button('Copied')).toBeDefined();
 	});
+
+	it('keeps diagnostics available to copy manually when clipboard access fails', async () => {
+		const writeText = clipboard().mockRejectedValueOnce(new DOMException('Denied', 'NotAllowedError'));
+		const { dc } = await receiving();
+		await click('Copy diagnostics');
+		expect(text()).toContain('Clipboard access denied');
+		expect(text()).toContain('[RECEIVER]');
+		expect(button('Copied diagnostics')).toBeUndefined();
+		await click('Copy diagnostics');
+		expect(writeText).toHaveBeenCalledTimes(2);
+		expect(text()).not.toContain('Clipboard access denied');
+		expect(button('Copied diagnostics')).toBeDefined();
+		expect(dc.readyState).toBe('open');
+	});
+
+	it('shows manual instructions next to the host report when there is no clipboard API', async () => {
+		vi.stubGlobal('navigator', { userAgent: 'Firefox' });
+		await sending();
+		await click('Copy diagnostics');
+		expect(document.querySelector('details [role=alert]')?.textContent).toContain('copy the diagnostics above manually');
+		expect(button('Copied diagnostics')).toBeUndefined();
+	});
 });

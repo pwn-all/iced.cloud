@@ -146,14 +146,20 @@
 	}
 
 	let copiedDiagKey = '';
+	let failedDiagKey = '';
 
-	function copyDiagText(key: string, text: string) {
-		void navigator.clipboard?.writeText(text).then(() => {
+	async function copyDiagText(key: string, text: string) {
+		try {
+			await navigator.clipboard.writeText(text);
+			failedDiagKey = '';
 			copiedDiagKey = key;
 			setTimeout(() => {
 				if (copiedDiagKey === key) copiedDiagKey = '';
 			}, 1500);
-		});
+		} catch {
+			copiedDiagKey = '';
+			failedDiagKey = key;
+		}
 	}
 
 	function formatHostDiagReport(peer: PeerRow): string {
@@ -4186,6 +4192,9 @@
 									>
 										{copiedDiagKey === `host_${peer.peerId}` ? 'Copied diagnostics' : 'Copy diagnostics'}
 									</button>
+									{#if failedDiagKey === `host_${peer.peerId}`}
+										<p role="alert">Clipboard access denied. Select and copy the diagnostics above manually.</p>
+									{/if}
 								</details>
 							{/if}
 
@@ -4462,6 +4471,9 @@
 					>
 						{copiedDiagKey === 'rx_diag' ? 'Copied diagnostics' : 'Copy diagnostics'}
 					</button>
+					{#if failedDiagKey === 'rx_diag'}
+						<p role="alert">Clipboard access denied. Select and copy the diagnostics above manually.</p>
+					{/if}
 				</details>
 			{/if}
 			<p class="muted" style="font-size:0.76rem">
