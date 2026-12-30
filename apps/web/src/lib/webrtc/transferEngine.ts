@@ -4878,11 +4878,18 @@ export class ReceiverFileSaver {
 		this.activePrimarySession = primarySession;
 		this.pendingDecryptCount += 1;
 
+		let bypassDisk = false;
 		const prevDecrypt = this.laneDecryptQueues.get(laneId) ?? Promise.resolve();
 		const decryptJob = prevDecrypt.then(async () => {
 			if (this.aborted || this.suspending) return null;
 			try {
-				return await laneSession.openFrame(wire, { transferOwnership: true });
+				const opened = await laneSession.openFrame(wire, { transferOwnership: true });
+				if (this.relayRoute && laneId === 0 && opened.header.frame_type === FRAME_CONTROL) {
+					// Replacement offers can expire behind a disk write. Resume decisions still need the sink in order.
+					const { type } = JSON.parse(new TextDecoder().decode(opened.plaintext));
+					bypassDisk = type === 'relay_offer' || type === 'resume_ticket' || type === 'keepalive';
+				}
+				return opened;
 			} catch (err) {
 				this.aborted = true;
 				this.clearControlFeedbackTimer();
@@ -4894,7 +4901,7 @@ export class ReceiverFileSaver {
 
 		const sinkJob = decryptJob.then(
 			(opened) => {
-				const next = this.sinkQueue.then(async () => {
+				const handle = async () => {
 					this.pendingDecryptCount = Math.max(0, this.pendingDecryptCount - 1);
 					try {
 						if (this.aborted || this.suspending || !opened) return;
@@ -4915,7 +4922,9 @@ export class ReceiverFileSaver {
 					} finally {
 						releaseBudget();
 					}
-				});
+				};
+				if (bypassDisk) return handle();
+				const next = this.sinkQueue.then(handle);
 				this.sinkQueue = next.catch(() => {});
 				return next;
 			},
