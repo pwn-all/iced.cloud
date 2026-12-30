@@ -306,8 +306,11 @@ describe('receiver ICE', () => {
 		const { ws } = await receiving();
 		const primary = lastRoom();
 		const early = Array.from({ length: 129 }, (_, i) => ice(i, 1));
-		await ws.receive(offer(1, 1, 2), ice(400, 1, 1, 2), ...early, offer(1));
-		expect(ws.sent.filter((m) => m.type === 'rtc_answer' && m.lane_id === 1)).toHaveLength(1);
+		const answers = () => ws.sent.filter((m) => m.type === 'rtc_answer' && m.lane_id === 1);
+		await ws.receive(offer(1, 1, 2), ice(400, 1, 1, 2));
+		expect(answers()).toEqual([]);
+		await ws.receive(...early, offer(1));
+		expect(answers()).toMatchObject([{ attempt_id: 1, lane_id: 1, lane_incarnation: 1, to_peer_id: HOST.hostPeerId }]);
 		expect(lastRoom().candidates).toEqual(early.slice(0, 128).map((m) => m.candidate));
 		expect(primary.candidates).toEqual([]);
 	});
@@ -354,9 +357,11 @@ function acceptChannel(pc: FakePeerConnection, label: string) {
 }
 
 async function pairRelay(dc: FakeChannel, incarnation: number) {
-	await dc.receive(control({ type: 'relay_offer', lane: 1, incarnation, ticket: 'ab'.repeat(32) }));
+	const ticket = incarnation.toString(16).padStart(64, '0');
+	await dc.receive(control({ type: 'relay_offer', lane: 1, incarnation, ticket }));
 	const relay = FakeSocket.relays.at(-1)!;
 	relay.open();
+	expect(relay.sent).toEqual([{ role: 'peer', ticket }]);
 	await relay.receive({ paired: true });
 	return relay;
 }
@@ -570,6 +575,13 @@ describe('host lane scaling', () => {
 	});
 });
 
+async function copyDiagnostics() {
+	const details = document.querySelector('details')!;
+	if (!details.open) details.querySelector('summary')!.click();
+	expect(details.open).toBe(true);
+	await click('Copy diagnostics');
+}
+
 function clipboard() {
 	const writeText = vi.fn<(text: string) => Promise<void>>().mockResolvedValue(undefined);
 	vi.stubGlobal('navigator', { userAgent: 'Firefox', clipboard: { writeText } });
@@ -593,11 +605,11 @@ describe('clipboard permissions', () => {
 	it('keeps diagnostics available to copy manually when clipboard access fails', async () => {
 		const writeText = clipboard().mockRejectedValueOnce(new DOMException('Denied', 'NotAllowedError'));
 		const { dc } = await receiving();
-		await click('Copy diagnostics');
+		await copyDiagnostics();
 		expect(text()).toContain('Clipboard access denied');
 		expect(text()).toContain('[RECEIVER]');
 		expect(button('Copied diagnostics')).toBeUndefined();
-		await click('Copy diagnostics');
+		await copyDiagnostics();
 		expect(writeText).toHaveBeenCalledTimes(2);
 		expect(text()).not.toContain('Clipboard access denied');
 		expect(button('Copied diagnostics')).toBeDefined();
@@ -607,7 +619,7 @@ describe('clipboard permissions', () => {
 	it('shows manual instructions next to the host report when there is no clipboard API', async () => {
 		vi.stubGlobal('navigator', { userAgent: 'Firefox' });
 		await sending();
-		await click('Copy diagnostics');
+		await copyDiagnostics();
 		expect(document.querySelector('details [role=alert]')?.textContent).toContain('copy the diagnostics above manually');
 		expect(button('Copied diagnostics')).toBeUndefined();
 	});
@@ -621,14 +633,15 @@ it('copies and encodes the rotated invitation without the PIN and lets the host 
 	fetchMock.mockResolvedValueOnce(json({ new_room_id: 'hijkmnp', new_share_url: url }));
 	await click('Rotate');
 	await click('Copy Link');
-	expect(writeText).toHaveBeenCalledWith(url);
+	expect(writeText.mock.calls).toEqual([[url]]);
 	expect(button('Copied')).toBeDefined();
 	await vi.advanceTimersByTimeAsync(2_000);
 	expect(button('Copy Link')).toBeDefined();
 
 	await click('QR');
-	await vi.waitFor(() => expect(encodeQr).toHaveBeenCalledWith(url, expect.anything()));
 	const dialog = document.querySelector('dialog')!;
+	await vi.waitFor(() => expect(dialog.querySelector('img')?.src).toContain('data:image/svg+xml'));
+	expect(encodeQr.mock.calls).toEqual([[url, expect.anything()]]);
 	expect(dialog.getAttribute('aria-label')).toBe('File Room #hijkmnp');
 	expect(dialog.querySelector('code')?.textContent).toBe(url);
 	dialog.querySelector<HTMLButtonElement>('[aria-label="Close QR dialog"]')!.click();
@@ -642,7 +655,7 @@ describe('transfer diagnostics', () => {
 		const { ws } = await sending();
 		emitIce(lastRoom(), 1, 'host');
 		await ws.receive({ ...ice(2, 0), from_peer_id: 'p1', candidate: candidate(2, 'srflx') });
-		await click('Copy diagnostics');
+		await copyDiagnostics();
 		const [report] = writeText.mock.calls[0];
 		expect(report).toContain('[HOST] peer=Firefox/Linux');
 		expect(report).toContain('host=1/0 · mDNS=0/0 · srflx=0/1');
@@ -667,7 +680,7 @@ describe('transfer diagnostics', () => {
 		pc.dispatchEvent(Object.assign(new Event('icecandidateerror'), { errorCode: 701 }));
 		await ws.receive({ ...ice(2, 0), candidate: candidate(2, 'relay') });
 		await dc.receive(manifestFrame(), chunkFrame(0));
-		await click('Copy diagnostics');
+		await copyDiagnostics();
 		const [report] = writeText.mock.calls[0];
 		expect(report).toContain('[RECEIVER]');
 		expect(report).toContain('relay=0/1 · err=1(701) · lanProbe=host-candidate');
