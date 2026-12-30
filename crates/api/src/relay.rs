@@ -561,8 +561,8 @@ async fn forward(
         };
         match tokio::time::timeout(RELAY_SEND_DEADLINE, tx.send(msg)).await {
             Ok(Ok(())) => metrics.record_relay_bytes(bytes),
-            Ok(Err(_)) => break "write_error",
-            Err(_) => break "write_timeout",
+            Ok(Err(_)) => return "write_error",
+            Err(_) => return "write_timeout",
         }
     };
     let _ = tokio::time::timeout(Duration::from_secs(2), tx.send(Message::Close(None))).await;
@@ -602,6 +602,27 @@ mod tests {
 
     fn v4(last: u8) -> IpAddr {
         IpAddr::V4(Ipv4Addr::new(192, 0, 2, last))
+    }
+
+    #[tokio::test]
+    async fn a_failed_relay_write_ends_the_pair_without_another_write() {
+        let rx = futures_util::stream::iter([Ok(Message::Binary(Default::default()))]);
+        let tx = futures_util::sink::unfold((), |(), msg| async move {
+            assert!(matches!(msg, Message::Binary(_)));
+            Err::<(), _>(())
+        });
+        tokio::pin!(tx);
+        assert_eq!(
+            forward(
+                rx,
+                tx,
+                Instant::now(),
+                &AtomicU64::new(0),
+                &AppMetrics::new()
+            )
+            .await,
+            "write_error"
+        );
     }
 
     #[tokio::test]
