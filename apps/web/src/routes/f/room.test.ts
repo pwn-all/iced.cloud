@@ -989,6 +989,40 @@ describe('host choosing the relay', () => {
 		expect(lane.data[0].at).toBe(0);
 	});
 
+	it('restarts a silent stream only on showing the tab and only after Send', async () => {
+		const { lane } = await relayHost();
+		const visibility = vi.spyOn(document, 'visibilityState', 'get');
+		function show(state: DocumentVisibilityState) {
+			visibility.mockReturnValue(state);
+			document.dispatchEvent(new Event('visibilitychange'));
+		}
+		await vi.advanceTimersByTimeAsync(3100);
+		show('visible');
+		expect(lane.readyState).toBe(1);
+		await click('Send files');
+		show('visible');
+		expect(lane.readyState).toBe(1);
+		await vi.advanceTimersByTimeAsync(3100);
+		show('hidden');
+		expect(lane.readyState).toBe(1);
+		show('visible');
+		expect(lane.readyState).toBe(3);
+	});
+
+	it.each(['online', 'visibilitychange'])('restarts unpaired lanes on %s after its grace period', async (event) => {
+		const { lanes, lane } = await relayHost(0);
+		if (event === 'visibilitychange') {
+			await vi.advanceTimersByTimeAsync(3000);
+			document.dispatchEvent(new Event(event));
+			expect(lane.readyState).toBe(0);
+		}
+		await vi.advanceTimersByTimeAsync(1);
+		(event === 'online' ? window : document).dispatchEvent(new Event(event));
+		await settle();
+		expect(lane.readyState).toBe(3);
+		expect(lanes).toHaveLength(2);
+	});
+
 	it.each(['lanes', 'signaling'])('replaces lost %s while comparing the code', async (lost) => {
 		const { ws, lanes } = await relayHost(3);
 		if (lost === 'lanes') for (const lane of lanes) lane.close();
