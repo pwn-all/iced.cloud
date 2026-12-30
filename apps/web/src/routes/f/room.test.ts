@@ -1048,6 +1048,38 @@ describe('host bulk lanes', () => {
 		return { ws, dc, relays };
 	}
 
+	it('replaces a closed relay lane while its sibling keeps carrying data', async () => {
+		const { dc, relays } = await relayTransfer();
+		const offers = () => dc.frames.filter((f) => f.body?.type === 'relay_offer');
+		const first = offers().find((f) => f.body?.lane === 2)!.body!;
+		relays[1].close();
+		await settle();
+		expect(offers()).toHaveLength(3);
+		expect(offers().at(-1)!.body).toMatchObject({ lane: 2, incarnation: Number(first.incarnation) + 1 });
+		const replacement = lastSocket();
+		replacement.open();
+		await replacement.receive({ paired: true });
+		replacement.close();
+		await settle();
+		expect(offers()).toHaveLength(3);
+		await vi.advanceTimersByTimeAsync(8_000);
+		expect(offers()).toHaveLength(4);
+		expect(relays[0].readyState).toBe(FakeSocket.OPEN);
+
+		const late = lastSocket();
+		vi.spyOn(relays[0], 'send').mockImplementation(() => {});
+		await dc.receive(control({ type: 'manifest_ready', relay_ws: 1 }));
+		await dc.receive(
+			control({ type: 'file_complete_ack', file_id: 1 }),
+			control({ type: 'transfer_complete_ack', files: 1, bytes: 64 * 1024 * 1024 })
+		);
+		await vi.advanceTimersByTimeAsync(1_000);
+		expect(text()).toContain('100.0%');
+		late.open();
+		await late.receive({ paired: true });
+		expect(late.readyState).toBe(FakeSocket.CLOSED);
+	});
+
 	it('lets L1 finish pairing and then gives its WebRTC fallback time to open', async () => {
 		const send = vi.spyOn(HostFileSender.prototype, 'sendFiles');
 		const { ws, dc, relays } = await relayTransfer();

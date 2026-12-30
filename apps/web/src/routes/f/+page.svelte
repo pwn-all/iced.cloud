@@ -2069,7 +2069,7 @@
 							onPeerReady: (peer) => {
 								if (relayPlanned && !peer.relayWs) startWebRtcLanes?.();
 							},
-							onRequestLaneReplacement: (laneId) => {
+							onRequestLaneReplacement: function replace(laneId, reason): boolean {
 								if (
 									laneId <= 0 || hostControlState(pc) !== 'ready' ||
 									openingLanes.has(laneId) || pairing.has(laneId) ||
@@ -2080,9 +2080,14 @@
 									return false;
 								}
 								const nowRep = performance.now();
-								const prevRep = lastLaneReplacedAt.get(laneId) ?? 0;
-								// Never rate-limit replacement when ZERO healthy bulk lanes remain; otherwise enforce 8s cooldown
-								if (sender.getActiveBulkLaneCount() > 0 && nowRep - prevRep < 8_000) {
+								const prevRep = lastLaneReplacedAt.get(laneId) ?? -Infinity;
+								const cooldown = prevRep + 8_000 - nowRep;
+								if (sender.getActiveBulkLaneCount() > 0 && cooldown > 0) {
+									// A closed lane won't be checked again for stalls.
+									if (reason === 'relay_closed') setTimeout(() => {
+										if (lastLaneReplacedAt.get(laneId) === prevRep && hostLaneControllers.has(peerId) &&
+											!sender.bulkDeliveryComplete()) replace(laneId, reason);
+									}, cooldown);
 									return false;
 								}
 								lastLaneReplacedAt.set(laneId, nowRep);
@@ -2117,7 +2122,10 @@
 					showWhetherPeerMayReturn(peerId);
 					setTimeout(pruneExpiredResumeTickets, RESUME_TICKET_TTL_MS);
 					// A prior transfer can finish unwinding after a new attempt.
-					if (hostPcs.get(peerId) === pc) closeHostLanes(peerId);
+					if (hostPcs.get(peerId) === pc) {
+						hostSenders.delete(peerId);
+						closeHostLanes(peerId);
+					}
 				}
 			};
 

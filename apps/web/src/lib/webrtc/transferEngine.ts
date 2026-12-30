@@ -1288,6 +1288,9 @@ export class HostFileSender {
 			}
 			this.lastZeroBulkReplaceReqAt = now;
 			this.onRequestLaneReplacement?.(laneId, 'all_bulk_lanes_lost');
+		} else if (lane.relayWs && !this.cancelled && !this.bulkDeliveryComplete()) {
+			// Relay transfers have no WebRTC scaler to replenish a lost lane.
+			this.onRequestLaneReplacement?.(laneId, 'relay_closed');
 		}
 		this.wakeAll();
 	}
