@@ -121,7 +121,7 @@
 	 * waits for ICE: the start matters less, and a colleague behind a VPN only looks distant. */
 	const RELAY_START_MAX_BYTES = 64 * 1024 * 1024;
 	/** The largest file that the engine sends over the control lane in a row with others. */
-	const DOCUMENT_BYTES = 3 * 1024 * 1024;
+	const DOCUMENT_BYTES = 8 * 1024 * 1024;
 	/** Enough for a small one: a direct route needs six round trips before its first data. */
 	const RELAY_START_GAP_MS = 25;
 	/** Before the server ends an unused pair after five minutes, so that a click never meets a dying one. */

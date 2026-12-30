@@ -762,8 +762,8 @@ describe('receiver limits', () => {
 		const done = sender.sendFiles(pc, dc as unknown as RTCDataChannel, session, items([size, size]),
 			() => {}, { dedicatedControlLane: true });
 		await vi.advanceTimersByTimeAsync(5000);
-		expect(sent(dc, FRAME_FILE_COMPLETE)).toBe(1);
-		expect(sent(dc, FRAME_FILE_CHUNK)).toBe(65);
+		expect(sent(dc, FRAME_FILE_COMPLETE)).toBe(2);
+		expect(sent(dc, FRAME_FILE_CHUNK)).toBe(2 * 65);
 		await feedback(sender, { type: 'file_complete_ack', file_id: 1 });
 		await vi.advanceTimersByTimeAsync(100);
 		await feedback(sender, { type: 'file_complete_ack', file_id: 2 });
