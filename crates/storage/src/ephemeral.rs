@@ -128,7 +128,6 @@ pub enum FencedCasOutcome {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct MinimalRoomStateField {
     state: String,
-    #[serde(default)]
     room_id: String,
 }
 

@@ -161,22 +161,17 @@ pub struct RoomRecord {
     pub host_token_verifier: Vec<u8>,
     pub state: RoomState,
     pub connection_mode: ConnectionMode,
-    #[serde(default)]
     pub explicit_relay_consent: bool,
     pub failed_auth_attempts: u32,
     /// Monotonic CAS version bumped on every atomic room state transition.
-    #[serde(default)]
     pub version: u64,
     /// Monotonic invitation rotation epoch bumped on every `rotate_invitation`.
-    #[serde(default)]
     pub rotation_epoch: u64,
     pub created_at: DateTime<Utc>,
     pub expires_at: DateTime<Utc>,
     /// Temporary shorter deadline applied only while Host is disconnected; cleared upon Host reconnect.
-    #[serde(default)]
     pub reconnect_deadline: Option<DateTime<Utc>>,
     /// Atomic idempotency receipt for the most recent invitation rotation (lost-reply recovery).
-    #[serde(default)]
     pub last_rotation: Option<LastRotationRecord>,
 }
 
@@ -1989,12 +1984,18 @@ mod tests {
         let uid = record.room_uid.clone();
         let key = room_state_key(&uid);
         let encoded = |r: &RoomRecord| serde_json::to_string(r).unwrap();
+        let mut stale_room = serde_json::to_value(&record).unwrap();
+        stale_room
+            .as_object_mut()
+            .unwrap()
+            .remove("explicit_relay_consent");
         record.state = RoomState::Closed;
         let closed = encoded(&record);
         record.state = RoomState::WaitingForPeers;
         record.reconnect_deadline = Some(clock.now());
         for stale in [
             Some(closed),
+            Some(stale_room.to_string()),
             Some(encoded(&record)),
             Some("broken".into()),
             None,

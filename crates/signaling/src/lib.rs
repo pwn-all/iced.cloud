@@ -223,7 +223,6 @@ pub enum ServerSignal {
 struct DistributedPeerRecord {
     peer_id: String,
     node_id: String,
-    #[serde(default, alias = "ip")]
     ip_hash: String,
     peer_name: String,
     browser_family: String,
@@ -3737,6 +3736,18 @@ mod tests {
         let (visitor, _rx) = cluster.join(&room, "198.51.100.12", 8).await;
         cluster.peer_hub.disconnect_peer(&room.uid, &visitor).await;
         assert_eq!(cluster.strikes(&room).await, 1);
+    }
+
+    #[tokio::test]
+    async fn a_peer_record_requires_a_keyed_ip_hash() {
+        let c = TwoReplicas::start().await;
+        let room = c.host_room().await;
+        let (peer, _rx) = c.join(&room, "198.51.100.11", 4).await;
+        let (raw, _) = c.peer_hub.load_live_peer(&room.uid, &peer).await.unwrap();
+        let mut stale: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        stale.as_object_mut().unwrap().remove("ip_hash");
+        stale["ip"] = "198.51.100.11".into();
+        assert!(serde_json::from_value::<DistributedPeerRecord>(stale).is_err());
     }
 
     #[tokio::test]
