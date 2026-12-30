@@ -319,6 +319,15 @@ struct MemAccounts {
     passkeys: HashMap<Uuid, Vec<PasskeyRecord>>,
 }
 
+impl MemAccounts {
+    fn has_credential(&self, credential_id: &[u8]) -> bool {
+        self.passkeys
+            .values()
+            .flatten()
+            .any(|pk| pk.credential_id == credential_id)
+    }
+}
+
 #[derive(Default)]
 pub struct MemoryAccountRepository {
     state: Mutex<MemAccounts>,
@@ -366,12 +375,7 @@ impl AccountRepository for MemoryAccountRepository {
         if st.by_handle.contains_key(handle) || st.users.contains_key(&id) {
             return Err(StorageError::IdCollision);
         }
-        if st
-            .passkeys
-            .values()
-            .flatten()
-            .any(|pk| pk.credential_id == credential_id)
-        {
+        if st.has_credential(&credential_id) {
             return Err(StorageError::IdCollision);
         }
         let now = Utc::now();
@@ -428,6 +432,12 @@ impl AccountRepository for MemoryAccountRepository {
         label: &str,
     ) -> Result<PasskeyRecord, StorageError> {
         let mut st = self.state.lock().await;
+        if !st.users.contains_key(&user_id) {
+            return Err(StorageError::NotFound);
+        }
+        if st.has_credential(&credential_id) {
+            return Err(StorageError::IdCollision);
+        }
         let rec = PasskeyRecord {
             id: Uuid::new_v4(),
             user_id,
@@ -552,5 +562,43 @@ mod tests {
             "Alice"
         );
         assert!(repo.get_user_by_handle("bob").await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn adding_a_key_to_a_deleted_account_cannot_leave_orphans() {
+        let repo = MemoryAccountRepository::new();
+        let id = Uuid::new_v4();
+        repo.create_user(id, "alice", "Alice").await.unwrap();
+        assert!(repo.delete_user(id).await.unwrap());
+        assert!(repo
+            .add_passkey(id, vec![1], serde_json::json!({}), "Key")
+            .await
+            .is_err());
+        assert!(repo.list_passkeys(id).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_additional_passkey_cannot_belong_to_two_users() {
+        let repo = MemoryAccountRepository::new();
+        let alice = Uuid::new_v4();
+        let bob = Uuid::new_v4();
+        repo.create_user(alice, "alice", "Alice").await.unwrap();
+        repo.create_user(bob, "bob", "Bob").await.unwrap();
+        let key = repo
+            .add_passkey(alice, vec![1], serde_json::json!({}), "Phone")
+            .await
+            .unwrap();
+        assert!(repo
+            .add_passkey(bob, vec![1], serde_json::json!({}), "Duplicate")
+            .await
+            .is_err());
+        assert!(repo.list_passkeys(bob).await.unwrap().is_empty());
+        assert_eq!(repo.list_passkeys(alice).await.unwrap()[0].id, key.id);
+        repo.delete_user(alice).await.unwrap();
+        let reused = repo
+            .add_passkey(bob, vec![1], serde_json::json!({}), "Phone")
+            .await
+            .unwrap();
+        assert_eq!(reused.user_id, bob);
     }
 }
