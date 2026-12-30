@@ -2,8 +2,8 @@ import { describe, expect, it, vi } from 'vitest';
 import { ReceiverFileSaver, setPendingHostRoom } from '@lib/webrtc/transferEngine';
 import {
 	ADMISSION, FakeSocket, HOST, alertText, atForm, button, click, fetchMock, json, lastSocket,
-	confirmed, crypto, engine, handshake, hello, join, joined, leaveRoom,
-	open, openHost, receiving, reloadHost, sending, settle, submitPin, submitResume, text
+	FILE_SIZE, chunkFrame, confirmed, connect, control, crypto, engine, handshake, hello, interrupted, join, joined, leaveRoom,
+	manifestFrame, open, openHost, receiving, reloadHost, sending, settle, submitPin, submitResume, text
 } from './roomHelpers';
 
 describe('save folder', () => {
@@ -230,5 +230,21 @@ describe('receiver checkpoint failures', () => {
 		expect(atForm()).toBe(true);
 		expect(alertText()).toContain(result === 'missing' ? 'before transfer could be checkpointed' : 'Cannot flush');
 		expect(fetchMock).toHaveBeenCalledTimes(1);
+	});
+
+	it('waits for a fresh manifest when the host declines a checkpoint', async () => {
+		await interrupted();
+		const dc = await connect(await handshake());
+		expect(dc.log()).toContain('resume_request');
+		await dc.receive(control({ type: 'resume_rejected' }));
+		expect(text()).toContain('restarting cleanly from 0%');
+		expect(button('Retry now')).toBeUndefined();
+		await dc.receive(manifestFrame(2 * FILE_SIZE, 'fresh.bin'));
+		expect(dc.log()).toContain('manifest_ready');
+		expect(text()).not.toContain('Current: a.bin');
+		expect(text()).not.toContain('50.0%');
+		await dc.receive(chunkFrame(0));
+		expect(text()).toContain('Current: fresh.bin');
+		expect(document.querySelector('[role=progressbar]')?.getAttribute('aria-valuenow')).toBe('25');
 	});
 });

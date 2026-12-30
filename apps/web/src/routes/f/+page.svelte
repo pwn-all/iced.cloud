@@ -3778,6 +3778,7 @@
 							(m) => {
 								if (activeReceiverSaver !== saver) return;
 								receiverManifest = m;
+								receiverTelemetry = null;
 								receiverRenamed = [];
 								receiveFiles();
 							},
