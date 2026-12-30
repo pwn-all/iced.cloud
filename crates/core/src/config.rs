@@ -73,6 +73,7 @@ pub struct AppConfig {
     /// Limit per minute for all clients together, once for new rooms and once for joining receivers
     /// (default 12,000 = 200 per second; the limits per client are far lower).
     pub room_admit_global_per_min: u64,
+    pub relay_max_pairs: usize,
     /// PostgreSQL connection pool size per `iced-api` replica (default 40).
     pub pg_max_connections: u32,
     /// WebAuthn RP ID (e.g. "iced.cloud" or "localhost").
@@ -322,6 +323,12 @@ impl AppConfig {
                 .and_then(|s| s.parse().ok())
                 .unwrap_or(12_000)
                 .clamp(60, 600_000),
+            relay_max_pairs: env::var("ICED_RELAY_MAX_PAIRS")
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(512)
+                // Leave descriptors for 50,000 signaling sockets and HTTP under a 65,536 limit.
+                .clamp(1, 4096),
             pg_max_connections: env::var("ICED_PG_MAX_CONNECTIONS")
                 .ok()
                 .and_then(|s| s.parse().ok())
@@ -412,6 +419,7 @@ impl AppConfig {
             max_room_lifetime_secs: 86_400,
             room_host_reconnect_timeout_secs: 120,
             room_admit_global_per_min: 12_000,
+            relay_max_pairs: 512,
             pg_max_connections: 20,
             webauthn_rp_id: "localhost".to_string(),
             webauthn_rp_origin: "http://localhost:5173".to_string(),

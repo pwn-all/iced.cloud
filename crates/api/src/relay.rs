@@ -33,7 +33,7 @@ use serde::Deserialize;
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::sync::{oneshot, watch};
 
@@ -48,16 +48,13 @@ const RELAY_PAIR_TIMEOUT: Duration = Duration::from_secs(12);
 const RELAY_PING_INTERVAL: Duration = Duration::from_secs(20);
 /// Close a pair when neither side sent binary data for this long.
 const RELAY_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
-/// Relay sockets at any stage, including before their hello.
-const RELAY_MAX_SOCKETS: usize = 2048;
+const RELAY_MAX_PAIRS_PER_ROOM: usize = iced_signaling::MAX_PEERS_PER_ROOM * 4;
 /// Per IPv4 address or IPv6 /64; an IPv6 /48 gets `IPV6_SITE_SHARES` times as much.
-const RELAY_MAX_SOCKETS_PER_PREFIX: usize = 32;
+const RELAY_MAX_SOCKETS_PER_PREFIX: usize = 2 * RELAY_MAX_PAIRS_PER_ROOM;
 const RELAY_MAX_PENDING: usize = 1024;
 /// Peers present only a ticket. Keep room for authenticated hosts.
 const RELAY_MAX_PENDING_PEERS: usize = 768;
-const RELAY_MAX_PENDING_PER_PREFIX: usize = 16;
-const RELAY_MAX_PAIRS: usize = 512;
-const RELAY_MAX_PAIRS_PER_ROOM: usize = 8;
+const RELAY_MAX_PENDING_PER_PREFIX: usize = RELAY_MAX_PAIRS_PER_ROOM;
 /// Per-direction write deadline. A reader that stops consuming for this long
 /// ends the pair instead of holding server memory.
 const RELAY_SEND_DEADLINE: Duration = Duration::from_secs(30);
@@ -116,8 +113,15 @@ struct Registry {
 
 static REGISTRY: LazyLock<Mutex<Registry>> = LazyLock::new(|| Mutex::new(Registry::default()));
 
-static SOCKETS: LazyLock<SocketLimit> =
-    LazyLock::new(|| SocketLimit::new(RELAY_MAX_SOCKETS, RELAY_MAX_SOCKETS_PER_PREFIX));
+fn sockets(max_pairs: usize) -> &'static SocketLimit {
+    static SOCKETS: OnceLock<SocketLimit> = OnceLock::new();
+    SOCKETS.get_or_init(|| {
+        SocketLimit::new(
+            2 * max_pairs + RELAY_MAX_PENDING,
+            RELAY_MAX_SOCKETS_PER_PREFIX,
+        )
+    })
+}
 
 static RELAY_DISABLED: LazyLock<bool> = LazyLock::new(|| {
     std::env::var("ICED_RELAY_DISABLED").is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
@@ -214,7 +218,7 @@ pub async fn relay_ws_handler(
     }
     let client_ip = client_ip_from(&state, addr, &headers);
     let prefix = ip_prefix(client_ip);
-    let Some(guard) = SOCKETS.acquire(prefix) else {
+    let Some(guard) = sockets(state.config.relay_max_pairs).acquire(prefix) else {
         return StatusCode::TOO_MANY_REQUESTS.into_response();
     };
     ws.max_message_size(RELAY_MAX_MSG_BYTES)
@@ -273,7 +277,7 @@ async fn handle_relay_socket(
         return reject(socket, "bad_ticket").await;
     };
 
-    match join(key, side, prefix, room) {
+    match join(key, side, prefix, room, state.config.relay_max_pairs) {
         Join::Reject(reason) => reject(socket, reason).await,
         // Second arrival: hand this socket to the waiting task, which then
         // owns its guards. If that task is gone, free the slot before replying.
@@ -350,7 +354,13 @@ fn forget_pending(key: &[u8; 32], id: u64) {
     }
 }
 
-fn join(key: [u8; 32], side: Side, prefix: IpAddr, room: Option<RelayRoom>) -> Join {
+fn join(
+    key: [u8; 32],
+    side: Side,
+    prefix: IpAddr,
+    room: Option<RelayRoom>,
+    max_pairs: usize,
+) -> Join {
     let mut reg = registry();
     let now = Instant::now();
     reg.pending
@@ -363,7 +373,7 @@ fn join(key: [u8; 32], side: Side, prefix: IpAddr, room: Option<RelayRoom>) -> J
             return Join::Reject("ticket_conflict");
         };
         let in_room = reg.pairs_per_room.get(&room.uid).map_or(0, |p| p.count);
-        if reg.pairs >= RELAY_MAX_PAIRS || in_room >= RELAY_MAX_PAIRS_PER_ROOM {
+        if reg.pairs >= max_pairs || in_room >= RELAY_MAX_PAIRS_PER_ROOM {
             return Join::Reject("relay_busy");
         }
         reg.pairs += 1;
@@ -490,6 +500,10 @@ mod tests {
     use super::*;
     use std::net::Ipv4Addr;
 
+    fn join(key: [u8; 32], side: Side, prefix: IpAddr, room: Option<RelayRoom>) -> Join {
+        super::join(key, side, prefix, room, 512)
+    }
+
     fn key(n: u8) -> [u8; 32] {
         let mut k = [0u8; 32];
         k[0] = 0xA5;
@@ -584,6 +598,36 @@ mod tests {
     }
 
     #[test]
+    fn four_lanes_per_receiver_fit_behind_one_address() {
+        let _serial = PAIR_TESTS.blocking_lock();
+        let ip = v4(9);
+        let mut held = Vec::new();
+        let mut waiting = Vec::new();
+        let mut pairs = Vec::new();
+        for n in 0..16 * 4 {
+            held.push(sockets(512).acquire(ip).unwrap());
+            let Join::Wait(_, rx) = join([n; 32], Side::Host, ip, Some(room("shared"))) else {
+                panic!("host lane {n} should wait");
+            };
+            waiting.push(rx);
+        }
+        for n in 0..16 * 4 {
+            held.push(sockets(512).acquire(ip).unwrap());
+            let Join::Handoff(_, guard) = join([n; 32], Side::Peer, ip, None) else {
+                panic!("receiver lane {n} should pair");
+            };
+            pairs.push(guard);
+        }
+        let Join::Wait(_, _rx) = join([99; 32], Side::Peer, ip, None) else {
+            panic!("first arrival waits");
+        };
+        assert!(matches!(
+            super::join([99; 32], Side::Host, ip, Some(room("other")), 64),
+            Join::Reject("relay_busy")
+        ));
+    }
+
+    #[test]
     fn rejects_the_same_side_twice() {
         let Join::Wait(_, _rx) = join(key(2), Side::Peer, v4(2), None) else {
             panic!("first arrival waits");
@@ -633,8 +677,9 @@ mod tests {
                 _ => None,
             }
         };
-        let held: Vec<_> = (0..200).filter_map(|n| waits(1, n)).collect();
-        assert_eq!(held.len(), RELAY_MAX_PENDING_PER_PREFIX * IPV6_SITE_SHARES);
+        let limit = RELAY_MAX_PENDING_PER_PREFIX * IPV6_SITE_SHARES;
+        let held: Vec<_> = (0..=limit as u16).filter_map(|n| waits(1, n)).collect();
+        assert_eq!(held.len(), limit);
         assert!(waits(2, 0).is_some(), "another site");
         drop(held);
         assert!(waits(1, 200).is_some(), "closed waiters no longer count");
