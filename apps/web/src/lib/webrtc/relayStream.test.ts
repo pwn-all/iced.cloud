@@ -168,7 +168,7 @@ afterEach(() => { vi.useRealTimers(); });
 describe('stream receiver', () => {
 	it('announces the chosen route on the ticket even when data waits for Resume', async () => {
 		const p = receive();
-		await p.push(0, encoder.encode(JSON.stringify({ type: 'ticket', ticket: 'a'.repeat(43) })), FRAME_CONTROL);
+		await p.push(0, encoder.encode(JSON.stringify({ type: 'ticket', version: 1, ticket: 'a'.repeat(43) })), FRAME_CONTROL);
 		expect(p.onStart).toHaveBeenCalledOnce();
 		expect(p.receiver.started).toBe(true);
 		await p.push(0, prefix(selection(new Uint8Array())));
@@ -285,6 +285,20 @@ function payload(socket: Socket) {
 }
 
 describe('stream sender', () => {
+	it('does not undo a rotation when another lane delivers the old ticket late', async () => {
+		const p = pair(selection(new Uint8Array(1)));
+		p.attach(1, 10);
+		p.attach(2, 200);
+		const ticket = 'x'.repeat(43);
+		p.sender.setTicket(ticket, 'abcdefg');
+		await vi.advanceTimersByTimeAsync(100);
+		p.sender.setTicket(ticket, 'hijkmnp');
+		await vi.advanceTimersByTimeAsync(150);
+		expect(p.onTicket).toHaveBeenLastCalledWith(ticket, 'hijkmnp');
+		p.sender.close();
+		p.receiver.close();
+	});
+
 	it.each([1, 2, 3])('writes the original bytes with %i lanes and a fragmented list', async (count) => {
 		const rand = random(count);
 		const parts = [new Uint8Array(), Uint8Array.of(7), new Uint8Array(2 * MiB + 3),

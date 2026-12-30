@@ -169,6 +169,7 @@ export class StreamReceiver extends Endpoint<ReceiveLane> {
 	private active = false;
 	private resuming = false;
 	private resetting = false;
+	private ticketVersion = 0;
 
 	constructor(private saver: ReceiverFileSaver, private options: {
 		validateManifestJson: (json: string) => Promise<void>;
@@ -239,6 +240,8 @@ export class StreamReceiver extends Endpoint<ReceiveLane> {
 				return;
 			}
 			if (msg.type === 'ticket' && typeof msg.ticket === 'string' && msg.ticket.length >= 32) {
+				if (!Number.isSafeInteger(msg.version) || msg.version <= this.ticketVersion) return;
+				this.ticketVersion = msg.version;
 				this.start();
 				return this.options.onTicket(msg.ticket, isValidPublicId(String(msg.room_id)) ? msg.room_id : null);
 			}
@@ -464,6 +467,7 @@ export class StreamSender extends Endpoint<SendLane> {
 	private saved = 0;
 	private early?: Ack;
 	private ticket?: object;
+	private ticketVersion = 0;
 	private resumed = false;
 	private answered = false;
 	private waiting = true;
@@ -489,7 +493,7 @@ export class StreamSender extends Endpoint<SendLane> {
 
 	/** Again when the invitation, and with it the ID of the room, changes. */
 	setTicket(ticket: string, room_id: string) {
-		this.ticket = { type: 'ticket', ticket, room_id };
+		this.ticket = { type: 'ticket', ticket, room_id, version: ++this.ticketVersion };
 		for (const lane of this.lanes.values()) lane.control(this.ticket);
 	}
 

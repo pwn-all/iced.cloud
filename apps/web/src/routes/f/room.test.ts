@@ -1055,12 +1055,12 @@ describe('sending over the relay', () => {
 		const room_id = 'hijkmnp';
 		fetchMock.mockResolvedValue(json({ new_room_id: room_id, new_share_url: 'https://one.example/f#hijkmnp' }));
 		await click(/^ ?Rotate/);
-		for (const l of lanes) expect(l.controls.at(-1)).toEqual({ type: 'ticket', ticket, room_id });
+		for (const l of lanes) expect(l.controls.at(-1)).toEqual({ type: 'ticket', ticket, room_id, version: 2 });
 		lanes[1].close();
 		await vi.advanceTimersByTimeAsync(300);
 		await pair(lanes[3]);
 		expect(lanes[3].sent[0]).toMatchObject({ room_id, early: false });
-		expect(lanes[3].controls[0]).toEqual({ type: 'ticket', ticket, room_id });
+		expect(lanes[3].controls[0]).toEqual({ type: 'ticket', ticket, room_id, version: 2 });
 	});
 
 	it('ends a running relay transfer with its room', async () => {
@@ -1084,7 +1084,7 @@ describe('receiving over the relay', () => {
 	const bytes = streamBytes();
 	const first = streamFrame(0, bytes.slice(0, 512));
 	const rest = streamFrame(512, bytes.slice(512));
-	const ticket = { type: 'ticket', ticket: TICKET, room_id: 'hijkmnp' };
+	const ticket = { type: 'ticket', version: 1, ticket: TICKET, room_id: 'hijkmnp' };
 	const approved = { type: 'peer_approved', peer_id: 'me' };
 	const offer = { type: 'rtc_offer', lane_id: 0, attempt_id: 1, stage: 'auto', sdp: 'v=0' };
 
