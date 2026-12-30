@@ -57,3 +57,31 @@ it('says that the key may have changed when the server gives no answer', async (
 	expect(document.body.textContent).toContain('abcdefg!key');
 	expect(alertText()).toBe('');
 });
+
+it('only removes the confirmed link after an authenticated delete succeeds', async () => {
+	const confirm = vi.fn().mockReturnValueOnce(false).mockReturnValue(true);
+	vi.stubGlobal('confirm', confirm);
+	await open(json({ csrf_token: 'my-token' }), json({ links: [
+		link, { ...link, id: 'xyzABCD', successful_opens: 2, max_opens: 3 }
+	] }));
+	expect(document.body.textContent).toContain('Opens: 2 / 3');
+	const remove = [...document.querySelectorAll('button')].filter((b) => b.textContent!.includes('Delete'))[1];
+	const request = vi.fn().mockResolvedValueOnce(refusal(403, 'Not your link')).mockResolvedValueOnce(json({}));
+	vi.stubGlobal('fetch', request);
+	remove.click();
+	expect(confirm).toHaveBeenCalledWith('Delete link #xyzABCD permanently?');
+	expect(request).not.toHaveBeenCalled();
+	remove.click();
+	await settle();
+	expect(request).toHaveBeenCalledWith('/api/v1/manage/links/xyzABCD', expect.objectContaining({
+		method: 'DELETE', headers: { 'X-CSRF-Token': 'my-token' }
+	}));
+	expect(alertText()).toBe('Not your link');
+	expect(document.body.textContent).toContain('#xyzABCD');
+	remove.click();
+	await settle();
+	expect(alertText()).toBe('');
+	expect(document.body.textContent).not.toContain('#xyzABCD');
+	expect(document.body.textContent).toContain('#abcdefg');
+	expect(document.body.textContent).toContain('1 total');
+});
