@@ -49,6 +49,8 @@ const RELAY_PAIR_TIMEOUT: Duration = Duration::from_secs(12);
 const RELAY_PING_INTERVAL: Duration = Duration::from_secs(20);
 /// Close a pair when neither side sent binary data for this long.
 const RELAY_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+/// The same before the first data. The pages pair while the host still compares the code.
+const RELAY_UNUSED_TIMEOUT: Duration = Duration::from_secs(300);
 const RELAY_MAX_PAIRS_PER_ROOM: usize = iced_signaling::MAX_PEERS_PER_ROOM * 4;
 /// Per IPv4 address or IPv6 /64; an IPv6 /48 gets `IPV6_SITE_SHARES` times as much.
 const RELAY_MAX_SOCKETS_PER_PREFIX: usize = 2 * RELAY_MAX_PAIRS_PER_ROOM;
@@ -92,8 +94,15 @@ struct RoomPairs {
     closed: watch::Sender<()>,
 }
 
-/// A paired socket travels with its own socket count and the pair slot.
-type Handoff = Result<(WebSocket, SocketGuard, PairGuard), &'static str>;
+/// A connected browser and its distance.
+struct Client {
+    socket: WebSocket,
+    prefix: IpAddr,
+    rtt: Duration,
+}
+
+/// A paired client travels with its own socket count and the pair slot.
+type Handoff = Result<(Client, SocketGuard, PairGuard), &'static str>;
 
 struct Pending {
     id: u64,
@@ -251,11 +260,22 @@ async fn handle_relay_socket(
     state: Arc<AppState>,
     prefix: IpAddr,
 ) {
-    let hello = match tokio::time::timeout(RELAY_HELLO_TIMEOUT, socket.next()).await {
-        Ok(Some(Ok(Message::Text(txt)))) if txt.len() <= RELAY_HELLO_MAX_BYTES => txt,
-        Ok(Some(Ok(Message::Close(_))) | None) => return,
-        _ => return reject(&state.metrics, socket, "hello_required").await,
+    // Browsers answer a Ping by themselves, also while the page has nothing to say yet.
+    let opened = Instant::now();
+    let _ = socket.send(Message::Ping(Vec::new().into())).await;
+    let mut rtt = None;
+    let hello = loop {
+        let msg =
+            tokio::time::timeout_at((opened + RELAY_HELLO_TIMEOUT).into(), socket.next()).await;
+        rtt.get_or_insert_with(|| opened.elapsed());
+        match msg {
+            Ok(Some(Ok(Message::Ping(_) | Message::Pong(_)))) => continue,
+            Ok(Some(Ok(Message::Text(txt)))) if txt.len() <= RELAY_HELLO_MAX_BYTES => break txt,
+            Ok(Some(Ok(Message::Close(_))) | None) => return,
+            _ => return reject(&state.metrics, socket, "hello_required").await,
+        }
     };
+    let rtt = rtt.unwrap_or_default();
     let Ok(hello) = serde_json::from_str::<RelayHello>(&hello) else {
         return reject(&state.metrics, socket, "bad_hello").await;
     };
@@ -290,11 +310,16 @@ async fn handle_relay_socket(
         // Second arrival: hand this socket to the waiting task, which then
         // owns its guards. If that task is gone, free the slot before replying.
         Join::Handoff(tx, pair_guard) => {
-            if let Err(Ok((socket, socket_guard, pair_guard))) =
-                tx.send(Ok((socket, socket_guard, pair_guard)))
+            let client = Client {
+                socket,
+                prefix,
+                rtt,
+            };
+            if let Err(Ok((client, socket_guard, pair_guard))) =
+                tx.send(Ok((client, socket_guard, pair_guard)))
             {
                 drop(pair_guard);
-                reject(&state.metrics, socket, "pair_expired").await;
+                reject(&state.metrics, client.socket, "pair_expired").await;
                 drop(socket_guard);
             }
         }
@@ -329,17 +354,25 @@ async fn handle_relay_socket(
                     if room_is_finished(&state.rooms, &pair_guard.room.uid).await {
                         tokio::join!(
                             reject(&state.metrics, socket, "unauthorized"),
-                            reject(&state.metrics, other, "unauthorized")
+                            reject(&state.metrics, other.socket, "unauthorized")
                         );
                     } else {
-                        pipe(socket, other, &mut pair_guard, &state.metrics).await;
+                        let paired = paired_message((prefix, rtt), (other.prefix, other.rtt));
+                        pipe(
+                            socket,
+                            other.socket,
+                            paired,
+                            &mut pair_guard,
+                            &state.metrics,
+                        )
+                        .await;
                     }
                     drop(pair_guard);
                     drop(other_guard);
                 }
                 Some(Ok((other, other_guard, pair_guard))) => {
                     drop(pair_guard);
-                    reject(&state.metrics, other, "pair_expired").await;
+                    reject(&state.metrics, other.socket, "pair_expired").await;
                     drop(other_guard);
                 }
                 Some(Err(reason)) if alive => reject(&state.metrics, socket, reason).await,
@@ -437,14 +470,30 @@ fn join(
     Join::Wait(id, rx)
 }
 
+/// The direct route between two browsers is at least as long as the difference of their
+/// distances from here. Neighbours behind one address differ only by chance.
+fn paired_message(a: (IpAddr, Duration), b: (IpAddr, Duration)) -> String {
+    if a.0 == b.0 {
+        return r#"{"paired":true}"#.into();
+    }
+    let gap = a.1.abs_diff(b.1).as_millis();
+    format!(r#"{{"paired":true,"rtt_gap_ms":{gap}}}"#)
+}
+
 /// Forward binary messages both ways until either side closes, the pair goes
 /// idle, the room ends, or a side sends anything else. A slow reader
 /// backs up into the sender's TCP window.
-async fn pipe(a: WebSocket, b: WebSocket, pair: &mut PairGuard, metrics: &AppMetrics) {
+async fn pipe(
+    a: WebSocket,
+    b: WebSocket,
+    paired: String,
+    pair: &mut PairGuard,
+    metrics: &AppMetrics,
+) {
     let mut open = metrics.open_relay_pair();
     let (mut a_tx, a_rx) = a.split();
     let (mut b_tx, b_rx) = b.split();
-    let paired = Message::Text("{\"paired\":true}".into());
+    let paired = Message::Text(paired.into());
     let sent = tokio::time::timeout(
         RELAY_CONTROL_DEADLINE,
         futures_util::future::try_join(a_tx.send(paired.clone()), b_tx.send(paired)),
@@ -482,8 +531,10 @@ async fn forward(
     let cause = loop {
         let msg = tokio::select! {
             _ = tokio::time::sleep_until(idle_deadline.into()) => {
-                let elapsed = Duration::from_millis(last.load(Ordering::Relaxed));
-                idle_deadline = started + elapsed + RELAY_IDLE_TIMEOUT;
+                idle_deadline = started + match last.load(Ordering::Relaxed) {
+                    0 => RELAY_UNUSED_TIMEOUT,
+                    elapsed => Duration::from_millis(elapsed) + RELAY_IDLE_TIMEOUT,
+                };
                 if Instant::now() >= idle_deadline {
                     break "idle";
                 }
@@ -494,7 +545,7 @@ async fn forward(
             }
             msg = rx.next() => match msg {
                 Some(Ok(msg @ Message::Binary(_))) => {
-                    last.store(started.elapsed().as_millis() as u64, Ordering::Relaxed);
+                    last.store(started.elapsed().as_millis().max(1) as u64, Ordering::Relaxed);
                     msg
                 }
                 Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
@@ -574,6 +625,36 @@ mod tests {
             forward(rx, tx, started, &AtomicU64::new(0), &AppMetrics::new()).await,
             "closed"
         );
+    }
+
+    #[test]
+    fn only_different_addresses_report_a_minimum_distance() {
+        let ms = Duration::from_millis;
+        assert_eq!(
+            paired_message((v4(1), ms(119)), (v4(2), ms(205))),
+            r#"{"paired":true,"rtt_gap_ms":86}"#
+        );
+        assert_eq!(
+            paired_message((v4(1), ms(300)), (v4(1), ms(4))),
+            r#"{"paired":true}"#
+        );
+    }
+
+    #[tokio::test]
+    async fn a_pair_waits_longer_for_its_first_data() {
+        let started = Instant::now() - RELAY_IDLE_TIMEOUT - Duration::from_secs(1);
+        let idle = async |last| {
+            let last = AtomicU64::new(last);
+            let mut sent = Vec::new();
+            let rx = futures_util::stream::pending();
+            tokio::time::timeout(
+                Duration::from_millis(50),
+                forward(rx, &mut sent, started, &last, &AppMetrics::new()),
+            )
+            .await
+        };
+        assert!(idle(0).await.is_err());
+        assert_eq!(idle(1).await, Ok("idle"));
     }
 
     #[tokio::test]

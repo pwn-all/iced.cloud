@@ -905,6 +905,16 @@ mod tests {
         socket
     }
 
+    /// Like a browser: answer the Ping of the relay, then send the first message.
+    async fn open_relay(addr: SocketAddr, hello: serde_json::Value) -> tokio::net::TcpStream {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut socket = upgrade_websocket(addr, "/api/v1/relay").await;
+        assert_eq!(socket.read_u16().await.unwrap(), 0x8900);
+        socket.write_all(&[0x8a, 0x80, 0, 0, 0, 0]).await.unwrap();
+        send_text(&mut socket, hello).await;
+        socket
+    }
+
     /// Send one text frame of 126 bytes or more, with a mask of zeros.
     async fn send_text(socket: &mut tokio::net::TcpStream, message: serde_json::Value) {
         use tokio::io::AsyncWriteExt;
@@ -986,7 +996,7 @@ mod tests {
         let _serial = relay::PAIR_TESTS.lock().await;
         let (app, state, _admin_repo) = test_app();
         let addr = serve(app).await;
-        let join = |hello| open_websocket(addr, "/api/v1/relay", hello);
+        let join = |hello| open_relay(addr, hello);
         let metrics = || state.metrics.render_prometheus(&Default::default(), 0);
         let mut bad = join(serde_json::json!({"role":"peer","ticket":"private"})).await;
         bad.read_u8().await.unwrap();
@@ -1037,7 +1047,7 @@ mod tests {
         let _serial = relay::PAIR_TESTS.lock().await;
         let (app, state, _admin_repo) = test_app();
         let addr = serve(app).await;
-        let join = |hello| open_websocket(addr, "/api/v1/relay", hello);
+        let join = |hello| open_relay(addr, hello);
         let mut rooms = Vec::new();
         for ticket in ["ab".repeat(32), "cd".repeat(32)] {
             let room = state
