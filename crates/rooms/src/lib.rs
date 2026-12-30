@@ -465,20 +465,8 @@ impl RoomService {
             .await?;
 
         let room = self.load_active_room(room_id).await?;
-        if room.room_id != room_id {
-            return Err(ApiError::new(
-                ErrorCode::RoomUnavailable,
-                "This file room invitation has been rotated.",
-            ));
-        }
         if room.state == RoomState::Frozen {
             return Err(ApiError::room_frozen());
-        }
-        if matches!(room.state, RoomState::Closed | RoomState::Expired) {
-            return Err(ApiError::new(
-                ErrorCode::RoomUnavailable,
-                "This file room is closed or expired.",
-            ));
         }
 
         let admission_token = generate_token();
@@ -902,7 +890,7 @@ impl RoomService {
                 if froze {
                     room.state = RoomState::Frozen;
                 }
-                Ok(Some(froze))
+                Ok(froze)
             })
             .await?;
 
@@ -933,7 +921,7 @@ impl RoomService {
                 self.verify_host_on_record(room, host_token)?;
                 room.state = RoomState::WaitingForPeers;
                 room.failed_auth_attempts = 0;
-                Ok(Some(()))
+                Ok(())
             })
             .await?;
         Ok(room)
@@ -1233,7 +1221,7 @@ impl RoomService {
         mut mutator: F,
     ) -> Result<(RoomRecord, T), ApiError>
     where
-        F: FnMut(&mut RoomRecord) -> Result<Option<T>, ApiError>,
+        F: FnMut(&mut RoomRecord) -> Result<T, ApiError>,
     {
         let key = room_state_key(room_uid);
         for _ in 0..CAS_MAX_RETRIES {
@@ -1265,13 +1253,7 @@ impl RoomService {
                 ));
             }
 
-            let Some(val) = mutator(&mut room)? else {
-                // No mutation requested; return existing record immediately
-                return Err(ApiError::new(
-                    ErrorCode::InternalError,
-                    "CAS no-op returned without value.",
-                ));
-            };
+            let val = mutator(&mut room)?;
             room.version = room.version.saturating_add(1);
             let next_raw = serde_json::to_string(&room)
                 .map_err(|_| ApiError::new(ErrorCode::InternalError, "Room encode failed."))?;
