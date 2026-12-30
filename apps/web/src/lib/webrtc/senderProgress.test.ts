@@ -643,6 +643,18 @@ describe('receiver limits', () => {
 		expect(sealFrameBatch.mock.calls[0][0]).toHaveLength(16);
 	});
 
+	it('uses relay control immediately after the last bulk lane drops', () => {
+		const sender = new HostFileSender();
+		sender.useRelayRoute();
+		sender['dedicatedControlLane'] = true;
+		sender['onRequestLaneReplacement'] = vi.fn();
+		sender.attachLane(1, pc, channel() as unknown as RTCDataChannel, session, true);
+		expect(sender.isControlPlaneDedicated()).toBe(true);
+		sender.detachLane(1);
+		expect(sender['onRequestLaneReplacement']).toHaveBeenCalledWith(1, 'all_bulk_lanes_lost');
+		expect(sender.isControlPlaneDedicated()).toBe(false);
+	});
+
 	it('sends over a control lane on the relay until the first bulk lane opens', async () => {
 		const sender = new HostFileSender();
 		sender.useRelayRoute();

@@ -1352,11 +1352,11 @@ export class HostFileSender {
 		return count;
 	}
 
-	/** True when L0 is strictly reserved for control frames (with controlled L0 fallback if all bulk lanes stay dead > 4s). */
+	/** Give WebRTC replacements four seconds before sharing their control channel with file data. */
 	isControlPlaneDedicated(): boolean {
 		if (!this.dedicatedControlLane) return false;
 		if (this.getActiveBulkLaneCount() > 0) return true;
-		if (!this.hasEverOpenedBulkLane) return false;
+		if (this.controlOnRelay || !this.hasEverOpenedBulkLane) return false;
 		if (this.zeroBulkLanesSince === 0) return true;
 		return performance.now() - this.zeroBulkLanesSince < 4_000;
 	}
