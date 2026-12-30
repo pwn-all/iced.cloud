@@ -75,3 +75,13 @@ it('uses cancellable browser timers when worker creation is blocked', async () =
 	expect(fn).toHaveBeenCalledOnce();
 	expect(timers.isTimerWorkerActive()).toBe(false);
 });
+
+it('allows a pending timeout to be cancelled after failover and before it fires', async () => {
+	const timers = await import('./unthrottledTimer');
+	const once = vi.fn();
+	const handle = timers.unthrottledSetTimeout(once, 500);
+	worker.onerror();
+	timers.unthrottledClearTimeout(handle);
+	vi.advanceTimersByTime(500);
+	expect(once).not.toHaveBeenCalled();
+});

@@ -11,7 +11,7 @@ export type UnthrottledTimerHandle = {
 let worker: Worker | null = null;
 let workerDisabled = false;
 let nextId = 1;
-const timeoutCallbacks = new Map<number, () => void>();
+const timeoutEntries = new Map<number, { fn: () => void; handle: UnthrottledTimerHandle }>();
 const intervalEntries = new Map<
 	number,
 	{ fn: () => void; ms: number; handle: UnthrottledTimerHandle }
@@ -30,10 +30,10 @@ function ensureWorker(): Worker | null {
 			const msg = ev.data;
 			if (!msg || msg.op !== 'fire' || typeof msg.id !== 'number') return;
 			if (msg.kind === 'timeout') {
-				const fn = timeoutCallbacks.get(msg.id);
-				if (fn) {
-					timeoutCallbacks.delete(msg.id);
-					fn();
+				const entry = timeoutEntries.get(msg.id);
+				if (entry) {
+					timeoutEntries.delete(msg.id);
+					entry.fn();
 				}
 			} else if (msg.kind === 'interval') {
 				const entry = intervalEntries.get(msg.id);
@@ -49,9 +49,9 @@ function ensureWorker(): Worker | null {
 			}
 			if (worker === w) worker = null;
 			// Flush any pending timeouts onto main-thread fallback so callers never hang
-			for (const [id, fn] of timeoutCallbacks.entries()) {
-				timeoutCallbacks.delete(id);
-				setTimeout(fn, 0);
+			for (const [id, entry] of timeoutEntries.entries()) {
+				timeoutEntries.delete(id);
+				entry.handle.fallbackHandle = setTimeout(entry.fn, 0);
 			}
 			// Migrate all active intervals onto main-thread setInterval so telemetry & scaler never silently stop
 			for (const [id, entry] of intervalEntries.entries()) {
@@ -73,9 +73,10 @@ export function unthrottledSetTimeout(fn: () => void, ms: number): UnthrottledTi
 	const id = nextId++;
 	const w = ensureWorker();
 	if (w) {
-		timeoutCallbacks.set(id, fn);
+		const handle: UnthrottledTimerHandle = { id, kind: 'timeout' };
+		timeoutEntries.set(id, { fn, handle });
 		w.postMessage({ op: 'set_timeout', id, ms });
-		return { id, kind: 'timeout' };
+		return handle;
 	}
 	const fallbackHandle = setTimeout(fn, ms);
 	return { id, kind: 'timeout', fallbackHandle };
@@ -88,7 +89,7 @@ export function unthrottledClearTimeout(handle: UnthrottledTimerHandle | null | 
 		handle.fallbackHandle = undefined;
 		return;
 	}
-	timeoutCallbacks.delete(handle.id);
+	timeoutEntries.delete(handle.id);
 	worker?.postMessage({ op: 'clear_timeout', id: handle.id });
 }
 
