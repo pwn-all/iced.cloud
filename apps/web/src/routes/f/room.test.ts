@@ -2107,6 +2107,24 @@ describe('resume ticket of the host', () => {
 		return { ws, ticket };
 	}
 
+	it('keeps the ticket when signaling reports a disconnect before the channel closes', async () => {
+		const file = source('data');
+		vi.spyOn(file, 'stream').mockReturnValue(new ReadableStream());
+		const ws = await openHost({ files: [{ ...HOST.files[0], file }] });
+		await authenticate(ws);
+		await click('Send files');
+		const dc = lastRoom().main;
+		dc.open();
+		await settle();
+		await dc.receive(control({ type: 'manifest_ready' }));
+		await click('Pause');
+		dc.readyState = 'closing';
+		await ws.receive({ type: 'peer_disconnected', peer_id: 'p1' });
+		await authenticate(ws, 'p2');
+		await ws.receive(proof('p2', dc.frames[0].body!.ticket));
+		expect(ws.last('host_approve_peer')).toMatchObject({ peer_id: 'p2' });
+	});
+
 	it('still works when the connection it was used for never came up', async () => {
 		const { ws, ticket } = await resuming();
 		await ws.receive({ type: 'peer_disconnected', peer_id: 'p2' });

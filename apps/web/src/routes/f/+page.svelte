@@ -1418,6 +1418,7 @@
 					break;
 				}
 				const alreadyCompleted = peerRow?.telemetry?.state === 'completed';
+				hostSenders.get(pid)?.markTransportLost();
 				cleanupPeer(pid);
 				if (!alreadyCompleted) {
 					updatePeer(pid, { stage: 'disconnected' });
