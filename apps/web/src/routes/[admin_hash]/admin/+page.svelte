@@ -1345,6 +1345,7 @@
 														<button
 															type="button"
 															class="btn btn-sm md-btn-text"
+															aria-label={`Delete report #${rep.id.slice(0, 8)}`}
 															disabled={rBusy}
 															on:click={() =>
 																(confirmAction = { key: rep.id, kind: 'delete_report' })}
