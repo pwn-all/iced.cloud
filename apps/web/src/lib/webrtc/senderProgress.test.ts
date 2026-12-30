@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { AsyncTransferSession } from '@lib/crypto/cryptoWorkerClient';
+import { ADAPTIVE_STRIPE_MIN_BYTES } from './adaptiveLanes';
 import { DEFAULT_HOST_CTRL_MAX_FRAMES } from './admissionGuards';
 import { CHUNK_PAYLOAD_BYTES, encodeReceivedBitmap, HASH_SLICE_BYTES } from './protocolFrames';
 import { FRAME_CONTROL, FRAME_FILE_CHUNK, FRAME_FILE_COMPLETE, HostFileSender } from './transferEngine';
@@ -9,6 +10,7 @@ const session = {
 	getTxDataSeq: () => 0n,
 	getTxControlSeq: () => 0n,
 	sealFrame: async (type: number) => Uint8Array.of(type),
+	sealFrameBatch: async (batch: { frameType: number }[]) => batch.map(({ frameType }) => Uint8Array.of(frameType)),
 	openFrame: async (plaintext: Uint8Array) => ({ header: { frame_type: FRAME_CONTROL }, plaintext })
 } as unknown as AsyncTransferSession;
 
@@ -282,10 +284,21 @@ describe('receiver limits', () => {
 		await done;
 	});
 
-	it('sends no file data until the receiver is ready, and gives up after 45 s', async () => {
+	it('lets a small transfer follow its file list without waiting for the receiver', async () => {
 		const sender = new HostFileSender();
 		const dc = channel();
-		const check = expect(sender.sendFiles(pc, dc as unknown as RTCDataChannel, session, items([1]), () => {}))
+		const done = sender.sendFiles(pc, dc as unknown as RTCDataChannel, session, items([1]), () => {});
+		await vi.advanceTimersByTimeAsync(1);
+		expect(sent(dc, FRAME_FILE_CHUNK)).toBe(1);
+		await feedback(sender, { type: 'manifest_ready' });
+		await feedback(sender, { type: 'transfer_complete_ack', files: 1, bytes: 1 });
+		await done;
+	});
+
+	it('sends no data of a large transfer until the receiver is ready, and gives up after 45 s', async () => {
+		const sender = new HostFileSender();
+		const dc = channel();
+		const check = expect(sender.sendFiles(pc, dc as unknown as RTCDataChannel, session, items([ADAPTIVE_STRIPE_MIN_BYTES]), () => {}))
 			.rejects.toThrow(/receiver.*not ready/i);
 		await vi.advanceTimersByTimeAsync(44_000);
 		expect(sent(dc, FRAME_FILE_CHUNK)).toBe(0);
@@ -324,14 +337,38 @@ describe('receiver limits', () => {
 	it('starts late when the receiver needs more than a few seconds to prepare', async () => {
 		const sender = new HostFileSender();
 		const dc = channel();
-		const done = sender.sendFiles(pc, dc as unknown as RTCDataChannel, session, items([1]), () => {});
+		const done = sender.sendFiles(pc, dc as unknown as RTCDataChannel, session, items([ADAPTIVE_STRIPE_MIN_BYTES]), () => {});
 		await vi.advanceTimersByTimeAsync(20_000);
 		expect(sent(dc, FRAME_FILE_CHUNK)).toBe(0);
 		await feedback(sender, { type: 'manifest_ready' });
 		await vi.advanceTimersByTimeAsync(200);
-		expect(sent(dc, FRAME_FILE_CHUNK)).toBe(1);
-		await feedback(sender, { type: 'transfer_complete_ack', files: 1, bytes: 1 });
+		expect(sent(dc, FRAME_FILE_CHUNK)).toBeGreaterThan(0);
+		await feedback(sender, { type: 'transfer_complete_ack', files: 1, bytes: ADAPTIVE_STRIPE_MIN_BYTES });
 		await done;
+	});
+
+	it('seals frames for a WebSocket relay lane in batches', async () => {
+		const sender = new HostFileSender();
+		const batches: number[] = [];
+		const lane = { ...session, sealFrameBatch: async (batch: unknown[]) => {
+			batches.push(batch.length);
+			return batch.map(() => Uint8Array.of(FRAME_FILE_CHUNK));
+		} } as unknown as AsyncTransferSession;
+		const file = new File([new Uint8Array(ADAPTIVE_STRIPE_MIN_BYTES)], 'f');
+		await feedback(sender, { type: 'manifest_ready' });
+		sender.attachLane(1, pc, channel() as unknown as RTCDataChannel, lane, true);
+		const relayed = { connectionState: 'connected', getStats: async () => new Map<string, object>([
+			['t', { type: 'transport', selectedCandidatePairId: 'p' }],
+			['p', { id: 'p', type: 'candidate-pair', state: 'succeeded', currentRoundTripTime: 0.2, localCandidateId: 'l', remoteCandidateId: 'r' }],
+			['l', { candidateType: 'relay', relayProtocol: 'tls' }], ['r', { candidateType: 'relay' }]
+		]) } as unknown as RTCPeerConnection;
+		const done = sender.sendFiles(relayed, channel() as unknown as RTCDataChannel, session,
+			[{ fileId: 1, relativePath: 'f', file, size: file.size, mimeType: '' }], () => {}, { dedicatedControlLane: true });
+		const stopped = expect(done).rejects.toThrow(/cancelled/);
+		await vi.advanceTimersByTimeAsync(500);
+		sender.cancel();
+		await stopped;
+		expect(Math.max(...batches)).toBe(16);
 	});
 
 	it('keeps thousands of small files below the frame limit of the receiver queue', async () => {

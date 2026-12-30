@@ -18,7 +18,7 @@ import {
 	relayFileReader, tcpFeedbackDelay, tcpQueueCeiling
 } from './relayFlow';
 import {
-	DIRECT_RATE_MAX_RTT_MS, MAX_SECONDARY_LANE_ID, SHORT_DIRECT_RTT_MS, type LaneHealthMetric, type LaneScalingSnapshot
+	ADAPTIVE_STRIPE_MIN_BYTES, DIRECT_RATE_MAX_RTT_MS, LOSSY_DIRECT_RTT_MS, MAX_SECONDARY_LANE_ID, SHORT_DIRECT_RTT_MS, type LaneHealthMetric, type LaneScalingSnapshot
 } from './adaptiveLanes';
 import { DirectRateController, type DirectSendStamp } from './directRate';
 import {
@@ -167,6 +167,8 @@ const RELAY_WS_HIGH_WATER = 1024 * 1024;
 const RELAY_WS_WINDOW_FRAMES = 1024;
 const RELAY_WS_START_FRAMES = 256;
 const RELAY_WS_MIN_FRAMES = 48;
+/** Frames sealed per worker call. Single frames protect the small sockets of WebRTC relays only. */
+const RELAY_WS_BATCH_FRAMES = 16;
 /** In-flight data per relay lane, in multiples of its delivery-rate x ACK-delay product. */
 const RELAY_WS_WINDOW_GAIN = 2;
 // Frames a cold long TCP relay lane may have unconfirmed before its first
@@ -3246,7 +3248,9 @@ export class HostFileSender {
 				mIdx += 1n;
 			} while (mOffset < manifestBytes.byteLength);
 			// Wait for Receiver's authenticated `manifest_ready` (after OPFS/disk sink probe finishes)
-			await this.waitForManifestReady(dc);
+			// It handles frames in order, so a small transfer can follow its file list
+			// at once instead of a round trip later.
+			if (this.dedicatedControlLane || totalBytes >= ADAPTIVE_STRIPE_MIN_BYTES) await this.waitForManifestReady(dc);
 			if (this.cancelled) return;
 		}
 
@@ -4047,7 +4051,7 @@ export class HostFileSender {
 
 				if (startOffset < item.size || (item.size === 0 && !isResumedFile)) {
 					const sourceBlob = startOffset > 0 ? item.file.slice(startOffset) : item.file;
-					const reader = this.isTcpTurnRoute(cachedConn) && sourceBlob.size >= 4 * 1024 * 1024 &&
+					const reader = (this.isTcpTurnRoute(cachedConn) || (cachedConn.rttMs ?? 0) > LOSSY_DIRECT_RTT_MS) && sourceBlob.size >= 4 * 1024 * 1024 &&
 						typeof sourceBlob.arrayBuffer === 'function' && typeof sourceBlob.slice === 'function'
 						? relayFileReader(sourceBlob, chunkPayloadBytes)
 						: sourceBlob.stream().getReader();
@@ -4088,11 +4092,13 @@ export class HostFileSender {
 							);
 
 							const route = this.laneRoute(chosen);
-							const relay = route.connectionType === 'Secure Relay';
+							const wsBatch = chosen.relayWs
+								? RELAY_WS_BATCH_FRAMES / (chunkPayloadBytes === DIRECT_PAYLOAD_BYTES ? DIRECT_FRAME_SCALE : 1) : 0;
+							const relay = !wsBatch && route.connectionType === 'Secure Relay';
 							const highRttDirect = route.connectionType === 'Direct P2P' && (route.rttMs ?? 0) >= 40;
 							if (blockRemaining <= 0 || chosen !== currentBlockLane || relay) {
 								const stripe = highRttDirect ? 4 : STRIPE_BLOCK_CHUNKS;
-								blockRemaining = relay ? 1 : chunkPayloadBytes === DIRECT_PAYLOAD_BYTES ? stripe / DIRECT_FRAME_SCALE : stripe;
+								blockRemaining = wsBatch || (relay ? 1 : chunkPayloadBytes === DIRECT_PAYLOAD_BYTES ? stripe / DIRECT_FRAME_SCALE : stripe);
 							}
 							// Strict wire-size admission: NEVER overshoot the chosen lane's own highWater!
 							const laneHw = chosen.laneId > 0 ? chosen.highWater : watermarks.high;
@@ -4132,8 +4138,8 @@ export class HostFileSender {
 												this.outstandingChunks.count(chosen.laneId)
 										)
 									: CRYPTO_BATCH_CHUNKS;
-							const batchCap =
-								relay || isChosenCold
+							const batchCap = wsBatch ? wsBatch
+								: relay || isChosenCold
 									? 1
 									: highRttDirect
 										? chosen.pacingRateBps >= 4 * 1024 * 1024

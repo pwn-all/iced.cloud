@@ -1048,6 +1048,17 @@ describe('host bulk lanes', () => {
 		return { ws, dc, relays };
 	}
 
+	it.each([[64 * 1024 * 1024, 2], [1024, 0]])('opens the relay sockets of a %i byte transfer before the route is known', async (size, sockets) => {
+		const ws = await openHost({ files: [{ ...HOST.files[0], size }] });
+		await authenticate(ws);
+		await click('Send files');
+		expect(lastRoom().main.readyState).not.toBe('open');
+		expect(FakeSocket.all.filter((socket) => socket.url.endsWith('/relay'))).toHaveLength(sockets);
+		// Unused ones close by themselves.
+		await vi.advanceTimersByTimeAsync(8_000);
+		expect(FakeSocket.all.filter((socket) => socket.url.endsWith('/relay') && socket.readyState !== FakeSocket.CLOSED)).toHaveLength(0);
+	});
+
 	it('replaces a closed relay lane while its sibling keeps carrying data', async () => {
 		const { dc, relays } = await relayTransfer();
 		const offers = () => dc.frames.filter((f) => f.body?.type === 'relay_offer');

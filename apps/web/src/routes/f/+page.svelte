@@ -2147,7 +2147,11 @@
 
 			// L0 must be offered first. The manifest still gates all file data.
 			// On a forced TCP retry the relay replaces WebRTC bulk lanes.
-			if (useDedicatedControlPlane && !(relayUsable() && hostData?.hostedRelay !== false && includeTcpTurn)) {
+			const relayAllowed = relayUsable() && hostData?.hostedRelay !== false;
+			// The route is known only after ICE. Overlap the handshakes of the relay
+			// lanes with it; unused sockets close by themselves.
+			if (useDedicatedControlPlane && relayAllowed) preconnectRelay(relayUrl(signalingUrl()));
+			if (useDedicatedControlPlane && !(relayAllowed && includeTcpTurn)) {
 				prewarm(earlyBulkLaneCount(totalBytes, hostPeerResumeExpected.has(peerId), includeTcpTurn, androidPair));
 			}
 
@@ -2990,6 +2994,8 @@
 		// Relay and WebRTC offers for a lane share one incarnation sequence.
 		if ((receiverLaneIncarnations.get(laneId) ?? 0) >= laneIncarnation) return;
 		receiverLaneIncarnations.set(laneId, laneIncarnation);
+		// A lane offer before the control lane opens announces a large transfer.
+		if (receiverTurnAvailable && !receiverPrimaryDc) preconnectRelay(relayUrl(signalingUrl()));
 		const myGen = receiverSessionGen;
 		const mySaver = activeReceiverSaver;
 		const myPrimarySession = receiverSession;
