@@ -242,6 +242,9 @@ async fn handle_signaling_socket(
                     }
                 }
                 _ = ping_interval.tick() => {
+                    if Instant::now() >= deadline {
+                        break;
+                    }
                     let renewal = async {
                         match &writer_role {
                             WsRole::Host { room_uid, lease } => {
@@ -252,7 +255,7 @@ async fn handle_signaling_socket(
                             }
                         }
                     };
-                    let Some(next) = renew_until(&mut expires, lifetime, renewal).await else {
+                    let Some(next) = renew_until(&mut ping_interval, &mut expires, lifetime, renewal).await else {
                         let _ = tokio::time::timeout(
                             WS_SEND_DEADLINE,
                             ws_tx.send(Message::Close(None)),
@@ -393,6 +396,7 @@ fn heartbeat(registered: Instant) -> tokio::time::Interval {
 }
 
 async fn renew_until(
+    ping: &mut tokio::time::Interval,
     expires: &mut Instant,
     lifetime: Duration,
     renewal: impl std::future::Future<Output = Result<bool, ApiError>>,
@@ -405,10 +409,38 @@ async fn renew_until(
         }
         // After a store error leave time for an in-flight write before expiry.
         Ok(Err(_)) if Instant::now() + WS_SEND_DEADLINE < *expires => {
-            Some(*expires - WS_SEND_DEADLINE)
+            let cutoff = *expires - WS_SEND_DEADLINE;
+            if ping.deadline().into_std() >= cutoff {
+                ping.reset_after(Duration::from_secs(2));
+            }
+            Some(cutoff)
         }
         _ => None,
     }
+}
+
+#[tokio::test]
+async fn heartbeat_retries_before_the_cutoff_after_two_store_timeouts() {
+    let lifetime = Duration::from_secs(HOST_LEASE_TTL_SECS);
+    let registered = Instant::now() - Duration::from_secs(33);
+    let mut ping = heartbeat(registered);
+    ping.tick().await;
+    let mut expires = registered + lifetime;
+    let error = || std::future::ready(Err(ApiError::new(ErrorCode::ServiceUnavailable, "down")));
+    let cutoff = renew_until(&mut ping, &mut expires, lifetime, error())
+        .await
+        .unwrap();
+    assert_eq!(expires, registered + lifetime);
+    assert_eq!(cutoff, expires - WS_SEND_DEADLINE);
+    assert!(ping.deadline().into_std() < cutoff);
+
+    // A delayed renewal can leave the regular tick just inside the cutoff.
+    let regular = (cutoff - Duration::from_secs(1)).into();
+    ping.reset_at(regular);
+    renew_until(&mut ping, &mut expires, lifetime, error())
+        .await
+        .unwrap();
+    assert_eq!(ping.deadline(), regular);
 }
 
 #[tokio::test]
@@ -424,11 +456,11 @@ async fn store_errors_preserve_but_never_extend_the_signaling_lease() {
     let cutoff = expires - WS_SEND_DEADLINE;
     for _ in 0..2 {
         assert_eq!(
-            renew_until(&mut expires, lifetime, error()).await,
+            renew_until(&mut ping, &mut expires, lifetime, error()).await,
             Some(cutoff)
         );
     }
-    let renewed = renew_until(&mut expires, lifetime, ready(Ok(true)))
+    let renewed = renew_until(&mut ping, &mut expires, lifetime, ready(Ok(true)))
         .await
         .unwrap();
     assert_eq!(renewed, expires);
@@ -439,16 +471,24 @@ async fn store_errors_preserve_but_never_extend_the_signaling_lease() {
         tokio::time::sleep(Duration::from_millis(5)).await;
         Ok(true)
     };
-    assert!(renew_until(&mut late, lifetime, response).await.is_some());
+    assert!(renew_until(&mut ping, &mut late, lifetime, response)
+        .await
+        .is_some());
     assert_eq!(
-        renew_until(&mut expires, lifetime, error()).await,
+        renew_until(&mut ping, &mut expires, lifetime, error()).await,
         Some(renewed - WS_SEND_DEADLINE)
     );
     assert_eq!(
-        renew_until(&mut expires, lifetime, ready(Ok(false))).await,
+        renew_until(&mut ping, &mut expires, lifetime, ready(Ok(false))).await,
         None
     );
     expires = Instant::now();
-    assert_eq!(renew_until(&mut expires, lifetime, error()).await, None);
-    assert_eq!(renew_until(&mut expires, lifetime, pending()).await, None);
+    assert_eq!(
+        renew_until(&mut ping, &mut expires, lifetime, error()).await,
+        None
+    );
+    assert_eq!(
+        renew_until(&mut ping, &mut expires, lifetime, pending()).await,
+        None
+    );
 }
