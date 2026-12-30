@@ -140,7 +140,9 @@ const FLOW_CREDIT_GRANT_THRESHOLD = 256 * 1024; // Credit refresh every 256 KiB 
 const CONTROL_FEEDBACK_DELAY_MS = 150;
 const TCP_GAP_COALESCE_MS = 8;
 const TCP_SACK_THRESHOLD = 128 * 1024;
+const SMALL_FILE_BYTES = 64 * 1024;
 // File data only. Control, manifests and legacy transfers retain v1 framing.
+const DIRECT_FRAME_MIN_BYTES = 8 * 1024 * 1024;
 const DIRECT_FRAME_SCALE = 4;
 const DIRECT_MESSAGE_BYTES = DIRECT_FRAME_SCALE * (CHUNK_PAYLOAD_BYTES + FRAME_CRYPTO_OVERHEAD_BYTES);
 const DIRECT_PAYLOAD_BYTES = DIRECT_MESSAGE_BYTES - FRAME_CRYPTO_OVERHEAD_BYTES;
@@ -1367,7 +1369,7 @@ export class HostFileSender {
 	private shouldUseDirectFrames(route: ConnectionDetails, totalBytes: number): boolean {
 		// Keep the short-RTT fast start. Above it, adapt pacing and the
 		// outstanding window while keeping file offsets stable across lanes.
-		return this.peerSupportsDirectFrames && totalBytes >= 8 * 1024 * 1024 &&
+		return this.peerSupportsDirectFrames && totalBytes >= DIRECT_FRAME_MIN_BYTES &&
 			(route.connectionType === 'Local network' || route.connectionType === 'Direct P2P') &&
 			Number.isFinite(route.rttMs) && route.rttMs !== null && route.rttMs > 15 &&
 			this.canUseDirectFrames();
@@ -3293,10 +3295,13 @@ export class HostFileSender {
 				mOffset = end;
 				mIdx += 1n;
 			} while (mOffset < manifestBytes.byteLength);
-			// Wait for Receiver's authenticated `manifest_ready` (after OPFS/disk sink probe finishes)
-			// It handles frames in order, so a small transfer can follow its file list
-			// at once instead of a round trip later.
-			if (this.dedicatedControlLane || totalBytes >= ADAPTIVE_STRIPE_MIN_BYTES) await this.waitForManifestReady(dc);
+			// The ticket, resume rejection and manifest may still be queued when the first files arrive.
+			const firstBatch = Math.max(MAX_UNACKED_FRAMES, 1 + Math.ceil(SMALL_FILE_BYTES / chunkPayloadBytes));
+			const fitsQueue = Number(mIdx) + 2 + firstBatch <= MAX_QUEUED_RECEIVER_FRAMES;
+			if (this.dedicatedControlLane || totalBytes >= DIRECT_FRAME_MIN_BYTES ||
+				(totalBytes >= ADAPTIVE_STRIPE_MIN_BYTES && (!fitsQueue || files.some(f => f.size > SMALL_FILE_BYTES)))) {
+				await this.waitForManifestReady(dc);
+			}
 			if (this.cancelled) return;
 		}
 

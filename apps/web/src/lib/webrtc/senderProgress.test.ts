@@ -394,6 +394,24 @@ describe('receiver limits', () => {
 		await done;
 	});
 
+	it.each([
+		{ count: 80, size: 65536, maxMessageSize: 65536, expected: 42 },
+		{ count: 10000, size: 512, maxMessageSize: 512, expected: 0 }
+	])('starts $expected small files before manifest_ready within both queue budgets', async ({
+		count, size, maxMessageSize, expected
+	}) => {
+		const sender = new HostFileSender();
+		const dc = channel();
+		const files = items(Array(count).fill(size));
+		for (const f of files) f.relativePath = f.relativePath.padStart(100, 'a');
+		const connection = { ...pc, sctp: { maxMessageSize } } as RTCPeerConnection;
+		const done = sender.sendFiles(connection, dc as unknown as RTCDataChannel, session, files, () => {});
+		await vi.advanceTimersByTimeAsync(100);
+		expect(sent(dc, FRAME_FILE_COMPLETE)).toBe(expected);
+		sender.cancel();
+		await done;
+	});
+
 	it('sends no data of a large transfer until the receiver is ready, and gives up after 45 s', async () => {
 		const sender = new HostFileSender();
 		const dc = channel();
