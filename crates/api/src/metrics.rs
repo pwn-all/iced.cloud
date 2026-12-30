@@ -83,6 +83,7 @@ impl AppMetrics {
                     "bad_hello",
                     "relay_not_allowed",
                     "unauthorized",
+                    "store_unavailable",
                     "bad_ticket",
                     "ticket_conflict",
                     "relay_busy",

@@ -255,8 +255,19 @@ pub async fn relay_ws_handler(
         .on_upgrade(move |socket| handle_relay_socket(socket, guard, state, prefix))
 }
 
+fn host_refusal(code: ErrorCode) -> &'static str {
+    match code {
+        ErrorCode::ServiceUnavailable => "store_unavailable",
+        _ => "unauthorized",
+    }
+}
+
 async fn reject(metrics: &AppMetrics, mut socket: WebSocket, reason: &'static str) {
     metrics.record_relay_refusal(reason);
+    let reason = match reason {
+        "store_unavailable" => "relay_busy",
+        other => other,
+    };
     let _ = tokio::time::timeout(
         Duration::from_secs(2),
         socket.send(Message::Text(format!("{{\"error\":\"{reason}\"}}").into())),
@@ -310,7 +321,7 @@ async fn handle_relay_socket(
                 (Side::Host, ticket, Some(room))
             }
             Ok(_) => return reject(&state.metrics, socket, "relay_not_allowed").await,
-            Err(_) => return reject(&state.metrics, socket, "unauthorized").await,
+            Err(e) => return reject(&state.metrics, socket, host_refusal(e.code)).await,
         },
         RelayHello::Peer { ticket } => (Side::Peer, ticket, None),
     };
@@ -665,6 +676,16 @@ mod tests {
             forward(rx, tx, started, &AtomicU64::new(0), &AppMetrics::new()).await,
             "closed"
         );
+    }
+
+    #[test]
+    fn a_store_outage_does_not_count_as_an_unauthorized_relay_host() {
+        let metrics = AppMetrics::new();
+        metrics.record_relay_refusal(host_refusal(ErrorCode::ServiceUnavailable));
+        let body = metrics.render_prometheus(&Default::default(), 0);
+        assert!(body.contains("iced_relay_refusals_total{reason=\"unauthorized\"} 0\n"));
+        assert!(body.contains("iced_relay_refusals_total{reason=\"store_unavailable\"} 1\n"));
+        assert_eq!(host_refusal(ErrorCode::Unauthorized), "unauthorized");
     }
 
     #[test]
