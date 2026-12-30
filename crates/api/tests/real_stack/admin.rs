@@ -153,7 +153,12 @@ async fn moderation_preserves_resolved_reports_and_revokes_the_panel_session_on_
     assert_eq!(first["reports"].as_array().unwrap().len(), 1);
     let second = admin.get(&format!("{reports}?offset=1"), 200).await;
     let rid = first["reports"][0]["id"].as_str().unwrap();
-    assert_ne!(second["reports"][0]["id"], rid);
+    assert_eq!(second["reports"].as_array().unwrap().len(), 1);
+    let next_id = second["reports"][0]["id"].as_str().unwrap();
+    assert_ne!(next_id, rid);
+    let all = admin.get(&reports, 200).await;
+    assert_eq!(all["reports"][0]["id"], rid);
+    assert_eq!(all["reports"][1]["id"], next_id);
     let path = format!("{abuse}/{rid}");
     let note = json!({"status":"dismissed","moderator_notes":"reviewed"});
     let action = json!({"action":"block_link","moderator_notes":"blocked"});

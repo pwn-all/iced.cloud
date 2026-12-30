@@ -426,6 +426,15 @@ async fn publishing_counts_each_subscriber_once_even_with_repeated_channels() {
             })
         );
     }
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(2), first.recv())
+            .await
+            .unwrap(),
+        Some(BusEvent::Message {
+            channel: "b".into(),
+            payload: "shared".into()
+        })
+    );
     drop(first);
     tokio::time::timeout(Duration::from_secs(2), async {
         while bus.publish("a", "after drop").await.unwrap() != 0 {

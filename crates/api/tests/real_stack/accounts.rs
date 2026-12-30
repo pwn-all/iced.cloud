@@ -94,7 +94,8 @@ async fn passkey_sign_in_rotates_sessions_and_account_deletion_invalidates_other
     let Some((_serial, pool, valkey)) = connect_real_stack().await else {
         return;
     };
-    let client = Client::new(assemble_state(pool.clone(), valkey));
+    let state = assemble_state(pool.clone(), valkey);
+    let client = Client::new(state.clone());
     let repo = PgAccountRepository::new(pool);
     let key = Passkey::new();
     let handle = format!("ice_{}", &key.id.simple().to_string()[..16]);
@@ -119,6 +120,7 @@ async fn passkey_sign_in_rotates_sessions_and_account_deletion_invalidates_other
         .contains("Max-Age=604800"));
     let first = client.signed_in(&registered, "iced_account_session", "Path=/api/v1");
     assert_eq!(registered.body["handle"], handle);
+    assert_eq!(first.get("accounts/me", 200).await["handle"], handle);
     let id: Uuid = serde_json::from_value(registered.body["user_id"].clone()).unwrap();
     let records = repo.list_passkeys(id).await.unwrap();
     assert_eq!(records.len(), 1);
@@ -154,14 +156,18 @@ async fn passkey_sign_in_rotates_sessions_and_account_deletion_invalidates_other
     assert_eq!(login.body["user_id"], id.to_string());
     let updated = repo.list_passkeys(id).await.unwrap();
     assert!(updated[0].last_used_at.is_some());
-    assert_ne!(records[0].passkey_json, updated[0].passkey_json);
+    assert_eq!(records[0].passkey_json["cred"]["counter"], 0);
+    assert_eq!(updated[0].passkey_json["cred"]["counter"], 1);
     first.get("accounts/me", 401).await;
     client.post("accounts/login/finish", assertion, 401).await;
+    let mut settings = state.pow_settings.snapshot();
+    settings.registered_link_lifetime_days = 47;
+    state.pow_settings.update(settings);
     let me = second.get("accounts/me", 200).await;
     assert_eq!(me["csrf_token"], second.csrf);
     assert_eq!(me["display_name"], "Ice Bear");
     assert_eq!(me["passkey_count"], 1);
-    assert_eq!(me["max_link_lifetime_days"], 31);
+    assert_eq!(me["max_link_lifetime_days"], 47);
 
     let start = client
         .post("accounts/login/start", user.clone(), 200)
@@ -259,7 +265,7 @@ async fn invalid_or_withdrawn_credentials_never_issue_a_session() {
     let Some((_serial, pool, valkey)) = connect_real_stack().await else {
         return;
     };
-    let client = Client::new(assemble_state(pool.clone(), valkey.clone()));
+    let client = Client::new(assemble_state(pool.clone(), valkey));
     let repo = PgAccountRepository::new(pool.clone());
     let key = Passkey::new();
     let handle = key.id.simple().to_string();
