@@ -15,6 +15,26 @@ const encodeQr = vi.hoisted(() => vi.fn(async (_url: string) => '<svg/>'));
 vi.mock('qrcode', () => ({ default: { toString: encodeQr } }));
 
 describe('save folder', () => {
+	it('renews the prepared socket while the folder picker is open and joins on it', async () => {
+		let choose!: (folder: object) => void;
+		vi.stubGlobal('showDirectoryPicker', () => new Promise((resolve) => choose = resolve));
+		fetchMock.mockResolvedValueOnce(json(ADMISSION));
+		await open();
+		await submitPin();
+		const first = lastSocket();
+		first.open();
+		await vi.advanceTimersByTimeAsync(10000);
+		expect(first.readyState).toBe(FakeSocket.CLOSED);
+		const next = lastSocket();
+		next.open();
+		expect(next.sent).toEqual([]);
+		choose({ name: 'Inbox' });
+		await settle();
+		expect(next.types()).toContain('auth_peer');
+		await vi.advanceTimersByTimeAsync(1000);
+		expect(lastSocket()).toBe(next);
+	});
+
 	it('explains a denied write permission and joins after a writable choice', async () => {
 		const queryPermission = vi.fn().mockResolvedValueOnce('denied').mockResolvedValueOnce('granted');
 		const picker = vi.fn().mockResolvedValue({ name: 'Inbox', queryPermission });
