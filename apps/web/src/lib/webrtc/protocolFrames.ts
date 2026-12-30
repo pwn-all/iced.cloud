@@ -42,7 +42,7 @@ export const DIRECT_MIN_HIGH_WATER = 256 * 1024; // 256 KiB floor on direct path
 export const DIRECT_INIT_HIGH_WATER = 512 * 1024; // 512 KiB cold-start on direct/LAN
 export const DIRECT_MAX_HIGH_WATER = 2 * 1024 * 1024; // 2 MiB ceiling per lane for high-throughput LAN
 
-export const MAX_SACK_BITMAP_CHUNKS = 1024; // Up to 128 raw bytes covering 1024 out-of-order slots
+export const MAX_SACK_BITMAP_CHUNKS = 1032; // The 16 MiB relay window holds 1,028 legacy payloads.
 export const MAX_REORDER_WINDOW_CHUNKS = 256; // ~4 MiB mobile / ~8 MiB desktop bounded reorder cap
 export const HASH_SLICE_BYTES = 1024 * 1024;
 
