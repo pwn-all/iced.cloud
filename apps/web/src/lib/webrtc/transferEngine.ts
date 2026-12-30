@@ -5648,20 +5648,22 @@ export class ReceiverFileSaver {
  */
 const DOWNLOAD_BURST = 10;
 const DOWNLOAD_BURST_MS = 1_100;
-let burstStart = 0;
-let burstCount = 0;
+const downloadTimes: number[] = [];
 async function saveAsDownload(url: string, path: string): Promise<void> {
-	if (burstCount >= DOWNLOAD_BURST) {
-		const wait = Math.min(DOWNLOAD_BURST_MS, burstStart + DOWNLOAD_BURST_MS - performance.now());
-		if (wait > 0) await new Promise<void>((resolve) => unthrottledSetTimeout(resolve, wait));
-		burstCount = 0;
+	while (downloadTimes.length >= DOWNLOAD_BURST) {
+		const age = performance.now() - downloadTimes[0];
+		if (age < 0 || age >= DOWNLOAD_BURST_MS) {
+			downloadTimes.shift();
+			break;
+		}
+		await new Promise<void>((resolve) => unthrottledSetTimeout(resolve, Math.ceil(DOWNLOAD_BURST_MS - age)));
 	}
-	if (burstCount++ === 0) burstStart = performance.now();
 	const a = document.createElement('a');
 	a.href = url;
 	a.download = path.split('/').pop() || 'download';
 	document.body.appendChild(a);
 	try {
+		downloadTimes.push(performance.now());
 		a.click();
 	} finally {
 		a.remove();

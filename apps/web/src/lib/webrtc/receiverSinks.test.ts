@@ -366,6 +366,27 @@ describe('temporary files in browser storage', () => {
 		await vi.advanceTimersByTimeAsync(60_000);
 	});
 
+	it('spaces concurrent downloads after a long gap between files', async () => {
+		vi.stubGlobal('navigator', { userAgent: 'desktop' });
+		vi.useFakeTimers();
+		const at: number[] = [];
+		vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => { at.push(performance.now()); });
+		const save = async () => {
+			const rx = receiver(null, { 'a.txt': 'x' });
+			await rx.start();
+			await rx.chunk();
+			await rx.finish();
+		};
+		await vi.advanceTimersByTimeAsync(5_000);
+		await save();
+		await vi.advanceTimersByTimeAsync(5_000);
+		const done = Promise.all(Array.from({ length: 21 }, save));
+		await vi.advanceTimersByTimeAsync(3_000);
+		await done;
+		expect(at).toHaveLength(22);
+		for (let i = 10; i < at.length; i++) expect(at[i] - at[i - 10]).toBeGreaterThan(1_000);
+	});
+
 	it('does nothing without Web Locks, because it could not tell a live file from a leftover', async () => {
 		vi.stubGlobal('navigator', { storage: { getDirectory: async () => opfs } });
 		opfs.files.set('iced_rx_1_1', 'maybe live');
