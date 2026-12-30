@@ -2091,7 +2091,7 @@
 					firstChecks ??= (async () => {
 						let route = await readRoute();
 						// A small transfer can afford to believe the first answer.
-						for (let i = 0; i < 2 && lowestRtt > (small ? Number.MAX_VALUE : LOSSY_DIRECT_RTT_MS); i++) {
+						for (let i = 0; i < 2 && !small && lowestRtt > LOSSY_DIRECT_RTT_MS; i++) {
 							if (opened || hostPcs.get(peerId) !== pc) break;
 							await new Promise<void>((r) => after(r, 60));
 							route = await readRoute();
