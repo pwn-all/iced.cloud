@@ -4472,6 +4472,7 @@ export class ReceiverFileSaver {
 	private pendingDecryptCount = 0;
 	private queuedWireBytes = 0;
 	private queuedFrameCount = 0;
+	private bulkReceiptPending = false;
 
 	// Per-lane decrypt queues run in parallel in Crypto Worker; sinkQueue serializes file/reorder state
 	private laneDecryptQueues = new Map<number, Promise<void>>();
@@ -4796,12 +4797,14 @@ export class ReceiverFileSaver {
 		}
 		const reservedBytes = wire.byteLength;
 		this.queuedFrameCount += 1;
+		if (laneId > 0) this.bulkReceiptPending = true;
 		this.queuedWireBytes += reservedBytes;
 		let released = false;
 		const releaseBudget = () => {
 			if (released) return;
 			released = true;
 			this.queuedFrameCount = Math.max(0, this.queuedFrameCount - 1);
+			if (!this.queuedFrameCount) this.bulkReceiptPending = false;
 			this.queuedWireBytes = Math.max(0, this.queuedWireBytes - reservedBytes);
 		};
 
@@ -5004,7 +5007,8 @@ export class ReceiverFileSaver {
 	sendRelayReceipt(totals: Record<string, number>): void {
 		const dc = this.activePrimaryDc;
 		const session = this.activePrimarySession;
-		if (!this.relayLimits || !dc || !session) return;
+		// After the bulk ACK, ordered files can use every slot in the host control queue.
+		if (!this.relayLimits || !this.bulkReceiptPending || !dc || !session) return;
 		void this.sendPrimaryControlJson(dc, session, { type: 'rx_receipt', lane_rx_bytes: totals }).catch(() => {});
 	}
 
@@ -5097,6 +5101,7 @@ export class ReceiverFileSaver {
 		this.expectedChunkIndex = 0;
 		this.pendingFileCompleteId = 0;
 		this.completedFileIds.add(entry.file_id);
+		this.bulkReceiptPending = false;
 
 		const completedAll =
 			this.completedFileIds.size === this.manifest.entries.length &&

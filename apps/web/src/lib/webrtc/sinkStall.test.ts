@@ -97,8 +97,11 @@ async function transfer({ route, stallMs = 0, deadLanes = [], receipts = true }:
 		readyState: 'open', bufferedAmount: 0, bufferedAmountLowThreshold: 0, send, close: () => {}
 	}) as unknown as RTCDataChannel & { bufferedAmount: number };
 
-	const feedback = channel((wire) => setTimeout(() =>
-		jobs.push(sender.handleReceiverControlFrame(crypto, wire).catch((e) => errors.push(String(e)))), rttMs / 2));
+	let controlReceipts = 0;
+	const feedback = channel((wire) => {
+		if (JSON.parse(new TextDecoder().decode(wire.subarray(overhead))).type === 'rx_receipt') controlReceipts++;
+		setTimeout(() => jobs.push(sender.handleReceiverControlFrame(crypto, wire).catch((e) => errors.push(String(e)))), rttMs / 2);
+	});
 	const hostProbe = channel(() => {});
 	const probe = channel((data) => setTimeout(() => hostProbe.onmessage?.({ data } as unknown as MessageEvent), rttMs / 2));
 	if (relayControl) {
@@ -172,7 +175,7 @@ async function transfer({ route, stallMs = 0, deadLanes = [], receipts = true }:
 		}).catch((e) => errors.push(e.message)).then(() => { done = performance.now(); });
 	while (!done && performance.now() - started < 120_000) await vi.advanceTimersByTimeAsync(20);
 	await sending;
-	return { errors, intact, written, duplicateBytes, replaced };
+	return { errors, intact, written, duplicateBytes, replaced, controlReceipts };
 }
 
 afterEach(() => vi.useRealTimers());
@@ -199,6 +202,11 @@ it('sends receipts on arrival despite a late timer and flushes the last frame on
 it('waits out a 15 s disk stall with control and both bulk lanes on the WebSocket relay', async () => {
 	const result = await transfer({ route: 'relay-control', stallMs: 15_000 });
 	expect(result).toMatchObject({ errors: [], intact: true, written: SIZE, replaced: [], duplicateBytes: 0 });
+});
+
+it('leaves the host ACK queue free of control receipts when the disk keeps up', async () => {
+	const result = await transfer({ route: 'relay-control' });
+	expect(result).toMatchObject({ errors: [], written: SIZE, controlReceipts: 0 });
 });
 
 describe.each(['direct', 'relay'] as const)('receiver disk on a %s path', (route) => {
