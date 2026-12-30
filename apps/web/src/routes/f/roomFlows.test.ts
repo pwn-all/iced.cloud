@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import { AdaptiveLaneController } from '@lib/webrtc/adaptiveLanes';
-import { FRAME_FILE_CHUNK, FRAME_FILE_COMPLETE, ReceiverFileSaver, setPendingHostRoom } from '@lib/webrtc/transferEngine';
+import { FRAME_CONTROL, FRAME_FILE_CHUNK, FRAME_FILE_COMPLETE, ReceiverFileSaver, setPendingHostRoom } from '@lib/webrtc/transferEngine';
 import {
 	ADMISSION, FakeChannel, FakePeerConnection, FakeSocket, HOST, alertText, atForm, authenticate, button, click, fetchMock, json, lastRoom, lastSocket,
 	FILE_SIZE, chunkFrame, confirmed, connect, control, crypto, encodeFrame, engine, handshake, hello, interrupted, join, joined, leaveRoom,
@@ -441,6 +441,14 @@ function hostLane(id: number) {
 }
 
 describe('host signaling', () => {
+	it('explains why the host cancelled when a receiver sends invalid control JSON', async () => {
+		const { dc } = await sending();
+		await dc.receive(encodeFrame(FRAME_CONTROL, new TextEncoder().encode('{')));
+		expect(dc.readyState).toBe('closed');
+		expect(alertText()).toMatch(/JSON/i);
+		expect(text()).toContain('stop=control_error');
+	});
+
 	it('rejects stale answers and candidates and drains the right ICE queue for each answer', async () => {
 		const { ws, primary } = await hostBulk();
 		const { pc } = hostLane(1);

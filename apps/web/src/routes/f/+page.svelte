@@ -2089,8 +2089,10 @@
 
 			hostSenders.set(peerId, sender);
 
+			let controlFailed = false;
 			const abortHostCtrl = (err: Error) => {
 				if (hostPcs.get(peerId) !== pc) return;
+				controlFailed = true;
 				sender.cancel('control_error');
 				errorMsg = err.message || 'Invalid receiver control frame — transfer aborted.';
 				try {
@@ -2374,8 +2376,10 @@
 					}
 				} catch (err) {
 					if (hostDcs.get(peerId) === dc) {
-						errorMsg =
-							err instanceof Error ? err.message : 'Transfer interrupted — awaiting peer reconnect.';
+						// Cancelling the sender also rejects sendFiles. Keep the control error that caused it.
+						if (!controlFailed) {
+							errorMsg = err instanceof Error ? err.message : 'Transfer interrupted — awaiting peer reconnect.';
+						}
 						await loseControlPath();
 					}
 				} finally {
