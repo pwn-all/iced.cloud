@@ -133,6 +133,13 @@ nginx_headers() {
   done
 }
 
+nginx_compression() {
+  local site="${APP}/infrastructure/nginx/iced.cloud.conf"
+  grep -qxF '    gzip on;' "${site}" &&
+    grep -qxF '    gzip_vary on;' "${site}" &&
+    grep -qxF '    gzip_types application/json application/manifest+json;' "${site}"
+}
+
 quic_buffers() {
   local host="${APP}/infrastructure/sysctl/99-iced-wss.conf" setting limit
   for setting in rmem_max wmem_max; do
@@ -187,6 +194,7 @@ fresh
 check "the host and both relay services have WAN TCP settings" relay_tuning
 check "Nginx keeps slow web responses off disk and streams relay frames" nginx_buffers
 check "Nginx sends one copy of each shared API header" nginx_headers
+check "Nginx varies compressed pages and covers JSON and the manifest" nginx_compression
 check "Caddy can request both 7 MiB QUIC buffers" quic_buffers
 check "Caddy can reuse upstream ports across the Docker bridge" caddy_ports
 check "first run succeeds" run --domain one.example --profile large
