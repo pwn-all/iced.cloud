@@ -389,3 +389,95 @@ async fn late_opens_cannot_recreate_analytics_after_permanent_deletion() {
         .is_none());
     assert!(matches!(write, Err(iced_storage::StorageError::NotFound)));
 }
+
+async fn check_analytics_buckets(repo: &dyn iced_storage::LinkRepository) {
+    use iced_storage::AnalyticsGranularity::{Day, Hour, Minute};
+    let id = super::super::insert_link(repo, Duration::hours(1)).await;
+    let midnight = Utc::now()
+        .date_naive()
+        .and_hms_opt(0, 0, 0)
+        .unwrap()
+        .and_utc();
+    let first = successful_open(&id, midnight - Duration::seconds(1));
+    let blocked = AnalyticsEvent {
+        successful_open: false,
+        allowed_request: false,
+        blocked_request: true,
+        rejected_bot: true,
+        country: Some("AU".into()),
+        ..successful_open(&id, midnight + Duration::seconds(59))
+    };
+    for event in [
+        blocked,
+        first,
+        successful_open(&id, midnight + Duration::minutes(1)),
+        successful_open(&id, midnight + Duration::hours(1)),
+    ] {
+        repo.record_analytics(event).await.unwrap();
+    }
+
+    for (unit, expected) in [
+        (Minute, vec![(-1, 1, 0), (0, 0, 1), (1, 1, 0), (60, 1, 0)]),
+        (Hour, vec![(-60, 1, 0), (0, 1, 1), (60, 1, 0)]),
+        (Day, vec![(-1440, 1, 0), (0, 2, 1)]),
+    ] {
+        let summary = repo.get_analytics(&id, unit).await.unwrap().unwrap();
+        assert_eq!(summary.granularity, unit);
+        assert_eq!(summary.direct_traffic, 3);
+        assert_eq!(summary.rejected_bot_requests, 1);
+        assert_eq!(summary.countries.len(), 1);
+        assert_eq!(summary.countries[0].label, "DE");
+        assert_eq!(summary.countries[0].count, 3);
+        assert_eq!(summary.timeseries.len(), expected.len());
+        for (bucket, (minutes, opens, denied)) in summary.timeseries.iter().zip(expected) {
+            assert_eq!(bucket.bucket_start, midnight + Duration::minutes(minutes));
+            assert_eq!(bucket.bucket_hour, bucket.bucket_start);
+            assert_eq!(bucket.successful_opens, opens);
+            assert_eq!(bucket.blocked_requests, denied);
+        }
+    }
+}
+
+#[tokio::test]
+async fn memory_rolls_up_opens_and_blocks_across_utc_midnight() {
+    check_analytics_buckets(&iced_storage::MemoryLinkRepository::new()).await;
+}
+
+#[tokio::test]
+async fn postgres_rolls_up_opens_and_blocks_across_utc_midnight() {
+    let Some((_serial, pool, _)) = connect_real_stack().await else {
+        return;
+    };
+    check_analytics_buckets(&iced_storage::PgLinkRepository::new(pool)).await;
+}
+
+#[tokio::test]
+async fn new_labels_over_the_limit_share_a_bucket_but_known_labels_keep_counting() {
+    use iced_storage::{AnalyticsGranularity, LinkRepository, MemoryLinkRepository};
+    let repo = MemoryLinkRepository::new();
+    let id = super::super::insert_link(&repo, Duration::hours(1)).await;
+    let mut event = successful_open(&id, Utc::now());
+    event.is_direct = false;
+    for label in (0..502).chain([0, 499]) {
+        event.referrer_host = Some(format!("r{label}.example"));
+        repo.record_analytics(event.clone()).await.unwrap();
+    }
+    let summary = repo
+        .get_analytics(&id, AnalyticsGranularity::Hour)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(summary.referrers.len(), 501);
+    let count = |label| {
+        summary
+            .referrers
+            .iter()
+            .find(|r| r.label == label)
+            .map(|r| r.count)
+    };
+    assert_eq!(count("other"), Some(2));
+    assert_eq!(count("r0.example"), Some(2));
+    assert_eq!(count("r499.example"), Some(2));
+    assert_eq!(count("r500.example"), None);
+    assert_eq!(summary.countries[0].count, 504);
+}
