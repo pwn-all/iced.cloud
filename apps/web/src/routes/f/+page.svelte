@@ -214,7 +214,7 @@
 	const hostPeerQueues = new Map<string, Promise<void>>();
 	const RESUME_TICKET_TTL_MS = 600_000; // A resume ticket lasts 10 minutes from the end of its connection
 	const RECEIVER_RECONNECT_GRACE_MS = RESUME_TICKET_TTL_MS;
-	type HostResumeTicket = { ticket: string; peerId: string; expiresAt: number; paused: boolean };
+	type HostResumeTicket = { ticket: string; peerId: string; expiresAt: number; paused: boolean; timer?: ReturnType<typeof setTimeout> };
 	const hostResumeTickets = new Map<string, HostResumeTicket>();
 	const hostPeerResumeExpected = new Map<string, HostResumeTicket>();
 	// Receivers that hold a checkpoint this page cannot verify, for example after a reload.
@@ -672,10 +672,17 @@
 		}
 	}
 
+	function expireHostTicket(entry: HostResumeTicket) {
+		if (entry.expiresAt !== Infinity || !hostResumeTickets.has(entry.ticket)) return;
+		entry.expiresAt = Date.now() + RESUME_TICKET_TTL_MS;
+		entry.timer = setTimeout(pruneExpiredResumeTickets, RESUME_TICKET_TTL_MS);
+	}
+
 	function pruneExpiredResumeTickets() {
 		const now = Date.now();
 		for (const [key, entry] of hostResumeTickets.entries()) {
 			if (entry.expiresAt <= now) {
+				clearTimeout(entry.timer);
 				hostResumeTickets.delete(key);
 				if (!hasResumeTicket(entry.peerId)) updatePeer(entry.peerId, { mayReturn: false });
 			}
@@ -694,6 +701,7 @@
 	function revokeHostTicketsForPeer(peerId: string) {
 		for (const [key, entry] of hostResumeTickets.entries()) {
 			if (entry.peerId === peerId) {
+				clearTimeout(entry.timer);
 				hostResumeTickets.delete(key);
 			}
 		}
@@ -954,6 +962,7 @@
 		clearHostReconnectTimer();
 		clearReceiverPingTimer();
 		clearReceiverReconnectTimers();
+		for (const entry of hostResumeTickets.values()) clearTimeout(entry.timer);
 		hostResumeTickets.clear();
 		hostPeerResumeExpected.clear();
 		receiverResumeTicket = null;
@@ -1321,9 +1330,9 @@
 					if (previous === fromPeer) break;
 					// The receiver uses this ticket until a new connection delivers the next
 					// one, so it stays valid. Any other ticket of the transfer is void.
-					revokeHostTicketsForPeer(previous);
 					matchedEntry.peerId = fromPeer;
-					hostResumeTickets.set(matchedTicket, matchedEntry);
+					expireHostTicket(matchedEntry);
+					revokeHostTicketsForPeer(previous);
 					cleanupPeer(previous);
 					updatePeer(previous, { stage: 'disconnected', mayReturn: false, telemetry: null, connError: null });
 					hostPeerResumeExpected.set(fromPeer, matchedEntry);
@@ -2267,9 +2276,8 @@
 						await loseControlPath();
 					}
 				} finally {
-					ticketEntry.expiresAt = Date.now() + RESUME_TICKET_TTL_MS;
+					expireHostTicket(ticketEntry);
 					showWhetherPeerMayReturn(peerId);
-					setTimeout(pruneExpiredResumeTickets, RESUME_TICKET_TTL_MS);
 					// A prior transfer can finish unwinding after a new attempt.
 					if (hostPcs.get(peerId) === pc) {
 						hostSenders.delete(peerId);

@@ -1039,6 +1039,19 @@ describe('sending over the relay', () => {
 		}
 	});
 
+	it('expires a handed-over relay ticket if the next connection never opens', async () => {
+		const { ws, ticket } = await sendingStream();
+		await authenticate(ws, 'p2');
+		await ws.receive(proof(ticket));
+		await ws.receive({ type: 'peer_disconnected', peer_id: 'p2' });
+		expect(button('End Transfer')).toBeDefined();
+		await vi.advanceTimersByTimeAsync(600001);
+		expect(button('End Transfer')).toBeUndefined();
+		await authenticate(ws, 'p3');
+		await ws.receive({ ...proof(ticket), from_peer_id: 'p3' });
+		expect(ws.last('host_approve_peer')).toMatchObject({ peer_id: 'p2' });
+	});
+
 	it('does not select a relay by rotating while a returning peer is trying ICE', async () => {
 		const { ws, lanes, ticket } = await sendingStream();
 		await authenticate(ws, 'p2');
