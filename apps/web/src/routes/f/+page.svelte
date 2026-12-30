@@ -1952,6 +1952,12 @@
 					clearEmptyRemoteTimer(peerId);
 					void warmSelectedRelay();
 					// Data can start now over a long route instead of after DTLS and SCTP.
+					firstChecks ??= (async () => {
+						for (let i = 0; i < 4; i++) {
+							await readRoute();
+							await new Promise((r) => setTimeout(r, 60));
+						}
+					})();
 					if (mayLeaveDirect) void detectConnectionDetails(pc).then((path) => {
 						if (relaySuitsRoute(path)) void useRelayControl?.();
 					});
@@ -2043,6 +2049,16 @@
 				};
 			}
 
+			// One late answer, from a phone that wakes its radio, must not send a large transfer
+			// between neighbours through the server. ICE sends its first three checks within
+			// 100 ms, usually before the channel opens. The lowest of them counts.
+			let lowestRtt = Infinity;
+			const readRoute = async () => {
+				const route = await detectConnectionDetails(pc);
+				lowestRtt = Math.min(lowestRtt, route.rttMs ?? Infinity);
+				return Number.isFinite(lowestRtt) ? { ...route, rttMs: lowestRtt } : route;
+			};
+			let firstChecks: Promise<void> | null = null;
 			const beginTransfer = async () => {
 				if (hostPcs.get(peerId) !== pc) return;
 				opened = true;
@@ -2051,13 +2067,10 @@
 				const viaRelay = relayControlled.has(pc);
 				if (!viaRelay) void relayControl.then((channel) => channel?.close());
 
-				let details = await detectConnectionDetails(pc);
-				// One late answer, from a phone that wakes its radio, must not send a large
-				// transfer between neighbours through the server. The lowest of three counts.
-				for (let i = 0; i < 2 && useDedicatedControlPlane && details.transportDetail === 'UDP' && relaySuitsRoute(details); i++) {
-					await new Promise((r) => setTimeout(r, 100));
-					const next = await detectConnectionDetails(pc);
-					details = { ...next, rttMs: Math.min(next.rttMs ?? Infinity, details.rttMs ?? Infinity) };
+				let details = await readRoute();
+				if (useDedicatedControlPlane && !viaRelay && relaySuitsRoute(details)) {
+					await firstChecks;
+					details = await readRoute();
 				}
 				if (hostPcs.get(peerId) !== pc || hostActiveAttempt.get(peerId) !== attemptId) return;
 				const winnerStage = viaRelay ? 'turn' : mapConnTypeToStage(details.connectionType, includeTcpTurn ? 'turn' : 'p2p');
@@ -2213,7 +2226,7 @@
 										if (relayProven.has(pc)) setTimeout(() => {
 											if (hostPcs.get(peerId) === pc && !sender.bulkDeliveryComplete() &&
 												!hostRelayLanes.get(peerId)?.has(laneId) &&
-												hostLaneDcs.get(peerId)?.get(laneId)?.readyState !== 'open') replace(laneId, reason);
+												hostLaneDcs.get(peerId)?.get(laneId)?.readyState !== 'open') replace(laneId, 'relay_closed');
 										}, 3_000);
 									});
 								} else {

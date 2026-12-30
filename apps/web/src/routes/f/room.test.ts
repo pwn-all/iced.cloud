@@ -1210,7 +1210,7 @@ describe('control lane over the relay', () => {
 		await connected(pc);
 		expect(relay.frames).toEqual([]);
 		pc.main.open();
-		await vi.advanceTimersByTimeAsync(200);
+		await vi.advanceTimersByTimeAsync(300);
 		expect(pc.main.log()).toEqual(expect.arrayContaining(['manifest', 'relay_offer']));
 	});
 
@@ -1221,6 +1221,8 @@ describe('control lane over the relay', () => {
 		pc.main.open();
 		await settle();
 		Object.assign(pc, { getStats: route(0.004) });
+		await vi.advanceTimersByTimeAsync(60);
+		Object.assign(pc, { getStats: route(0.2) });
 		await vi.advanceTimersByTimeAsync(200);
 		expect(pc.main.log()).toContain('manifest');
 		expect(pc.main.log()).not.toContain('relay_offer');
