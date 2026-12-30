@@ -508,6 +508,8 @@ pub struct SignalingHub {
     bus_resyncs: AtomicU64,
     #[cfg(test)]
     fail_next_peer_read: std::sync::atomic::AtomicBool,
+    #[cfg(test)]
+    lose_peer_cas_reply: std::sync::atomic::AtomicBool,
 }
 
 impl SignalingHub {
@@ -548,6 +550,8 @@ impl SignalingHub {
             bus_resyncs: AtomicU64::new(0),
             #[cfg(test)]
             fail_next_peer_read: Default::default(),
+            #[cfg(test)]
+            lose_peer_cas_reply: Default::default(),
         }
     }
 
@@ -1361,7 +1365,8 @@ impl SignalingHub {
             ClientSignal::RtcOffer {
                 lane_id: None | Some(0),
                 ..
-            } => HostCheckRetry::Bounded,
+            }
+            | ClientSignal::CryptoServerHello { .. } => HostCheckRetry::Bounded,
             ClientSignal::HostRejectPeer { .. } => HostCheckRetry::AfterFirstRead,
             _ => HostCheckRetry::Never,
         }
@@ -1480,6 +1485,12 @@ impl SignalingHub {
                 .map_err(|_| {
                     ApiError::new(ErrorCode::ServiceUnavailable, "Room store unavailable.")
                 })? {
+                #[cfg(test)]
+                PeerCasOutcome::Applied
+                    if self.lose_peer_cas_reply.swap(false, Ordering::Relaxed) =>
+                {
+                    return Err(ApiError::new(ErrorCode::ServiceUnavailable, "timeout"));
+                }
                 PeerCasOutcome::Applied => return Ok((rec, out)),
                 PeerCasOutcome::FencedOut => {
                     let current = self.room_service.get_host_lease(room_uid).await;
@@ -1998,19 +2009,19 @@ impl SignalingHub {
                 )
                 .await;
         }
-        let (lease, lease_json) =
-            Self::verify_host_generation(retry, host_generation, read, |json| async { Ok(json) })
-                .await?;
         let lease_key = room_host_lease_key(room_uid);
-        let host_fence = Some((lease_key.as_str(), lease_json.as_str()));
-
-        match signal {
-            ClientSignal::CryptoServerHello {
-                to_peer_id,
-                payload,
-            } => {
-                let (peer, _) = self
-                    .mutate_peer_cas(room_uid, &to_peer_id, host_fence, |p| {
+        if let ClientSignal::CryptoServerHello {
+            to_peer_id,
+            payload,
+        } = signal
+        {
+            let (lease, (peer, ())) = Self::verify_host_generation(
+                retry,
+                host_generation,
+                read,
+                async |lease_json: String| {
+                    let host_fence = Some((lease_key.as_str(), lease_json.as_str()));
+                    self.mutate_peer_cas(room_uid, &to_peer_id, host_fence, |p| {
                         if p.stage != PeerAuthStage::Authenticating {
                             return Err(ApiError::new(
                                 ErrorCode::Forbidden,
@@ -2020,22 +2031,31 @@ impl SignalingHub {
                         p.received_server_hello = true;
                         Ok(())
                     })
-                    .await?;
-                let sent = self
-                    .route_to_peer(
-                        room_uid,
-                        &peer,
-                        ServerSignal::CryptoServerHello {
-                            from_peer_id: lease.host_peer_id,
-                            payload,
-                        },
-                    )
-                    .await;
-                if sent.is_err() {
-                    self.abandon_admission(room_uid, &to_peer_id).await;
-                }
-                sent
+                    .await
+                },
+            )
+            .await?;
+            let sent = self
+                .route_to_peer(
+                    room_uid,
+                    &peer,
+                    ServerSignal::CryptoServerHello {
+                        from_peer_id: lease.host_peer_id,
+                        payload,
+                    },
+                )
+                .await;
+            if sent.is_err() {
+                self.abandon_admission(room_uid, &to_peer_id).await;
             }
+            return sent;
+        }
+        let (lease, lease_json) =
+            Self::verify_host_generation(retry, host_generation, read, |json| async { Ok(json) })
+                .await?;
+        let host_fence = Some((lease_key.as_str(), lease_json.as_str()));
+
+        match signal {
             ClientSignal::HostAuthOutcome {
                 peer_id,
                 authenticated,
@@ -4088,6 +4108,24 @@ mod tests {
             .await
             .unwrap();
         assert!(matches!(next(&mut rx).await, ServerSignal::RtcOffer { .. }));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn server_hello_cas_is_idempotent_after_a_lost_reply_and_dispatches_once() {
+        let c = TwoReplicas::start().await;
+        let room = c.host_room().await;
+        let (peer, mut rx) = c.join_on(&c.host_hub, &room, "198.51.100.11", 8).await;
+        c.host_hub
+            .lose_peer_cas_reply
+            .store(true, Ordering::Relaxed);
+        c.host_sends(&room, server_hello(&peer)).await.unwrap();
+        let (_, record) = c.host_hub.load_live_peer(&room.uid, &peer).await.unwrap();
+        assert!(record.received_server_hello);
+        assert!(matches!(
+            next(&mut rx).await,
+            ServerSignal::CryptoServerHello { .. }
+        ));
         assert!(rx.try_recv().is_err());
     }
 
