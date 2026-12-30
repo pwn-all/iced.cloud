@@ -43,7 +43,7 @@
 
 **🧊 File rooms** send files and folders over WebRTC. Share the room link and PIN separately, compare the verification codes, then approve the receiver. Both browsers stay online. The service stores no file copies.
 
-Direct connections are used on local and nearby paths. Hosted relays are **on by default**. A TURN relay can forward encrypted traffic when no direct path works. On networks without UDP, on routes with a round trip above about 50 ms, and for small transfers when no direct connection is ready at once, the files move over the API's WebSocket relay (shown as **Secure Relay · WebSocket**). Internet packet reordering slows browser SCTP on long routes, so the relay forwards the same end-to-end encrypted frames much faster while seeing traffic timing, volume, and the number and size of the files. Turn relays off in File Sharing Settings, or choose your own TURN server, to exclude both. STUN may still see your public IP. [Connection modes](docs/architecture/BROWSER_COMPATIBILITY.md)
+Direct connections are used on local and nearby paths. Hosted relays are **on by default**. A transfer runs either completely over WebRTC (direct or TURN) or completely over the API's WebSocket relay (shown as **Secure Relay · WebSocket**), which takes long routes and transfers for which no direct connection is ready in time. The relay forwards end-to-end encrypted frames as a single stream without storing them and sees only client addresses, timing, and total volume, not file names, contents, or the number of files. Turn relays off in File Sharing Settings, or choose your own TURN server, to exclude both. STUN may still see your public IP. [Connection modes](docs/architecture/BROWSER_COMPATIBILITY.md)
 
 The browser combines SPAKE2, X25519 and ML-KEM-768 for the handshake and uses XChaCha20-Poly1305 for file encryption. The project has not undergone an independent cryptographic audit. [Protocol](docs/crypto-protocol/CRYPTO_PROTOCOL.md) · [Threat model](docs/threat-model/THREAT_MODEL.md) · [Security policy](SECURITY.md)
 
@@ -56,7 +56,7 @@ curl -fsSLo install.sh https://raw.githubusercontent.com/pwn-all/iced.cloud/main
 sudo bash install.sh --mode docker
 ```
 
-The installer sets up the API, web client, PostgreSQL, Valkey and automatic HTTPS, with STUN only. The API includes the WebSocket relay for long routes, small transfers and networks without UDP, so transfers work there without TURN. Add a TURN service separately if you want relayed WebRTC connections as well.
+The installer sets up the API, web client, PostgreSQL, Valkey and automatic HTTPS, with STUN only. The API includes the WebSocket relay for long routes and networks without UDP, so transfers work there without TURN. Add a TURN service separately if you want relayed WebRTC connections as well.
 
 [Native binaries and installer flags](docs/deployment/INSTALL.md) · [Operations](docs/deployment/DEPLOYMENT.md) · [High availability](docs/deployment/HIGH_AVAILABILITY.md)
 
@@ -68,7 +68,7 @@ For a standalone client, open [GitHub Pages](https://pwn-all.github.io/iced.clou
 
 All **20 transfers of 500 MiB** passed SHA-256 in a separate high-latency test with two concurrent pairs. The [test report](docs/architecture/BENCHMARKS.md) also covers six unsuccessful attempts in the German route study.
 
-On a phone in 5G roaming without UDP, a 64 MiB file took **77 s** at the start of the 16 December work, **31.5 s** with TURN fixes and eight WebRTC lanes and **20.5 s** over the WebSocket relay. Against iced.cloud from a second server with 300 ms and no UDP, 150 MiB took 26.6 s instead of 103 s. [Rate control and relay study](docs/architecture/P2P-RATE.md)
+Through a copy of the service in Germany (headless Chromium on servers, click on Send to saved file, median of three runs), the WebSocket relay delivered 200 KB in **0.18 s** (Germany to US) to **0.57 s** (Brazil to Germany), 10 MB in **0.52 to 2.25 s**, and 64 MB in **1.55 s** (Germany to US, 35 s in version 1.2.0) to **4.34 s** (US to India; India to Brazil took **3.75 s**, compared with 34 s and two of three runs failing in 1.2.0). Twenty photos (87 MiB) from India to Brazil took **6.3 s** (15.5 s in 1.2.0). After an outage of 8 to 30 s, data flowed again within 1.6 to 2.2 s, and within 1.75 s after an API restart. [Rate control and relay study](docs/architecture/P2P-RATE.md)
 
 [Direct P2P comparison](docs/architecture/P2P.md) · [Sharing services](docs/architecture/TRANSFERS.md) · [Signaling capacity](docs/architecture/CAPACITY.md) · [Feature comparison](docs/COMPARISON.md)
 

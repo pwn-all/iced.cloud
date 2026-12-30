@@ -2,7 +2,7 @@
 
 16 December 2026 · [Controller](../../apps/web/src/lib/webrtc/directRate.ts) · [Model](../../apps/web/src/lib/webrtc/directRateSim.ts) · [Lab script](../../scripts/bench/direct_matrix.sh) · [Earlier experiments](P2P-FEEDBACK.md)
 
-Direct UDP transfers with an initial ICE round trip of at most 50 ms now use one shared rate controller for all bulk lanes. Longer routes (above 50 ms) and TCP-only paths use the WebSocket relay when hosted relays are enabled; when the relay is off or unavailable, longer direct paths and TURN paths keep the per-lane logic of E34 (`85f63de`). The wire format, crypto and receiver limits are unchanged. Two optional additions travel on a new pre-negotiated channel of the control connection, described below. Older peers ignore them.
+Direct UDP transfers with an initial ICE round trip of at most 50 ms use one shared rate controller for all bulk lanes. In rooms that allow hosted relays, distant transfers, routes above 50 ms, and paths where ICE finds nothing in time run completely over the WebSocket relay instead of WebRTC. When the relay is off or unavailable, longer direct paths and TURN paths keep the per-lane logic of E34 (`85f63de`). The receiver reports deliveries on a channel of the control connection, described below.
 
 ## Results
 
@@ -33,11 +33,11 @@ The host with default UDP buffers measured `main`, E34 and this build at 31.9/67
 - **Lanes**: four fixed bulk connections. Each keeps two frames, or about 20 ms of its share, queued so SCTP always has data. Lanes are chosen by expected completion from their own delivery rate.
 - **Recovery**: a lane that stays silent for max(1 s, 6 RTT) while siblings deliver is replaced, since an SCTP association in timeout backs off for seconds. A lane that is window-limited at under half the best sibling's rate for eight RTTs is also replaced: after one loss its ssthresh caps it near ssthresh/RTT for the rest of the transfer, while a new association starts in slow start. A frontier frame missing for three RTTs is resent with up to 16 frames behind it.
 
-### Probe channel
+### Receipt channel
 
 Both ends open a negotiated, unordered and unreliable channel `iced-receipts` (id 77) on the control connection. The receiver reports, every 5 ms, the wire bytes each bulk lane has delivered to the page before decryption. The sender maps these counts onto its own send order per lane and feeds the controller within one path RTT. The sender does not repeat chunks that already reached the page, because a busy disk only delays their confirmation. Authenticated feedback still governs credit and completion. The channel carries no file data or secrets. A forged receipt could change the sender's pace or delay a repeat, but it cannot confirm data.
 
-Probes through the encrypted control frames picked up queueing in both crypto workers, up to 200 ms on a 30 ms path. Echoes on the plain channel avoid that, but the controller still does not act on probe delay because receiver scheduling adds similar noise. They are reported in the diagnostics (`q=`).
+The controller does not act on delay. Probes through the encrypted control frames picked up queueing in both crypto workers, up to 200 ms on a 30 ms path, and echoes on the plain channel showed similar noise from the receiver's scheduling, so both are gone.
 
 ## What we learned about Chromium's SCTP
 
@@ -95,24 +95,39 @@ At 390 ms and 50 Mbit/s six lanes stayed near 2.2 MiB/s and eight near 3.0 MiB/s
 
 Eight lanes still cap a long TCP relay at eight receive windows per round trip. A browser WebSocket is an ordinary connection whose buffers the kernel autotunes: in the lab one fetch reached 79 Mbit/s and four reached 131 Mbit/s over 390 ms, where eight TURN TCP lanes stayed near 25 Mbit/s. On long Internet routes (above 50 ms round trip), packet reordering also makes browser SCTP treat out-of-order packets as loss; direct transfers between continents ran at 9–50 Mbit/s compared with 60–200 Mbit/s over the relay.
 
-`/api/v1/relay` (`crates/api/src/relay.rs`) pairs two WebSockets and forwards binary messages between them:
+A transfer runs either completely over WebRTC (direct or TURN) or completely over the WebSocket relay (`/api/v1/relay`, `crates/api/src/relay.rs`, `apps/web/src/lib/webrtc/relayLane.ts`, `apps/web/src/lib/webrtc/relayStream.ts`). There is no mix of the two.
 
-- The host authenticates with its host token. Both sides present a random 256-bit ticket that the host sends to the receiver over the encrypted control lane. Each frame stays sealed with the lane key from `derive_lane`, so the relay cannot read file contents or names. Unlike TURN it can read the frame headers, which show the number and size of the files.
-- Sockets are counted from upgrade to close, globally, per IPv4 address or IPv6 /64, and per IPv6 /48, including those still waiting for their hello. Unauthenticated waiting peers cannot fill the pending table. Pair slots are RAII guards that travel with the handed-off socket. Pairs end when idle for 60 s, after the room lifetime, or when a reader stops consuming for 30 s. `ICED_RELAY_DISABLED=1` turns the endpoint off. The nginx site needs the `/api/v1/relay` WebSocket location in `infrastructure/nginx`.
-- For transfers of 4 MiB or more in rooms that allow hosted relays, when L0 runs over TCP TURN or has a round trip above 50 ms, the host offers two relay lanes with the manifest (the route badge shows `Secure Relay · WebSocket` when L0 is direct). A receiver on a TCP retry opens the sockets while L0 is still being set up. If none pairs, or the receiver does not advertise `relay_ws`, the host opens WebRTC lanes. A failed connection pauses relay plans for a minute.
-- TCP paces relay lanes. Each lane may keep twice its peak rate times its lowest ACK delay in flight. A lane that keeps up with the fastest one may also hold an even share of the receiver's credit, which the receiver raises to 16 MiB once a relay lane carries data. A lane that falls behind keeps the smaller window, and HOL rescue copies its head frame once it is three times slower than the fastest relay lane. On the phone one lane once ran at 0.5 MB/s next to 3 MB/s and queued 15 s of data before these limits existed.
+- As soon as the PIN is proven, while the host still compares the code, both pages open three WebSockets ("lanes") to `/api/v1/relay` in rooms that allow hosted relays. Each lane uses a 256-bit ticket derived from the shared session ID and lane number (`relay-lane:1..3`), so nothing is announced over signaling.
+- The host sends `{"role":"host","room_id","host_token","ticket","early","n"}` and the receiver sends `{"role":"peer","ticket","n"}`. `n` is the next key incarnation that side can derive for the lane; the server answers both with the larger one in `{"paired":true,"n":1,"rtt_ms":[host,receiver]}`. `rtt_ms` gives both browsers' round trips to the server, measured from an initial WebSocket ping, and is left out when both share the same IPv4 address or IPv6 /64 prefix.
+- `early` marks a pair waiting for the click. It counts as a quarter of a running pair, and waiting pairs are admitted while `4 * running + waiting < 2 * ICED_RELAY_MAX_PAIRS`. The first binary frame turns a waiting pair into a running one, or closes it if the relay is full. A pair without file data ends after 5 minutes and both pages dial again. A new hello with the ticket of a waiting socket of the same side replaces that socket; with the ticket of a running pair it ends that pair so the other side dials again too.
+- While a waiting pair sits idle, if the receiver is at least 30 ms from the server, the server sends up to 240 KiB of filler text per lane in steps of 16, 32, 64 and 128 KiB, each after the pong for the previous step (stopping early if a step takes three round trips or once file data starts); the page ignores text frames. This opens the TCP congestion window before the click, and BBR keeps it. A host on Windows at least 30 ms away does the same in its direction, in steps of 14, 28, 56 and 112 KiB. The server answers each step with an empty text and forwards none of it. Windows keeps the window of an idle connection. Linux, Android and macOS shrink it again, so hosts there send no filler. No file data moves before the click.
+- Route choice on click: if the two distances from the server differ by more than 25 ms and the transfer is at most 64 MiB, it starts over the relay at once without any WebRTC offer. Otherwise ICE runs: a route with a round trip above 50 ms (the lowest of the first checks for transfers from 4 MiB on) or TURN TCP/TLS takes the relay whatever the size. If ICE finds nothing 350 ms (below 4 MiB), 1.2 s (up to 64 MiB) or 4.5 s (larger; 1.2 s if UDP is visibly blocked) after the receiver's answer, the relay takes over. Everything else runs over WebRTC. If the relay is unavailable, WebRTC continues alone, trying TURN over TLS last if the room has such a server.
+- The host sends one stream: a 4-byte length, the file list, then all files one after the other. Frames carry up to 65,472 bytes of payload (16,320 bytes for the first 256 KiB), are sealed with the keys of their lane (`derive_lane` with slots 6 to 8 and `n`; WebRTC lanes use the numbers from 2^31 on, so the two never share a key), and store their byte offset in the stream (`file_id` and `flags` are 0). Any lane may carry any frame. The relay sees neither names nor contents nor the number of files, only the total volume and timing.
+- The receiver confirms on each lane how many frames of that lane arrived, up to where the stream is contiguous, how far the host may send (16 MiB beyond what is written), and how many files are saved. There is no per-file confirmation. The host sends at most 4 MiB before the first confirmation. If the end of the stream or the position everybody waits for is late on one lane, the host repeats those frames on another lane (at most 2 MiB at the end).
+- A lost or silent lane is dialled again by both pages on their own for up to 10 minutes with fresh keys of the same session (`n` incremented), without a new join or approval; unconfirmed frames move over the other lanes. If the server answers but the host does not come back to the relay (for example after a page reload), the receiver rejoins the room with its resume ticket, as on direct transfers.
+- On the server, sockets are counted from upgrade to close globally, per IPv4 address or IPv6 /64, and per IPv6 /48. Unauthenticated waiting peers cannot fill the pending table. Pairs end after 5 minutes without file data, after 60 s idle once data has flowed, when the room ends, or when a reader stops consuming for 30 s. `ICED_RELAY_DISABLED=1` turns the endpoint off. The Nginx site needs the `/api/v1/relay` WebSocket location in `infrastructure/nginx`.
 
-`scripts/bench/wan` runs the receiver on a second server behind a shaped, optionally UDP-blocked namespace with NAT, against a public test deployment. `ICED_LAB_RECV_IP_POLICY=disable_non_proxied_udp` reproduces a phone that offers no candidates.
+Measured through a copy of the service in Germany, from the click on Send to the saved file, median of three runs, headless Chromium on servers. Round trip to the server: Germany 4 ms, US 86 ms, India 119 ms, Brazil 205 ms.
 
-| 64 MiB from approval | WebRTC, TURN TCP | Relay |
+| Route | 200 KB | 10 MB | 64 MB |
+| --- | ---: | ---: | ---: |
+| Germany to US | 0.18 s | 0.52 s | 1.55 s |
+| US to India | 0.37 s | 1.24 s | 4.34 s |
+| India to US | 0.44 s | 1.35 s | 3.53 s |
+| India to Brazil | 0.51 s | 1.53 s | 3.75 s |
+| Brazil to Germany | 0.57 s | 2.25 s | 4.23 s |
+
+In the released version 1.2.0 on the same routes and machines: 200 KB took 1.0 s (Germany to US), 3.0 s (US to India), 2.75 s (India to Brazil) and 2.3 s (Brazil to Germany); 64 MB took 35 s (Germany to US) and 34 s (India to Brazil, where two of three runs failed). Twenty photos (87 MiB) from India to Brazil took 6.3 s (15.5 s in 1.2.0). After an outage of 8 to 30 s, data flowed again 1.6 to 2.2 s after the outage ended; after a restart of the API, within 1.75 s.
+
+Earlier mixed-mode relay (16 December, before the rewrite, when the control lane still ran over WebRTC and needed TURN TCP on UDP-blocked paths, with first data arriving after 6.9 s on iced.cloud): `scripts/bench/wan` ran the receiver on a second server behind a shaped, optionally UDP-blocked namespace with NAT (`ICED_LAB_RECV_IP_POLICY=disable_non_proxied_udp` reproduces a phone that offers no candidates).
+
+| 64 MiB from approval (earlier mixed-mode relay) | WebRTC, TURN TCP | Old mixed relay |
 |---|---:|---:|
 | Lab, 390 ms, 200 Mbit/s | 30.9 s | 11.5–13.7 s |
 | Second server over the internet, 300 ms, 100 Mbit/s, 150 MiB | 45.9 s | 19.6 s |
 | Android phone, 5G roaming (no UDP), test deployment behind a Cloudflare quick tunnel | 31.5 s | 20.5 s |
 | iced.cloud from the second server, 300 ms, 50 Mbit/s, no UDP (TLS TURN for L0) | 62.3 s | 22.6 s |
 | iced.cloud from the second server, 300 ms, 100 Mbit/s, no UDP, 150 MiB | 103.0 s | 26.6 s |
-
-The iced.cloud rows ran on 16 December after the release, with the previous client build (`R4`, WebRTC lanes) and the new one against the same API, coturn and nginx. First data arrived after 6.9 s with the new client, 10.6 s with the old.
 
 The same phone took 77 s before the coturn buffer fix and 38 s after it. On the phone the receiver spent 2.2–2.5 s closing the file when the user had picked a save folder: Chrome checks files written through the File System Access API on close. Without a folder the in-memory export took 15 ms.
 
@@ -123,7 +138,6 @@ Above 50 ms, rooms with hosted relays off (or when the WebSocket relay is unavai
 ## Limitations and next steps
 
 - The shared controller is limited to paths up to 50 ms. In browsers it still ramps slower than E34 above that.
-- On a TCP-only path L0 still needs TURN TCP: the first relay data arrives 4–7 s after approval. Carrying L0 over the relay would save the TURN, ICE, DTLS and SCTP setup.
 - The relay pairs sockets inside one API process. With several API instances `/api/v1/relay` must go to one fixed instance; sticky sessions do not bring the two sockets together.
 - Relay traffic passes through the API host twice, like TURN traffic.
 - No physical phones or cellular paths were tested in this series. Receive-buffer drops on hosts with default UDP buffers cut every build's throughput.

@@ -245,7 +245,7 @@
 	<label class="md-switch-row">
 		<span class="md-switch-copy">
 			<span class="md-switch-title">Allow relays (TURN / WebSocket)</span>
-			<span class="md-switch-sub">Use encrypted TURN or WebSocket relays when UDP is blocked, when the route is long, or when a small transfer would have to wait for a direct connection. Turning this off keeps STUN for direct connections.</span>
+			<span class="md-switch-sub">Use encrypted TURN or WebSocket relays when UDP is blocked, when the route is long, or when no direct connection is ready in time. Turning this off keeps STUN for direct connections.</span>
 		</span>
 		<span class="md-switch">
 			<input type="checkbox" role="switch" bind:checked={fallbackEnabled} />
@@ -276,11 +276,12 @@
 
 			{#if fallbackProvider === 'hosted'}
 				<p class="muted">
-					The browser can use the backend’s STUN, TURN and WebSocket relays. Transfers use the
-					WebSocket relay on networks without UDP, on routes with a round trip above about 50 ms,
-					and for small transfers when no direct connection is ready at once. File traffic stays end-to-end encrypted with ML-KEM-768 +
-					XChaCha20-Poly1305; the WebSocket relay sees traffic timing, volume, and the number and
-					size of the files.
+					The browser can use the backend’s STUN, TURN and WebSocket relays. Transfers run over
+					the WebSocket relay when one of you is much farther from the server than the other (up to
+					64 MiB), on routes with a round trip above 50 ms, and when no direct connection is ready
+					in time. File traffic stays end-to-end
+					encrypted with ML-KEM-768 + XChaCha20-Poly1305; the WebSocket relay sees only traffic
+					timing and total volume, not file names, contents, or the number of files.
 				</p>
 			{:else}
 				<div class="custom-ice-fields" transition:slide={{ duration: 160, easing: cubicOut }}>

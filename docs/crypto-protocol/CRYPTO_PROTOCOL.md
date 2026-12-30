@@ -112,7 +112,7 @@ The SPAKE2 identities are `"host|" || ctx` and `"receiver|" || ctx`.
 
 A receiver whose connection broke gets back in without another click by the Host and without a new comparison of the SAS. It must complete Phase A again, including the PIN/password, and then prove that it holds the resume ticket of the approved transfer.
 
-- **Ticket:** 256 random bits (64 hexadecimal digits) that Host creates for each connection and sends over the encrypted control lane after approval. Both pages keep it in memory only. The signaling server never sees it.
+- **Ticket:** 256 random bits (64 hexadecimal digits) that Host creates for each connection and sends over the encrypted channel (WebRTC control lane or a relay control frame) after approval. Both pages keep it in memory only. The signaling server never sees it.
 - **Proof:** the receiver sends `SHA-256("iced.cloud/p2p-resume-proof/v1:" || ticket || ":" || session_id_hex)` through signaling. `session_id` comes from the new handshake, so a proof is useless in any other session, and somebody between the two peers, whose two sessions have different identifiers, cannot pass it on. Host compares it in constant time.
 - **Lifetime:** a ticket is valid while its connection exists and for 10 minutes after that. It admits one connection at a time: Host closes the previous connection when the ticket is used again.
 - **Revocation:** a completed or cancelled transfer, rejecting the peer, and closing or reloading the Host's page end it at once.
@@ -142,14 +142,14 @@ Wire Frame:
   Header (26 bytes) || AEAD_Encrypt(key, nonce, plaintext, aad)
 ```
 
-The header is authenticated but not encrypted. On the WebSocket relay the server can read it, and with it the number and size of the files.
+The header is authenticated but not encrypted. On WebRTC DataChannels, `file_id`, `chunk_index` and `flags` mark individual files and final chunks. Over the WebSocket relay, the host encodes a single byte stream (4-byte big-endian length, JSON file list, then all files one after the other) using only `FileChunk` (`0x03`) frames for stream data and `Control` (`0x02`) frames for acknowledgements, keepalives, resume tickets and cancellation. On the relay, `file_id` and `flags` are always `0`, and `chunk_index` holds the byte offset in the stream (or `0` for control frames). The relay therefore sees `frame_type`, `direction`, `seq`, stream offset, total volume and timing, but not file names, file contents, individual file sizes or the number of files.
 
 A separate data channel (ID 77, unordered, unreliable) measures round trips and carries no file data. It is outside this format: the receiver echoes probes of 8 bytes and reports received bytes as `u32_be(0x69637278) || u8 count`, then `u8 lane_id || f64_be bytes` per lane.
 
 ### Strict Verification Rules
 - Receiver tracks `expected_seq` (or strict monotonic check `seq == last_seq + 1` on ordered reliable DataChannel). Any out-of-order, replayed, or skipped `seq` aborts the transfer.
 - Any Poly1305 authentication tag mismatch aborts the transfer immediately and clears unverified buffers.
-- Every file chunk and `FileComplete` marker is authenticated via XChaCha20-Poly1305 AEAD bound to `(session_id, lane_id, file_id, chunk_index, seq)`. Additionally, if a manifest entry specifies an optional `sha256_hex` (64 hex characters), the receiver flushes all pending bytes and verifies the incremental SHA-256 digest before committing or presenting the download (the streaming browser sender currently omits pre-hashing, setting `sha256_hex: null`, so large transfers start immediately without pre-reading the file).
+- Every file chunk (and `FileComplete` marker on WebRTC) is authenticated via XChaCha20-Poly1305 AEAD bound to `(session_id, lane_id, file_id, chunk_index, seq)`. Over the WebSocket relay there are no `Manifest` or `FileComplete` frames; the manifest is inside the encrypted stream and confirmations travel in encrypted `Control` frames. Additionally, if a manifest entry specifies an optional `sha256_hex` (64 hex characters), the receiver flushes all pending bytes and verifies the incremental SHA-256 digest before committing or presenting the download (the streaming browser sender currently omits pre-hashing, setting `sha256_hex: null`, so large transfers start immediately without pre-reading the file).
 
 ## 5. Independent Directional Rekeying
 
@@ -175,9 +175,9 @@ To prevent race conditions between simultaneous traffic in opposite directions (
    - Receiver ratchets **only `header.direction`** using the identical HKDF schedule and resets `rx_control_seq` / `rx_data_seq` to `0`.
    - In-flight frames in the opposite direction remain completely unaffected on their own epoch and sequence counters.
 
-## 6. Cryptographically Independent Parallel Bulk Lanes
+## 6. Cryptographically Independent Parallel Lanes
 
-For high-throughput transfers over multiple WebRTC DataChannels (`L1..L8` bulk lanes alongside dedicated control plane `L0`), the parent session derives isolated child `TransferSession` instances via `derive_lane(lane_id, incarnation)`:
+For parallel transfers over multiple WebRTC DataChannels (`L1..L8` bulk lanes alongside dedicated control plane `L0`) and for WebSocket relay transfers (three lanes with `lane_id` 6 to 8 that carry both data and control frames; the parent session itself seals nothing on the relay), the parent session derives isolated child `TransferSession` instances via `derive_lane(lane_id, incarnation)`:
 
 - **Bounds & Non-Reuse:**
   - `lane_id` MUST be in `1..=8` and `incarnation` MUST be `>= 1`.
@@ -193,6 +193,12 @@ For high-throughput transfers over multiple WebRTC DataChannels (`L1..L8` bulk l
   salt_{dir}_{purpose} = HKDF-Expand(HK, "iced.cloud/v1/lane/salt/{dir}/{purpose}" || suffix, 12)
   lane_rekey_secret    = HKDF-Expand(HK, "iced.cloud/v1/lane/rekey"            || suffix, 48)
   ```
+- **WebSocket Relay Ticket & Key Agreement:**
+  - Both sides derive the 256-bit pairing ticket (64 lowercase hex digits) of relay lane `i` (`"1"`, `"2"` or `"3"`) locally from the shared `session_id`, without signaling:
+    ```text
+    ticket = hex(SHA-256("iced.cloud/p2p-resume-proof/v1:relay-lane:" || i || ":" || session_id_hex))
+    ```
+  - In its relay hello, each side sends `n`, the next unused incarnation number for that lane. The server answers both with the larger `n`, and both derive `derive_lane(5 + i, n)`. On any redial after a lost or silent lane, both sides advance `n` and derive fresh keys from the same parent session without a new handshake or approval. `n` stays below 2^31. WebRTC bulk lanes use `incarnation = 2^31 + k` for their `k`-th connection, so the two transports never share a key even where they use the same `lane_id`.
 - **Isolation Guarantee:** Because every lane receives a unique `lane_session_id` (bound into every frame's AAD), unique directional keys, unique nonce salts, and its own directional rekey chains, frames encrypted on lane `i` (or incarnation `k`) are cryptographically rejected if replayed onto lane `j` (or incarnation `k'`).
 
 ## 7. Manifest Validation & Path Sanitization

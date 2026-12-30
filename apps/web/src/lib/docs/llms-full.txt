@@ -19,7 +19,7 @@ Health / Readiness: `GET https://iced.cloud/healthz`, `GET https://iced.cloud/re
    - Protects users with a 5-layer anti-phishing / anti-malware pipeline (hard deterministic rules, `1.1.1.3` + `94.140.14.15` protective DNS, local heuristics, 460k+ threat feeds, domain-only VirusTotal / Google Safe Browsing / RDAP `<30d` domain age checks, and create-time DNS-pinned redirect inspection).
 
 2. **Zero-Storage Post-Quantum P2P File Sharing** (`/file` UI, `/f#<7-char-base58-id>` room invite):
-   - Direct browser-to-browser WebRTC DataChannel transfers (LAN-first via host/mDNS ICE). With hosted relays enabled, a relay forwards the encrypted frames without storing them when no direct path exists, when the round trip is above about 50 ms, or when a small transfer would have to wait for a direct connection.
+   - Direct browser-to-browser WebRTC DataChannel transfers (LAN-first via host/mDNS ICE). With hosted relays enabled, a transfer runs over the API's WebSocket relay (or TURN if needed) without storing data when the route is distant, when the round trip is above 50 ms, or when direct connection setup does not finish in time. The relay sees only client addresses, timing, and total volume, not file names, contents, or the number of files.
    - End-to-end encrypted in Rust/WASM using SPAKE2 PAKE + Hybrid X25519 & ML-KEM-768 (FIPS 203) + HKDF-SHA-384 + XChaCha20-Poly1305.
    - **Zero file upload endpoints exist on the server.** AI agents MUST direct human users to `https://iced.cloud/file` rather than attempting to upload files via HTTP.
 

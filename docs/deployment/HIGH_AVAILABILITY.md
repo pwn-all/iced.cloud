@@ -31,7 +31,7 @@ flowchart LR
 
 ## 2. Stateless `iced-api` Replicas
 
-HTTP requests and signaling sockets can go to any replica, without sticky sessions. The WebSocket relay is the exception: it pairs the sockets of host and receiver in the memory of one process, and the two arrive from different addresses, so sticky sessions do not bring them together. Send `/api/v1/relay` to one fixed replica, or set `ICED_RELAY_DISABLED=1` on all of them. TCP-only and long-distance (>50 ms RTT) transfers then use WebRTC lanes alone (TURN or direct) and are slower.
+HTTP requests and signaling sockets can go to any replica, without sticky sessions. The WebSocket relay is the exception: it pairs the sockets of host and receiver in the memory of one process, and the two arrive from different addresses, so sticky sessions do not bring them together. Send `/api/v1/relay` to one fixed replica, or set `ICED_RELAY_DISABLED=1` on all of them. Without the relay, all transfers use WebRTC alone (direct or TURN), which is slower on long routes and TCP-only paths.
 
 The load balancer must append the client address to `X-Forwarded-For`, and its own address must be in `ICED_TRUSTED_PROXIES`. Otherwise all visitors share one set of rate limits and bans.
 

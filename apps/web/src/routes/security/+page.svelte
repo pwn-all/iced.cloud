@@ -26,11 +26,13 @@
 				<span class="muted-tag">WebRTC</span>
 			</div>
 			<p>
-				Both browsers must stay online. WebRTC prefers a direct LAN or Internet connection.
-				A TURN relay can forward encrypted packets when needed. On networks without UDP, on routes with a round trip above about 50 ms, and for small transfers when no direct connection is ready at once, the API's WebSocket relay
-				forwards the same encrypted frames without storing them when hosted relays are enabled
-				(shown as <strong>Secure Relay · WebSocket</strong>). There is no file
-				upload endpoint. File contents, filenames, folder structure and keys stay private to the peers.
+				Both browsers must stay online. A transfer runs either completely over WebRTC (direct LAN,
+				direct Internet P2P, or TURN) or completely over the API's WebSocket relay (shown as
+				<strong>Secure Relay · WebSocket</strong>) when hosted relays are enabled. The WebSocket
+				relay carries distant transfers up to 64 MiB, routes above 50 ms round trip, and transfers
+				where direct setup does not finish in time, forwarding the same end-to-end encrypted frames
+				without storing them. There is no file upload endpoint. File contents, filenames, folder
+				structure and keys stay private to the peers.
 			</p>
 		</article>
 
@@ -60,10 +62,11 @@
 			<li>
 				<strong>Server sees during File Sharing:</strong> temporary room ID, anonymous peer labels,
 				connection public IPs, opaque handshake frames, and (only after explicit Host approval)
-				WebRTC SDP/ICE signaling messages. When the WebSocket relay carries a transfer (with hosted
-				relays enabled, on networks without UDP, on routes with a round trip above about 50 ms, and for
-				small transfers when no direct connection is ready at once), the API also forwards sealed frames and sees traffic timing, volume, and
-				the number and size of the files.
+				WebRTC SDP/ICE signaling messages. In rooms with hosted relays enabled, both browsers open
+				relay lanes once the PIN is proven (so the relay sees their IP addresses and round trips,
+				while no file data moves before Host approval). When the WebSocket relay carries a transfer,
+				the API forwards sealed frames of a single encrypted stream and sees traffic timing and
+				total volume, not file names, contents, or the number of files.
 			</li>
 			<li>
 				<strong>Server never stores:</strong> file contents, filenames, folder structure, PINs or
@@ -109,10 +112,11 @@
 			<li>
 				<strong>STUN and TURN</strong> are enabled by default on iced.cloud. Both services can see
 				your IP address during connection setup. A selected TURN relay, or the WebSocket relay used
-				on networks without UDP, on long routes and for small transfers, also sees traffic timing and volume. The WebSocket relay can also
-				tell how many files you send and how large they are. To prevent relay use, turn off
-				<strong>Allow relays (TURN / WebSocket)</strong> in File Sharing Settings before creating a
-				room, or choose your own TURN server. STUN can still help establish a direct connection.
+				on distant routes, routes above 50 ms round trip, or when direct setup does not finish in
+				time, also sees traffic timing and total volume, not file names, contents, or the number of
+				files. To prevent relay use, turn off <strong>Allow relays (TURN / WebSocket)</strong> in
+				File Sharing Settings before creating a room, or choose your own TURN server. STUN can still
+				help establish a direct connection.
 			</li>
 			<li>
 				<strong>No Malware Scanning of Encrypted Files:</strong> Because transfers are end-to-end

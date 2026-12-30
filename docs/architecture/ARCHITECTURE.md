@@ -9,7 +9,7 @@
 `iced.cloud` is a privacy-first, security-by-design modular monolith uniting two ephemeral information-sharing products under a single minimalist interface:
 
 1. **Secure URL Shortener (`/l#<7-char-base58>`)** — policy-governed, auto-expiring links with server-side GeoIP / Tor / VPN / OS enforcement, URL reputation screening, tracking-parameter sanitization, mini Proof-of-Work anti-bot protection, and capability-authorized private analytics (`!ADMIN_SECRET`).
-2. **Secure File Sharing (`/f#<7-char-base58>`)** — zero-server-storage, WebRTC DataChannel (direct or TURN-relayed, with WebSocket-relayed bulk lanes on TCP-only and >50 ms routes) file and folder transfer protected by an application-layer PAKE + Hybrid Post-Quantum (X25519 + ML-KEM-768) + XChaCha20-Poly1305 cryptographic protocol compiled from Rust to WebAssembly.
+2. **Secure File Sharing (`/f#<7-char-base58>`)** — zero-server-storage file and folder transfer over WebRTC DataChannel (direct or TURN-relayed) or the API's WebSocket relay, protected by an application-layer PAKE + Hybrid Post-Quantum (X25519 + ML-KEM-768) + XChaCha20-Poly1305 cryptographic protocol compiled from Rust to WebAssembly.
 
 ### Priority Hierarchy
 1. Security
@@ -111,7 +111,7 @@ iced-cloud/
    - Fragment (`#ID` and `#ID!ADMIN_SECRET`) never leaves the browser on initial document load.
    - Public link IDs are sent over authenticated API calls (`/api/v1/links/challenge`, `/api/v1/links/resolve`).
    - Destination URLs are decrypted server-side only after all policy, expiration, open-limit, and PoW checks succeed.
-   - For File Sharing, **PINs, passwords, file contents, filenames, directory trees, and session keys NEVER leave the client unencrypted**. The backend sees file contents at most as sealed frames, which its WebSocket relay forwards in memory on TCP-only paths and on routes above 50 ms RTT (see 4.).
+   - For File Sharing, **PINs, passwords, file contents, filenames, directory trees, and session keys NEVER leave the client unencrypted**. The backend sees file contents at most as sealed frames, which its WebSocket relay forwards in memory when a transfer runs over the relay (see 4.).
 2. **Backend ↔ PostgreSQL:**
    - Destination URLs are encrypted at rest via envelope encryption (DEK encrypted under external KEK/Master Key not stored in DB).
    - Admin secrets are stored only as domain-separated HMAC-SHA-256 verifiers; plaintext secrets cannot be recovered.
@@ -119,12 +119,14 @@ iced-cloud/
 3. **Backend ↔ Valkey:**
    - Stores strictly ephemeral state with explicit TTLs: active room metadata, admission attempt tokens, single-use PoW challenges, HMAC-hashed IP rate limits/bans, short-lived management/auth sessions, and URL reputation TTL cache.
    - Persistence disabled (`save ""`, `appendonly no`) for the ephemeral instance.
-4. **Peer ↔ Peer (WebRTC DataChannel):**
-   - New web rooms use `automatic_direct` with hosted relays enabled. ICE prefers a direct route for the control connection. When UDP TURN is available, the first attempt gathers host, STUN and UDP relay candidates in parallel. A relay candidate alone does not establish which route carried the file.
-   - If that attempt fails and the deployment offers TURN over TCP or TLS, both peers can retry with relay-only ICE. If only TCP/TLS TURN is configured, those URLs can already participate in the first attempt.
+4. **Peer ↔ Peer (WebRTC DataChannel or WebSocket Relay):**
+   - A transfer runs either completely over WebRTC (direct or TURN) or completely over the API's WebSocket relay (`/api/v1/relay`, shown as `Secure Relay · WebSocket`).
+   - New web rooms use `automatic_direct` with hosted relays enabled. As soon as the PIN is proven, while the host still compares the code, both browsers open three WebSocket lanes to `/api/v1/relay` using tickets derived from their shared session and lane number. No file data moves before the host clicks Send.
+   - If the two browsers' distances from the server differ by more than 25 ms and the transfer is at most 64 MiB, it starts over the relay on the click without any WebRTC offer. Otherwise ICE runs, gathering host, STUN and UDP TURN candidates in parallel. A route with a round trip above 50 ms (the lowest of the first checks for transfers from 4 MiB on) or TURN TCP/TLS takes the relay whatever the size; if ICE finds nothing 350 ms (below 4 MiB), 1.2 s (up to 64 MiB) or 4.5 s (larger; 1.2 s if UDP is visibly blocked) after the receiver's answer, the relay takes over. Everything else runs over WebRTC (direct or TURN). A relay candidate alone does not establish which route carried the file.
+   - If the WebSocket relay is unavailable, WebRTC continues alone. If the first attempt fails and the deployment offers TURN over TCP or TLS, both peers retry with relay-only ICE. If only TCP/TLS TURN is configured, those URLs can already participate in the first attempt.
    - Turning relays off keeps configured STUN for direct P2P and excludes both TURN and the WebSocket relay. Choosing a custom provider adds its ICE servers locally on the host and also excludes the hosted WebSocket relay. See the [room API](../api/API_SPECIFICATION.md#file-sharing-rooms--signaling) for the separate API defaults.
-   - On a path without UDP or with a round trip above 50 ms, in rooms that accepted the hosted relays, the control lane and the bulk lanes use the API's WebSocket relay (`/api/v1/relay`) instead of further WebRTC connections (shown as `Secure Relay · WebSocket` when the control lane is direct). Browsers pin WebRTC TCP sockets at a 128 KiB buffer, which limits each TURN TCP lane to one receive window per round trip, and on long Internet routes packet reordering makes browser SCTP treat out-of-order packets as loss. The relay pairs the host's and receiver's sockets on a random ticket sent over the encrypted control lane and forwards frames sealed with the lane keys. See [P2P-RATE](P2P-RATE.md#websocket-relay).
-   - DTLS-SCTP transport is treated as untrusted against future quantum adversaries; application-layer PAKE + X25519 + ML-KEM-768 + XChaCha20-Poly1305 runs end-to-end above DataChannel.
+   - Browsers pin WebRTC TCP sockets at a 128 KiB buffer, which limits each TURN TCP lane to one receive window per round trip, and on long Internet routes packet reordering makes browser SCTP treat out-of-order packets as loss. The WebSocket relay avoids both limits while forwarding one encrypted byte stream across the lanes, so the server sees neither file names nor contents nor the number of files. See [P2P-RATE](P2P-RATE.md#websocket-relay).
+   - Both DTLS-SCTP and WebSocket transport are treated as untrusted against future quantum adversaries; application-layer PAKE + X25519 + ML-KEM-768 + XChaCha20-Poly1305 runs end-to-end above either transport.
 5. **Backend ↔ External Intelligence Providers:**
    - GeoIP and Tor exit lists operate locally from periodically refreshed files/databases (zero per-request visitor IP leakage).
    - URL Reputation checks local denylist and hash-prefix/domain lookups first; full URLs with sensitive tokens/signatures are never sent to third-party scanners without explicit consent.
