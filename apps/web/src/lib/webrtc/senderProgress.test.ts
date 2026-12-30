@@ -488,6 +488,33 @@ describe('receiver limits', () => {
 		expect(Math.max(...batches)).toBe(16);
 	});
 
+	it('pipelines a small-file run on L0 and drains its ACKs before returning to bulk', async () => {
+		const sender = new HostFileSender();
+		const dc = channel();
+		const bulk = channel();
+		sender.attachLane(1, pc, bulk as unknown as RTCDataChannel, session, true);
+		await feedback(sender, { type: 'manifest_ready' });
+		const sizes = [65537, 65536, 1024, 65537];
+		const done = sender.sendFiles(pc, dc as unknown as RTCDataChannel, session, items(sizes),
+			() => {}, { dedicatedControlLane: true });
+		await vi.advanceTimersByTimeAsync(100);
+		expect(sent(bulk, FRAME_FILE_CHUNK)).toBe(5);
+		await feedback(sender, { type: 'file_complete_ack', file_id: 1 });
+		await vi.advanceTimersByTimeAsync(100);
+		expect(sent(dc, FRAME_FILE_CHUNK)).toBe(6);
+		expect(sent(dc, FRAME_FILE_COMPLETE)).toBe(3);
+		expect(sender['outstandingChunks'].size).toBe(0);
+		await feedback(sender, { type: 'file_complete_ack', file_id: 2 });
+		await vi.advanceTimersByTimeAsync(100);
+		expect(sent(bulk, FRAME_FILE_CHUNK)).toBe(5);
+		await feedback(sender, { type: 'file_complete_ack', file_id: 3 });
+		await vi.advanceTimersByTimeAsync(100);
+		expect(sent(bulk, FRAME_FILE_CHUNK)).toBe(10);
+		await feedback(sender, { type: 'file_complete_ack', file_id: 4 });
+		await feedback(sender, { type: 'transfer_complete_ack', files: 4, bytes: sizes.reduce((a, b) => a + b) });
+		await done;
+	});
+
 	it('keeps thousands of small files below the frame limit of the receiver queue', async () => {
 		const sender = new HostFileSender();
 		const dc = channel();

@@ -3941,6 +3941,7 @@ export class HostFileSender {
 				throw new Error('Transfer cancelled.');
 			};
 
+			let orderedRun = false;
 			const sendBatchOnLane = async (
 				lane: ActiveLane,
 				batch: Array<{
@@ -4029,10 +4030,8 @@ export class HostFileSender {
 					return false;
 				}
 
-				const trackOutstanding =
-					lane.laneId > 0 ||
-					this.getActiveLaneCount() > 1 ||
-					this.dedicatedControlLane;
+				const trackOutstanding = !orderedRun &&
+					(lane.laneId > 0 || this.getActiveLaneCount() > 1 || this.dedicatedControlLane);
 				const sendNow = performance.now();
 				lane.lastSentAt = sendNow;
 				const directLane = this.isDirectCcLane(lane);
@@ -4069,7 +4068,7 @@ export class HostFileSender {
 			const unackedFiles: { fileId: number; frames: number; size: number }[] = [];
 			let lastFileSize = 0;
 			let unackedFrames = 0;
-			for (const item of files) {
+			for (const [index, item] of files.entries()) {
 				if (this.cancelled) break;
 				if (resumePlan?.completedSet.has(item.fileId)) {
 					continue;
@@ -4083,7 +4082,11 @@ export class HostFileSender {
 				let bytesRemaining = Math.max(0, item.size - startOffset);
 				// A resumed file with a tiny tail can still take minutes to close.
 				const frames = 1 + Math.max(1, Math.ceil(item.size / chunkPayloadBytes));
-				while (unackedFiles.length && unackedFrames + frames > MAX_UNACKED_FRAMES) {
+				orderedRun = this.dedicatedControlLane && item.size <= SMALL_FILE_BYTES &&
+					(orderedRun || files[index + 1]?.size <= SMALL_FILE_BYTES);
+				// A bulk lane could overtake the last FileComplete on L0.
+				while (unackedFiles.length && (unackedFrames + frames > MAX_UNACKED_FRAMES ||
+					(this.dedicatedControlLane && !orderedRun))) {
 					const oldest = unackedFiles.shift()!;
 					await this.waitForFileCompleteAck(dc, oldest.fileId, watermarks.high, watermarks.low, oldest.size);
 					unackedFrames -= oldest.frames;
@@ -4135,7 +4138,7 @@ export class HostFileSender {
 								chunkIndex,
 								chunkPayloadBytes,
 								currentBlockLane,
-								true,
+								!orderedRun,
 								usedMultiLaneOnFile
 							);
 
@@ -4256,8 +4259,6 @@ export class HostFileSender {
 							const tail = pendingBuf.subarray(pendingOffset);
 							const isEmptyFile = tail.byteLength === 0 && chunkIndex === 0 && startOffset === 0;
 							if (tail.byteLength > 0 || isEmptyFile) {
-								// For 0-byte files, send the empty final chunk on L0 right before FileComplete
-								// (same ordered stream -> zero cross-lane race). Non-empty tails use healthy bulk lanes.
 								const chosen = isEmptyFile
 									? primaryLane
 									: await waitForSchedulerCapacity(
@@ -4265,7 +4266,7 @@ export class HostFileSender {
 											chunkIndex,
 											Math.max(1, tail.byteLength),
 											currentBlockLane,
-											this.manifestReady,
+											!orderedRun && this.manifestReady,
 											usedMultiLaneOnFile
 										);
 								const ok = await sendBatchOnLane(chosen, [
@@ -4328,13 +4329,8 @@ export class HostFileSender {
 						new Uint8Array(0)
 					);
 					dc.send(doneWire as unknown as ArrayBufferView<ArrayBuffer>);
-					// Wait for receiver file confirmation before advancing to next file (keeps EOF recovery active!)
-					if (
-						usedMultiLaneOnFile ||
-						this.getActiveLaneCount() > 1 ||
-						this.isControlPlaneDedicated() ||
-						this.outstandingChunks.size > 0
-					) {
+					if (usedMultiLaneOnFile || this.outstandingChunks.size > 0 ||
+						(!orderedRun && (this.getActiveLaneCount() > 1 || this.isControlPlaneDedicated()))) {
 						await this.waitForFileCompleteAck(dc, item.fileId, watermarks.high, watermarks.low, item.size);
 					} else {
 						unackedFiles.push({ fileId: item.fileId, frames, size: item.size });
