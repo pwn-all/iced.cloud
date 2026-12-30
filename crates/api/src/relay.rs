@@ -36,7 +36,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::time::{Duration, Instant};
-use tokio::sync::{oneshot, watch};
+use tokio::sync::{oneshot, watch, Notify};
 
 /// Largest relayed message: one sealed wire frame with headroom.
 pub const RELAY_MAX_MSG_BYTES: usize = 256 * 1024;
@@ -51,6 +51,13 @@ const RELAY_PING_INTERVAL: Duration = Duration::from_secs(20);
 const RELAY_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 /// The same before the first data. The pages pair while the host still compares the code.
 const RELAY_UNUSED_TIMEOUT: Duration = Duration::from_secs(300);
+/// While the host still compares the code, the server opens the window of its connection to a
+/// distant receiver with text messages that the page ignores. The first files leave in one flight
+/// then, not in steps of 10, 20, 40... packets with a round trip each. BBR keeps the window.
+const WARM_UP_MIN_RTT: Duration = Duration::from_millis(30);
+const WARM_UP_MSG_BYTES: usize = 16 * 1024;
+/// Messages in the last step. 1 + 2 + 4 + 8 + 16 of them are half a megabyte.
+const WARM_UP_LAST_STEP: u32 = 16;
 const RELAY_MAX_PAIRS_PER_ROOM: usize = iced_signaling::MAX_PEERS_PER_ROOM * 4;
 /// Per IPv4 address or IPv6 /64; an IPv6 /48 gets `IPV6_SITE_SHARES` times as much.
 const RELAY_MAX_SOCKETS_PER_PREFIX: usize = 2 * RELAY_MAX_PAIRS_PER_ROOM;
@@ -140,6 +147,9 @@ fn sockets(max_pairs: usize) -> &'static SocketLimit {
 static RELAY_DISABLED: LazyLock<bool> = LazyLock::new(|| {
     std::env::var("ICED_RELAY_DISABLED").is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
 });
+
+static WARM_UP_MSG: LazyLock<Message> =
+    LazyLock::new(|| Message::Text("-".repeat(WARM_UP_MSG_BYTES).into()));
 
 fn registry() -> std::sync::MutexGuard<'static, Registry> {
     REGISTRY.lock().unwrap_or_else(|e| e.into_inner())
@@ -382,9 +392,14 @@ async fn handle_relay_socket(
                         );
                     } else {
                         let paired = paired_message((prefix, rtt), (other.prefix, other.rtt));
+                        let (host, peer, peer_rtt) = match side {
+                            Side::Host => (socket, other.socket, other.rtt),
+                            Side::Peer => (other.socket, socket, rtt),
+                        };
                         pipe(
-                            socket,
-                            other.socket,
+                            host,
+                            peer,
+                            peer_rtt,
                             paired,
                             &mut pair_guard,
                             &state.metrics,
@@ -510,19 +525,20 @@ fn paired_message(a: (IpAddr, Duration), b: (IpAddr, Duration)) -> String {
 /// idle, the room ends, or a side sends anything else. A slow reader
 /// backs up into the sender's TCP window.
 async fn pipe(
-    a: WebSocket,
-    b: WebSocket,
+    host: WebSocket,
+    peer: WebSocket,
+    peer_rtt: Duration,
     paired: String,
     pair: &mut PairGuard,
     metrics: &AppMetrics,
 ) {
     let mut open = metrics.open_relay_pair();
-    let (mut a_tx, a_rx) = a.split();
-    let (mut b_tx, b_rx) = b.split();
+    let (mut host_tx, host_rx) = host.split();
+    let (mut peer_tx, peer_rx) = peer.split();
     let paired = Message::Text(paired.into());
     let sent = tokio::time::timeout(
         RELAY_CONTROL_DEADLINE,
-        futures_util::future::try_join(a_tx.send(paired.clone()), b_tx.send(paired)),
+        futures_util::future::try_join(host_tx.send(paired.clone()), peer_tx.send(paired)),
     )
     .await;
     if !matches!(sent, Ok(Ok(_))) {
@@ -536,24 +552,34 @@ async fn pipe(
     // Bulk data usually flows one way. Idle means neither direction moved.
     let started = Instant::now();
     let last = AtomicU64::new(0);
+    let peer_pong = Notify::new();
+    let warm_up = (pair.room.early && peer_rtt >= WARM_UP_MIN_RTT).then_some(peer_rtt);
     open.cause = tokio::select! {
-        cause = forward(a_rx, b_tx, started, &last, metrics) => cause,
-        cause = forward(b_rx, a_tx, started, &last, metrics) => cause,
+        cause = forward(host_rx, peer_tx, started, &last, metrics, &peer_pong, warm_up) => cause,
+        cause = forward(peer_rx, host_tx, started, &last, metrics, &peer_pong, None) => cause,
         cause = pair.ended(&last) => cause,
     };
 }
 
+/// `warm_up`: the distance of a receiver whose connection is to be prepared. Its pongs come in
+/// through the other direction.
 async fn forward(
     mut rx: impl Stream<Item = Result<Message, axum::Error>> + Unpin,
     mut tx: impl Sink<Message> + Unpin,
     started: Instant,
     last: &AtomicU64,
     metrics: &AppMetrics,
+    peer_pong: &Notify,
+    warm_up: Option<Duration>,
 ) -> &'static str {
     let mut ping_interval =
         tokio::time::interval_at((started + RELAY_PING_INTERVAL).into(), RELAY_PING_INTERVAL);
     ping_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut idle_deadline = started + RELAY_IDLE_TIMEOUT;
+    let mut step = 1;
+    // The messages of this step and the ping behind them
+    let mut left = if warm_up.is_some() { step + 1 } else { 0 };
+    let mut asked = Instant::now();
     let cause = loop {
         let msg = tokio::select! {
             _ = tokio::time::sleep_until(idle_deadline.into()) => {
@@ -572,10 +598,37 @@ async fn forward(
             _ = ping_interval.tick() => {
                 Message::Ping(Vec::new().into())
             }
+            _ = std::future::ready(()), if left > 0 => {
+                if last.load(Ordering::Relaxed) != 0 {
+                    left = 0;
+                    continue;
+                }
+                left -= 1;
+                if left > 0 {
+                    WARM_UP_MSG.clone()
+                } else {
+                    asked = Instant::now();
+                    Message::Ping(Vec::new().into())
+                }
+            }
+            _ = peer_pong.notified(), if warm_up.is_some() && left == 0 => {
+                // A line that needs longer for a step is slow and has its window by now
+                if step < WARM_UP_LAST_STEP && warm_up.is_some_and(|rtt| asked.elapsed() < 3 * rtt) {
+                    step *= 2;
+                    left = step + 1;
+                } else {
+                    step = WARM_UP_LAST_STEP;
+                }
+                continue;
+            }
             msg = rx.next() => match msg {
                 Some(Ok(msg @ Message::Binary(_))) => {
                     last.store(started.elapsed().as_millis().max(1) as u64, Ordering::Relaxed);
                     msg
+                }
+                Some(Ok(Message::Pong(_))) if warm_up.is_none() => {
+                    peer_pong.notify_one();
+                    continue;
                 }
                 Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
                 Some(Ok(Message::Close(_))) | None => break "closed",
@@ -648,7 +701,9 @@ mod tests {
                 tx,
                 Instant::now(),
                 &AtomicU64::new(0),
-                &AppMetrics::new()
+                &AppMetrics::new(),
+                &Notify::new(),
+                None
             )
             .await,
             "write_error"
@@ -673,7 +728,16 @@ mod tests {
         });
         tokio::pin!(rx);
         assert_eq!(
-            forward(rx, tx, started, &AtomicU64::new(0), &AppMetrics::new()).await,
+            forward(
+                rx,
+                tx,
+                started,
+                &AtomicU64::new(0),
+                &AppMetrics::new(),
+                &Notify::new(),
+                None
+            )
+            .await,
             "closed"
         );
     }
@@ -710,7 +774,15 @@ mod tests {
             let rx = futures_util::stream::pending();
             tokio::time::timeout(
                 Duration::from_millis(50),
-                forward(rx, &mut sent, started, &last, &AppMetrics::new()),
+                forward(
+                    rx,
+                    &mut sent,
+                    started,
+                    &last,
+                    &AppMetrics::new(),
+                    &Notify::new(),
+                    None,
+                ),
             )
             .await
         };
@@ -769,12 +841,73 @@ mod tests {
         let mut sent = Vec::new();
         let result = tokio::time::timeout(
             Duration::from_millis(50),
-            forward(rx, &mut sent, started, &last, &AppMetrics::new()),
+            forward(
+                rx,
+                &mut sent,
+                started,
+                &last,
+                &AppMetrics::new(),
+                &Notify::new(),
+                None,
+            ),
         )
         .await;
         assert!(result.is_err());
         assert!(matches!(sent.as_slice(), [Message::Ping(_)]));
         assert_eq!(last.load(Ordering::Relaxed), 0);
+    }
+
+    /// How many messages each step brings a receiver whose pongs take `pong_after`.
+    async fn warm_up_steps(
+        rtt: Duration,
+        pong_after: Duration,
+        host: impl Stream<Item = Result<Message, axum::Error>> + Unpin,
+    ) -> Vec<usize> {
+        let pong = Notify::new();
+        let steps = Mutex::new(vec![0]);
+        let used = std::cell::Cell::new(false);
+        let tx = futures_util::sink::unfold((), |(), msg| {
+            let ping = matches!(msg, Message::Ping(_));
+            match msg {
+                Message::Text(text) => {
+                    assert_eq!(text.len(), WARM_UP_MSG_BYTES);
+                    assert!(!used.get(), "nothing comes between the files");
+                    *steps.lock().unwrap().last_mut().unwrap() += 1;
+                }
+                Message::Binary(_) => used.set(true),
+                _ => steps.lock().unwrap().push(0),
+            }
+            let pong = &pong;
+            async move {
+                if ping {
+                    tokio::time::sleep(pong_after).await;
+                    pong.notify_one();
+                }
+                Ok::<_, ()>(())
+            }
+        });
+        tokio::pin!(tx);
+        let (last, metrics) = (AtomicU64::new(0), AppMetrics::new());
+        let _ = tokio::time::timeout(
+            Duration::from_millis(200),
+            forward(host, tx, Instant::now(), &last, &metrics, &pong, Some(rtt)),
+        )
+        .await;
+        let steps = steps.lock().unwrap();
+        steps.clone()
+    }
+
+    #[tokio::test]
+    async fn a_waiting_receiver_gets_a_wide_window_in_steps() {
+        let (ms, idle) = (Duration::from_millis, futures_util::stream::pending);
+        let steps = warm_up_steps(ms(1000), ms(0), idle()).await;
+        assert_eq!(steps, [1, 2, 4, 8, 16, 0]);
+        // A slow line gets no more than it can take
+        let steps = warm_up_steps(ms(1), ms(20), idle()).await;
+        assert_eq!(steps, [1, 0]);
+        let files = futures_util::stream::iter([Ok(Message::Binary(Default::default()))]);
+        let steps = warm_up_steps(ms(1000), ms(0), files.chain(idle())).await;
+        assert!(steps.iter().sum::<usize>() < 31);
     }
 
     #[test]
