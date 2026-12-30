@@ -841,6 +841,17 @@ describe('host choosing the relay', () => {
 		expect(pc.connectionState).toBe('closed');
 	});
 
+	it.each([[1, 350], [64 * MiB, 1200], [65 * MiB, 4500]])(
+		'gives a missing answer for %i bytes two seconds beyond the %i ms ICE deadline', async (size, ms) => {
+			const { pc, lane } = await offer(size);
+			await vi.advanceTimersByTimeAsync(ms + 1999);
+			expect(lane.controls).toHaveLength(0);
+			await vi.advanceTimersByTimeAsync(2);
+			expect(lane.data[0]?.at).toBe(0);
+			expect(pc.connectionState).toBe('closed');
+		}
+	);
+
 	it.each([0, 1])('handles both ICE and connection failure with %i paired lanes', async (count) => {
 		const { pc, lane } = await offer(1024, count);
 		pc.iceConnectionState = pc.connectionState = 'failed';
