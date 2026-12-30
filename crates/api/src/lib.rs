@@ -937,6 +937,57 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn relay_metrics_count_pairs_and_forwarded_binary_payloads() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let _serial = relay::PAIR_TESTS.lock().await;
+        let (app, state, _admin_repo) = test_app();
+        let addr = serve(app).await;
+        let join = |hello| open_websocket(addr, "/api/v1/relay", hello);
+        let metrics = || state.metrics.render_prometheus(&Default::default(), 0);
+        let mut bad = join(serde_json::json!({"role":"peer","ticket":"private"})).await;
+        bad.read_u8().await.unwrap();
+        let room = state
+            .rooms
+            .create_room(
+                iced_rooms::CreateRoomRequest {
+                    connection_mode: iced_common::ConnectionMode::AutomaticDirect,
+                    explicit_relay_consent: true,
+                    ttl_seconds: None,
+                },
+                addr.ip(),
+            )
+            .await
+            .unwrap();
+        let ticket = "ab".repeat(32);
+        let mut host = join(serde_json::json!({
+            "role":"host", "room_id":room.room_id, "host_token":room.host_token, "ticket":ticket,
+        }))
+        .await;
+        let mut peer = join(serde_json::json!({"role":"peer", "ticket":ticket})).await;
+        for socket in [&mut host, &mut peer] {
+            socket.read_exact(&mut [0; 17]).await.unwrap();
+        }
+        assert!(metrics().contains("iced_relay_open_pairs 1\n"));
+        host.write_all(&[0x82, 0x83, 0, 0, 0, 0, 1, 2, 3])
+            .await
+            .unwrap();
+        peer.read_exact(&mut [0; 5]).await.unwrap();
+        send_text(&mut peer, serde_json::json!({})).await;
+        tokio::time::timeout(Duration::from_secs(2), host.read_to_end(&mut Vec::new()))
+            .await
+            .unwrap()
+            .unwrap();
+        let body = metrics();
+        assert!(body.contains("iced_relay_open_pairs 0\n"));
+        assert!(body.contains("iced_relay_forwarded_bytes_total 3\n"));
+        assert!(body.contains("iced_relay_refusals_total{reason=\"bad_ticket\"} 1\n"));
+        assert!(body.contains("iced_relay_ended_pairs_total{cause=\"unexpected_frame\"} 1\n"));
+        assert!(
+            !body.contains(&ticket) && !body.contains(&room.room_id) && !body.contains(WS_CLIENT)
+        );
+    }
+
+    #[tokio::test]
     async fn a_relay_pair_does_not_outlive_its_room() {
         use tokio::io::AsyncReadExt;
         let _serial = relay::PAIR_TESTS.lock().await;

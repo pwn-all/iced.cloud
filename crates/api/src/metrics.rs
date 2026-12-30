@@ -1,4 +1,5 @@
 use iced_signaling::SignalingMetricsSnapshot;
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 const LATENCY_BUCKETS_MS: [u64; 10] = [5, 10, 25, 50, 100, 250, 500, 1000, 2500, 5000];
@@ -18,6 +19,11 @@ pub struct AppMetrics {
     ws_hosts_connected: AtomicU64,
     ws_peers_connected: AtomicU64,
 
+    relay_open_pairs: AtomicU64,
+    relay_forwarded_bytes: AtomicU64,
+    relay_refusals: BTreeMap<&'static str, AtomicU64>,
+    relay_ended_pairs: BTreeMap<&'static str, AtomicU64>,
+
     pow_sync_pubsub: AtomicU64,
     pow_sync_pg_reconcile: AtomicU64,
 
@@ -29,6 +35,22 @@ pub struct AppMetrics {
     cleanup_purged_links: AtomicU64,
     cleanup_purged_domains: AtomicU64,
     cleanup_purged_abuse: AtomicU64,
+}
+
+pub(crate) struct OpenRelayPair<'a> {
+    metrics: &'a AppMetrics,
+    pub cause: &'static str,
+}
+
+impl Drop for OpenRelayPair<'_> {
+    fn drop(&mut self) {
+        self.metrics
+            .relay_open_pairs
+            .fetch_sub(1, Ordering::Relaxed);
+        if let Some(count) = self.metrics.relay_ended_pairs.get(self.cause) {
+            count.fetch_add(1, Ordering::Relaxed);
+        }
+    }
 }
 
 impl Default for AppMetrics {
@@ -50,6 +72,38 @@ impl AppMetrics {
             http_duration_count: AtomicU64::new(0),
             ws_hosts_connected: AtomicU64::new(0),
             ws_peers_connected: AtomicU64::new(0),
+            relay_open_pairs: AtomicU64::new(0),
+            relay_forwarded_bytes: AtomicU64::new(0),
+            relay_refusals: BTreeMap::from(
+                [
+                    "disabled",
+                    "origin",
+                    "socket_limit",
+                    "hello_required",
+                    "bad_hello",
+                    "relay_not_allowed",
+                    "unauthorized",
+                    "bad_ticket",
+                    "ticket_conflict",
+                    "relay_busy",
+                    "pair_expired",
+                    "pair_timeout",
+                ]
+                .map(|reason| (reason, AtomicU64::new(0))),
+            ),
+            relay_ended_pairs: BTreeMap::from(
+                [
+                    "cancelled",
+                    "closed",
+                    "room_ended",
+                    "idle",
+                    "unexpected_frame",
+                    "read_error",
+                    "write_error",
+                    "write_timeout",
+                ]
+                .map(|cause| (cause, AtomicU64::new(0))),
+            ),
             pow_sync_pubsub: AtomicU64::new(0),
             pow_sync_pg_reconcile: AtomicU64::new(0),
             cleanup_leader_acquired: AtomicU64::new(0),
@@ -93,6 +147,25 @@ impl AppMetrics {
 
     pub fn record_ws_peer_connected(&self) {
         self.ws_peers_connected.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn record_relay_refusal(&self, reason: &'static str) {
+        if let Some(count) = self.relay_refusals.get(reason) {
+            count.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    pub(crate) fn open_relay_pair(&self) -> OpenRelayPair<'_> {
+        self.relay_open_pairs.fetch_add(1, Ordering::Relaxed);
+        OpenRelayPair {
+            metrics: self,
+            cause: "cancelled",
+        }
+    }
+
+    pub(crate) fn record_relay_bytes(&self, bytes: usize) {
+        self.relay_forwarded_bytes
+            .fetch_add(bytes as u64, Ordering::Relaxed);
     }
 
     pub fn record_pow_sync_pubsub(&self) {
@@ -271,6 +344,35 @@ impl AppMetrics {
             "iced_signaling_room_events_total{{event=\"close\"}} {}\n",
             signaling.room_closures
         ));
+
+        out.push_str("# HELP iced_relay_open_pairs Open WebSocket relay pairs.\n");
+        out.push_str("# TYPE iced_relay_open_pairs gauge\n");
+        out.push_str(&format!(
+            "iced_relay_open_pairs {}\n",
+            self.relay_open_pairs.load(Ordering::Relaxed)
+        ));
+        out.push_str("# HELP iced_relay_forwarded_bytes_total Binary payload bytes forwarded in both directions.\n");
+        out.push_str("# TYPE iced_relay_forwarded_bytes_total counter\n");
+        out.push_str(&format!(
+            "iced_relay_forwarded_bytes_total {}\n",
+            self.relay_forwarded_bytes.load(Ordering::Relaxed)
+        ));
+        out.push_str("# HELP iced_relay_refusals_total Refused relay sockets by reason.\n");
+        out.push_str("# TYPE iced_relay_refusals_total counter\n");
+        for (reason, count) in &self.relay_refusals {
+            out.push_str(&format!(
+                "iced_relay_refusals_total{{reason=\"{reason}\"}} {}\n",
+                count.load(Ordering::Relaxed)
+            ));
+        }
+        out.push_str("# HELP iced_relay_ended_pairs_total WebSocket relay pairs ended by cause.\n");
+        out.push_str("# TYPE iced_relay_ended_pairs_total counter\n");
+        for (cause, count) in &self.relay_ended_pairs {
+            out.push_str(&format!(
+                "iced_relay_ended_pairs_total{{cause=\"{cause}\"}} {}\n",
+                count.load(Ordering::Relaxed)
+            ));
+        }
 
         out.push_str("# HELP iced_cluster_bus_events_total Valkey Pub/Sub reconnect and state resync counters.\n");
         out.push_str("# TYPE iced_cluster_bus_events_total counter\n");

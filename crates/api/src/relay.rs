@@ -14,6 +14,7 @@
 //! present the same random 256-bit ticket, which the host sends to the
 //! receiver over the encrypted control lane. Sockets pair on that ticket.
 
+use crate::metrics::AppMetrics;
 use crate::routes::client_ip_from;
 use crate::sockets::{ip_prefix, SocketGuard, SocketLimit};
 use crate::AppState;
@@ -204,6 +205,7 @@ pub async fn relay_ws_handler(
     headers: HeaderMap,
 ) -> Response {
     if *RELAY_DISABLED {
+        state.metrics.record_relay_refusal("disabled");
         return StatusCode::NOT_FOUND.into_response();
     }
     match headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) {
@@ -214,11 +216,15 @@ pub async fn relay_ws_handler(
                 .iter()
                 .any(|o| o.eq_ignore_ascii_case(origin)) => {}
         None if !state.config.production_mode => {}
-        _ => return StatusCode::FORBIDDEN.into_response(),
+        _ => {
+            state.metrics.record_relay_refusal("origin");
+            return StatusCode::FORBIDDEN.into_response();
+        }
     }
     let client_ip = client_ip_from(&state, addr, &headers);
     let prefix = ip_prefix(client_ip);
     let Some(guard) = sockets(state.config.relay_max_pairs).acquire(prefix) else {
+        state.metrics.record_relay_refusal("socket_limit");
         return StatusCode::TOO_MANY_REQUESTS.into_response();
     };
     ws.max_message_size(RELAY_MAX_MSG_BYTES)
@@ -229,7 +235,8 @@ pub async fn relay_ws_handler(
         .on_upgrade(move |socket| handle_relay_socket(socket, guard, state, prefix))
 }
 
-async fn reject(mut socket: WebSocket, reason: &'static str) {
+async fn reject(metrics: &AppMetrics, mut socket: WebSocket, reason: &'static str) {
+    metrics.record_relay_refusal(reason);
     let _ = tokio::time::timeout(
         Duration::from_secs(2),
         socket.send(Message::Text(format!("{{\"error\":\"{reason}\"}}").into())),
@@ -246,10 +253,10 @@ async fn handle_relay_socket(
 ) {
     let hello = match tokio::time::timeout(RELAY_HELLO_TIMEOUT, socket.next()).await {
         Ok(Some(Ok(Message::Text(txt)))) if txt.len() <= RELAY_HELLO_MAX_BYTES => txt,
-        _ => return reject(socket, "hello_required").await,
+        _ => return reject(&state.metrics, socket, "hello_required").await,
     };
     let Ok(hello) = serde_json::from_str::<RelayHello>(&hello) else {
-        return reject(socket, "bad_hello").await;
+        return reject(&state.metrics, socket, "bad_hello").await;
     };
     let (side, ticket, room) = match hello {
         RelayHello::Host {
@@ -268,17 +275,17 @@ async fn handle_relay_socket(
                 };
                 (Side::Host, ticket, Some(room))
             }
-            Ok(_) => return reject(socket, "relay_not_allowed").await,
-            Err(_) => return reject(socket, "unauthorized").await,
+            Ok(_) => return reject(&state.metrics, socket, "relay_not_allowed").await,
+            Err(_) => return reject(&state.metrics, socket, "unauthorized").await,
         },
         RelayHello::Peer { ticket } => (Side::Peer, ticket, None),
     };
     let Some(key) = parse_ticket(&ticket) else {
-        return reject(socket, "bad_ticket").await;
+        return reject(&state.metrics, socket, "bad_ticket").await;
     };
 
     match join(key, side, prefix, room, state.config.relay_max_pairs) {
-        Join::Reject(reason) => reject(socket, reason).await,
+        Join::Reject(reason) => reject(&state.metrics, socket, reason).await,
         // Second arrival: hand this socket to the waiting task, which then
         // owns its guards. If that task is gone, free the slot before replying.
         Join::Handoff(tx, pair_guard) => {
@@ -286,7 +293,7 @@ async fn handle_relay_socket(
                 tx.send((socket, socket_guard, pair_guard))
             {
                 drop(pair_guard);
-                reject(socket, "pair_expired").await;
+                reject(&state.metrics, socket, "pair_expired").await;
                 drop(socket_guard);
             }
         }
@@ -320,21 +327,21 @@ async fn handle_relay_socket(
                     // `close_room` could find this pair
                     if room_is_finished(&state.rooms, &pair_guard.room.uid).await {
                         tokio::join!(
-                            reject(socket, "unauthorized"),
-                            reject(other, "unauthorized")
+                            reject(&state.metrics, socket, "unauthorized"),
+                            reject(&state.metrics, other, "unauthorized")
                         );
                     } else {
-                        pipe(socket, other, &mut pair_guard).await;
+                        pipe(socket, other, &mut pair_guard, &state.metrics).await;
                     }
                     drop(pair_guard);
                     drop(other_guard);
                 }
                 Some((other, other_guard, pair_guard)) => {
                     drop(pair_guard);
-                    reject(other, "pair_expired").await;
+                    reject(&state.metrics, other, "pair_expired").await;
                     drop(other_guard);
                 }
-                None if alive => reject(socket, "pair_timeout").await,
+                None if alive => reject(&state.metrics, socket, "pair_timeout").await,
                 None => {}
             }
         }
@@ -427,7 +434,8 @@ fn join(
 /// Forward binary messages both ways until either side closes, the pair goes
 /// idle, the room ends, or a side sends anything else. A slow reader
 /// backs up into the sender's TCP window.
-async fn pipe(a: WebSocket, b: WebSocket, pair: &mut PairGuard) {
+async fn pipe(a: WebSocket, b: WebSocket, pair: &mut PairGuard, metrics: &AppMetrics) {
+    let mut open = metrics.open_relay_pair();
     let (mut a_tx, a_rx) = a.split();
     let (mut b_tx, b_rx) = b.split();
     let paired = Message::Text("{\"paired\":true}".into());
@@ -437,16 +445,21 @@ async fn pipe(a: WebSocket, b: WebSocket, pair: &mut PairGuard) {
     )
     .await;
     if !matches!(sent, Ok(Ok(_))) {
+        open.cause = if sent.is_err() {
+            "write_timeout"
+        } else {
+            "write_error"
+        };
         return;
     }
     // Bulk data usually flows one way. Idle means neither direction moved.
     let started = Instant::now();
     let last = AtomicU64::new(0);
-    tokio::select! {
-        _ = forward(a_rx, b_tx, started, &last) => {}
-        _ = forward(b_rx, a_tx, started, &last) => {}
-        _ = pair.room_ended() => {}
-    }
+    open.cause = tokio::select! {
+        cause = forward(a_rx, b_tx, started, &last, metrics) => cause,
+        cause = forward(b_rx, a_tx, started, &last, metrics) => cause,
+        _ = pair.room_ended() => "room_ended",
+    };
 }
 
 async fn forward(
@@ -454,18 +467,19 @@ async fn forward(
     mut tx: impl Sink<Message> + Unpin,
     started: Instant,
     last: &AtomicU64,
-) {
+    metrics: &AppMetrics,
+) -> &'static str {
     let mut ping_interval =
         tokio::time::interval_at((started + RELAY_PING_INTERVAL).into(), RELAY_PING_INTERVAL);
     ping_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut idle_deadline = started + RELAY_IDLE_TIMEOUT;
-    loop {
+    let cause = loop {
         let (msg, deadline) = tokio::select! {
             _ = tokio::time::sleep_until(idle_deadline.into()) => {
                 let elapsed = Duration::from_millis(last.load(Ordering::Relaxed));
                 idle_deadline = started + elapsed + RELAY_IDLE_TIMEOUT;
                 if Instant::now() >= idle_deadline {
-                    break;
+                    break "idle";
                 }
                 continue;
             }
@@ -478,17 +492,24 @@ async fn forward(
                     (msg, RELAY_SEND_DEADLINE)
                 }
                 Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
-                _ => break,
+                Some(Ok(Message::Close(_))) | None => break "closed",
+                Some(Err(_)) => break "read_error",
+                Some(Ok(Message::Text(_))) => break "unexpected_frame",
             }
         };
-        if !matches!(
-            tokio::time::timeout(deadline, tx.send(msg)).await,
-            Ok(Ok(()))
-        ) {
-            break;
+        let bytes = if let Message::Binary(data) = &msg {
+            data.len()
+        } else {
+            0
+        };
+        match tokio::time::timeout(deadline, tx.send(msg)).await {
+            Ok(Ok(())) => metrics.record_relay_bytes(bytes),
+            Ok(Err(_)) => break "write_error",
+            Err(_) => break "write_timeout",
         }
-    }
+    };
     let _ = tokio::time::timeout(Duration::from_secs(2), tx.send(Message::Close(None))).await;
+    cause
 }
 
 /// `end_pairs_of_finished_rooms` also ends the pairs that other tests hold.
@@ -535,7 +556,7 @@ mod tests {
         let mut sent = Vec::new();
         let result = tokio::time::timeout(
             Duration::from_millis(50),
-            forward(rx, &mut sent, started, &last),
+            forward(rx, &mut sent, started, &last, &AppMetrics::new()),
         )
         .await;
         assert!(result.is_err());
