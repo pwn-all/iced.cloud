@@ -636,7 +636,12 @@ impl SignalingHub {
             .outbox_claim_due(
                 &data_key,
                 &pending_key,
-                OUTBOX_CLAIM_BATCH_SIZE,
+                // A new ClientHello must not overtake its PeerJoined on reconnect.
+                if force_all {
+                    NODE_MAILBOX_MAX_LEN
+                } else {
+                    OUTBOX_CLAIM_BATCH_SIZE
+                },
                 OUTBOX_CLAIM_BACKOFF_MS,
                 force_all,
             )
@@ -3803,6 +3808,40 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[tokio::test]
+    async fn reconnect_delivers_a_join_at_the_back_of_a_full_outbox() {
+        let cluster = TwoReplicas::start().await;
+        let mut room = cluster.host_room().await;
+        let data = node_outbox_data_key("node-host");
+        let pending = node_outbox_pending_key("node-host");
+        for n in 1..NODE_MAILBOX_MAX_LEN {
+            cluster
+                .rooms
+                .ephemeral()
+                .outbox_enqueue(
+                    &data,
+                    &pending,
+                    &n.to_string(),
+                    "{}",
+                    NODE_MAILBOX_MAX_LEN,
+                    60,
+                    100,
+                )
+                .await
+                .unwrap();
+        }
+        let offline = SignalingHub::new_with_bus(
+            "offline".into(),
+            cluster.rooms.clone(),
+            Arc::new(MemoryClusterBus::new()),
+        );
+        let (id, _rx) = cluster.join_on(&offline, &room, "198.51.100.2", 8).await;
+        cluster.host_hub.claim_and_deliver_outbox(true).await;
+        assert!(
+            matches!(room.host_rx.try_recv(), Ok(ServerSignal::PeerJoined {peer_id, ..}) if peer_id == id)
+        );
     }
 
     /// A crashed replica cannot say goodbye for its receivers. Their records just run out.
