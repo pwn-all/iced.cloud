@@ -162,10 +162,11 @@ impl ThreatFeedStore {
 
     /// Undo `add_blocked_domain`, like a feed that drops a wrong entry.
     pub fn remove_blocked_domain(&self, domain: &str) {
-        self.manual_domains.lock().unwrap().remove(domain);
+        let domain = domain.trim().trim_end_matches('.').to_ascii_lowercase();
+        self.manual_domains.lock().unwrap().remove(&domain);
         let mut next = (**self.snapshot.load()).clone();
         next.generation += 1;
-        next.blocked_suffixes.remove(domain);
+        next.blocked_suffixes.remove(&domain);
         self.snapshot.store(Arc::new(next));
     }
 
@@ -611,5 +612,28 @@ impl ReputationProvider for LocalDenylistProvider {
         }
 
         Ok((ReputationVerdict::Safe, None))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn removing_a_manual_block_accepts_the_same_spelling_as_adding_it() {
+        let provider = LocalDenylistProvider::default();
+        let target =
+            UrlCheckTarget::from_url(&Url::parse("https://sub.review.example/").unwrap(), false);
+        let domain = " Review.Example. ";
+        provider.add_blocked_domain(domain);
+        assert_eq!(
+            provider.check(&target).await.unwrap().0,
+            ReputationVerdict::Malicious
+        );
+        provider.store().remove_blocked_domain(domain);
+        assert_eq!(
+            provider.check(&target).await.unwrap(),
+            (ReputationVerdict::Safe, None)
+        );
     }
 }
