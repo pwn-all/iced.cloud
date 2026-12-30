@@ -12,10 +12,10 @@ const session = {
 	openFrame: async (plaintext: Uint8Array) => ({ header: { frame_type: FRAME_CONTROL }, plaintext })
 } as unknown as AsyncTransferSession;
 
-async function ready(max?: number) {
+async function ready() {
 	const sender = new HostFileSender();
 	await sender.handleReceiverControlFrame(session, new TextEncoder().encode(JSON.stringify({
-		type: 'manifest_ready', max_chunk_payload_bytes: max,
+		type: 'manifest_ready',
 		initial_credit_bytes: 6 * 1024 * 1024, max_reorder_bytes: 4 * 1024 * 1024
 	})));
 	return sender;
@@ -27,15 +27,9 @@ function addLane(sender: HostFileSender, id: number, maxMessageSize?: number) {
 	sender.attachLane(id, pc, dc as RTCDataChannel, session);
 }
 
-describe('direct file frame negotiation', () => {
-	it.each([undefined, 0, 65_536, 100_000])('requires an exact peer capability, got %s', async max => {
-		const sender = await ready(max);
-		addLane(sender, 1, 262144);
-		expect(sender['shouldUseDirectFrames'](direct, size)).toBe(false);
-	});
-
-	it('keeps small, fast, unmeasured and relayed transfers on legacy framing', async () => {
-		const sender = await ready(payload);
+describe('direct file frame selection', () => {
+	it('keeps small, fast, unmeasured and relayed transfers on 16 KiB framing', async () => {
+		const sender = await ready();
 		addLane(sender, 1, 65536);
 		const choose = (route: ConnectionDetails, bytes = size) => sender['shouldUseDirectFrames'](route, bytes);
 		expect(choose(direct)).toBe(true);
@@ -45,8 +39,8 @@ describe('direct file frame negotiation', () => {
 		expect(choose({ ...direct, connectionType: 'Unknown' })).toBe(false);
 	});
 
-	it.each([16, 35, 36, 70, 90, 110, 200, 300, 380])('uses negotiated frames at %i ms', async rttMs => {
-		const sender = await ready(payload);
+	it.each([16, 35, 36, 70, 90, 110, 200, 300, 380])('uses 64 KiB frames at %i ms', async rttMs => {
+		const sender = await ready();
 		addLane(sender, 1, 65536);
 		for (const connectionType of ['Direct P2P', 'Local network'] as const) {
 			expect(sender['shouldUseDirectFrames']({ ...direct, connectionType, rttMs }, size)).toBe(true);
@@ -55,7 +49,7 @@ describe('direct file frame negotiation', () => {
 
 	it.each([[35, 12], [70, 16], [90, 18], [110, 21], [300, 24]])(
 		'bounds in-flight data at %i ms and withdraws extra room on slow feedback', async (rttMs, limit) => {
-			const sender = await ready(payload);
+			const sender = await ready();
 			addLane(sender, 1, 65536);
 			sender['setPayloadBytes'](payload);
 			const lane = sender['lanes'].get(1)!;
@@ -81,7 +75,7 @@ describe('direct file frame negotiation', () => {
 	);
 
 	it('bounds parallel direct windows by confirmed rate and releases the bound when lanes drain', async () => {
-		const sender = await ready(payload);
+		const sender = await ready();
 		for (const id of [1, 2, 3]) addLane(sender, id, 65536);
 		sender['setPayloadBytes'](payload);
 		const lane = sender['lanes'].get(1)!;
@@ -101,7 +95,7 @@ describe('direct file frame negotiation', () => {
 	});
 
 	it('waits a full baseline RTT between probes and ignores queue-inflated samples', async () => {
-		const sender = await ready(payload);
+		const sender = await ready();
 		addLane(sender, 1, 65536);
 		sender['setPayloadBytes'](payload);
 		const lane = sender['lanes'].get(1)!;
@@ -123,7 +117,7 @@ describe('direct file frame negotiation', () => {
 	});
 
 	it.each([undefined, 16384, 65535])('checks every association including late lanes with max %s', async limit => {
-		const sender = await ready(payload);
+		const sender = await ready();
 		addLane(sender, 1, 0);
 		expect(sender['shouldUseDirectFrames'](direct, size)).toBe(true);
 		addLane(sender, 2, limit);
@@ -134,7 +128,7 @@ describe('direct file frame negotiation', () => {
 	});
 
 	it('preserves the mobile byte limit and bounds probes by measured ACK latency', async () => {
-		const sender = await ready(payload);
+		const sender = await ready();
 		addLane(sender, 1, 65536);
 		sender['setPayloadBytes'](payload);
 		expect(sender['negotiatedMaxReorderChunks']).toBe(64);

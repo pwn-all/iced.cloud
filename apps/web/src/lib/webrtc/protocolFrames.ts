@@ -417,8 +417,6 @@ export interface HostSendOptions {
 	 * with a fresh monotonic incarnation. Return `true` if replacement was actually initiated.
 	 */
 	onRequestLaneReplacement?: (laneId: number, reason: string) => boolean | void;
-	/** Called once the receiver's manifest_ready arrives, with its optional capabilities. */
-	onPeerReady?: (peer: { relayWs: boolean }) => void;
 }
 
 function readBlobSlice(blob: Blob): Promise<ArrayBuffer> {

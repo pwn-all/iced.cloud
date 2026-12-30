@@ -626,7 +626,7 @@ describe('receiver limits', () => {
 		const sender = new HostFileSender();
 		const dc = channel(), bulk = channel();
 		sender.attachLane(1, pc, bulk as unknown as RTCDataChannel, session);
-		await feedback(sender, { type: 'manifest_ready', max_chunk_payload_bytes: 65472,
+		await feedback(sender, { type: 'manifest_ready',
 			initial_credit_bytes: 16 * 1024 * 1024 });
 		const done = sender.sendFiles(pc, dc as unknown as RTCDataChannel, session, items(Array(count).fill(size)),
 			() => {}, { dedicatedControlLane: true });

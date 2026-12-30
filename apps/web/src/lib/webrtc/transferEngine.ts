@@ -140,7 +140,7 @@ const CONTROL_FEEDBACK_DELAY_MS = 150;
 const TCP_GAP_COALESCE_MS = 8;
 const TCP_SACK_THRESHOLD = 128 * 1024;
 const SMALL_FILE_BYTES = 64 * 1024;
-// File data only. Control, manifests and legacy transfers retain v1 framing.
+// File data only. Control and manifests stay within 16 KiB.
 const DIRECT_FRAME_MIN_BYTES = 8 * 1024 * 1024;
 const DIRECT_FRAME_SCALE = 4;
 const DIRECT_MESSAGE_BYTES = DIRECT_FRAME_SCALE * (CHUNK_PAYLOAD_BYTES + FRAME_CRYPTO_OVERHEAD_BYTES);
@@ -182,7 +182,6 @@ const HIGH_RTT_SPEED_WINDOW_MS = 5000; // 5-second smoothed goodput window for >
 const STATS_POLL_INTERVAL_MS = 2000;
 
 interface ResumeRequestPayload {
-	max_chunk_payload_bytes?: number;
 	chunk_payload_bytes?: number;
 	completed_file_ids: number[];
 	current_file_id: number;
@@ -361,14 +360,11 @@ export class HostFileSender {
 	private lastUniqueAuthAt = 0;
 	private lastContiguousAt = 0;
 	private manifestReady = false;
-	private peerSupportsDirectFrames = false;
 	private dedicatedControlLane = false;
 	private hasEverOpenedBulkLane = false;
 	private zeroBulkLanesSince = 0;
 	private lastZeroBulkReplaceReqAt = 0;
 	private onRequestLaneReplacement?: (laneId: number, reason: string) => boolean | void;
-	private onPeerReady?: (peer: { relayWs: boolean }) => void;
-	private peerSupportsRelayWs = false;
 	private controlDc: RTCDataChannel | null = null;
 	private controlSession: AsyncTransferSession | null = null;
 	private negotiatedMaxCreditBytes = INITIAL_FLOW_CREDIT_BYTES;
@@ -1311,7 +1307,7 @@ export class HostFileSender {
 	private shouldUseDirectFrames(route: ConnectionDetails, totalBytes: number): boolean {
 		// Keep the short-RTT fast start. Above it, adapt pacing and the
 		// outstanding window while keeping file offsets stable across lanes.
-		return this.manifestReady && this.peerSupportsDirectFrames && totalBytes >= DIRECT_FRAME_MIN_BYTES &&
+		return totalBytes >= DIRECT_FRAME_MIN_BYTES &&
 			(route.connectionType === 'Local network' || route.connectionType === 'Direct P2P') &&
 			Number.isFinite(route.rttMs) && route.rttMs !== null && route.rttMs > 15 &&
 			this.canUseDirectFrames();
@@ -1533,7 +1529,6 @@ export class HostFileSender {
 		if (this.cancelled || opened.header.frame_type !== FRAME_CONTROL) return;
 		const msg = JSON.parse(new TextDecoder().decode(opened.plaintext)) as {
 			type?: string;
-			max_chunk_payload_bytes?: number;
 			chunk_payload_bytes?: number;
 			bytes?: number;
 			files?: number;
@@ -1557,7 +1552,6 @@ export class HostFileSender {
 			prefix_sha256_hex?: unknown;
 			finalize_ms?: unknown;
 			finalize_steps?: unknown;
-			relay_ws?: unknown;
 			sink?: unknown;
 			disk_flush_max_ms?: unknown;
 		};
@@ -1565,13 +1559,10 @@ export class HostFileSender {
 		const now = performance.now();
 		if (msg.type === 'manifest_ready') {
 			if (this.manifestReady) return;
-			this.peerSupportsDirectFrames = msg.max_chunk_payload_bytes === DIRECT_PAYLOAD_BYTES;
 			this.manifestReady = true;
 			this.lastUniqueAuthAt = now;
 			this.lastContiguousAt = now;
 			this.applyNegotiatedReceiverLimits(msg.initial_credit_bytes, msg.max_reorder_bytes);
-			this.peerSupportsRelayWs = msg.relay_ws === 1;
-			this.onPeerReady?.({ relayWs: this.peerSupportsRelayWs });
 			this.wakeAll();
 		} else if (msg.type === 'credit' || msg.type === 'progress') {
 			this.ctrlFramesReceived += 1;
@@ -1737,7 +1728,6 @@ export class HostFileSender {
 			this.applyNegotiatedReceiverLimits(msg.initial_credit_bytes, msg.max_reorder_bytes);
 			this.lastObservedLaneAuthBytes.clear();
 			const req: ResumeRequestPayload = {
-				max_chunk_payload_bytes: msg.max_chunk_payload_bytes,
 				chunk_payload_bytes: msg.chunk_payload_bytes,
 				completed_file_ids: msg.completed_file_ids.filter(
 					(id): id is number => typeof id === 'number' && Number.isInteger(id)
@@ -2980,7 +2970,6 @@ export class HostFileSender {
 		};
 		this.dedicatedControlLane = Boolean(options?.dedicatedControlLane);
 		this.onRequestLaneReplacement = options?.onRequestLaneReplacement;
-		this.onPeerReady = options?.onPeerReady;
 		this.controlDc = dc;
 		this.controlSession = session;
 		this.directCc = new DirectRateController();
@@ -3083,7 +3072,6 @@ export class HostFileSender {
 			// A smaller association may have arrived while the prefix was hashed.
 			if (chunkPayloadBytes === DIRECT_PAYLOAD_BYTES && !this.canUseDirectFrames()) resumePlan = null;
 			if (resumePlan && dc.readyState === 'open') {
-				this.peerSupportsDirectFrames = req?.max_chunk_payload_bytes === DIRECT_PAYLOAD_BYTES;
 				this.setPayloadBytes(chunkPayloadBytes);
 				this.manifestReady = true;
 				for (const cid of resumePlan.completedSet) this.completedFileAckSet.add(cid);
@@ -3145,8 +3133,7 @@ export class HostFileSender {
 			this.startRttPings(options?.rttChannel);
 		}
 
-		if (!resumePlan?.resumeByteOffset && !resumePlan?.resumeChunkIndex &&
-			this.shouldUseDirectFrames(cachedConn, totalBytes)) {
+		if (!resumePlan && this.shouldUseDirectFrames(cachedConn, totalBytes)) {
 			chunkPayloadBytes = DIRECT_PAYLOAD_BYTES;
 		}
 		this.setPayloadBytes(chunkPayloadBytes);
@@ -4503,7 +4490,7 @@ export class ReceiverFileSaver {
 			JSON.stringify({
 				type: 'resume_request',
 				// A partial prefix contains only full frames. A final short frame
-				// needs large geometry only if its index differs from legacy v1.
+				// needs large geometry only if its index differs from 16 KiB framing.
 				chunk_payload_bytes: cp.byteOffset > cp.expectedChunkIndex * CHUNK_PAYLOAD_BYTES
 					? DIRECT_PAYLOAD_BYTES : undefined,
 				completed_file_ids: cp.completedFileIds,
@@ -5210,7 +5197,6 @@ export class ReceiverFileSaver {
 			// Authenticated readiness barrier: unlocks secondary parallel lanes + negotiates byte budgets
 			await this.sendPrimaryControlJson(primaryDc, primarySession, {
 				type: 'manifest_ready',
-				max_chunk_payload_bytes: DIRECT_PAYLOAD_BYTES,
 				max_reorder_bytes: this.maxReorderBytes,
 				initial_credit_bytes: this.initialCreditBytes
 			});
