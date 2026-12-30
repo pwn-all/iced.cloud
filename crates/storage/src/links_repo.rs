@@ -1656,7 +1656,10 @@ impl LinkRepository for MemoryLinkRepository {
 
     async fn record_analytics(&self, event: AnalyticsEvent) -> Result<(), StorageError> {
         let mut st = self.state.lock().await;
-        let a = st.analytics.entry(event.link_id.clone()).or_default();
+        let a = st
+            .analytics
+            .get_mut(&event.link_id)
+            .ok_or(StorageError::NotFound)?;
         if event.successful_open {
             a.total_successful_opens += 1;
         }

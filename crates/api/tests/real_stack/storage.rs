@@ -373,3 +373,19 @@ async fn postgres_stale_expiry_and_stale_admin_key_writes_are_harmless() {
             .is_none());
     }
 }
+
+#[tokio::test]
+async fn late_opens_cannot_recreate_analytics_after_permanent_deletion() {
+    use iced_storage::{AnalyticsGranularity, LinkRepository, MemoryLinkRepository};
+    let repo = MemoryLinkRepository::new();
+    let id = super::super::insert_link(&repo, Duration::hours(1)).await;
+    let pending = successful_open(&id, Utc::now());
+    assert!(repo.delete_link_permanently(&id).await.unwrap());
+    let write = repo.record_analytics(pending).await;
+    assert!(repo
+        .get_analytics(&id, AnalyticsGranularity::Hour)
+        .await
+        .unwrap()
+        .is_none());
+    assert!(matches!(write, Err(iced_storage::StorageError::NotFound)));
+}
