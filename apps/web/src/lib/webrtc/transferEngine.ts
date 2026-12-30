@@ -3063,7 +3063,6 @@ export class HostFileSender {
 		this.receiverConfirmedBytes = initialBytes;
 		this.receiverAuthenticatedBytes = initialBytes;
 		let queuedBytes = initialBytes;
-		let filesCompleted = resumePlan ? resumePlan.completedSet.size : 0;
 		const firstPendingFile = files.find((f) => !resumePlan?.completedSet.has(f.fileId)) ?? files[0];
 		let activeFileName = firstPendingFile?.relativePath ?? '';
 		const speedSamples: Array<{ t: number; bytes: number }> = [{ t: startedAt, bytes: initialBytes }];
@@ -3468,7 +3467,7 @@ export class HostFileSender {
 				averageSpeedBps: avg,
 				etaSeconds: eta,
 				currentFileName: activeFileName,
-				filesCompleted,
+				filesCompleted: this.completedFileAckSet.size,
 				totalFiles: files.length,
 				connectionType: cachedConn.connectionType,
 				transportDetail: transportLabel,
@@ -3487,7 +3486,7 @@ export class HostFileSender {
 			averageSpeedBps: 0,
 			etaSeconds: 0,
 			currentFileName: activeFileName,
-			filesCompleted,
+			filesCompleted: this.completedFileAckSet.size,
 			totalFiles: files.length,
 			connectionType: cachedConn.connectionType,
 			transportDetail: this.resolveTransportLabel(cachedConn),
@@ -4056,7 +4055,6 @@ export class HostFileSender {
 						unackedFrames += frames;
 					}
 					this.fileTransitionActive = false;
-					filesCompleted += 1;
 				}
 			}
 
@@ -4090,7 +4088,7 @@ export class HostFileSender {
 			averageSpeedBps: Math.max(0, totalBytes - initialBytes) / elapsed,
 			etaSeconds: 0,
 			currentFileName: '',
-			filesCompleted,
+			filesCompleted: files.length,
 			totalFiles: files.length,
 			connectionType: connDetails.connectionType,
 			transportDetail: this.resolveTransportLabel(connDetails),

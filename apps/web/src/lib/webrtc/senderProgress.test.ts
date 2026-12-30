@@ -712,6 +712,22 @@ describe('receiver limits', () => {
 		await stopped;
 	});
 
+	it('counts ordered folder saves only as acknowledgments arrive', async () => {
+		const sender = new HostFileSender();
+		const dc = channel();
+		const progress = vi.fn();
+		const done = sender.sendFiles(pc, dc as unknown as RTCDataChannel, session, items([1, 1]), progress);
+		await vi.advanceTimersByTimeAsync(1000);
+		expect(sent(dc, FRAME_FILE_COMPLETE)).toBe(2);
+		expect(progress.mock.lastCall![0].filesCompleted).toBe(0);
+		await feedback(sender, { type: 'file_complete_ack', file_id: 1 });
+		await vi.advanceTimersByTimeAsync(1000);
+		expect(progress.mock.lastCall![0].filesCompleted).toBe(1);
+		await feedback(sender, { type: 'transfer_complete_ack', files: 2, bytes: 2 });
+		await done;
+		expect(progress.mock.lastCall![0].filesCompleted).toBe(2);
+	});
+
 	it('keeps thousands of small files below the frame limit of the receiver queue', async () => {
 		const sender = new HostFileSender();
 		const dc = channel();
