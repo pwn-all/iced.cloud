@@ -1372,8 +1372,9 @@ export class HostFileSender {
 	private shouldUseDirectFrames(route: ConnectionDetails, totalBytes: number): boolean {
 		// Keep the short-RTT fast start. Above it, adapt pacing and the
 		// outstanding window while keeping file offsets stable across lanes.
-		// The WebSocket relay takes frames of any size.
-		return this.peerSupportsDirectFrames && totalBytes >= DIRECT_FRAME_MIN_BYTES &&
+		// Every receiver that can pair L0 over the relay supports 64 KiB frames.
+		return (this.manifestReady ? this.peerSupportsDirectFrames : this.controlOnRelay) &&
+			totalBytes >= DIRECT_FRAME_MIN_BYTES &&
 			(this.usedRelayWs || ((route.connectionType === 'Local network' || route.connectionType === 'Direct P2P') &&
 				Number.isFinite(route.rttMs) && route.rttMs !== null && route.rttMs > 15)) &&
 			this.canUseDirectFrames();
@@ -3298,7 +3299,7 @@ export class HostFileSender {
 			}
 		}
 
-		// Send manifest on fresh transfers
+		let earlyRelay = false;
 		if (!resumePlan) {
 			chunkPayloadBytes = this.computeSafeChunkPayloadBytes(pc);
 			const manifestBytes = encodeManifest(files);
@@ -3324,8 +3325,8 @@ export class HostFileSender {
 			// The ticket, resume rejection and manifest may still be queued when the first files arrive.
 			const firstBatch = Math.max(MAX_UNACKED_FRAMES, 1 + Math.ceil(SMALL_FILE_BYTES / chunkPayloadBytes));
 			const fitsQueue = Number(mIdx) + 2 + firstBatch <= MAX_QUEUED_RECEIVER_FRAMES;
-			const earlyRelay = this.controlOnRelay && this.dedicatedControlLane && fitsQueue &&
-				totalBytes < DIRECT_FRAME_MIN_BYTES && !options?.expectResumeRequest && !options?.rejectResume;
+			earlyRelay = this.controlOnRelay && fitsQueue && (this.dedicatedControlLane || totalBytes >= DIRECT_FRAME_MIN_BYTES) &&
+				!options?.expectResumeRequest && !options?.rejectResume;
 			if (!earlyRelay && (this.dedicatedControlLane || totalBytes >= DIRECT_FRAME_MIN_BYTES ||
 				(totalBytes >= ADAPTIVE_STRIPE_MIN_BYTES && (!fitsQueue || files.some(f => f.size > SMALL_FILE_BYTES))))) {
 				await this.waitForManifestReady(dc);
@@ -3339,8 +3340,6 @@ export class HostFileSender {
 			this.startRttPings(options?.rttChannel);
 		}
 
-		// Fix geometry only after the authenticated readiness barrier. Keep the
-		// old frame size on unknown paths and for peers without the capability.
 		if (!resumePlan?.resumeFileId && this.shouldUseDirectFrames(cachedConn, totalBytes)) {
 			chunkPayloadBytes = DIRECT_PAYLOAD_BYTES;
 		}
@@ -3803,8 +3802,8 @@ export class HostFileSender {
 		let transferCompleted = false;
 		try {
 			const relayPeers: ActiveLane[] = [];
-			// Until readiness, 64 legacy frames fit both the manifest headroom and the minimum 1 MiB grant.
-			const availableCredit = () => this.dedicatedControlLane && !this.manifestReady
+			// Even at 64 KiB, the cold relay window fits mobile credit alongside a queued manifest.
+			const availableCredit = () => earlyRelay && !this.manifestReady
 				? 64 * chunkPayloadBytes - queuedBytes : this.flowCreditBytes;
 			const waitForSchedulerCapacity = async (
 				fileId: number,

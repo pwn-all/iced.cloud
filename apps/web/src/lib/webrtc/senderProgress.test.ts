@@ -644,6 +644,30 @@ describe('receiver limits', () => {
 		await stopped;
 	});
 
+	it('starts a large relay file in 64 KiB frames before readiness and charges them to mobile credit', async () => {
+		const sender = new HostFileSender();
+		sender.useRelayRoute();
+		const main = channel(), bulk = channel();
+		sender.attachLane(1, pc, bulk as unknown as RTCDataChannel, session, true);
+		const done = sender.sendFiles(pc, main as unknown as RTCDataChannel, session, items([10 * 1024 * 1024]),
+			() => {}, { dedicatedControlLane: true });
+		const stopped = expect(done).rejects.toThrow(/cancelled/);
+		await vi.advanceTimersByTimeAsync(324);
+		const early = sent(main, FRAME_FILE_CHUNK);
+		const earlyBulk = sent(bulk, FRAME_FILE_CHUNK);
+		const payload = sender['negotiatedPayloadBytes'];
+		const credit = 6 * 1024 * 1024;
+		await feedback(sender, { type: 'manifest_ready', initial_credit_bytes: credit,
+			max_chunk_payload_bytes: 65472, max_reorder_bytes: 8 * 1024 * 1024 });
+		await vi.advanceTimersByTimeAsync(100);
+		sender.cancel();
+		await stopped;
+		expect(early).toBe(64);
+		expect(earlyBulk).toBe(0);
+		expect(payload).toBe(65472);
+		expect(sent(main, FRAME_FILE_CHUNK) + sent(bulk, FRAME_FILE_CHUNK)).toBe(Math.floor(credit / payload));
+	});
+
 	it('sends no data of a large transfer until the receiver is ready, and gives up after 45 s', async () => {
 		const sender = new HostFileSender();
 		const dc = channel();
