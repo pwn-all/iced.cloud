@@ -1032,6 +1032,18 @@ describe('host choosing the relay', () => {
 		expect(lane.data[0]?.at).toBe(0);
 	});
 
+	it('gives new lanes their time if ICE fails right after a change of network', async () => {
+		const { pc, lanes } = await offer(65 * MiB);
+		await vi.advanceTimersByTimeAsync(3000);
+		window.dispatchEvent(new Event('online'));
+		pc.iceConnectionState = 'failed';
+		pc.oniceconnectionstatechange!();
+		await vi.advanceTimersByTimeAsync(5000);
+		expect(pc.connectionState).not.toBe('closed');
+		const lane = await pair(lanes.findLast((l) => !l.readyState)!, near);
+		expect(lane.data[0]?.at).toBe(0);
+	});
+
 	it('knows that it is offline before its connection to the server does', async () => {
 		const { pc, lanes } = await offer(1024, 0);
 		const online = vi.spyOn(navigator, 'onLine', 'get').mockReturnValue(false);
@@ -1594,6 +1606,22 @@ describe('receiving over the relay', () => {
 		expect(atForm()).toBe(true);
 		expect(alertText()).toContain('The host left before the first file arrived');
 		await expectReleased();
+	});
+
+	it.each([true, false])('takes files that the host has sent while the phone changed its network, %s', async (sent) => {
+		const { ws } = await relayReceiver();
+		const before = FakeSocket.relays.length;
+		ws.close();
+		await vi.advanceTimersByTimeAsync(3000);
+		expect(atForm()).toBe(false);
+		if (sent) {
+			const next = await pair(FakeSocket.relays.slice(before).findLast((l) => !l.readyState)!);
+			await overRelay(next, ticket, first);
+		}
+		await vi.advanceTimersByTimeAsync(7100);
+		expect(atForm()).toBe(!sent);
+		if (sent) expect(text()).toContain('a.bin');
+		else expect(alertText()).toContain('before host approval');
 	});
 
 	it.each(['online', 'signaling'])('replaces prepared lanes that only look open after a change of network, noticed by %s', async (by) => {

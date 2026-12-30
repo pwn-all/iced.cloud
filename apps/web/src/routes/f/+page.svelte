@@ -660,7 +660,10 @@
 		}, ms);
 	}
 
+	/** When this device last got its network back. */
+	let onlineSince = -Infinity;
 	function handleWakeOrOnline(ev: Event) {
+		if (ev.type === 'online') onlineSince = performance.now();
 		if (hostReconnectTimer && hostData && navigator.onLine !== false) {
 			clearHostReconnectTimer();
 			void startHostSignaling(hostData);
@@ -1874,13 +1877,14 @@
 			// A dead connection can look open for a while.
 			offline = hostWs?.readyState !== WebSocket.OPEN || navigator.onLine === false;
 			// Without a network of its own the host waits, and gives the relay its time once that is back.
-			if (relay && (offline || wasOffline)) offeredAt = performance.now() + (offline ? 0 : RELAY_RETURN_MS - RELAY_GRACE_MS);
+			if (relay && offline) offeredAt = performance.now();
+			if (wasOffline && !offline) onlineSince = performance.now();
 			// An attempt from before the outage ended would only run into its time limit.
 			if (relay && !offline && wasOffline && !relayReady()) relay.lanes.redial();
 			if (relay && offline) {
 				updatePeer(peerId, { connError: 'No connection to the server. The transfer starts as soon as it is back.' });
 			}
-			const graceMs = RELAY_GRACE_MS + offeredAt - performance.now();
+			const graceMs = Math.max(offeredAt + RELAY_GRACE_MS, onlineSince + RELAY_RETURN_MS) - performance.now();
 			if (relay && (relayReady() || graceMs > 0)) {
 				// The relay needs no TURN.
 				awaitingRelay = true;
@@ -2859,13 +2863,16 @@
 				receiverSignalQueue = receiverSignalQueue.then(async () => {
 					await releaseHandshake();
 					if (!current()) return;
-					if (
-						mode === 'receiver' &&
-						(receiverStage === 'authenticating' || receiverStage === 'awaiting_approval')
-					) {
-						endReceiverAttempt(receiverStage === 'awaiting_approval'
-							? 'Signaling disconnected before host approval. Please retry.'
-							: 'Signaling disconnected during authentication. Please retry.');
+					if (mode === 'receiver' && receiverStage === 'authenticating') {
+						endReceiverAttempt('Signaling disconnected during authentication. Please retry.');
+					}
+					if (mode === 'receiver' && receiverStage === 'awaiting_approval') {
+						const reason = 'Signaling disconnected before host approval. Please retry.';
+						// The host may have pressed Send meanwhile. Then its files come over new lanes, without a notice.
+						if (receiverRelay?.lanes.works) {
+							receiverRelay.lanes.redial();
+							expectReceiverProgress(RELAY_RETURN_MS, reason);
+						} else endReceiverAttempt(reason);
 					}
 					// No offer can come any more, but a connection that is being set up can still succeed.
 					if (receiverStage === 'connected' && !receiverPrimaryDc) {
