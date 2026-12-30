@@ -643,6 +643,30 @@ describe('receiver limits', () => {
 		expect(sealFrameBatch.mock.calls[0][0]).toHaveLength(16);
 	});
 
+	it('sends over a control lane on the relay until the first bulk lane opens', async () => {
+		const sender = new HostFileSender();
+		sender.useRelayRoute();
+		await feedback(sender, { type: 'manifest_ready' });
+		const main = channel(), bulk = channel();
+		main.send.mockImplementation(([type]) => {
+			if (type === FRAME_FILE_CHUNK) main.bufferedAmount = 8 * 1024 * 1024;
+		});
+		const file = new File([new Uint8Array(ADAPTIVE_STRIPE_MIN_BYTES)], 'f');
+		const done = sender.sendFiles(pc, main as unknown as RTCDataChannel, session,
+			[{ fileId: 1, relativePath: 'f', file, size: file.size, mimeType: '' }], () => {}, { dedicatedControlLane: true });
+		const stopped = expect(done).rejects.toThrow(/cancelled/);
+		await vi.advanceTimersByTimeAsync(20);
+		const early = sent(main, FRAME_FILE_CHUNK);
+		expect(early).toBeGreaterThan(0);
+		sender.attachLane(1, pc, bulk as unknown as RTCDataChannel, session, true);
+		main.bufferedAmount = 0;
+		await vi.advanceTimersByTimeAsync(200);
+		sender.cancel();
+		await stopped;
+		expect(sent(main, FRAME_FILE_CHUNK)).toBe(early);
+		expect(sent(bulk, FRAME_FILE_CHUNK)).toBeGreaterThan(0);
+	});
+
 	it('seals frames for a WebSocket relay lane in batches', async () => {
 		const sender = new HostFileSender();
 		const batches: number[] = [];

@@ -1369,9 +1369,10 @@ export class HostFileSender {
 	private shouldUseDirectFrames(route: ConnectionDetails, totalBytes: number): boolean {
 		// Keep the short-RTT fast start. Above it, adapt pacing and the
 		// outstanding window while keeping file offsets stable across lanes.
+		// The WebSocket relay takes frames of any size.
 		return this.peerSupportsDirectFrames && totalBytes >= DIRECT_FRAME_MIN_BYTES &&
-			(route.connectionType === 'Local network' || route.connectionType === 'Direct P2P') &&
-			Number.isFinite(route.rttMs) && route.rttMs !== null && route.rttMs > 15 &&
+			(this.usedRelayWs || ((route.connectionType === 'Local network' || route.connectionType === 'Direct P2P') &&
+				Number.isFinite(route.rttMs) && route.rttMs !== null && route.rttMs > 15)) &&
 			this.canUseDirectFrames();
 	}
 
@@ -3331,7 +3332,8 @@ export class HostFileSender {
 		// Prewarmed bulk lanes (L1..LN) open in parallel via TURN TCP/TLS (~1.5–4s at 200ms+ RTT);
 		// wait up to 8s for the first bulk lane so L0 stays strictly 0K pure control from chunk 0!
 		if (this.dedicatedControlLane) {
-			await this.waitForFirstBulkLane(dc, 8_000);
+			// A control lane on the relay is as fast as they are and carries the data until they open.
+			if (!this.controlOnRelay) await this.waitForFirstBulkLane(dc, 8_000);
 			if (this.cancelled) return;
 			this.startRttPings(options?.rttChannel);
 		}

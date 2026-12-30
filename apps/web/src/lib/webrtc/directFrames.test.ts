@@ -45,6 +45,18 @@ describe('direct file frame negotiation', () => {
 		expect(choose({ ...direct, connectionType: 'Unknown' })).toBe(false);
 	});
 
+	it('uses them on the WebSocket relay even if nothing is known about a direct route', async () => {
+		const unknown = { ...direct, connectionType: 'Connecting' as const, rttMs: null };
+		const choose = async (max: number, bytes: number) => {
+			const sender = await ready(max);
+			sender.useRelayRoute();
+			return sender['shouldUseDirectFrames'](unknown, bytes);
+		};
+		expect(await choose(payload, size)).toBe(true);
+		expect(await choose(payload, size - 1)).toBe(false);
+		expect(await choose(0, size)).toBe(false);
+	});
+
 	it.each([16, 35, 36, 70, 90, 110, 200, 300, 380])('uses negotiated frames at %i ms', async rttMs => {
 		const sender = await ready(payload);
 		addLane(sender, 1, 65536);

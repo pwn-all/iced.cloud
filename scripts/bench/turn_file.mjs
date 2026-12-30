@@ -66,11 +66,13 @@ async function instrument(page, receiver) {
 	page.on('console', (m) => { if (m.type() === 'error') note(`${side} console: ${m.text().slice(0, 200)}`); });
 	// Keep the real API and signaling. The local fixture serves assets via interception.
 	if (loopback) await page.context().grantPermissions(['local-network-access'], { origin });
-	if (build) await page.route(origin + '/**', (route) => {
+	// ICED_LAB_PEER_BUILD: another client version for the receiver.
+	const dir = (receiver && process.env.ICED_LAB_PEER_BUILD) || build;
+	if (dir) await page.route(origin + '/**', (route) => {
 		const path = new URL(route.request().url()).pathname;
-		if (path === '/file') return route.fulfill({ path: build + '/404.html' });
-		if (path === '/f') return route.fulfill({ path: build + '/f.html' });
-		if (/^\/(wasm|_app)\//.test(path)) return route.fulfill({ path: build + path });
+		if (path === '/file') return route.fulfill({ path: dir + '/404.html' });
+		if (path === '/f') return route.fulfill({ path: dir + '/f.html' });
+		if (/^\/(wasm|_app)\//.test(path)) return route.fulfill({ path: dir + path });
 		return route.continue();
 	});
 	await page.addInitScript(({ receiver, labRelay, direct, holdMs, secondHoldMs, fallback, noOpfs, wan }) => {
