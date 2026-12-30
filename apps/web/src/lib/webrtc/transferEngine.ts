@@ -1424,6 +1424,9 @@ export class HostFileSender {
 		// moved 5.8 MB/s with 16 MiB in flight and 4.4 MB/s with the BBR
 		// window. The risk of a deep window is one lane falling behind its
 		// siblings, so a lane that keeps up may use an even share of credit.
+		// The first rate samples are far too low. Do not shrink the first window because of them
+		// while nothing queues up in the lane, or it takes the whole transfer to grow again.
+		if (lane.ackP50Ms === null || this.relayLaneIsPrompt(lane)) frames = Math.max(frames, RELAY_WS_START_FRAMES / scale);
 		if (this.relayLaneKeepsUp(lane)) {
 			frames = Math.max(frames, Math.floor(this.negotiatedMaxCreditBytes / this.relayWsLaneCount() / this.negotiatedPayloadBytes));
 		}
@@ -1439,15 +1442,21 @@ export class HostFileSender {
 	// Within 60% of the fastest relay lane's rate and with ACKs at most
 	// 1.5 times (plus 300 ms) those of the quickest one.
 	private relayLaneKeepsUp(lane: ActiveLane): boolean {
-		if (lane.health !== 'healthy' || lane.ackP50Ms === null) return false;
 		let bestRate = 0;
+		for (const l of this.lanes.values()) {
+			if (l.relayWs && !l.closed && l.health === 'healthy') bestRate = Math.max(bestRate, l.recentAuthRateBps);
+		}
+		return lane.recentAuthRateBps >= 0.6 * bestRate && this.relayLaneIsPrompt(lane);
+	}
+
+	/** Whether it confirms about as early as its fastest sibling, so nothing queues up in it. */
+	private relayLaneIsPrompt(lane: ActiveLane): boolean {
+		if (lane.health !== 'healthy' || lane.ackP50Ms === null) return false;
 		let bestAck = Infinity;
 		for (const l of this.lanes.values()) {
-			if (!l.relayWs || l.closed || l.health !== 'healthy') continue;
-			bestRate = Math.max(bestRate, l.recentAuthRateBps);
-			if (l.ackP50Ms !== null) bestAck = Math.min(bestAck, l.ackP50Ms);
+			if (l.relayWs && !l.closed && l.health === 'healthy' && l.ackP50Ms !== null) bestAck = Math.min(bestAck, l.ackP50Ms);
 		}
-		return lane.recentAuthRateBps >= 0.6 * bestRate && lane.ackP50Ms <= 1.5 * bestAck + 300;
+		return lane.ackP50Ms <= 1.5 * bestAck + 300;
 	}
 
 	private bestRelayWsAckMs(): number {

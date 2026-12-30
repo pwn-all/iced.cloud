@@ -442,6 +442,24 @@ describe('WebSocket relay lane window', () => {
 		expect(limit(0)).toBe(Math.floor(8 * 1024 * 1024 / CHUNK_PAYLOAD_BYTES));
 	});
 
+	it('keeps the first window while the rate is unknown or nothing queues up in the lane', () => {
+		const { sender, lane } = relayLane();
+		const dc = Object.assign(new EventTarget(), { readyState: 'open', bufferedAmount: 0 });
+		sender.attachLane(2, {} as RTCPeerConnection, dc as RTCDataChannel, {} as AsyncTransferSession, true);
+		const late = sender['lanes'].get(2)!;
+		sender['negotiatedMaxCreditBytes'] = 16 * 1024 * 1024;
+		const limit = () => sender['getLaneOutstandingLimit'](late);
+		Object.assign(lane, { lastAuthBytes: 1024 * 1024, recentAuthRateBps: 12_000_000, ackP25Ms: 230, ackP50Ms: 250 });
+		// Its first confirmations have just arrived and say nothing about its speed yet.
+		Object.assign(late, { lastAuthBytes: 65_536, recentAuthRateBps: 180_000 });
+		expect(limit()).toBe(256);
+		Object.assign(late, { recentAuthRateBps: 2_000_000, ackP25Ms: 240, ackP50Ms: 400 });
+		expect(limit()).toBe(256);
+		// Data queues up in it: twice what it delivers per cycle, no more.
+		Object.assign(late, { relayPeakBps: 2_000_000, ackP50Ms: 3_000 });
+		expect(limit()).toBe(Math.ceil(2 * 2_000_000 * 0.25 / CHUNK_PAYLOAD_BYTES));
+	});
+
 	it('remembers the lowest ACK delay and the peak rate', () => {
 		const { sender, lane } = relayLane();
 		sender['negotiatedMaxCreditBytes'] = 1024 * 1024;
