@@ -243,3 +243,13 @@ async fn credential_collision_rolls_back_the_handle_and_stale_updates_leave_the_
     assert!(repo.delete_user(first).await.unwrap());
     assert!(!repo.delete_user(first).await.unwrap());
 }
+
+pub(super) async fn register(client: &Client) -> Client {
+    let key = Passkey::new();
+    let user = json!({"handle":key.id.simple().to_string()});
+    let start = client.post("accounts/register/start", user, 200).await.body;
+    let registered = client
+        .post("accounts/register/finish", key.registration(&start), 201)
+        .await;
+    client.signed_in(&registered, "iced_account_session", "Path=/api/v1")
+}

@@ -7,6 +7,8 @@ use tower::ServiceExt;
 use uuid::Uuid;
 
 mod accounts;
+mod links;
+mod rooms;
 
 #[derive(Clone)]
 struct Client {
