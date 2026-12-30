@@ -430,7 +430,6 @@ async fn check_analytics_buckets(repo: &dyn iced_storage::LinkRepository) {
         assert_eq!(summary.timeseries.len(), expected.len());
         for (bucket, (minutes, opens, denied)) in summary.timeseries.iter().zip(expected) {
             assert_eq!(bucket.bucket_start, midnight + Duration::minutes(minutes));
-            assert_eq!(bucket.bucket_hour, bucket.bucket_start);
             assert_eq!(bucket.successful_opens, opens);
             assert_eq!(bucket.blocked_requests, denied);
         }

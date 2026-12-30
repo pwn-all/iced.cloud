@@ -50,7 +50,7 @@ The load balancer must append the client address to `X-Forwarded-For`, and its o
   - An ACK ends outbox retries once the replica queues the frame or gives up on a gone or stalled socket. It does not confirm browser delivery. If the socket breaks before the frame is written, the frame is lost with it. A host that reconnects gets the list of its peers again; receivers that were in the middle of the handshake with the old connection are disconnected and join again.
   - The cluster listener disconnects a socket whose queue of 64 frames stays full for 50 ms, so that one stalled browser cannot hold up the rooms of all others.
 - **Idempotent invitation rotation recovery:**
-  - `POST /api/v1/rooms/rotate` atomically stores `last_rotation` (capturing `old_room_id`, constant-time `old_host_token_verifier`, `new_room_id`, and `rotation_epoch`) inside the same CAS commit and keeps the retired `room:alias:{old_room_id}` pointer for 5 minutes (capped by room TTL).
+  - `POST /api/v1/rooms/rotate` atomically stores `last_rotation` (`old_room_id` and `old_host_token_verifier`) inside the same CAS commit and keeps the retired `room:alias:{old_room_id}` pointer for 5 minutes (capped by room TTL).
   - If the HTTP response is lost mid-flight after Valkey commits, an authenticated Host retry against the old `room_id` deterministically recovers the committed `new_room_id`, while all public/admission endpoints strictly reject the retired ID.
 - Health checks for your load balancer:
   - Liveness: `GET /healthz`

@@ -17,14 +17,6 @@ pub const MAX_LINK_LIFETIME_DAYS: u32 = 3650;
 pub const DEFAULT_ANONYMOUS_LINK_LIFETIME_DAYS: u32 = 1;
 pub const DEFAULT_REGISTERED_LINK_LIFETIME_DAYS: u32 = 31;
 
-fn default_anonymous_link_lifetime_days() -> u32 {
-    DEFAULT_ANONYMOUS_LINK_LIFETIME_DAYS
-}
-
-fn default_registered_link_lifetime_days() -> u32 {
-    DEFAULT_REGISTERED_LINK_LIFETIME_DAYS
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DynamicPowSettings {
     pub create_link_pow_enabled: bool,
@@ -32,9 +24,7 @@ pub struct DynamicPowSettings {
     pub abuse_report_pow_enabled: bool,
     pub abuse_report_pow_difficulty: u8,
     pub resolve_link_pow_difficulty: u8,
-    #[serde(default = "default_anonymous_link_lifetime_days")]
     pub anonymous_link_lifetime_days: u32,
-    #[serde(default = "default_registered_link_lifetime_days")]
     pub registered_link_lifetime_days: u32,
 }
 
@@ -1400,21 +1390,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn old_settings_keep_their_lifetimes_and_production_requires_proof_of_work() {
-        let legacy: DynamicPowSettings = serde_json::from_value(serde_json::json!({
-            "create_link_pow_enabled":true,"create_link_pow_difficulty":16,
-            "abuse_report_pow_enabled":true,"abuse_report_pow_difficulty":18,
-            "resolve_link_pow_difficulty":22
-        }))
-        .unwrap();
-        assert_eq!(legacy.anonymous_link_lifetime_days, 1);
-        assert_eq!(legacy.registered_link_lifetime_days, 31);
-        assert_eq!(DynamicPowSettings::production_default(24), legacy);
+    fn production_settings_limit_difficulty_and_lifetimes() {
+        let mut settings = DynamicPowSettings::production_default(24);
+        assert_eq!(settings.resolve_link_pow_difficulty, 22);
+        assert!(settings.create_link_pow_enabled && settings.abuse_report_pow_enabled);
+        assert_eq!(settings.anonymous_link_lifetime_days, 1);
+        assert_eq!(settings.registered_link_lifetime_days, 31);
         assert_eq!(
             DynamicPowSettings::production_default(0).resolve_link_pow_difficulty,
             8
         );
-        let mut settings = legacy;
         settings.validate().unwrap();
         settings.abuse_report_pow_difficulty = 23;
         assert!(settings.validate().unwrap_err().contains("difficulty"));

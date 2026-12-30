@@ -193,8 +193,6 @@ pub enum AnalyticsGranularity {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AnalyticsTimeseriesPoint {
     pub bucket_start: DateTime<Utc>,
-    /// Legacy alias kept identical to `bucket_start` for API backwards compatibility.
-    pub bucket_hour: DateTime<Utc>,
     pub successful_opens: i64,
     pub blocked_requests: i64,
 }
@@ -1117,14 +1115,10 @@ impl LinkRepository for PgLinkRepository {
             direct_traffic: tot.get("direct_traffic"),
             timeseries: ts_rows
                 .into_iter()
-                .map(|r| {
-                    let ts: DateTime<Utc> = r.get("bucket_start");
-                    AnalyticsTimeseriesPoint {
-                        bucket_start: ts,
-                        bucket_hour: ts,
-                        successful_opens: r.get("successful_opens"),
-                        blocked_requests: r.get("blocked_requests"),
-                    }
+                .map(|r| AnalyticsTimeseriesPoint {
+                    bucket_start: r.get("bucket_start"),
+                    successful_opens: r.get("successful_opens"),
+                    blocked_requests: r.get("blocked_requests"),
                 })
                 .collect(),
             countries: Vec::new(),
@@ -1750,7 +1744,6 @@ impl LinkRepository for MemoryLinkRepository {
                 .map(
                     |(&ts, &(successful_opens, blocked_requests))| AnalyticsTimeseriesPoint {
                         bucket_start: ts,
-                        bucket_hour: ts,
                         successful_opens,
                         blocked_requests,
                     },
@@ -1762,7 +1755,6 @@ impl LinkRepository for MemoryLinkRepository {
                 .map(
                     |(&ts, &(successful_opens, blocked_requests))| AnalyticsTimeseriesPoint {
                         bucket_start: ts,
-                        bucket_hour: ts,
                         successful_opens,
                         blocked_requests,
                     },
@@ -1781,7 +1773,6 @@ impl LinkRepository for MemoryLinkRepository {
                     .map(
                         |(ts, (successful_opens, blocked_requests))| AnalyticsTimeseriesPoint {
                             bucket_start: ts,
-                            bucket_hour: ts,
                             successful_opens,
                             blocked_requests,
                         },

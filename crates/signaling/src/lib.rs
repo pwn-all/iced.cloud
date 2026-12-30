@@ -281,15 +281,17 @@ pub enum ClusterEnvelope {
         failed_attempts: u32,
     },
     /// Cluster-wide RoomClosed notification (delivers to Host + ALL peers and drops local sockets).
-    RoomClosed { room_uid: String, reason: String },
-    /// Cluster-wide invitation rotation event: updates `active_room_id` on Host + Approved peers
-    /// and evicts unapproved peers on every replica.
-    RoomRotated { room_uid: String },
+    RoomClosed {
+        room_uid: String,
+        reason: String,
+    },
+    RoomRotated {
+        room_uid: String,
+    },
 }
 
 struct LocalHostHandle {
     lease: HostLease,
-    active_room_id: Arc<RwLock<String>>,
     tx: mpsc::Sender<ServerSignal>,
     /// A true entry means this host owes the receiver a ServerHello. During an
     /// outage only those admissions can be abandoned without a store lookup.
@@ -333,7 +335,6 @@ impl LocalHostHandle {
 struct LocalPeerHandle {
     // The host may have marked the guess in the store but lost the reply before dispatch.
     hello_sent: bool,
-    active_room_id: Arc<RwLock<String>>,
     tx: mpsc::Sender<ServerSignal>,
 }
 
@@ -352,15 +353,11 @@ pub struct RegisteredHost {
     pub host_peer_id: String,
     pub lease: HostLease,
     pub generation: u64,
-    /// Dynamically updated across all replicas if the Host rotates the room invitation ID.
-    pub active_room_id: Arc<RwLock<String>>,
 }
 
 pub struct RegisteredPeer {
     pub room_uid: String,
     pub peer_id: String,
-    /// Dynamically updated across all replicas if the Host rotates the room invitation ID while approved.
-    pub active_room_id: Arc<RwLock<String>>,
 }
 
 /// Lock-free signaling metrics snapshot for Prometheus `/metrics` exposition (zero PII/room_id labels).
@@ -942,20 +939,12 @@ impl SignalingHub {
             }
         };
 
-        // Sync public invitation ID if rotation_epoch/version advanced
-        let needs_rotation_sync = {
-            let map = self.local_rooms.read().await;
-            if let Some(local) = map.get(&uid) {
-                room.rotation_epoch > local.rotation_epoch
-                    || local.host.as_ref().is_some_and(|h| {
-                        h.active_room_id
-                            .try_read()
-                            .is_ok_and(|id| *id != room.room_id)
-                    })
-            } else {
-                false
-            }
-        };
+        let needs_rotation_sync = self
+            .local_rooms
+            .read()
+            .await
+            .get(&uid)
+            .is_some_and(|local| room.rotation_epoch > local.rotation_epoch);
         if needs_rotation_sync {
             self.apply_local_room_rotated(&uid).await;
         }
@@ -1490,8 +1479,6 @@ impl SignalingHub {
             .claim_host_lease(&room_uid, &room.host_peer_id, &self.node_id)
             .await?;
 
-        let active_room_id = Arc::new(RwLock::new(room.room_id.clone()));
-
         // Install local host handle ONLY if no newer/equal generation already took ownership locally!
         let evicted_local_tx = {
             let mut map = self.local_rooms.write().await;
@@ -1508,7 +1495,6 @@ impl SignalingHub {
             entry.state_version = entry.state_version.max(room.version);
             let prev_tx = entry.host.replace(Arc::new(LocalHostHandle {
                 lease: lease.clone(),
-                active_room_id: active_room_id.clone(),
                 tx: tx.clone(),
                 receivers: std::sync::Mutex::default(),
             }));
@@ -1528,7 +1514,6 @@ impl SignalingHub {
                 host_peer_id: room.host_peer_id,
                 generation: lease.generation,
                 lease,
-                active_room_id,
             },
             replay,
         ))
@@ -1745,8 +1730,7 @@ impl SignalingHub {
         let host_lease: HostLease = serde_json::from_str(&host_lease_json)
             .map_err(|_| ApiError::new(ErrorCode::RoomUnavailable, "Invalid host lease record."))?;
 
-        let active_room_id = Arc::new(RwLock::new(adm.room_id.clone()));
-        let peer_id = adm.peer_id.clone();
+        let peer_id = adm.peer_id;
 
         {
             let mut map = self.local_rooms.write().await;
@@ -1754,7 +1738,6 @@ impl SignalingHub {
             entry.peers.insert(
                 peer_id.clone(),
                 LocalPeerHandle {
-                    active_room_id: active_room_id.clone(),
                     tx,
                     hello_sent: false,
                 },
@@ -1784,11 +1767,7 @@ impl SignalingHub {
             return Err(err);
         }
 
-        Ok(RegisteredPeer {
-            room_uid,
-            peer_id,
-            active_room_id,
-        })
+        Ok(RegisteredPeer { room_uid, peer_id })
     }
 
     /// Migrate active room across ALL replicas after `RoomService::rotate_invitation` has already
@@ -1837,12 +1816,11 @@ impl SignalingHub {
         // and any brand-new peer already admitted on the new invitation!).
         let live_roster: HashSet<String> = live_entries.into_iter().map(|(pid, _)| pid).collect();
 
-        let (handles_to_update, evicted_txs, canonical_room_id) = {
+        let evicted_txs = {
             let mut map = self.local_rooms.write().await;
             let Some(local) = map.get_mut(room_uid) else {
                 return;
             };
-            // Monotonic epoch/version guard prevents out-of-order events from rolling back active_room_id
             if room.rotation_epoch < local.rotation_epoch
                 || (room.rotation_epoch == local.rotation_epoch
                     && room.version < local.state_version)
@@ -1852,14 +1830,9 @@ impl SignalingHub {
             local.rotation_epoch = room.rotation_epoch;
             local.state_version = room.version;
 
-            let mut to_update = Vec::new();
             let mut evicted = Vec::new();
-            if let Some(ref host) = local.host {
-                to_update.push(host.active_room_id.clone());
-            }
             local.peers.retain(|pid, peer| {
                 if !candidate_peer_ids.contains(pid) || live_roster.contains(pid) {
-                    to_update.push(peer.active_room_id.clone());
                     true
                 } else {
                     evicted.push(peer.tx.clone());
@@ -1869,12 +1842,9 @@ impl SignalingHub {
             if local.host.is_none() && local.peers.is_empty() {
                 map.remove(room_uid);
             }
-            (to_update, evicted, room.room_id)
+            evicted
         };
 
-        for rid_lock in handles_to_update {
-            *rid_lock.write().await = canonical_room_id.clone();
-        }
         for tx in evicted_txs {
             send_notice(
                 &tx,
@@ -2790,14 +2760,11 @@ mod tests {
             .await
             .is_ok());
 
-        // Rotating invitation migrates the live SignalingHub AND updates shared active_room_id for approved peers!
         let rotated = room_svc
             .rotate_invitation(&room.room_id, &room.host_token)
             .await
             .unwrap();
         hub.migrate_room_id(&rotated.room_uid).await;
-        assert_eq!(*reg_host.active_room_id.read().await, rotated.new_room_id);
-        assert_eq!(*reg_peer.active_room_id.read().await, rotated.new_room_id);
 
         // Existing approved peer keeps routing via immutable room_uid after rotation!
         assert!(hub
@@ -3030,11 +2997,6 @@ mod tests {
             .unwrap();
         assert!(matches!(p2_evicted, ServerSignal::RoomClosed { .. }));
 
-        // Give broadcast a moment and verify approved Peer 1 (API B) & Host (API A) updated active_room_id!
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        assert_eq!(*reg_host.active_room_id.read().await, rotated.new_room_id);
-        assert_eq!(*reg_p1.active_room_id.read().await, rotated.new_room_id);
-
         // 5. HTTP Close executed on API C -> both Host (API A) and Peer 1 (API B) receive RoomClosed!
         let closed_uid = room_svc
             .close_room(&rotated.new_room_id, &room.host_token)
@@ -3185,7 +3147,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn rotation_keeps_new_invitation_peer_and_ignores_out_of_order_events() {
+    async fn rotation_keeps_new_invitation_peer() {
         let config = Arc::new(AppConfig::for_testing());
         let clock = Arc::new(FixedClock::new(Utc::now()));
         let id_repo = Arc::new(iced_storage::MemoryLinkRepository::new());
@@ -3222,7 +3184,7 @@ mod tests {
             .await
             .unwrap();
         let (host_tx, _host_rx) = mpsc::channel(32);
-        let reg_host = hub_a
+        hub_a
             .register_host(&room.room_id, &room.host_token, host_tx)
             .await
             .unwrap();
@@ -3259,20 +3221,10 @@ mod tests {
         // Now migrate_room_id runs -> must NOT evict the new peer admitted on the new invitation!
         hub_a.migrate_room_id(&rot.room_uid).await;
         tokio::time::sleep(Duration::from_millis(50)).await;
-        assert_eq!(*reg_host.active_room_id.read().await, rot.new_room_id);
-        assert_eq!(*reg_peer.active_room_id.read().await, rot.new_room_id);
         assert!(
             peer_rx.try_recv().is_err(),
             "new peer on new invitation must NOT receive RoomClosed"
         );
-
-        // A delayed rotation notice must not roll back the invitation.
-        hub_a
-            .handle_cluster_envelope(ClusterEnvelope::RoomRotated {
-                room_uid: rot.room_uid.clone(),
-            })
-            .await;
-        assert_eq!(*reg_host.active_room_id.read().await, rot.new_room_id);
     }
 
     #[tokio::test]

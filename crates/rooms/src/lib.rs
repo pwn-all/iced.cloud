@@ -133,8 +133,6 @@ pub struct RotateInvitationResponse {
     pub new_share_url: String,
     #[serde(skip_serializing)]
     pub room_uid: String,
-    #[serde(skip_serializing)]
-    pub rotation_epoch: u64,
 }
 
 /// Recorded atomically inside `RoomRecord` during `atomic_rotate_room_and_prune` so a Host whose
@@ -144,8 +142,6 @@ pub struct RotateInvitationResponse {
 pub struct LastRotationRecord {
     pub old_room_id: String,
     pub old_host_token_verifier: Vec<u8>,
-    pub new_room_id: String,
-    pub rotation_epoch: u64,
 }
 
 /// Ephemeral room metadata stored in Valkey (NEVER contains PINs, filenames, sizes, or files).
@@ -909,10 +905,9 @@ impl RoomService {
             ));
         }
         Ok(Some(RotateInvitationResponse {
-            new_share_url: format!("{}/f#{}", self.config.public_base_url, last.new_room_id),
-            new_room_id: last.new_room_id.clone(),
+            new_share_url: format!("{}/f#{}", self.config.public_base_url, room.room_id),
+            new_room_id: room.room_id.clone(),
             room_uid: room.room_uid.clone(),
-            rotation_epoch: last.rotation_epoch,
         }))
     }
 
@@ -998,18 +993,15 @@ impl RoomService {
 
             let prev = room.room_id.clone();
             let prev_verifier = room.host_token_verifier.clone();
-            let next_epoch = room.rotation_epoch.saturating_add(1);
             room.room_id = new_room_id.clone();
             room.host_token_verifier = new_verifier.to_vec();
             room.state = RoomState::WaitingForPeers;
             room.failed_auth_attempts = 0;
-            room.rotation_epoch = next_epoch;
+            room.rotation_epoch = room.rotation_epoch.saturating_add(1);
             room.version = room.version.saturating_add(1);
             room.last_rotation = Some(LastRotationRecord {
                 old_room_id: prev.clone(),
                 old_host_token_verifier: prev_verifier,
-                new_room_id: new_room_id.clone(),
-                rotation_epoch: next_epoch,
             });
             let next_raw = serde_json::to_string(&room)
                 .map_err(|_| ApiError::new(ErrorCode::InternalError, "Room encode failed."))?;
@@ -1066,7 +1058,6 @@ impl RoomService {
             new_share_url: format!("{}/f#{new_room_id}", self.config.public_base_url),
             new_room_id,
             room_uid,
-            rotation_epoch: updated.rotation_epoch,
         })
     }
 
@@ -1850,7 +1841,6 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(rot2.new_room_id, rot1.new_room_id);
-        assert_eq!(rot2.rotation_epoch, rot1.rotation_epoch);
         assert_eq!(rot2.room_uid, rot1.room_uid);
     }
 

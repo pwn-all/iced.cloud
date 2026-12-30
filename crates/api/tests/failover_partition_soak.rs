@@ -327,7 +327,6 @@ async fn real_valkey_partition_outbox_recovery_pg_advisory_fencing_and_soak() {
         .await
         .unwrap();
     assert_eq!(rot1.new_room_id, rot2.new_room_id);
-    assert_eq!(rot1.rotation_epoch, rot2.rotation_epoch);
     assert_eq!(
         rep_b
             .rooms

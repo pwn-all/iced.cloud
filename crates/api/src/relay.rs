@@ -1,18 +1,6 @@
-//! Byte relay for bulk transfer lanes between a room host and one receiver.
-//!
-//! Browsers pin WebRTC TCP relay sockets at a 128 KiB buffer, so a TURN TCP
-//! lane carries at most one receive window per round trip. An ordinary
-//! WebSocket uses the kernel's autotuned buffers. On long Internet routes
-//! packet reordering also makes browser SCTP treat out-of-order packets as
-//! loss. Clients use this endpoint on TCP-only paths and on
-//! routes with a round trip above 50 ms, for the control lane too.
-//!
-//! The relay never sees plaintext. Every message is a frame that is already
-//! sealed with the lane key the two browsers derived from their end-to-end
-//! session. The host proves room ownership with its host token, and the
-//! room must have accepted the hosted relays. Both sides
-//! present the same random 256-bit ticket, which the host sends to the
-//! receiver over the encrypted control lane. Sockets pair on that ticket.
+//! WebSocket relay for encrypted transfers on long or UDP-blocked routes.
+//! The host proves ownership of a room that allows hosted relays. Both
+//! browsers derive the same 256-bit ticket for each lane from their session.
 
 use crate::metrics::AppMetrics;
 use crate::routes::client_ip_from;
