@@ -2138,6 +2138,27 @@ describe('resume ticket of the host', () => {
 		expect(dc.log()).toEqual(['resume_ticket']);
 	});
 
+	it('keeps a transfer paused across a verified reconnect until the host resumes', async () => {
+		const { ws, dc } = await sending();
+		await click('Pause');
+		dc.close();
+		await settle();
+		await vi.advanceTimersByTimeAsync(599_000);
+		await authenticate(ws, 'p2');
+		await ws.receive(proof('p2', dc.frames[0].body!.ticket));
+		const next = connections().at(-1)!;
+		await vi.advanceTimersByTimeAsync(2_000);
+		next.open();
+		await settle();
+		await next.receive(control({
+			type: 'resume_request', completed_file_ids: [], current_file_id: 1,
+			byte_offset: 0, expected_chunk_index: 0, prefix_sha256_hex: ''
+		}));
+		expect(next.log()).toEqual(['resume_ticket', 'resume_accepted']);
+		await click(/^Resume$/);
+		expect(next.log()).toContain('data');
+	});
+
 	it('serves one connection at a time', async () => {
 		const { ws, ticket } = await resuming();
 		connections().at(-1)!.open();

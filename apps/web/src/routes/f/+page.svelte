@@ -208,8 +208,9 @@
 	const hostPeerQueues = new Map<string, Promise<void>>();
 	const RESUME_TICKET_TTL_MS = 600_000; // A resume ticket lasts 10 minutes from the end of its connection
 	const RECEIVER_RECONNECT_GRACE_MS = RESUME_TICKET_TTL_MS;
-	const hostResumeTickets = new Map<string, { ticket: string; peerId: string; expiresAt: number }>();
-	const hostPeerResumeExpected = new Set<string>();
+	type HostResumeTicket = { ticket: string; peerId: string; expiresAt: number; paused: boolean };
+	const hostResumeTickets = new Map<string, HostResumeTicket>();
+	const hostPeerResumeExpected = new Map<string, HostResumeTicket>();
 	// Receivers that hold a checkpoint this page cannot verify, for example after a reload.
 	const hostPeerResumeUnknown = new Set<string>();
 	let hostPingTimer: ReturnType<typeof setInterval> | null = null;
@@ -1241,7 +1242,7 @@
 				const crypto = await ensureCrypto();
 				const sid = session.sessionIdHex;
 				let matchedTicket: string | null = null;
-				let matchedEntry: { ticket: string; peerId: string; expiresAt: number } | null = null;
+				let matchedEntry: HostResumeTicket | null = null;
 				for (const [key, entry] of Array.from(hostResumeTickets.entries())) {
 					if (entry.expiresAt <= Date.now()) continue;
 					if (await crypto.verifyResumeProof(entry.ticket, sid, proof)) {
@@ -1266,7 +1267,7 @@
 					hostResumeTickets.set(matchedTicket, matchedEntry);
 					cleanupPeer(previous);
 					updatePeer(previous, { stage: 'disconnected', mayReturn: false });
-					hostPeerResumeExpected.add(fromPeer);
+					hostPeerResumeExpected.set(fromPeer, matchedEntry);
 					noticeMsg = 'Reconnected peer verified with fresh post-quantum keys — resuming from checkpoint.';
 					approveAndSendToPeer(fromPeer);
 				} else {
@@ -2160,7 +2161,7 @@
 					if (!relayCarriesBulk) startWebRtcLanes?.();
 				};
 
-				const expectResume = hostPeerResumeExpected.has(peerId);
+				const resume = hostPeerResumeExpected.get(peerId);
 				hostPeerResumeExpected.delete(peerId);
 				const rejectResume = hostPeerResumeUnknown.delete(peerId);
 				pruneExpiredResumeTickets();
@@ -2168,9 +2169,11 @@
 				const ticketEntry = {
 					ticket,
 					peerId,
+					paused: resume?.paused ?? false,
 					expiresAt: Infinity
 				};
 				hostResumeTickets.set(ticket, ticketEntry);
+				if (ticketEntry.paused) sender.pause();
 				updatePeer(peerId, { mayReturn: false });
 				try {
 					const crypto = await ensureCrypto();
@@ -2187,7 +2190,7 @@
 						{
 							resumeTicket: ticket,
 							roomId,
-							expectResumeRequest: expectResume,
+							expectResumeRequest: Boolean(resume),
 							rejectResume,
 							createSha256: () => crypto.createSha256(),
 							dedicatedControlLane: useDedicatedControlPlane,
@@ -2304,6 +2307,15 @@
 		} catch {
 			escalateOrFail();
 		}
+	}
+
+	function setHostPaused(peerId: string, paused: boolean) {
+		for (const entry of hostResumeTickets.values()) {
+			if (entry.peerId === peerId) entry.paused = paused;
+		}
+		const sender = hostSenders.get(peerId);
+		if (paused) sender?.pause();
+		else sender?.resume();
 	}
 
 	function rejectPeer(peerId: string) {
@@ -4014,10 +4026,7 @@
 											<button
 												type="button"
 												class="btn btn-sm"
-												on:click={() =>
-													peer.telemetry?.state === 'paused'
-														? hostSenders.get(peer.peerId)?.resume()
-														: hostSenders.get(peer.peerId)?.pause()}
+												on:click={() => setHostPaused(peer.peerId, peer.telemetry?.state !== 'paused')}
 											>
 												{peer.telemetry.state === 'paused' ? 'Resume' : 'Pause'}
 											</button>
