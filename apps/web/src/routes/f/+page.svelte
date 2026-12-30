@@ -226,6 +226,8 @@
 	const hostPeerResumeExpected = new Map<string, HostResumeTicket>();
 	// Receivers that hold a checkpoint this page cannot verify, for example after a reload.
 	const hostPeerResumeUnknown = new Set<string>();
+	/** Receivers that lost the server during their transfer. They get no offers any more. */
+	const hostPeerUnreachable = new Set<string>();
 	let hostPingTimer: ReturnType<typeof setInterval> | null = null;
 	let hostReconnectTimer: ReturnType<typeof setTimeout> | null = null;
 	let hostReconnectAttempts = 0;
@@ -867,6 +869,7 @@
 		hostPeerQueues.delete(peerId);
 		hostPeerResumeExpected.delete(peerId);
 		hostPeerResumeUnknown.delete(peerId);
+		hostPeerUnreachable.delete(peerId);
 		const hsEntry = hostHandshakes.get(peerId);
 		if (hsEntry) {
 			void hsEntry.hs.free();
@@ -1217,6 +1220,7 @@
 					rejectPeer(fromPeer);
 					return;
 				}
+				if (hostData.hostedRelay !== false) preconnectRelay(relayUrl(signalingUrl()), 1);
 				try {
 					const crypto = await ensureCrypto();
 					// Free any superseded handshake for the same peer (do NOT refund its reservation!)
@@ -1476,6 +1480,7 @@
 				const peerRow = peers.find((p) => p.peerId === pid);
 				if (hostTransferRunning(pid)) {
 					// Preserve active direct P2P transfer even if signaling WebSocket dropped
+					hostPeerUnreachable.add(pid);
 					break;
 				}
 				const alreadyCompleted = peerRow?.telemetry?.state === 'completed';
@@ -1842,6 +1847,7 @@
 				return;
 			}
 			escalated = true;
+			pairedRelay?.close();
 			clearHostStageTimer(peerId);
 
 			if (canFallbackTcpTurn) {
@@ -1998,8 +2004,9 @@
 			const useDedicatedControlPlane = totalBytes >= ADAPTIVE_STRIPE_MIN_BYTES &&
 				hostData.files.some((f) => f.size > 64 * 1024);
 			const openingLanes = new Set<number>();
+			const canOffer = () => hostWs?.readyState === WebSocket.OPEN && !hostPeerUnreachable.has(peerId);
 			const openWebRtcLane = (id: number) => {
-				if (openingLanes.has(id) || hostLanePcs.get(peerId)?.has(id)) return;
+				if (openingLanes.has(id) || hostLanePcs.get(peerId)?.has(id) || !canOffer()) return;
 				openingLanes.add(id);
 				const noUdp = pc.iceConnectionState === 'failed' ||
 					(udpBlocked && pc.iceConnectionState !== 'connected' && pc.iceConnectionState !== 'completed');
@@ -2052,7 +2059,7 @@
 					firstChecks ??= (async () => {
 						for (let i = 0; i < 4; i++) {
 							await readRoute();
-							await new Promise((r) => setTimeout(r, 60));
+							await new Promise<void>((r) => unthrottledSetTimeout(r, 60));
 						}
 					})();
 					if (small || documents) void detectConnectionDetails(pc).then((path) => {
@@ -2123,9 +2130,14 @@
 				// channel first, then the bulk lanes. Unused sockets close by themselves.
 				const early = attemptId === 1 ? hostRelayControl.get(peerId) : undefined;
 				preconnectRelay(relayUrl(signalingUrl()), (early ? 0 : 1) + (useDedicatedControlPlane && relayAllowed ? RELAY_LANES : 0));
-				const open = () => openHostRelay(session, attemptId);
+				const wanted = () => !escalated && hostPcs.get(peerId) === pc;
+				const open = () => wanted() ? openHostRelay(session, attemptId) : Promise.reject(new Error('The attempt has ended.'));
 				relayControl = (early?.then((channel) => channel?.readyState === 'open' ? channel : open()) ?? open())
 					.then((channel) => {
+						if (!wanted()) {
+							channel.close();
+							return null;
+						}
 						pairedRelay = channel;
 						// Two people this far apart have no short route that would be worth waiting for.
 						farApart = channel.rttGapMs > LOSSY_DIRECT_RTT_MS ? documents || totalBytes <= RELAY_START_MAX_BYTES
@@ -2322,7 +2334,7 @@
 								}
 								const useRelay = (hostRelayLanes.get(peerId)?.has(laneId) || relayCarriesBulk) && bulkRelayUsable(pc);
 								// A slow lane is better than none while a new one cannot be offered.
-								if (!useRelay && hostWs?.readyState !== WebSocket.OPEN) return false;
+								if (!useRelay && !canOffer()) return false;
 								lastLaneReplacedAt.set(laneId, nowRep);
 								// Detaching the last lane can request its replacement synchronously.
 								openingLanes.add(laneId);
@@ -2333,11 +2345,14 @@
 										if (ok) return;
 										openWebRtcLane(laneId);
 										// While the server restarts neither works. Keep asking.
-										if (relayProven.has(pc)) setTimeout(() => {
-											if (hostPcs.get(peerId) === pc && !sender.bulkDeliveryComplete() &&
-												!hostRelayLanes.get(peerId)?.has(laneId) &&
-												hostLaneDcs.get(peerId)?.get(laneId)?.readyState !== 'open') replace(laneId, 'relay_closed');
+										const askAgain = () => setTimeout(() => {
+											const fallback = hostLaneDcs.get(peerId)?.get(laneId)?.readyState;
+											if (hostPcs.get(peerId) !== pc || sender.bulkDeliveryComplete() ||
+												hostRelayLanes.get(peerId)?.has(laneId) || fallback === 'open') return;
+											if (fallback === 'connecting') askAgain();
+											else replace(laneId, 'relay_closed');
 										}, 3_000);
+										if (relayProven.has(pc)) askAgain();
 									});
 								} else {
 									openWebRtcLane(laneId);
@@ -2819,6 +2834,8 @@
 			receiverPeerName = adm.peer_name;
 			receiverTurnAvailable = hasTurnServer(adm.ice_servers);
 			receiverRelayAllowed = adm.hosted_relay ?? receiverTurnAvailable;
+			// The PIN check takes as long as these handshakes.
+			if (receiverRelayAllowed) preconnectRelay(relayUrl(signalingUrl()), 1);
 
 			clearReceiverPingTimer();
 			receiverWs?.close();
@@ -3612,10 +3629,13 @@
 		let canEndAttempt = includeTcpTurn;
 		const failFinalAttempt = () => {
 			if (!canEndAttempt || receiverPc !== pc || receiverPrimaryDc) return;
-			if (isResumingTransfer) void retryReceiverReconnect();
-			else endReceiverAttempt(receiverTurnAvailable
+			const reason = receiverTurnAvailable
 				? 'Unable to connect via LAN, Direct P2P, or STUN/TURN relay.'
-				: 'Direct (LAN) and Direct P2P could not traverse NAT/firewall. Ask Host to enable STUN/TURN fallback.');
+				: 'Direct (LAN) and Direct P2P could not traverse NAT/firewall. Ask Host to enable STUN/TURN fallback.';
+			// The host turns to the relay for the same reason. Its first frame is on the way.
+			if (receiverRelayControl?.readyState === 'open') expectReceiverProgress(RELAY_CONTROL_GRACE_MS, reason);
+			else if (isResumingTransfer) void retryReceiverReconnect();
+			else endReceiverAttempt(reason);
 		};
 		if (isFinalAttempt) {
 			pc.oniceconnectionstatechange = () => {
@@ -3776,9 +3796,11 @@
 
 		if (!includeTcpTurn && receiverRelayAllowed && receiverSession) {
 			const { sessionIdHex } = receiverSession;
-			const open = () => openReceiverRelay(crypto, sessionIdHex, attemptId);
+			let reopened = false;
+			const open = () => receiverPc === pc ? openReceiverRelay(crypto, sessionIdHex, attemptId)
+				: Promise.reject(new Error('The attempt has ended.'));
 			// It may have ended while the host took its time. Frames in it are the start of the transfer.
-			void (early?.then((channel) => channel.readyState === 'open' || channel.hasFrames ? channel : open(), open) ?? open())
+			const stand = (channel: Promise<RelayChannel>): Promise<void> => channel
 				.then((relay) => {
 					if (receiverPc !== pc) return relay.close();
 					receiverRelayControl = relay;
@@ -3808,12 +3830,21 @@
 						}
 						deliver(msgEv);
 					};
+					const closed = dc.onclose;
+					dc.onclose = (ev) => {
+						closed?.call(dc, ev);
+						// It ended unused at the moment of the click. The host stands at the relay with a new one.
+						if (reopened || receiverPc !== pc || receiverPrimaryDc) return;
+						reopened = true;
+						void stand(open());
+					};
 					// It may have closed while its frames waited here.
-					if (relay.readyState !== 'open') dc.onclose?.(new Event('close'));
+					if (relay.readyState !== 'open') dc.onclose(new Event('close'));
 				})
 				.catch(() => {
 					// The other routes do not need it.
 				});
+			void stand(early?.then((channel) => channel.readyState === 'open' || channel.hasFrames ? channel : open(), open) ?? open());
 		}
 
 		await pc.setRemoteDescription({ type: 'offer', sdp });
@@ -4219,6 +4250,7 @@
 						type="password"
 						class="field-input mono-id"
 						bind:value={receiverPin}
+						on:focus={() => preopenSignaling(signalingUrl())}
 						on:input={() => preopenSignaling(signalingUrl())}
 						placeholder="Enter PIN or password"
 						autocomplete="off"

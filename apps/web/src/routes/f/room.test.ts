@@ -1168,6 +1168,47 @@ describe('host bulk lanes', () => {
 		expect(late.readyState).toBe(FakeSocket.CLOSED);
 	});
 
+	it('asks for a lost relay lane until it is back, also while a WebRTC lane tries in vain', async () => {
+		const { relays, dc } = await relayTransfer();
+		relays[1].close();
+		await settle();
+		// The restarting server refuses the relay, and nobody answers the WebRTC offer.
+		FakeSocket.relays.at(-1)!.dispatchEvent(new Event('error'));
+		await settle();
+		// Its fallback gives up after twelve seconds. Then the relay is asked again.
+		const offers = () => dc.frames.filter((f) => f.body?.type === 'relay_offer' && f.body.lane === 2).length;
+		const asked = offers();
+		for (let t = 0; t < 25 && offers() === asked; t++) await vi.advanceTimersByTimeAsync(1_000);
+		expect(offers()).toBe(asked + 1);
+		const back = FakeSocket.relays.at(-1)!;
+		back.open();
+		await back.receive({ paired: true });
+		await vi.advanceTimersByTimeAsync(10_000);
+		expect(offers()).toBe(asked + 1);
+		expect(back.readyState).toBe(FakeSocket.OPEN);
+		expect(dc.readyState).toBe('open');
+	});
+
+	it('keeps its lanes when the receiver has lost the server and could not answer an offer', async () => {
+		const send = vi.spyOn(HostFileSender.prototype, 'sendFiles');
+		const ws = await openHost({ files: [{ ...HOST.files[0], size: 64 * 1024 * 1024 }], hostedRelay: false });
+		await authenticate(ws);
+		await click('Send files');
+		const dc = lastRoom().main;
+		dc.open();
+		await settle();
+		const lanes = () => ws.sent.filter((m) => m.type === 'rtc_offer' && m.lane_id).length;
+		await vi.advanceTimersByTimeAsync(500);
+		const offered = lanes();
+		expect(offered).toBeGreaterThan(0);
+		await ws.receive({ type: 'peer_disconnected', peer_id: 'p1' });
+		const replace = send.mock.calls[0][5]!.onRequestLaneReplacement!;
+		await vi.advanceTimersByTimeAsync(20_000);
+		expect(replace(1, 'direct_recycle')).toBe(false);
+		await settle();
+		expect(lanes()).toBe(offered);
+	});
+
 	it('lets L1 finish pairing and then gives its WebRTC fallback time to open', async () => {
 		const send = vi.spyOn(HostFileSender.prototype, 'sendFiles');
 		const { ws, dc, relays } = await relayTransfer();
@@ -1548,10 +1589,14 @@ describe('control lane over the relay', () => {
 	});
 
 	it('goes on to TURN when an older receiver does not pair', async () => {
-		const { ws, pc } = await approved(0.2);
+		const { ws, pc, relay } = await approved(0.2);
 		await lose(pc);
 		await vi.advanceTimersByTimeAsync(2_000);
 		expect(ws.last('rtc_offer')).toMatchObject({ stage: 'turn_tls', attempt_id: 2 });
+		// Nobody needs this channel any more.
+		await relay.receive({ paired: true });
+		await settle();
+		expect(relay.readyState).toBe(FakeSocket.CLOSED);
 	});
 
 	async function receivingOverRelay() {
@@ -1622,6 +1667,46 @@ describe('control lane over the relay', () => {
 		overRelay(next, control({ type: 'resume_ticket', ticket: TICKET }), manifestFrame(), chunkFrame(0));
 		await settle();
 		expect(next.frames).toContain('manifest_ready');
+	});
+
+	it('stands at the relay again when its channel ends unused right after the click', async () => {
+		const { ws, relay } = await waitingWithRelay();
+		await ws.receive({ type: 'peer_approved', peer_id: 'me' }, offer);
+		relay.close();
+		await settle();
+		const next = FakeSocket.relays.at(-1)!;
+		expect(next).not.toBe(relay);
+		next.open();
+		await next.receive({ paired: true });
+		overRelay(next, control({ type: 'resume_ticket', ticket: TICKET }), manifestFrame(), chunkFrame(0));
+		await settle();
+		expect(next.frames).toContain('manifest_ready');
+	});
+
+	it('gives the host a moment to turn to the relay when ICE fails for both', async () => {
+		const { ws, relay } = await waitingWithRelay();
+		await ws.receive({ type: 'peer_approved', peer_id: 'me' }, offer);
+		await vi.advanceTimersByTimeAsync(14_000);
+		const pc = lastRoom();
+		pc.iceConnectionState = pc.connectionState = 'failed';
+		pc.oniceconnectionstatechange?.();
+		pc.onconnectionstatechange?.();
+		await vi.advanceTimersByTimeAsync(1_500);
+		expect(atForm()).toBe(false);
+		overRelay(relay, control({ type: 'resume_ticket', ticket: TICKET }), manifestFrame(), chunkFrame(0));
+		await vi.advanceTimersByTimeAsync(5_000);
+		expect(relay.frames).toContain('manifest_ready');
+		expect(atForm()).toBe(false);
+	});
+
+	it('returns to the form when the host does not turn to the relay either', async () => {
+		const { ws } = await waitingWithRelay();
+		await ws.receive({ type: 'peer_approved', peer_id: 'me' }, offer);
+		const pc = lastRoom();
+		pc.iceConnectionState = 'failed';
+		await vi.advanceTimersByTimeAsync(16_000);
+		expect(atForm()).toBe(true);
+		expect(alertText()).toContain('could not traverse NAT');
 	});
 
 	/** The receiver of a broken transfer is back and has the offer. The host has chosen no channel yet. */
@@ -2137,12 +2222,12 @@ describe('receiver resume', () => {
 });
 
 describe('receiver that joins', () => {
-	it('connects while the PIN is typed and sends its first two messages together', async () => {
-		fetchMock.mockImplementation(async () => json(ADMISSION));
+	it.each(['focus', 'input'])('connects on %s of the PIN field and sends its first two messages together', async (event) => {
+		fetchMock.mockImplementation(async () => json({ ...ADMISSION, hosted_relay: true }));
 		await open();
 		const field = document.querySelector<HTMLInputElement>('input[type=password]')!;
 		field.value = '4';
-		field.dispatchEvent(new Event('input', { bubbles: true }));
+		field.dispatchEvent(new Event(event, { bubbles: true }));
 		await tick();
 		expect(FakeSocket.all).toHaveLength(1);
 		expect(fetchMock).not.toHaveBeenCalled();
@@ -2152,6 +2237,10 @@ describe('receiver that joins', () => {
 		await submitPin();
 		expect(FakeSocket.all).toHaveLength(1);
 		expect(ws.types()).toEqual(['auth_peer', 'crypto_client_hello']);
+		// The relay socket stands ready before the PIN is proven, but says nothing yet.
+		expect(FakeSocket.relays).toHaveLength(1);
+		FakeSocket.relays[0].open();
+		expect(FakeSocket.relays[0].sent).toEqual([]);
 	});
 });
 
