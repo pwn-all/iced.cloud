@@ -474,7 +474,7 @@ async fn forward(
     ping_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut idle_deadline = started + RELAY_IDLE_TIMEOUT;
     let cause = loop {
-        let (msg, deadline) = tokio::select! {
+        let msg = tokio::select! {
             _ = tokio::time::sleep_until(idle_deadline.into()) => {
                 let elapsed = Duration::from_millis(last.load(Ordering::Relaxed));
                 idle_deadline = started + elapsed + RELAY_IDLE_TIMEOUT;
@@ -484,12 +484,12 @@ async fn forward(
                 continue;
             }
             _ = ping_interval.tick() => {
-                (Message::Ping(Vec::new().into()), RELAY_CONTROL_DEADLINE)
+                Message::Ping(Vec::new().into())
             }
             msg = rx.next() => match msg {
                 Some(Ok(msg @ Message::Binary(_))) => {
                     last.store(started.elapsed().as_millis() as u64, Ordering::Relaxed);
-                    (msg, RELAY_SEND_DEADLINE)
+                    msg
                 }
                 Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
                 Some(Ok(Message::Close(_))) | None => break "closed",
@@ -502,7 +502,7 @@ async fn forward(
         } else {
             0
         };
-        match tokio::time::timeout(deadline, tx.send(msg)).await {
+        match tokio::time::timeout(RELAY_SEND_DEADLINE, tx.send(msg)).await {
             Ok(Ok(())) => metrics.record_relay_bytes(bytes),
             Ok(Err(_)) => break "write_error",
             Err(_) => break "write_timeout",
@@ -545,6 +545,29 @@ mod tests {
 
     fn v4(last: u8) -> IpAddr {
         IpAddr::V4(Ipv4Addr::new(192, 0, 2, last))
+    }
+
+    #[tokio::test]
+    async fn a_slow_reader_gets_the_same_grace_during_a_ping() {
+        let started = Instant::now() - RELAY_PING_INTERVAL;
+        let (done, rx) = oneshot::channel();
+        let tx = futures_util::sink::unfold(Some(done), |done, msg| async move {
+            if let Message::Ping(_) = msg {
+                tokio::time::sleep(RELAY_CONTROL_DEADLINE + Duration::from_secs(1)).await;
+                done.unwrap().send(()).unwrap();
+            }
+            Ok::<_, ()>(None)
+        });
+        tokio::pin!(tx);
+        let rx = futures_util::stream::once(async {
+            rx.await.unwrap();
+            Ok(Message::Close(None))
+        });
+        tokio::pin!(rx);
+        assert_eq!(
+            forward(rx, tx, started, &AtomicU64::new(0), &AppMetrics::new()).await,
+            "closed"
+        );
     }
 
     #[tokio::test]
