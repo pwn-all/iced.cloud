@@ -3354,7 +3354,8 @@ export class HostFileSender {
 			this.startRttPings(options?.rttChannel);
 		}
 
-		if (!resumePlan?.resumeFileId && this.shouldUseDirectFrames(cachedConn, totalBytes)) {
+		if (!resumePlan?.resumeByteOffset && !resumePlan?.resumeChunkIndex &&
+			this.shouldUseDirectFrames(cachedConn, totalBytes)) {
 			chunkPayloadBytes = DIRECT_PAYLOAD_BYTES;
 		}
 		this.setPayloadBytes(chunkPayloadBytes);
@@ -4728,7 +4729,8 @@ export class ReceiverFileSaver {
 			JSON.stringify({
 				type: 'resume_request',
 				// A WebRTC checkpoint can already fill the negotiated SCTP message.
-				max_chunk_payload_bytes: this.relayRoute && !cp.currentFileId ? DIRECT_PAYLOAD_BYTES : undefined,
+				max_chunk_payload_bytes: this.relayRoute && cp.byteOffset === 0 && cp.expectedChunkIndex === 0
+					? DIRECT_PAYLOAD_BYTES : undefined,
 				// A partial prefix contains only full frames. A final short frame
 				// needs large geometry only if its index differs from legacy v1.
 				chunk_payload_bytes: cp.byteOffset > cp.expectedChunkIndex * CHUNK_PAYLOAD_BYTES

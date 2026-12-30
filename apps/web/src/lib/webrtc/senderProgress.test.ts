@@ -702,11 +702,11 @@ describe('receiver limits', () => {
 		expect(vi.getTimerCount()).toBe(0);
 	});
 
-	it('negotiates large relay frames between files only with a capable resuming receiver', async () => {
+	it.each([0, 2])('negotiates large relay frames at offset zero only with a capable receiver (file %i)', async currentFileId => {
 		const saver = new ReceiverFileSaver(null);
 		const size = 4 * 1024 * 1024;
 		const checkpoint = {
-			completedFileIds: [1], currentFileId: 0, byteOffset: 0, expectedChunkIndex: 0,
+			completedFileIds: [1], currentFileId, byteOffset: 0, expectedChunkIndex: 0,
 			prefixSha256Hex: '', transferredBytes: size, totalBytes: 2 * size
 		};
 		vi.spyOn(saver, 'getResumeCheckpoint').mockResolvedValue(checkpoint).mockResolvedValueOnce({
