@@ -252,6 +252,28 @@ describe('sender delivery watchdog', () => {
 		}
 	});
 
+	it('stops relay retries at the last free slot even when the browser queue drains immediately', async () => {
+		const sender = new HostFileSender();
+		const dc = channel();
+		sender['dedicatedControlLane'] = true;
+		await feedback(sender, { type: 'manifest_ready' });
+		sender.attachLane(2, pc, dc as unknown as RTCDataChannel, session, true);
+		const lane = sender['lanes'].get(2)!;
+		const limit = sender['getLaneOutstandingLimit'](lane);
+		for (let i = 0; i <= limit; i++) {
+			const rec = { ...missingChunk(i < 2 ? -1 : 2), key: '1:' + i, chunkIndex: i };
+			sender['outstandingChunks'].set(rec.key, rec);
+			if (i < 2) sender['queueRetryChunk'](rec);
+		}
+		await sender['drainRetriesOnLane'](lane, lane.highWater, 0);
+		expect(dc.send).toHaveBeenCalledOnce();
+		expect(sender['retryChunks']).toHaveLength(1);
+		expect(sender['selectReadyLane'](lane.highWater, 0, true, 43, true, true)).toBeNull();
+		await feedback(sender, { type: 'progress', current_file_id: 1, contiguous_chunk_index: 1 });
+		await sender['drainRetriesOnLane'](lane, lane.highWater, 0);
+		expect(dc.send).toHaveBeenCalledTimes(2);
+	});
+
 	it('keeps arrivals pending authentication across two lane losses and retries only missing data', async () => {
 		const sender = new HostFileSender();
 		for (const id of [1, 2]) {

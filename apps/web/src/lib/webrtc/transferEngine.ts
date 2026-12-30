@@ -2569,6 +2569,7 @@ export class HostFileSender {
 			) {
 				break;
 			}
+			if (targetLane.relayWs && this.outstandingChunks.count(targetLane.laneId) >= this.getLaneOutstandingLimit(targetLane)) break;
 			const nextItem = this.retryChunks[0];
 			const nextWireBytes = nextItem.bytes.byteLength + FRAME_WIRE_OVERHEAD_BYTES;
 			if (!this.laneCanAdmitWire(targetLane, retryHighWater, nextWireBytes)) {
@@ -3011,7 +3012,7 @@ export class HostFileSender {
 				lane.session.getTxControlSeq() >= REKEY_TRIGGER_SEQ)) continue;
 
 			const outCnt = this.outstandingChunks.count(lane.laneId);
-			if (!ignoreOutCap && lane.laneId > 0 && outCnt >= this.getLaneOutstandingLimit(lane)) {
+			if ((lane.relayWs || (!ignoreOutCap && lane.laneId > 0)) && outCnt >= this.getLaneOutstandingLimit(lane)) {
 				continue;
 			}
 
@@ -3848,7 +3849,6 @@ export class HostFileSender {
 					}
 
 					const tcpTurnNow = this.isTcpTurnRoute(cachedConn);
-					// ALWAYS drain retries FIRST (respecting unified per-lane pacing; ignoreOutCap=true so retries never deadlock!)
 					if (this.retryChunks.length > 0) {
 						const retryHw = Math.max(watermarks.high, tcpTurnNow ? RELAY_TCP_INIT_HIGH_WATER : 256 * 1024);
 						const retryLane = this.selectReadyLane(
