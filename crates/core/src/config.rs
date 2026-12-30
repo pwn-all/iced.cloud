@@ -357,10 +357,10 @@ impl AppConfig {
             .ok_or(ConfigError::MissingEnv("ICED_TURN_SERVER_URL"))?;
         let mut urls = Vec::new();
         for url in raw.split(',').map(str::trim) {
-            if !url.starts_with("turn:") && !url.starts_with("turns:") {
+            if !valid_turn_url(url) {
                 return Err(ConfigError::InvalidEnv(
                     "ICED_TURN_SERVER_URL",
-                    "each URL must start with turn: or turns:".into(),
+                    "expected turn: or turns: with host, optional port and optional ?transport=udp or ?transport=tcp".into(),
                 ));
             }
             urls.push(url.to_owned());
@@ -510,9 +510,85 @@ fn extract_origin_hostname(origin: &str) -> Option<String> {
     }
 }
 
+fn valid_turn_url(url: &str) -> bool {
+    let Some(("turn" | "turns", rest)) = url.split_once(':') else {
+        return false;
+    };
+    let address = match rest.split_once('?') {
+        Some((addr, query)) => {
+            let Some(transport) = query.strip_prefix("transport=") else {
+                return false;
+            };
+            if !transport.eq_ignore_ascii_case("udp") && !transport.eq_ignore_ascii_case("tcp") {
+                return false;
+            }
+            addr
+        }
+        None => rest,
+    };
+    let host = match address.rsplit_once(':') {
+        Some((host, port)) if !address.ends_with(']') => {
+            if !port.bytes().all(|b| b.is_ascii_digit())
+                || port.parse::<std::num::NonZeroU16>().is_err()
+            {
+                return false;
+            }
+            host
+        }
+        _ => address,
+    };
+    if let Some(ip) = host.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        return ip.parse::<std::net::Ipv6Addr>().is_ok();
+    }
+    let name = host.strip_suffix('.').unwrap_or(host);
+    name.len() <= 253
+        && name.split('.').all(|label| {
+            (1..=63).contains(&label.len())
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn turn_checks_every_uri_before_advertising_it() {
+        let mut config = AppConfig::for_testing();
+        config.turn_shared_secret = Some(SecretString::new("0123456789abcdef"));
+        let valid = "turn:turn_server.example, turns:[2001:db8::1]:5349?transport=TCP,turn:127.0.0.1:3478?transport=udp";
+        config.turn_server_url = Some(valid.into());
+        assert_eq!(config.turn_server().unwrap().0.len(), 3);
+        for bad in [
+            "relay.example:3478?transport=tls",
+            "",
+            ":3478",
+            "//relay",
+            "user@relay",
+            "relay/path",
+            "relay#bad",
+            "bad host",
+            "relay..example",
+            "-relay",
+            "[bad]",
+            "2001:db8::1",
+            "[::1]extra",
+            "relay:",
+            "relay:0",
+            "relay:+1",
+            "relay:65536",
+            "relay?tcp",
+            "relay?transport=tcp&x",
+            "relay?transport=udp?transport=tcp",
+        ] {
+            config.turn_server_url = Some(format!("{valid},turn:{bad}"));
+            assert!(config.turn_server().is_err(), "{bad}");
+        }
+    }
 
     #[test]
     fn room_lifetimes_stay_within_what_rooms_can_use() {
