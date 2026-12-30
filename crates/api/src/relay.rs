@@ -23,8 +23,7 @@ use axum::{
     http::{header, HeaderMap, StatusCode},
     response::{IntoResponse, Response},
 };
-use futures_util::stream::{SplitSink, SplitStream};
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{Sink, SinkExt, Stream, StreamExt};
 use iced_common::ErrorCode;
 use iced_core::{ipv6_site, IPV6_SITE_SHARES};
 use iced_rooms::RoomService;
@@ -43,7 +42,9 @@ const RELAY_HELLO_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long the first side of a pair waits for the other. Clients give up
 /// after 8 s.
 const RELAY_PAIR_TIMEOUT: Duration = Duration::from_secs(12);
-/// Close a pair when neither side sent anything for this long.
+/// nginx times out a one-way transfer unless the server also writes to the sender.
+const RELAY_PING_INTERVAL: Duration = Duration::from_secs(20);
+/// Close a pair when neither side sent binary data for this long.
 const RELAY_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 /// Relay sockets at any stage, including before their hello.
 const RELAY_MAX_SOCKETS: usize = 2048;
@@ -428,50 +429,54 @@ async fn pipe(a: WebSocket, b: WebSocket, pair: &mut PairGuard) {
     }
     // Bulk data usually flows one way. Idle means neither direction moved.
     let started = Instant::now();
-    let last = Arc::new(AtomicU64::new(0));
-    let forward = |mut rx: SplitStream<WebSocket>, mut tx: SplitSink<WebSocket, Message>| {
-        let last = last.clone();
-        async move {
-            loop {
-                let msg = match tokio::time::timeout(RELAY_IDLE_TIMEOUT, rx.next()).await {
-                    Ok(Some(Ok(msg))) => msg,
-                    Ok(_) => break,
-                    Err(_) => {
-                        let idle_ms = (started.elapsed().as_millis() as u64)
-                            .saturating_sub(last.load(Ordering::Relaxed));
-                        if idle_ms >= RELAY_IDLE_TIMEOUT.as_millis() as u64 {
-                            break;
-                        }
-                        continue;
-                    }
-                };
-                match msg {
-                    Message::Binary(data) => {
-                        last.store(started.elapsed().as_millis() as u64, Ordering::Relaxed);
-                        match tokio::time::timeout(
-                            RELAY_SEND_DEADLINE,
-                            tx.send(Message::Binary(data)),
-                        )
-                        .await
-                        {
-                            Ok(Ok(())) => {}
-                            _ => break,
-                        }
-                    }
-                    Message::Ping(_) | Message::Pong(_) => {}
-                    _ => break,
-                }
-            }
-            let _ =
-                tokio::time::timeout(Duration::from_secs(2), tx.send(Message::Close(None))).await;
-        }
-    };
-    // Either direction ending closes the pair.
+    let last = AtomicU64::new(0);
     tokio::select! {
-        _ = forward(a_rx, b_tx) => {}
-        _ = forward(b_rx, a_tx) => {}
+        _ = forward(a_rx, b_tx, started, &last) => {}
+        _ = forward(b_rx, a_tx, started, &last) => {}
         _ = pair.room_ended() => {}
     }
+}
+
+async fn forward(
+    mut rx: impl Stream<Item = Result<Message, axum::Error>> + Unpin,
+    mut tx: impl Sink<Message> + Unpin,
+    started: Instant,
+    last: &AtomicU64,
+) {
+    let mut ping_interval =
+        tokio::time::interval_at((started + RELAY_PING_INTERVAL).into(), RELAY_PING_INTERVAL);
+    ping_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut idle_deadline = started + RELAY_IDLE_TIMEOUT;
+    loop {
+        let (msg, deadline) = tokio::select! {
+            _ = tokio::time::sleep_until(idle_deadline.into()) => {
+                let elapsed = Duration::from_millis(last.load(Ordering::Relaxed));
+                idle_deadline = started + elapsed + RELAY_IDLE_TIMEOUT;
+                if Instant::now() >= idle_deadline {
+                    break;
+                }
+                continue;
+            }
+            _ = ping_interval.tick() => {
+                (Message::Ping(Vec::new().into()), RELAY_CONTROL_DEADLINE)
+            }
+            msg = rx.next() => match msg {
+                Some(Ok(msg @ Message::Binary(_))) => {
+                    last.store(started.elapsed().as_millis() as u64, Ordering::Relaxed);
+                    (msg, RELAY_SEND_DEADLINE)
+                }
+                Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
+                _ => break,
+            }
+        };
+        if !matches!(
+            tokio::time::timeout(deadline, tx.send(msg)).await,
+            Ok(Ok(()))
+        ) {
+            break;
+        }
+    }
+    let _ = tokio::time::timeout(Duration::from_secs(2), tx.send(Message::Close(None))).await;
 }
 
 /// `end_pairs_of_finished_rooms` also ends the pairs that other tests hold.
@@ -503,6 +508,23 @@ mod tests {
 
     fn v4(last: u8) -> IpAddr {
         IpAddr::V4(Ipv4Addr::new(192, 0, 2, last))
+    }
+
+    #[tokio::test]
+    async fn relay_pings_and_pongs_do_not_count_as_data() {
+        let started = Instant::now() - RELAY_PING_INTERVAL;
+        let last = AtomicU64::new(0);
+        let rx = futures_util::stream::iter([Ok(Message::Pong(Default::default()))])
+            .chain(futures_util::stream::pending());
+        let mut sent = Vec::new();
+        let result = tokio::time::timeout(
+            Duration::from_millis(50),
+            forward(rx, &mut sent, started, &last),
+        )
+        .await;
+        assert!(result.is_err());
+        assert!(matches!(sent.as_slice(), [Message::Ping(_)]));
+        assert_eq!(last.load(Ordering::Relaxed), 0);
     }
 
     #[test]
