@@ -362,9 +362,11 @@ describe('receiver ICE', () => {
 		]);
 	});
 
-	it('returns to the form when even the final TURN connection fails', async () => {
+	it('can join again when the failed TURN connection never finishes creating its answer', async () => {
 		const ws = await join();
+		const answer = vi.spyOn(FakePeerConnection.prototype, 'createAnswer').mockReturnValueOnce(new Promise(() => {}));
 		await ws.receive({ type: 'peer_approved', peer_id: 'me' }, offer(0, 1, 2, 'turn_tls'));
+		expect(answer).toHaveBeenCalledOnce();
 		const pc = lastRoom();
 		pc.iceConnectionState = 'failed';
 		pc.oniceconnectionstatechange!();
@@ -372,6 +374,11 @@ describe('receiver ICE', () => {
 		expect(atForm()).toBe(true);
 		expect(alertText()).toContain('Unable to connect via LAN, Direct P2P, or STUN/TURN relay');
 		expect(pc.connectionState).toBe('closed');
+
+		await submitPin();
+		const next = await handshake();
+		await next.receive({ type: 'peer_approved', peer_id: 'me' }, offer(0));
+		expect(next.last('rtc_answer')).toMatchObject({ attempt_id: 1 });
 	});
 });
 
