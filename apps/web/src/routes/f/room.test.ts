@@ -1155,6 +1155,23 @@ describe('receiver after a failed transfer', () => {
 });
 
 describe('receiver resume', () => {
+	it('waits out a 429 on resume even when the network returns or the user retries', async () => {
+		const { dc } = await receiving();
+		fetchMock.mockResolvedValueOnce(json({
+			error: { code: 'RATE_LIMITED', message: 'Please wait.', details: { retry_after_seconds: 30 } }
+		}, 429));
+		dc.close();
+		await vi.advanceTimersByTimeAsync(1_200);
+		expect(fetchMock).toHaveBeenCalledTimes(2);
+		window.dispatchEvent(new Event('online'));
+		await click('Retry now');
+		await vi.advanceTimersByTimeAsync(29_999);
+		expect(fetchMock).toHaveBeenCalledTimes(2);
+		await vi.advanceTimersByTimeAsync(1);
+		expect(fetchMock).toHaveBeenCalledTimes(3);
+		await finish(await connect(await handshake()));
+	});
+
 	it('retries while the host is offline', async () => {
 		await interrupted();
 		for (let i = 0; i < 3; i++) {

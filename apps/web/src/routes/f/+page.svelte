@@ -259,6 +259,7 @@
 	/** What is left of the reconnect window while the host checks the partial file. */
 	let receiverGraceLeftMs: number | null = null;
 	let receiverReconnectAttempts = 0;
+	let receiverRateLimitedUntil = 0;
 	let receiverReconnectInFlight = false;
 	let receiverSuspending = false;
 	let receiverSessionGen = 0;
@@ -539,6 +540,7 @@
 	}
 
 	function clearReceiverReconnectTimers() {
+		receiverRateLimitedUntil = 0;
 		if (receiverReconnectTimer) {
 			clearTimeout(receiverReconnectTimer);
 			receiverReconnectTimer = null;
@@ -2432,6 +2434,12 @@
 
 	function attemptReceiverReconnect() {
 		if (receiverStage !== 'reconnecting' || receiverReconnectInFlight || receiverSuspending) return;
+		// Online events and Retry now can bypass the normal backoff.
+		const wait = receiverRateLimitedUntil - performance.now();
+		if (wait > 0) {
+			scheduleReceiverReconnect(Math.ceil(wait));
+			return;
+		}
 		// Wait until screen is awake and network is back so we don't burn admission attempts while asleep
 		if (document.visibilityState !== 'visible' || navigator.onLine === false) return;
 		clearTimeout(receiverReconnectTimer ?? undefined);
@@ -2822,6 +2830,11 @@
 				errorMsg = err.message;
 			} else if (isReconnect) {
 				if (frozen) showRoomFrozen();
+				const seconds = err instanceof ApiClientError && err.status === 429
+					? err.details?.retry_after_seconds : undefined;
+				if (typeof seconds === 'number' && Number.isFinite(seconds) && seconds > 0) {
+					receiverRateLimitedUntil = performance.now() + Math.min(seconds * 1000, RECEIVER_RECONNECT_GRACE_MS);
+				}
 				void retryReceiverReconnect();
 			} else {
 				endReceiverAttempt(err instanceof ApiClientError
