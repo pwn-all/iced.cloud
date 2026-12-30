@@ -1952,4 +1952,240 @@ mod tests {
         );
         assert!(svc.is_reportable_room(&rotated.new_room_id).await.unwrap());
     }
+
+    #[tokio::test]
+    async fn relay_requires_consent_configuration_and_host_authorization_to_refresh() {
+        let (mut svc, clock) = service();
+        let ip = "198.51.100.10".parse().unwrap();
+        let mut req = CreateRoomRequest {
+            connection_mode: ConnectionMode::SecureRelay,
+            explicit_relay_consent: false,
+            ttl_seconds: Some(1),
+        };
+        assert_eq!(
+            svc.create_room(req.clone(), ip).await.unwrap_err().code,
+            ErrorCode::PolicyConflict
+        );
+        req.explicit_relay_consent = true;
+        Arc::make_mut(&mut svc.config).turn_server_url = None;
+        assert_eq!(
+            svc.create_room(req.clone(), ip).await.unwrap_err().code,
+            ErrorCode::P2pUnavailable
+        );
+        let cfg = Arc::make_mut(&mut svc.config);
+        cfg.stun_servers = vec!["stun:discover.example".into()];
+        cfg.turn_server_url = Some("turn:relay.example:3478".into());
+        cfg.turn_shared_secret = Some(iced_common::SecretString::new("1234567890123456"));
+        let room = svc.create_room(req, ip).await.unwrap();
+        assert_eq!(room.expires_at, clock.now() + Duration::seconds(300));
+        assert_eq!(room.ice_servers.len(), 2);
+        assert_eq!(room.ice_servers[0].urls, ["stun:discover.example"]);
+        let first = &room.ice_servers[1];
+        assert_eq!(first.urls, ["turn:relay.example:3478"]);
+        assert_eq!(
+            svc.refresh_host_ice(&room.room_id, "wrong")
+                .await
+                .unwrap_err()
+                .code,
+            ErrorCode::Unauthorized
+        );
+        clock.advance(Duration::seconds(30));
+        let fresh = svc
+            .refresh_host_ice(&room.room_id, &room.host_token)
+            .await
+            .unwrap();
+        let turn = &fresh[1];
+        assert!(turn
+            .username
+            .as_ref()
+            .unwrap()
+            .starts_with(&format!("{}:", svc.clock().now().timestamp() + 3600)));
+        assert_ne!(
+            turn.credential.as_ref().unwrap(),
+            first.credential.as_ref().unwrap()
+        );
+        for (mode, consent) in [
+            (ConnectionMode::AutomaticDirect, false),
+            (ConnectionMode::DirectP2pOnly, true),
+        ] {
+            let servers = svc.ice_servers_for_mode(mode, consent).unwrap();
+            assert_eq!(servers.len(), 1);
+            assert_eq!(servers[0].urls, ["stun:discover.example"]);
+            assert!(servers[0].username.is_none() && servers[0].credential.is_none());
+        }
+        let auto = svc
+            .ice_servers_for_mode(ConnectionMode::AutomaticDirect, true)
+            .unwrap();
+        assert_eq!(auto[1].urls, first.urls);
+    }
+
+    #[tokio::test]
+    async fn only_the_last_rotation_is_recoverable_and_old_ids_cannot_unlock() {
+        let (svc, _) = service();
+        let room = new_room(&svc, "198.51.100.8").await.unwrap();
+        let token = &room.host_token;
+        let first = svc.rotate_invitation(&room.room_id, token).await.unwrap();
+        let second = svc
+            .rotate_invitation(&first.new_room_id, token)
+            .await
+            .unwrap();
+        assert_eq!(
+            svc.rotate_invitation(&room.room_id, token)
+                .await
+                .unwrap_err()
+                .code,
+            ErrorCode::RoomUnavailable
+        );
+        assert_eq!(
+            svc.unlock_room(&first.new_room_id, token)
+                .await
+                .unwrap_err()
+                .code,
+            ErrorCode::RoomUnavailable
+        );
+        assert!(!svc.is_reportable_room(&first.new_room_id).await.unwrap());
+        assert_eq!(
+            svc.rotate_invitation(&first.new_room_id, token)
+                .await
+                .unwrap()
+                .new_room_id,
+            second.new_room_id
+        );
+        assert_eq!(
+            svc.close_room(&second.new_room_id, "wrong")
+                .await
+                .unwrap_err()
+                .code,
+            ErrorCode::Unauthorized
+        );
+        assert!(svc.is_reportable_room(&second.new_room_id).await.unwrap());
+        svc.close_room(&second.new_room_id, token).await.unwrap();
+        assert!(!svc.is_reportable_room(&second.new_room_id).await.unwrap());
+        assert_eq!(
+            svc.resolve_room_uid(&first.new_room_id)
+                .await
+                .unwrap_err()
+                .code,
+            ErrorCode::RoomUnavailable
+        );
+    }
+
+    #[tokio::test]
+    async fn inactive_or_unreadable_room_records_cannot_be_revived_by_host_operations() {
+        let (svc, clock) = service();
+        let room = new_room(&svc, "198.51.100.8").await.unwrap();
+        let mut record = svc.load_active_room(&room.room_id).await.unwrap();
+        let uid = record.room_uid.clone();
+        let key = room_state_key(&uid);
+        let encoded = |r: &RoomRecord| serde_json::to_string(r).unwrap();
+        record.state = RoomState::Closed;
+        let closed = encoded(&record);
+        record.state = RoomState::WaitingForPeers;
+        record.reconnect_deadline = Some(clock.now());
+        for stale in [
+            Some(closed),
+            Some(encoded(&record)),
+            Some("broken".into()),
+            None,
+        ] {
+            if let Some(raw) = &stale {
+                svc.ephemeral().set_ex(&key, raw, 120).await.unwrap();
+            } else {
+                svc.ephemeral().del(&key).await.unwrap();
+            }
+            assert!(!svc.is_reportable_room(&room.room_id).await.unwrap());
+            assert_eq!(
+                svc.unlock_room(&room.room_id, &room.host_token)
+                    .await
+                    .unwrap_err()
+                    .code,
+                ErrorCode::RoomUnavailable
+            );
+            assert_eq!(
+                svc.claim_host_lease(&uid, &room.host_peer_id, "node")
+                    .await
+                    .unwrap_err()
+                    .code,
+                ErrorCode::RoomUnavailable
+            );
+            assert_eq!(svc.get_host_lease(&uid).await.unwrap(), None);
+            assert_eq!(svc.ephemeral().get(&key).await.unwrap(), stale);
+        }
+    }
+
+    #[tokio::test]
+    async fn missing_or_corrupt_state_still_allows_only_the_current_host_to_release() {
+        for missing in [true, false] {
+            let (svc, _) = service();
+            let room = new_room(&svc, "198.51.100.8").await.unwrap();
+            let uid = svc.resolve_room_uid(&room.room_id).await.unwrap();
+            let (old, _) = svc
+                .claim_host_lease(&uid, &room.host_peer_id, "first")
+                .await
+                .unwrap();
+            let (current, _) = svc
+                .claim_host_lease(&uid, &room.host_peer_id, "second")
+                .await
+                .unwrap();
+            let key = room_state_key(&uid);
+            if missing {
+                svc.ephemeral().del(&key).await.unwrap();
+            } else {
+                svc.ephemeral().set_ex(&key, "broken", 60).await.unwrap();
+            }
+            assert!(!svc.release_host_lease(&uid, &old).await.unwrap());
+            assert_eq!(
+                svc.get_host_lease(&uid).await.unwrap(),
+                Some(current.clone())
+            );
+            assert!(svc.release_host_lease(&uid, &current).await.unwrap());
+            assert_eq!(svc.get_host_lease(&uid).await.unwrap(), None);
+            assert!(!svc.is_reportable_room(&room.room_id).await.unwrap());
+        }
+    }
+
+    #[tokio::test]
+    async fn outstanding_tokens_do_not_bypass_a_freeze_or_cross_invitations() {
+        let (svc, _) = service();
+        let ip = "198.51.100.6".parse().unwrap();
+        let room = new_room(&svc, "198.51.100.1").await.unwrap();
+        let request = |id| svc.request_admission(id, ip, "Firefox".into(), "Linux".into());
+        assert_eq!(
+            request("bad").await.unwrap_err().code,
+            ErrorCode::RoomUnavailable
+        );
+        let first = request(&room.room_id).await.unwrap();
+        let second = request(&room.room_id).await.unwrap();
+        for n in 1..=3 {
+            svc.record_failed_auth_attempt(&room.room_id, format!("192.0.2.{n}").parse().unwrap())
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            svc.consume_admission_token(&room.room_id, &first.admission_token, ip)
+                .await
+                .unwrap_err()
+                .code,
+            ErrorCode::RoomFrozen
+        );
+        let rotated = svc
+            .rotate_invitation(&room.room_id, &room.host_token)
+            .await
+            .unwrap();
+        assert_eq!(
+            svc.consume_admission_token(&rotated.new_room_id, &second.admission_token, ip)
+                .await
+                .unwrap_err()
+                .code,
+            ErrorCode::AuthenticationFailed
+        );
+        let fresh = request(&rotated.new_room_id).await.unwrap();
+        assert_eq!(
+            svc.consume_admission_token(&rotated.new_room_id, &fresh.admission_token, ip)
+                .await
+                .unwrap()
+                .peer_id,
+            fresh.peer_id
+        );
+    }
 }
