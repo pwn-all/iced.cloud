@@ -660,6 +660,7 @@
 		}, ms);
 	}
 
+	const LOST_BEFORE_APPROVAL = 'Signaling disconnected before host approval. Please retry.';
 	/** When this device last got its network back. */
 	let onlineSince = -Infinity;
 	function handleWakeOrOnline(ev: Event) {
@@ -680,6 +681,9 @@
 			}, 5_000);
 		}
 		if (mode === 'receiver') attemptReceiverReconnect();
+		if (ev.type === 'online' && receiverStage === 'awaiting_approval' && receiverWs?.readyState === WebSocket.CLOSED) {
+			expectReceiverProgress(RELAY_RETURN_MS, LOST_BEFORE_APPROVAL);
+		}
 		if (navigator.onLine === false || (ev.type === 'visibilitychange' && document.visibilityState === 'hidden')) return;
 		// Lanes that are down dial at once, and those that have gone silent start anew.
 		for (const relay of [...hostRelays.values(), receiverRelay]) {
@@ -2867,13 +2871,12 @@
 						endReceiverAttempt('Signaling disconnected during authentication. Please retry.');
 					}
 					if (mode === 'receiver' && receiverStage === 'awaiting_approval') {
-						const reason = 'Signaling disconnected before host approval. Please retry.';
 						// The host may have pressed Send meanwhile. Then its files come over new lanes, without a notice.
 						if (receiverRelay?.lanes.works) {
 							receiverRelay.lanes.redial();
 							// The host waits a minute for a receiver without a network.
-							expectReceiverProgress(navigator.onLine === false ? 60_000 : RELAY_RETURN_MS, reason);
-						} else endReceiverAttempt(reason);
+							expectReceiverProgress(navigator.onLine === false ? 60_000 : RELAY_RETURN_MS, LOST_BEFORE_APPROVAL);
+						} else endReceiverAttempt(LOST_BEFORE_APPROVAL);
 					}
 					// No offer can come any more, but a connection that is being set up can still succeed.
 					if (receiverStage === 'connected' && !receiverPrimaryDc) {

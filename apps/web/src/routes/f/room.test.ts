@@ -1624,6 +1624,21 @@ describe('receiving over the relay', () => {
 		else expect(alertText()).toContain('before host approval');
 	});
 
+	it('returns to the form ten seconds after its network if the host has not pressed Send', async () => {
+		const { ws } = await relayReceiver();
+		const online = vi.spyOn(navigator, 'onLine', 'get').mockReturnValue(false);
+		window.dispatchEvent(new Event('offline'));
+		ws.close();
+		await vi.advanceTimersByTimeAsync(5000);
+		online.mockReturnValue(true);
+		window.dispatchEvent(new Event('online'));
+		await vi.advanceTimersByTimeAsync(9900);
+		expect(atForm()).toBe(false);
+		await vi.advanceTimersByTimeAsync(200);
+		expect(atForm()).toBe(true);
+		expect(alertText()).toContain('before host approval');
+	});
+
 	it('waits longer for the files while the phone has no network at all', async () => {
 		const { ws } = await relayReceiver();
 		const online = vi.spyOn(navigator, 'onLine', 'get').mockReturnValue(false);
