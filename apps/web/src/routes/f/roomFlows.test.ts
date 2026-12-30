@@ -1,7 +1,8 @@
 import { describe, expect, it, vi } from 'vitest';
+import { AdaptiveLaneController } from '@lib/webrtc/adaptiveLanes';
 import { FRAME_FILE_CHUNK, FRAME_FILE_COMPLETE, ReceiverFileSaver, setPendingHostRoom } from '@lib/webrtc/transferEngine';
 import {
-	ADMISSION, FakeChannel, FakePeerConnection, FakeSocket, HOST, alertText, atForm, button, click, fetchMock, json, lastRoom, lastSocket,
+	ADMISSION, FakeChannel, FakePeerConnection, FakeSocket, HOST, alertText, atForm, authenticate, button, click, fetchMock, json, lastRoom, lastSocket,
 	FILE_SIZE, chunkFrame, confirmed, connect, control, crypto, encodeFrame, engine, handshake, hello, interrupted, join, joined, leaveRoom,
 	manifestFrame, open, openHost, overRelay, receiving, reloadHost, sending, settle, submitPin, submitResume, text
 } from './roomHelpers';
@@ -420,5 +421,136 @@ describe('receiver bulk lanes', () => {
 		await dc.receive(chunkFrame(1, true), complete());
 		expect(dc.log()).toContain('transfer_complete_ack');
 		expect(text()).toContain('Files 1/1');
+	});
+});
+
+const turn = { urls: 'turns:turn.example?transport=tcp', username: 'u', credential: 'c' };
+async function hostBulk() {
+	const ws = await openHost({
+		hostedRelay: false, iceServers: [turn], files: [{ ...HOST.files[0], size: 64 * 1024 * 1024 }]
+	});
+	await authenticate(ws);
+	await click('Send files');
+	return { ws, primary: lastRoom() };
+}
+
+function hostLane(id: number) {
+	const label = `iced-pq-lane-${id}`;
+	const pc = FakePeerConnection.all.findLast((pc) => pc.channels.some((dc) => dc.label === label))!;
+	return { pc, dc: pc.channels.find((dc) => dc.label === label)! };
+}
+
+describe('host signaling', () => {
+	it('rejects stale answers and candidates and drains the right ICE queue for each answer', async () => {
+		const { ws, primary } = await hostBulk();
+		const { pc } = hostLane(1);
+		const answer = { type: 'rtc_answer', from_peer_id: 'p1', sdp: 'v=0', attempt_id: 1, lane_id: 1, lane_incarnation: 1 };
+		const early = Array.from({ length: 129 }, (_, i) => ({ ...ice(i, 1), from_peer_id: 'p1' }));
+		await ws.receive(
+			{ ...early[0], lane_incarnation: 2 }, { ...early[0], attempt_id: 2 },
+			{ ...early[0], lane_id: 0, candidate: candidate(400) }, ...early,
+			{ ...answer, attempt_id: 2 }, { ...answer, lane_incarnation: 2 }
+		);
+		expect(pc.remoteDescription).toBeNull();
+		expect(pc.candidates).toEqual([]);
+		await ws.receive(answer);
+		expect(pc.remoteDescription).toEqual({ type: 'answer', sdp: 'v=0' });
+		expect(pc.candidates).toEqual(early.slice(0, 128).map((m) => m.candidate));
+		expect(primary.candidates).toEqual([]);
+		await ws.receive({ ...answer, lane_id: 0 }, { ...early[0], candidate: candidate(401) });
+		expect(primary.candidates).toEqual([candidate(400)]);
+		expect(pc.candidates.at(-1)).toEqual(candidate(401));
+	});
+
+	it('allows LAN 1.8 seconds after gathering ends empty and sends only one relay candidate per TCP lane', async () => {
+		const { ws, primary } = await hostBulk();
+		primary.iceGatheringState = 'complete';
+		primary.onicegatheringstatechange!();
+		await vi.advanceTimersByTimeAsync(1_799);
+		expect(lastRoom()).toBe(primary);
+		await vi.advanceTimersByTimeAsync(1);
+		const next = lastRoom();
+		const { pc } = hostLane(1);
+		expect(primary.connectionState).toBe('closed');
+		expect(ws.last('rtc_offer')).toMatchObject({ stage: 'turn_tls', attempt_id: 2, lane_id: 1, lane_incarnation: 2 });
+		emitIce(next, 1, 'relay');
+		emitIce(next, 2, 'relay');
+		emitIce(pc, 3, 'relay');
+		emitIce(pc, 4, 'relay');
+		const common = { type: 'rtc_ice_candidate', to_peer_id: 'p1', attempt_id: 2 };
+		expect(ws.sent.filter((m) => m.type === common.type)).toEqual([
+			{ ...common, lane_id: 0, candidate: candidate(1, 'relay') },
+			{ ...common, lane_id: 1, lane_incarnation: 2, candidate: candidate(3, 'relay') }
+		]);
+	});
+
+	it('ignores normal TURN challenges but falls back 4.5 seconds after two gathering errors', async () => {
+		const { ws, primary } = await hostBulk();
+		const fail = (errorCode: number) => primary.dispatchEvent(Object.assign(new Event('icecandidateerror'), { errorCode }));
+		fail(401);
+		fail(438);
+		fail(701);
+		await vi.advanceTimersByTimeAsync(1_000);
+		fail(701);
+		await vi.advanceTimersByTimeAsync(4_499);
+		expect(lastRoom()).toBe(primary);
+		await vi.advanceTimersByTimeAsync(1);
+		expect(ws.last('rtc_offer')).toMatchObject({ stage: 'turn_tls', attempt_id: 2 });
+	});
+});
+
+describe('host lane scaling', () => {
+	async function openLanes() {
+		const { ws, primary } = await hostBulk();
+		primary.main.open();
+		await settle();
+		const first = hostLane(1);
+		const second = hostLane(2);
+		first.dc.open();
+		second.dc.open();
+		await settle();
+		return { ws, primary, first, second };
+	}
+
+	it.each(['empties', 'stays blocked'])('drains only the selected lane when its buffer %s', async (state) => {
+		const { primary, first, second } = await openLanes();
+		second.dc.bufferedAmount = 4096;
+		// Supply the controller decision. The real sender and browser buffers determine when the page closes L2.
+		vi.spyOn(AdaptiveLaneController.prototype, 'step')
+			.mockReturnValueOnce({ type: 'scale_down', laneId: 2, targetLanes: 1, reason: 'congestion' });
+		await vi.advanceTimersByTimeAsync(500);
+		if (state === 'empties') {
+			await vi.advanceTimersByTimeAsync(300);
+			expect(second.dc.readyState).toBe('open');
+			second.dc.bufferedAmount = 0;
+			await vi.advanceTimersByTimeAsync(150);
+		} else {
+			await vi.advanceTimersByTimeAsync(4_999);
+			expect(second.dc.readyState).toBe('open');
+			await vi.advanceTimersByTimeAsync(150);
+		}
+		expect(second.dc.readyState).toBe('closed');
+		expect(second.pc.connectionState).toBe('closed');
+		expect(first.dc.readyState).toBe('open');
+		expect(primary.main.readyState).toBe('open');
+	});
+
+	it.each(['connection', 'channel'])('offers an extra lane and isolates its %s failure', async (failure) => {
+		const { ws, primary, first, second } = await openLanes();
+		vi.spyOn(AdaptiveLaneController.prototype, 'step')
+			.mockReturnValueOnce({ type: 'scale_up', laneId: 3, targetLanes: 3, reason: 'demand' });
+		await vi.advanceTimersByTimeAsync(500);
+		expect(ws.last('rtc_offer')).toMatchObject({ to_peer_id: 'p1', attempt_id: 1, lane_id: 3, lane_incarnation: 1 });
+		const { pc, dc } = hostLane(3);
+		if (failure === 'connection') {
+			pc.connectionState = 'failed';
+			pc.onconnectionstatechange!();
+		} else dc.onerror!();
+		await settle();
+		expect(pc.connectionState).toBe('closed');
+		expect(dc.readyState).toBe('closed');
+		expect(first.dc.readyState).toBe('open');
+		expect(second.dc.readyState).toBe('open');
+		expect(primary.main.readyState).toBe('open');
 	});
 });

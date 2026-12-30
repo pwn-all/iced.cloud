@@ -137,6 +137,7 @@ export class FakePeerConnection extends EventTarget {
 	connectionState = 'new';
 	iceConnectionState = 'new';
 	iceGatheringState = 'new';
+	onicegatheringstatechange: (() => void) | null = null;
 	signalingState = 'stable';
 	localDescription: unknown = null;
 	remoteDescription: { type: string; sdp: string } | null = null;
