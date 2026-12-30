@@ -350,10 +350,11 @@ detect_adaptive_resources() {
 
 detect_adaptive_resources
 
-# Leave half of each limit for signaling and the process. Allow 2 MiB of
-# queued data on each leg of a pair, without raising the API default.
-relay_pairs=$(( ${ICED_CADDY_MEM_LIMIT%M} / 8 ))
-api_pairs=$(( ${ICED_API_MEM_LIMIT%M} / 8 ))
+# One surviving lane can carry the full 16 MiB credit window. Its TCP queues
+# count against container memory. Leave half for signaling and the processes,
+# and allow another 4 MiB per pair for the API's WebSocket buffers and frames.
+relay_pairs=$(( ${ICED_CADDY_MEM_LIMIT%M} / 2 / 16 ))
+api_pairs=$(( ${ICED_API_MEM_LIMIT%M} / 2 / 20 ))
 (( relay_pairs > api_pairs )) && relay_pairs=${api_pairs}
 (( relay_pairs > 512 )) && relay_pairs=512
 relay_marker=""
