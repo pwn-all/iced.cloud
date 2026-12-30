@@ -9,6 +9,7 @@
 /apps/web/static/wasm
 /apps/web/playwright-report
 /apps/web/test-results
+/apps/web/coverage
 .env
 .env.*
 !.env.example

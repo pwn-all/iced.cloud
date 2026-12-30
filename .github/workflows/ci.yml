@@ -80,6 +80,14 @@ jobs:
           DATABASE_URL: postgres://iced:ci_pg_password@127.0.0.1:5432/iced_cloud_test
           VALKEY_URL: redis://127.0.0.1:6379
         run: cargo test --locked -p iced-api --test real_stack_integration --test multi_process_cluster_chaos --test failover_partition_soak -- --nocapture
+      - name: Whole workspace against the same services (at least 90 % of the lines covered)
+        env:
+          DATABASE_URL: postgres://iced:ci_pg_password@127.0.0.1:5432/iced_cloud_test
+          VALKEY_URL: redis://127.0.0.1:6379
+        run: |
+          rustup component add llvm-tools
+          cargo install cargo-llvm-cov --locked
+          cargo llvm-cov --locked --workspace --exclude iced-crypto-wasm --summary-only --fail-under-lines 90
 
   frontend-check-and-test:
     runs-on: ubuntu-24.04
@@ -103,9 +111,9 @@ jobs:
       - name: Typecheck SvelteKit
         working-directory: apps/web
         run: pnpm run check
-      - name: Run Vitest unit tests
+      - name: Run Vitest unit tests (at least 90 % of the lines covered)
         working-directory: apps/web
-        run: pnpm run test
+        run: pnpm run test --coverage
       - name: Production build
         working-directory: apps/web
         run: pnpm run build
