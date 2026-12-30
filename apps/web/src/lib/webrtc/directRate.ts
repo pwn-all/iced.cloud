@@ -1,5 +1,5 @@
 /**
- * Iced Rate Control (IRC): one delivery-rate and delay controller for all
+ * Iced Rate Control (IRC): one delivery-rate controller for all
  * direct (non-relay) bulk lanes to a peer.
  *
  * Chromium's dcSCTP runs NewReno per association. Its slow start reaches line
@@ -13,20 +13,10 @@
  * So the browser queue of every lane stays near one frame, which keeps SCTP
  * application-limited, and this controller alone decides the rate:
  *
- * - Bandwidth comes from receiver-authenticated deliveries, sampled like BBR:
- *   each frame remembers the delivered total at send time, and its
- *   confirmation yields delivered delta / max(send interval, ack interval).
- *   Intervals shorter than the minimum RTT are discarded, as in Linux.
- * - Network delay is measured from the moment the frame left the browser
- *   queue (the engine reports it), so a full SCTP window is not mistaken for
- *   a queue at the bottleneck.
- * - STARTUP doubles the rate each round. Rising round-minimum delay, a loss
- *   signal or two rounds without 25% growth end it. DRAIN then empties the
- *   queue that the last round built, and CRUISE paces at the estimate with
- *   a short probe and drain every few rounds. Persistent queueing shrinks
- *   the estimate to the delivered rate.
- * - In-flight data stays below 1.5 BDP plus the bytes that can arrive between
- *   two receiver confirmations.
+ * - Estimate bandwidth from deliveries over a full round and a longer window.
+ * - Leave startup on loss or when delivery stops growing fast enough.
+ * - After draining, probe periodically and back off on loss or when delivery
+ *   persistently falls behind pacing.
  *
  * The controller never changes framing, crypto or receiver limits. Receiver
  * credit, reorder lead and retransmission keep their existing checks.
@@ -50,7 +40,6 @@ export interface DirectRateSnapshot {
 	cwndBytes: number;
 	rounds: number;
 	samples: number;
-	queueMs: number;
 	congestion: number;
 	medianRttMs: number;
 }
@@ -60,20 +49,15 @@ export const DIRECT_STARTUP_GAIN = 2;
 /** Startup lets SCTP slow start run at its own pace. The window bounds the overshoot. */
 const STARTUP_PACING_GAIN = 2.5;
 const DRAIN_GAIN = 0.5;
-/** Cruise window: one BDP plus a quarter, so a probe or an estimate error queues little. */
 const CWND_GAIN = 2;
-const PROBE_CWND_GAIN = 2;
-const QUEUE_CAP_GAIN = 1.1;
 const PROBE_UP_GAIN = 1.25;
 /**
  * Drains part of what a probe queued. A deeper drain would leave the SCTP
  * associations without data, and their windows stop growing.
  */
 const PROBE_DOWN_GAIN = 0.9;
-/** Multiplicative decrease of the estimate on a loss or queue signal. */
+/** Multiplicative decrease of the estimate on loss. */
 const BW_BETA = 0.85;
-/** Gentler decrease for a standing queue without loss. */
-const QUEUE_BETA = 0.95;
 /** A probe that raised delivery by 10% probes again on the next round. */
 const PROBE_GROWTH = 1.1;
 /** Rounds at the estimate between probes. */
@@ -90,27 +74,13 @@ const MIN_CWND_BYTES = 256 * 1024;
 const DEFAULT_RTT_MS = 100;
 const MIN_PACING_BPS = 256 * 1024;
 const MAX_PACING_BPS = 1600 * 1024 * 1024;
-/** Queue delay that counts as congestion: max(4 ms, 20% of the base RTT). */
-const QUEUE_MIN_MS = 8;
-const QUEUE_RTT_FRACTION = 0.2;
 const FEEDBACK_GAP_WINDOW_MS = 2_000;
 const DELIVERY_LOG_MS = 5_000;
 const WINDOW_MIN_MS = 50;
-const STUN_RECENT_MS = 1_500;
-const USE_DELAY_SIGNAL = false;
-/** Startup ends when a round delivers less than this share of what was in flight a round earlier. */
-const VEGAS_RATIO = 0.8;
-/** Browser confirmation delays make the in-flight/RTT comparison unreliable. */
-const USE_VEGAS_EXIT = false;
-const VEGAS_MIN_BYTES = 256 * 1024;
 const STARTUP_DAMP_BYTES = 1024 * 1024;
 const PACE_GAP_RATIO = 0.93;
 const STARTUP_DAMPED_GAIN = 1.35;
 const DAMPED_FULL_BW_GROWTH = 1.12;
-/** Raise the ping minimum only after 20 s without a sample near it (route change). */
-const PING_MIN_REFRESH_MS = 20_000;
-const PING_QUEUE_SAMPLES = 3;
-const PING_STALE_MS = 400;
 
 interface BwSample {
 	round: number;
@@ -137,12 +107,9 @@ export class DirectRateController {
 	private samples = 0;
 	private congestionEvents = 0;
 	// Current round
-	private roundMinRtt = Infinity;
 	private roundMaxBw = 0;
 	private roundAppLimited = false;
 	private roundLoss = false;
-	private lastQueueMs = 0;
-	private queueRounds = 0;
 	// Cruise cycle: 0 = probe up, 1 = probe down, 2.. = cruise
 	private cycleRound = 0;
 	private probeBaseBw = 0;
@@ -158,17 +125,6 @@ export class DirectRateController {
 	private roundStarted = false;
 	private localAllowance = 0;
 	private roundStartDelivered = 0;
-	private stunMin = Infinity;
-	private pingMin = Infinity;
-	private pingMinAt = 0;
-	private pings: Array<{ at: number; ms: number }> = [];
-	private roundMinPingQueue = Infinity;
-	// Time-weighted network in-flight during the current and the previous round
-	private inflightIntegral = 0;
-	private inflightAt = 0;
-	private roundAvgInflight = 0;
-	private prevRoundAvgInflight = 0;
-	private standingRounds = 0;
 	/** Until then, rate samples may contain a burst released by an SCTP repair. */
 	private burstUntil = 0;
 	// Time in the current round when only pacing held the sender back, and
@@ -176,75 +132,10 @@ export class DirectRateController {
 	private paceLimitedMs = 0;
 	private otherLimitedMs = 0;
 	private paceGapRounds = 0;
-	private queueCapUntilRound = 0;
-	private stunRecent: Array<{ at: number; ms: number }> = [];
 	private lastRoundRate = 0;
 	private probeRounds = 0;
 
 	constructor(private readonly initialCwnd = DIRECT_INITIAL_CWND_BYTES) {}
-
-	/**
-	 * Average STUN consent RTT of one lane since its previous poll. These
-	 * probes cross the bottleneck queue but none of the browser or receiver
-	 * queues, so their excess over the minimum measures the network queue.
-	 */
-	onStunRtt(avgMs: number, now: number): void {
-		if (!Number.isFinite(avgMs) || avgMs <= 0) return;
-		this.stunMin = Math.min(this.stunMin, avgMs);
-		this.stunRecent.push({ at: now, ms: avgMs });
-		while (this.stunRecent.length > 1 && now - this.stunRecent[0].at > STUN_RECENT_MS) this.stunRecent.shift();
-	}
-
-	/** Bottleneck queue delay from recent STUN RTTs, or 0 without recent samples. */
-	networkQueueMs(now: number): number {
-		if (!Number.isFinite(this.stunMin)) return 0;
-		let latest = -1;
-		let ms = 0;
-		for (const s of this.stunRecent) {
-			if (now - s.at <= STUN_RECENT_MS && s.at >= latest) {
-				latest = s.at;
-				ms = s.ms;
-			}
-		}
-		return latest < 0 ? 0 : Math.max(0, ms - this.stunMin);
-	}
-
-	/**
-	 * Round trip of a ping on the control lane. L0 carries no bulk data, so
-	 * the excess over the minimum is the bottleneck queue (plus scheduling
-	 * jitter, which the short-window minimum removes).
-	 */
-	onPingRtt(ms: number, now: number): void {
-		if (!Number.isFinite(ms) || ms <= 0) return;
-		if (ms <= this.pingMin || now - this.pingMinAt > PING_MIN_REFRESH_MS) {
-			this.pingMin = ms;
-			this.pingMinAt = now;
-		} else if (ms <= this.pingMin * 1.1) {
-			this.pingMinAt = now;
-		}
-		this.pings.push({ at: now, ms });
-		if (this.pings.length > 64) this.pings.shift();
-	}
-
-	/** Queue delay on the path from the last few pings, 0 without recent pings. */
-	pingQueueMs(now: number): number {
-		if (!Number.isFinite(this.pingMin)) return -1;
-		let best = Infinity;
-		let count = 0;
-		for (let i = this.pings.length - 1; i >= 0 && count < PING_QUEUE_SAMPLES; i--) {
-			const p = this.pings[i];
-			if (now - p.at > PING_STALE_MS) break;
-			best = Math.min(best, p.ms);
-			count++;
-		}
-		return count ? Math.max(0, best - this.pingMin) : -1;
-	}
-
-	/** Queue delay that counts as congestion on this path. */
-	private queueLimitMs(): number {
-		const base = Number.isFinite(this.pingMin) ? this.pingMin : this.pathRttMs();
-		return Math.max(QUEUE_MIN_MS, QUEUE_RTT_FRACTION * base);
-	}
 
 	/** Candidate-pair RTT seeds the first rate before any confirmation. */
 	setPathRtt(rttMs: number | null): void {
@@ -283,7 +174,6 @@ export class DirectRateController {
 
 	/**
 	 * A lane stalled behind a retransmission or a local socket dropped data.
-	 * Treated like a queue signal for the current round.
 	 */
 	onLossSignal(): void {
 		this.roundLoss = true;
@@ -312,7 +202,6 @@ export class DirectRateController {
 					this.minRtt = rtt;
 					this.minRttAt = now;
 				}
-				this.roundMinRtt = Math.min(this.roundMinRtt, rtt);
 				if (this.rttRing.length < 64) this.rttRing.push(rtt);
 				else this.rttRing[this.rttRingPos++ % 64] = rtt;
 			}
@@ -340,10 +229,6 @@ export class DirectRateController {
 			}
 		}
 		this.lastBatchAt = now;
-		if (this.inflightAt > 0) this.inflightIntegral += inflightBytes * Math.max(0, now - this.inflightAt);
-		this.inflightAt = now;
-		const pingQueue = this.pingQueueMs(now);
-		if (pingQueue >= 0) this.roundMinPingQueue = Math.min(this.roundMinPingQueue, pingQueue);
 		this.deliveryLog.push({ t: now, d: this.delivered, limited: this.batchAppLimited });
 		if (this.batchAppLimited) this.roundAppLimited = true;
 		this.batchAppLimited = false;
@@ -363,12 +248,9 @@ export class DirectRateController {
 				this.updateBw(this.lastRoundRate, now);
 			}
 			this.roundStartDelivered = this.delivered;
-			this.prevRoundAvgInflight = this.roundAvgInflight;
-			this.roundAvgInflight = dt > 0 ? this.inflightIntegral / dt : inflightBytes;
-			this.inflightIntegral = 0;
-			this.endRound(now, inflightBytes);
+			this.endRound(now);
 		} else if (this.mode === 'drain' && inflightBytes <= this.bdp() + this.extraBytes()) {
-			this.enterCruise(now);
+			this.enterCruise();
 		}
 	}
 
@@ -397,33 +279,12 @@ export class DirectRateController {
 		if (now >= this.burstUntil && (!limited || bw >= this.btlBw)) this.updateBw(bw, now);
 	}
 
-	private endRound(now: number, inflightBytes: number): void {
+	private endRound(now: number): void {
 		this.rounds++;
-		const base = this.minRttFloor();
-		const queueMs = Number.isFinite(this.roundMinRtt) && base > 0 ? Math.max(0, this.roundMinRtt - base) : 0;
-		this.lastQueueMs = queueMs;
-		// The control-lane ping is the queue signal. Without pings (an older
-		// receiver), the confirmation delay is too noisy to act on.
-		// The lowest queue seen during the round: scheduling jitter on either
-		// side only adds delay, so a queue that persists all round is real.
-		const pingQueue = Number.isFinite(this.roundMinPingQueue) ? this.roundMinPingQueue : 0;
-		// Browser-side probes still pick up scheduling and worker delays, so the
-		// queue is reported but only losses change the rate.
-		const queued = USE_DELAY_SIGNAL && pingQueue > this.queueLimitMs();
-		const heavyQueue = USE_DELAY_SIGNAL && pingQueue > 3 * this.queueLimitMs();
-		const congested = this.roundLoss || queued;
-		if (congested) this.congestionEvents++;
-		this.queueRounds = queued ? this.queueRounds + 1 : 0;
-
-		// Data in flight a round ago should arrive within the base RTT. When
-		// delivery falls well short of it, the rest waits in a queue.
-		const expected = this.prevRoundAvgInflight > 0 ? (this.prevRoundAvgInflight * 1000) / this.rttMs() : 0;
-		const standing = !this.roundAppLimited && expected > 0 && this.lastRoundRate > 0 &&
-			this.prevRoundAvgInflight > VEGAS_MIN_BYTES && this.lastRoundRate < VEGAS_RATIO * expected;
-		this.standingRounds = standing ? this.standingRounds + 1 : 0;
+		if (this.roundLoss) this.congestionEvents++;
 		if (this.mode === 'startup') {
-			if (congested || (USE_VEGAS_EXIT && standing)) {
-				this.enterDrain(now);
+			if (this.roundLoss) {
+				this.enterDrain();
 			} else if (!this.roundAppLimited && this.lastRoundRate > 0) {
 				const rate = Math.max(this.lastRoundRate, this.btlBw);
 				const growth = this.bdp() < STARTUP_DAMP_BYTES ? FULL_BW_GROWTH : DAMPED_FULL_BW_GROWTH;
@@ -431,18 +292,17 @@ export class DirectRateController {
 					this.fullBw = rate;
 					this.fullBwCount = 0;
 				} else if (++this.fullBwCount >= FULL_BW_ROUNDS) {
-					this.enterDrain(now);
+					this.enterDrain();
 				}
 			}
 		} else if (this.mode === 'drain') {
-			if (inflightBytes <= this.bdp() + this.extraBytes() || !queued) this.enterCruise(now);
+			this.enterCruise();
 		} else {
-			if (this.roundLoss || heavyQueue || (queued && this.queueRounds >= 2)) {
+			if (this.roundLoss) {
 				// The estimate exceeds what the path delivers now. A round behind a
 				// retransmission delivers little, so decrease multiplicatively instead
 				// of adopting that round's rate. Drain before the next probe.
-				const beta = this.roundLoss || heavyQueue ? BW_BETA : QUEUE_BETA;
-				this.resetBw(Math.max(Math.min(this.roundMaxBw, this.btlBw), beta * this.btlBw), now);
+				this.resetBw(Math.max(Math.min(this.roundMaxBw, this.btlBw), BW_BETA * this.btlBw), now);
 				this.cycleRound = 1;
 			} else if (this.cycleRound === 0) {
 				// SCTP grows its own window only while it has data waiting, so a
@@ -471,11 +331,6 @@ export class DirectRateController {
 					this.resetBw(Math.max(this.lastRoundRate, BW_BETA * this.btlBw), now);
 					this.paceGapRounds = 0;
 				}
-				if (USE_VEGAS_EXIT && this.standingRounds >= 2) {
-					// A queue that persists at the estimated rate: the estimate is high.
-					this.resetBw(QUEUE_BETA * this.btlBw, now);
-					this.standingRounds = 0;
-				}
 				this.cycleRound = (this.cycleRound + 1) % (CRUISE_ROUNDS + 2);
 				if (this.cycleRound === 0) {
 					this.probeBaseBw = Math.max(this.btlBw, this.lastRoundRate);
@@ -485,20 +340,17 @@ export class DirectRateController {
 		}
 		this.paceLimitedMs = 0;
 		this.otherLimitedMs = 0;
-		this.roundMinRtt = Infinity;
-		this.roundMinPingQueue = Infinity;
 		this.roundMaxBw = 0;
 		this.roundAppLimited = false;
 		this.roundLoss = false;
 		this.roundStartAt = now;
-		this.roundStartDelivered = this.delivered;
 	}
 
-	private enterDrain(_now: number): void {
+	private enterDrain(): void {
 		this.mode = 'drain';
 	}
 
-	private enterCruise(now: number): void {
+	private enterCruise(): void {
 		this.mode = 'cruise';
 		// Begin with the drain phase, then cruise, before the first probe.
 		this.cycleRound = 1;
@@ -601,9 +453,7 @@ export class DirectRateController {
 
 	cwndBytes(): number {
 		if (this.btlBw <= 0) return this.initialCwnd + this.localAllowance;
-		const gain = this.mode === 'startup' ? this.startupGain()
-			: this.rounds < this.queueCapUntilRound ? QUEUE_CAP_GAIN
-			: this.mode === 'cruise' && this.cycleRound === 0 ? PROBE_CWND_GAIN : CWND_GAIN;
+		const gain = this.mode === 'startup' ? this.startupGain() : CWND_GAIN;
 		// The slow-start overshoot is whatever the window allows beyond the BDP,
 		// so keep the confirmation allowance small until the pipe is measured.
 		const extra = this.extraBytes();
@@ -638,7 +488,6 @@ export class DirectRateController {
 			cwndBytes: this.cwndBytes(),
 			rounds: this.rounds,
 			samples: this.samples,
-			queueMs: Math.round(this.pingQueueMs(performance.now()) * 10) / 10,
 			congestion: this.congestionEvents,
 			medianRttMs: Math.round(this.medianRttMs())
 		};

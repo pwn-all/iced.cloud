@@ -268,21 +268,12 @@ export interface ResumeCheckpoint {
 	totalBytes: number;
 }
 
-/**
- * Pre-negotiated, unordered and unreliable channel on the control
- * connection that only echoes small round-trip probes. It carries no file
- * data or secrets, and the browser drops its packets at an older peer that
- * never opened it. It bypasses the crypto workers and every bulk SCTP queue,
- * so its round trip tracks the network queue.
- */
-export const RTT_CHANNEL_ID = 77;
-const RTT_PROBE_BYTES = 8;
-
+const RTT_CHANNEL_ID = 77;
 const RX_RECEIPT_MAGIC = 0x69637278; // 'icrx'
 const RX_RECEIPT_INTERVAL_MS = 5;
 
 /**
- * Receiver side of the probe channel: echoes probes and reports how many
+ * The receiver reports how many
  * wire bytes each bulk lane has delivered to the page, before decryption.
  * The sender maps these counts onto its own per-lane send order, so its
  * rate controller sees deliveries within one path RTT instead of after the
@@ -297,7 +288,7 @@ export interface RttEcho {
 }
 
 export function openRttEcho(pc: RTCPeerConnection): RttEcho {
-	const channel = openRttChannel(pc, true);
+	const channel = openRttChannel(pc);
 	const totals = new Map<number, number>();
 	let timer: UnthrottledTimerHandle | null = null;
 	let lastSent = -Infinity;
@@ -356,49 +347,20 @@ export function decodeRxReceipt(data: unknown): Map<number, number> | null {
 	return out;
 }
 
-export function openRttChannel(pc: RTCPeerConnection, echo: boolean): RTCDataChannel | null {
+export function openRttChannel(pc: RTCPeerConnection): RTCDataChannel | null {
 	try {
 		const ch = pc.createDataChannel('iced-rtt', {
 			negotiated: true, id: RTT_CHANNEL_ID, ordered: false, maxRetransmits: 0
 		});
 		ch.binaryType = 'arraybuffer';
-		if (echo) {
-			let last = -Infinity;
-			ch.onmessage = (ev) => {
-				const now = performance.now();
-				// Echo only well-formed probes, at most one per 2 ms.
-				if (!(ev.data instanceof ArrayBuffer) || ev.data.byteLength !== RTT_PROBE_BYTES ||
-					now - last < 2 || ch.readyState !== 'open') return;
-				last = now;
-				try {
-					ch.send(ev.data);
-				} catch {
-					// A full or closing channel simply misses this probe.
-				}
-			};
-		}
 		return ch;
 	} catch {
 		return null;
 	}
 }
 
-export function encodeRttProbe(id: number): ArrayBuffer {
-	const buf = new ArrayBuffer(RTT_PROBE_BYTES);
-	const view = new DataView(buf);
-	view.setUint32(0, id >>> 0);
-	view.setUint32(4, 0x69636564); // 'iced'
-	return buf;
-}
-
-export function decodeRttProbe(data: unknown): number | null {
-	if (!(data instanceof ArrayBuffer) || data.byteLength !== RTT_PROBE_BYTES) return null;
-	const view = new DataView(data);
-	return view.getUint32(4) === 0x69636564 ? view.getUint32(0) : null;
-}
-
 export interface HostSendOptions {
-	/** Round-trip probe channel on the control connection (see `openRttChannel`). */
+	/** Bulk receipt channel on the control connection (see `openRttChannel`). */
 	rttChannel?: RTCDataChannel | null;
 	/** Fresh 256-bit resume ticket delivered inside the PQ-encrypted DataChannel. */
 	resumeTicket?: string;
@@ -534,14 +496,12 @@ export interface ConnectionPath {
 	pairId: string | null;
 	discards: number | null;
 	remoteRelay: boolean;
-	/** Cumulative STUN consent RTT on the selected pair, for interval averages. */
-	stun?: { totalSec: number; responses: number } | null;
 }
 
 function unknownPath(connectionType: ConnectionTypeLabel): ConnectionPath {
 	return {
 		details: { connectionType, transportDetail: null, localRelayProtocol: null, rttMs: null },
-		pairId: null, discards: null, remoteRelay: false, stun: null
+		pairId: null, discards: null, remoteRelay: false
 	};
 }
 
@@ -600,11 +560,6 @@ export async function readConnectionPath(pc: RTCPeerConnection): Promise<Connect
 				? local.relayProtocol.toLowerCase()
 				: null;
 
-		const totalRtt = pair.totalRoundTripTime;
-		const responses = pair.responsesReceived;
-		const stun = typeof totalRtt === 'number' && Number.isFinite(totalRtt) && totalRtt >= 0 &&
-			typeof responses === 'number' && Number.isSafeInteger(responses) && responses >= 0
-			? { totalSec: totalRtt, responses } : null;
 		const count = pair.packetsDiscardedOnSend;
 		const discards = typeof count === 'number' && Number.isSafeInteger(count) && count >= 0
 			? count : null;
@@ -618,7 +573,7 @@ export async function readConnectionPath(pc: RTCPeerConnection): Promise<Connect
 			: connectionType === 'Unknown' ? null : localProto.toUpperCase() || 'UDP';
 		return {
 			details: { connectionType, transportDetail, localRelayProtocol, rttMs },
-			pairId: pair.id, discards, remoteRelay: rt === 'relay' || !rt, stun
+			pairId: pair.id, discards, remoteRelay: rt === 'relay' || !rt
 		};
 	} catch {
 		return unknownPath('Unknown');

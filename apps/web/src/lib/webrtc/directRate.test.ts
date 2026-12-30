@@ -71,15 +71,4 @@ describe('direct rate controller', () => {
 		expect(after).toBeLessThan(before);
 		expect(after).toBeGreaterThanOrEqual(Math.floor(0.85 * before) - 1);
 	});
-
-	it('records round-trip probes for the queue estimate', () => {
-		const cc = new DirectRateController();
-		cc.onPingRtt(50, 0);
-		cc.onPingRtt(51, 10);
-		cc.onPingRtt(80, 20);
-		cc.onPingRtt(82, 30);
-		cc.onPingRtt(85, 40);
-		expect(cc.pingQueueMs(41)).toBe(30);
-		expect(cc.pingQueueMs(1_000)).toBe(-1);
-	});
 });

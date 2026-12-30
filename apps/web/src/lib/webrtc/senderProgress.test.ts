@@ -271,13 +271,25 @@ describe('sender delivery watchdog', () => {
 		expect(sender['retryChunks']).toHaveLength(1);
 	});
 
-	it('counts direct delivery once when receipts go silent and the probe channel closes', async () => {
+	it('listens for bulk receipts without sending probes', async () => {
+		const sender = new HostFileSender();
+		const receipts = channel();
+		sender.attachLane(1, pc, channel() as unknown as RTCDataChannel, session);
+		sender['directCcEnabled'] = true;
+		sender['currentCachedConn'].connectionType = 'Direct P2P';
+		sender['startReceipts'](receipts as unknown as RTCDataChannel);
+		await vi.advanceTimersByTimeAsync(100);
+		expect(receipts.send).not.toHaveBeenCalled();
+		sender['stopReceipts']();
+	});
+
+	it('counts direct delivery once when receipts go silent and the receipt channel closes', async () => {
 		const sender = new HostFileSender();
 		const probe = channel();
 		sender.attachLane(1, pc, channel() as unknown as RTCDataChannel, session);
 		sender['directCcEnabled'] = true;
 		sender['currentCachedConn'].connectionType = 'Direct P2P';
-		sender['startRttPings'](probe as unknown as RTCDataChannel);
+		sender['startReceipts'](probe as unknown as RTCDataChannel);
 		const lane = sender['lanes'].get(1)!;
 		const delivered = vi.spyOn(sender['directCc'], 'onDelivered');
 		const send = (i: number) => {
@@ -301,7 +313,7 @@ describe('sender delivery watchdog', () => {
 		await confirm(3);
 		expect(sender['directInflightBytes']()).toBe(0);
 		expect(delivered).toHaveBeenCalledTimes(3);
-		sender['stopRttPings']();
+		sender['stopReceipts']();
 	});
 
 	it.each(['direct', 'relay'])('keeps a working %s lane when optional recycling is declined', (route) => {

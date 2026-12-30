@@ -72,8 +72,6 @@ import {
 	getBackpressureWatermarks,
 	isBitmapBitSet,
 	sanitizeLocalPath,
-	encodeRttProbe,
-	decodeRttProbe,
 	decodeRxReceipt,
 	type ConnectionDetails,
 	type FileManifest,
@@ -296,8 +294,6 @@ interface ActiveLane {
 	frontierProbe?: { fileId: number; started: number; epoch: number };
 	replacementRequested: boolean;
 	detachListeners?: () => void;
-	/** Last cumulative STUN RTT counters of the selected pair, and the latest interval average. */
-	stunPrev?: { totalSec: number; responses: number };
 	/** Wire bytes sent on this lane and, per frame, where it ends (for receiver receipts). */
 	txBytes?: number;
 	rxBytes?: number;
@@ -305,8 +301,6 @@ interface ActiveLane {
 	/** Smoothed share of health checks with a full browser queue (SCTP window-limited). */
 	backlogEwma?: number;
 	crippledSince?: number;
-	stunAvgMs?: number;
-	stunSamples?: number;
 	/** A long TCP relay lane has reached its feedback window after slow start on this path. */
 	relayStartDone?: boolean;
 }
@@ -416,10 +410,6 @@ export class HostFileSender {
 	/** Decided once per transfer from the control connection's ICE RTT. */
 	private directCcEnabled = false;
 	private directCcDecided = false;
-	// L0 round trips for the shared controller: id -> send time.
-	private pingSeq = 0;
-	private pingSent = new Map<number, number>();
-	private pingTimer: UnthrottledTimerHandle | null = null;
 	private rttChannel: RTCDataChannel | null = null;
 	private retiredLaneIds = new Set<number>();
 	private directRecycles = 0;
@@ -571,54 +561,16 @@ export class HostFileSender {
 		}
 	}
 
-	// Round-trip probes on a separate channel of the control connection. The
-	// echo needs no crypto worker and waits in no bulk SCTP queue, yet the
-	// packets cross the same bottleneck as the bulk lanes.
-	private startRttPings(ch: RTCDataChannel | null | undefined): void {
-		if (!directRateSettings.enabled || this.pingTimer || !ch) return;
+	private startReceipts(ch: RTCDataChannel | null | undefined): void {
+		if (!directRateSettings.enabled || !ch) return;
 		this.rttChannel = ch;
 		ch.onmessage = (ev) => {
 			const receipt = decodeRxReceipt(ev.data);
-			if (receipt) {
-				this.onRxReceipt(receipt);
-				return;
-			}
-			const id = decodeRttProbe(ev.data);
-			const sentAt = id === null ? undefined : this.pingSent.get(id);
-			if (sentAt === undefined || id === null) return;
-			this.pingSent.delete(id);
-			const now = performance.now();
-			this.directCc.onPingRtt(now - sentAt, now);
+			if (receipt) this.onRxReceipt(receipt);
 		};
-		const tick = () => {
-			this.pingTimer = null;
-			if (this.cancelled || ch.readyState === 'closed' || ch.readyState === 'closing' ||
-				this.bulkDeliveryComplete()) return;
-			if (ch.readyState === 'open' && this.directLaneCount() > 0 && !this.paused && ch.bufferedAmount < 1024) {
-				const id = (++this.pingSeq) >>> 0;
-				try {
-					ch.send(encodeRttProbe(id));
-					const sentAt = performance.now();
-					this.pingSent.set(id, sentAt);
-					for (const [k, t] of this.pingSent) {
-						if (sentAt - t > 5_000) this.pingSent.delete(k);
-						else break;
-					}
-				} catch {
-					// Probes are best effort.
-				}
-			}
-			const base = this.directCc.baseRttMs();
-			const interval = Math.max(10, Math.min(50, (base > 0 ? base : 100) / 4));
-			this.pingTimer = unthrottledSetTimeout(tick, interval);
-		};
-		this.pingTimer = unthrottledSetTimeout(tick, 10);
 	}
 
-	private stopRttPings(): void {
-		if (this.pingTimer) unthrottledClearTimeout(this.pingTimer);
-		this.pingTimer = null;
-		this.pingSent.clear();
+	private stopReceipts(): void {
 		if (this.rttChannel) this.rttChannel.onmessage = null;
 		this.rttChannel = null;
 	}
@@ -667,7 +619,7 @@ export class HostFileSender {
 
 	private directCcSummary(): string {
 		const s = this.directCc.snapshot();
-		return `cc=${s.mode} recycled=${this.directRecycles} bw=${Math.round(s.btlBwBps / 1024)}K/s rtt=${s.minRttMs}/${s.medianRttMs}ms q=${s.queueMs}ms pace=${Math.round(s.pacingRateBps / 1024)}K/s ` +
+		return `cc=${s.mode} recycled=${this.directRecycles} bw=${Math.round(s.btlBwBps / 1024)}K/s rtt=${s.minRttMs}/${s.medianRttMs}ms pace=${Math.round(s.pacingRateBps / 1024)}K/s ` +
 			`cwnd=${Math.round(s.cwndBytes / 1024)}K infl=${Math.round(this.directInflightBytes() / 1024)}K rnd=${s.rounds} n=${s.samples} cong=${s.congestion}`;
 	}
 
@@ -709,19 +661,6 @@ export class HostFileSender {
 			const previous = lane.path;
 			const changed = previous?.pairId !== path.pairId;
 			lane.path = path;
-			// Average STUN consent RTT since the previous poll. It crosses the same
-			// bottleneck queue as the data but not the browser or receiver queues.
-			if (changed) lane.stunPrev = undefined;
-			if (path.stun) {
-				const prevStun = lane.stunPrev;
-				if (prevStun && path.stun.responses > prevStun.responses && path.stun.totalSec >= prevStun.totalSec) {
-					const avg = (1000 * (path.stun.totalSec - prevStun.totalSec)) / (path.stun.responses - prevStun.responses);
-					lane.stunAvgMs = avg;
-					lane.stunSamples = (lane.stunSamples ?? 0) + (path.stun.responses - prevStun.responses);
-					if (this.isDirectCcLane(lane)) this.directCc.onStunRtt(avg, now);
-				}
-				lane.stunPrev = path.stun;
-			}
 			const tcp = this.laneUsesTcp(lane);
 			const direct = path.details.connectionType !== 'Secure Relay';
 			const cap = tcp ? RELAY_TCP_MAX_HIGH_WATER : direct ? DIRECT_MAX_HIGH_WATER : RELAY_MAX_HIGH_WATER;
@@ -3130,7 +3069,7 @@ export class HostFileSender {
 		if (this.dedicatedControlLane) {
 			await this.waitForFirstBulkLane(dc, 8_000);
 			if (this.cancelled) return;
-			this.startRttPings(options?.rttChannel);
+			this.startReceipts(options?.rttChannel);
 		}
 
 		if (!resumePlan && this.shouldUseDirectFrames(cachedConn, totalBytes)) {
@@ -3509,9 +3448,8 @@ export class HostFileSender {
 						l.recentAuthRateBps > 0 && l.dc.bufferedAmount > 0
 							? `,q=${Math.round((l.dc.bufferedAmount / l.recentAuthRateBps) * 1000)}ms`
 							: '';
-					const stunTag = l.stunAvgMs !== undefined ? `,stun=${Math.round(l.stunAvgMs)}ms#${l.stunSamples ?? 0}` : '';
-					const pathTag = stunTag + (l.path ? `,path=${this.laneUsesTcp(l) ? 'tcp-turn' :
-						l.path.details.connectionType === 'Secure Relay' ? 'turn' : 'direct'}#${l.pathEpoch}` : '');
+					const pathTag = l.path ? `,path=${this.laneUsesTcp(l) ? 'tcp-turn' :
+						l.path.details.connectionType === 'Secure Relay' ? 'turn' : 'direct'}#${l.pathEpoch}` : '';
 					const startWin = this.relayStartWindow(l);
 					const windowTag = startWin !== null && outCap === startWin ? ',win=start'
 						: l.relayWindow && outCap < l.relayWindow.limit && l.ackLatenciesMs.length >= 4
@@ -4168,7 +4106,7 @@ export class HostFileSender {
 			}
 		} finally {
 			this.fileTransitionActive = false;
-			this.stopRttPings();
+			this.stopReceipts();
 			unthrottledClearInterval(telemetryTimer);
 			for (const lane of this.lanes.values()) {
 				lane.detachListeners?.();
