@@ -1,5 +1,5 @@
-import { describe, expect, it } from 'vitest';
-import { RelayChannel, isRelayOffer, newRelayTicket, relayUrl } from './relayLane';
+import { describe, expect, it, vi, afterEach } from 'vitest';
+import { openRelay, preconnectRelay, RelayChannel, isRelayOffer, newRelayTicket, relayUrl } from './relayLane';
 
 describe('relay lane helpers', () => {
 	it('derives the relay endpoint from the signaling URL', () => {
@@ -56,5 +56,75 @@ describe('RelayChannel', () => {
 		ws.dispatchEvent(new Event('error'));
 		ws.dispatchEvent(new Event('close'));
 		expect(closes).toBe(1);
+	});
+});
+
+describe('relay pairing', () => {
+	const url = 'wss://relay.example/api/v1/relay';
+	const hello = { role: 'peer', ticket: 'ab'.repeat(32) } as const;
+
+	function sockets() {
+		const opened: Socket[] = [];
+		class Socket extends EventTarget {
+			static OPEN = 1;
+			readyState = 1;
+			bufferedAmount = 0;
+			close = vi.fn();
+			send = vi.fn();
+			constructor() { super(); opened.push(this); }
+		}
+		vi.stubGlobal('WebSocket', Socket);
+		vi.useFakeTimers();
+		return opened;
+	}
+
+	afterEach(() => {
+		vi.useRealTimers();
+		vi.unstubAllGlobals();
+	});
+
+	it('replaces closing sockets, expires unused ones and keeps a paired connection', async () => {
+		const opened = sockets();
+		preconnectRelay(url);
+		opened[0].readyState = 2;
+		preconnectRelay(url);
+		expect(opened[0].close).toHaveBeenCalledOnce();
+		expect(opened).toHaveLength(3);
+		const paired = openRelay(url, hello, 2);
+		expect(opened[1].send).toHaveBeenCalledWith(JSON.stringify(hello));
+		opened[1].dispatchEvent(new MessageEvent('message', { data: '{"paired":true,"rtt_gap_ms":91}' }));
+		const channel = await paired;
+		expect(channel.rttGapMs).toBe(91);
+		vi.advanceTimersByTime(8000);
+		expect(opened[2].close).toHaveBeenCalledOnce();
+		expect(opened[1].close).not.toHaveBeenCalled();
+		const low = vi.fn();
+		channel.addEventListener('bufferedamountlow', low);
+		channel.bufferedAmountLowThreshold = 10;
+		opened[1].bufferedAmount = 11;
+		channel.send('payload');
+		expect(opened[1].send).toHaveBeenLastCalledWith('payload');
+		vi.advanceTimersByTime(10);
+		expect(low).not.toHaveBeenCalled();
+		opened[1].bufferedAmount = 10;
+		vi.advanceTimersByTime(20);
+		expect(low).toHaveBeenCalledOnce();
+		channel.close();
+		expect(opened[1].close).toHaveBeenCalledOnce();
+	});
+
+	it('closes on premature data, refusal and pairing timeout', async () => {
+		const opened = sockets();
+		for (const [data, error] of [[new ArrayBuffer(4), 'before pairing'], ['{"error":"busy"}', 'Relay refused: busy']] as const) {
+			const pending = openRelay(url, hello, 1);
+			const socket = opened.at(-1)!;
+			socket.dispatchEvent(new MessageEvent('message', { data }));
+			await expect(pending).rejects.toThrow(error);
+			expect(socket.close).toHaveBeenCalledOnce();
+		}
+		const timeout = openRelay(url, hello, 1);
+		vi.advanceTimersByTime(8000);
+		await expect(timeout).rejects.toThrow('timed out');
+		expect(opened.at(-1)!.close).toHaveBeenCalledOnce();
 	});
 });

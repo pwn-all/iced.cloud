@@ -135,3 +135,55 @@ describe('createOrderedDcMessageQueue & createBoundedSerialQueue (C-02)', () => 
 		release?.();
 	});
 });
+
+it('delivers just the selected bytes of a view both immediately and behind a Blob', async () => {
+	const seen: number[][] = [];
+	const queue = createOrderedDcMessageQueue(bytes => seen.push([...bytes]), { maxFrameBytes: 2 });
+	const data = new Uint8Array([9, 1, 2, 8]);
+	queue('text');
+	queue(data.subarray(1, 3));
+	expect(seen).toEqual([[1, 2]]);
+	queue(new Blob([new Uint8Array([3])]));
+	queue(new DataView(data.buffer, 2, 1));
+	await vi.waitFor(() => expect(seen).toEqual([[1, 2], [3], [2]]));
+});
+
+it('rejects an oversized frame before conversion and stops accepting data', () => {
+	const onError = vi.fn(), consume = vi.fn();
+	const queue = createOrderedDcMessageQueue(consume, { maxFrameBytes: 2, onError });
+	const blob = new Blob(['abc']);
+	const read = vi.spyOn(blob, 'arrayBuffer');
+	queue(blob);
+	queue(new Uint8Array([1]));
+	expect(onError.mock.calls[0][0].message).toContain('(3 B) exceeds hard maximum (2 B)');
+	expect(read).not.toHaveBeenCalled();
+	expect(consume).not.toHaveBeenCalled();
+});
+
+it('stops draining control frames at a failed handler and rejects new work during drain', async () => {
+	const onError = vi.fn();
+	const handler = vi.fn().mockRejectedValue(new Error('bad frame'));
+	const queue = createBoundedSerialQueue(handler, { onError });
+	queue(new Uint8Array([1]));
+	queue(new Uint8Array([2]));
+	const done = queue.drain();
+	queue(new Uint8Array([3]));
+	await done;
+	expect(handler.mock.calls).toEqual([[new Uint8Array([1])]]);
+	expect(onError).toHaveBeenCalledWith(new Error('bad frame'));
+	expect(queue.pending()).toBe(false);
+});
+
+it('accepts a control frame at the byte limit and closes admission as soon as drain starts', async () => {
+	const onError = vi.fn(), handler = vi.fn();
+	const queue = createBoundedSerialQueue(handler, { maxFrameBytes: 2, onError });
+	queue(new Uint8Array(2));
+	const done = queue.drain();
+	queue(new Uint8Array(1));
+	await done;
+	expect(handler.mock.calls).toEqual([[new Uint8Array(2)]]);
+	expect(onError).not.toHaveBeenCalled();
+	const next = createBoundedSerialQueue(handler, { maxFrameBytes: 2, onError });
+	next(new Uint8Array(3));
+	expect(onError.mock.calls[0][0].message).toContain('Control frame (3 B) exceeds maximum (2 B)');
+});

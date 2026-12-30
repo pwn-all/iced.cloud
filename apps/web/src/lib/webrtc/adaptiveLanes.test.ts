@@ -832,3 +832,28 @@ describe('Android TCP delivery beyond the six initial associations', () => {
 		expect(controller.step(seven, 6000)).toMatchObject({ type: 'scale_down', laneId: 7 });
 	});
 });
+
+it('changes the lane budget only for confirmed route changes', () => {
+	const ctrl = new AdaptiveLaneController({
+		connectionType: 'Local network', isIos: false, isAndroid: false, totalBytes: 120 * 1024 * 1024
+	});
+	ctrl.updateConnectionType('Secure Relay');
+	expect(ctrl.getLimits().hardMaxLanes).toBe(8);
+	expect(ctrl.getSoftMaxLanes()).toBe(8);
+	ctrl.updateConnectionType('Unknown');
+	expect(ctrl.getSoftMaxLanes()).toBe(8);
+	ctrl.updateConnectionType('Local network');
+	expect(ctrl.getSoftMaxLanes()).toBe(2);
+});
+
+it('backs off a quarantined probe without closing a healthy incumbent', () => {
+	const ctrl = new AdaptiveLaneController({
+		connectionType: 'Secure Relay', isIos: false, isAndroid: true, totalBytes: 120 * 1024 * 1024
+	});
+	ctrl.step(makeSnapshot(), 1000);
+	expect(ctrl.step(makeSnapshot(), 5000)).toMatchObject({ type: 'scale_up', laneId: 3 });
+	expect(ctrl.step(makeSnapshot({ quarantinedLaneIds: [3] }), 6000)).toEqual({ type: 'noop' });
+	expect(ctrl.getSoftMaxLanes()).toBe(2);
+	expect(ctrl.getDiagSummary(6000)).toContain('abort:L3(probed_quarantined)');
+	expect(ctrl.step(makeSnapshot(), 12000)).toEqual({ type: 'noop' });
+});
