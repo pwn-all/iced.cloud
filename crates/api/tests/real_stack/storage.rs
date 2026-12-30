@@ -398,7 +398,11 @@ async fn check_analytics_buckets(repo: &dyn iced_storage::LinkRepository) {
         .and_hms_opt(0, 0, 0)
         .unwrap()
         .and_utc();
-    let first = successful_open(&id, midnight - Duration::seconds(1));
+    let first = AnalyticsEvent {
+        is_direct: false,
+        referrer_host: Some("example.org".into()),
+        ..successful_open(&id, midnight - Duration::seconds(1))
+    };
     let blocked = AnalyticsEvent {
         successful_open: false,
         allowed_request: false,
@@ -407,9 +411,16 @@ async fn check_analytics_buckets(repo: &dyn iced_storage::LinkRepository) {
         country: Some("AU".into()),
         ..successful_open(&id, midnight + Duration::seconds(59))
     };
+    let denied = AnalyticsEvent {
+        rejected_bot: false,
+        timestamp: midnight + Duration::minutes(1),
+        ..blocked.clone()
+    };
     for event in [
         blocked,
         first,
+        denied,
+        successful_open(&id, midnight),
         successful_open(&id, midnight + Duration::minutes(1)),
         successful_open(&id, midnight + Duration::hours(1)),
     ] {
@@ -417,17 +428,19 @@ async fn check_analytics_buckets(repo: &dyn iced_storage::LinkRepository) {
     }
 
     for (unit, expected) in [
-        (Minute, vec![(-1, 1, 0), (0, 0, 1), (1, 1, 0), (60, 1, 0)]),
-        (Hour, vec![(-60, 1, 0), (0, 1, 1), (60, 1, 0)]),
-        (Day, vec![(-1440, 1, 0), (0, 2, 1)]),
+        (Minute, vec![(-1, 1, 0), (0, 1, 1), (1, 1, 1), (60, 1, 0)]),
+        (Hour, vec![(-60, 1, 0), (0, 2, 2), (60, 1, 0)]),
+        (Day, vec![(-1440, 1, 0), (0, 3, 2)]),
     ] {
         let summary = repo.get_analytics(&id, unit).await.unwrap().unwrap();
         assert_eq!(summary.granularity, unit);
+        assert_eq!(summary.total_successful_opens, 4);
         assert_eq!(summary.direct_traffic, 3);
+        assert_eq!(summary.blocked_requests, 2);
         assert_eq!(summary.rejected_bot_requests, 1);
         assert_eq!(summary.countries.len(), 1);
         assert_eq!(summary.countries[0].label, "DE");
-        assert_eq!(summary.countries[0].count, 3);
+        assert_eq!(summary.countries[0].count, 4);
         assert_eq!(summary.timeseries.len(), expected.len());
         for (bucket, (minutes, opens, denied)) in summary.timeseries.iter().zip(expected) {
             assert_eq!(bucket.bucket_start, midnight + Duration::minutes(minutes));
@@ -480,4 +493,78 @@ async fn new_labels_over_the_limit_share_a_bucket_but_known_labels_keep_counting
     assert_eq!(count("r499.example"), Some(2));
     assert_eq!(count("r500.example"), None);
     assert_eq!(summary.countries[0].count, 504);
+}
+
+#[track_caller]
+fn database_error<T>(result: Result<T, iced_storage::StorageError>) {
+    assert!(matches!(
+        result,
+        Err(iced_storage::StorageError::Database(_))
+    ));
+}
+
+#[tokio::test]
+async fn postgres_outage_cannot_be_mistaken_for_unused_ids_or_empty_records() {
+    use iced_common::ResourceType;
+    use iced_storage::{
+        AdminRepository, AnalyticsGranularity, LinkRepository, PgAdminRepository, PgLinkRepository,
+    };
+    let Some((_serial, pool, _)) = connect_real_stack().await else {
+        return;
+    };
+    let links = PgLinkRepository::new(pool.clone());
+    let admin = PgAdminRepository::new(pool.clone());
+    let domains = PgDomainReputationStore::new(pool.clone());
+    let id = super::super::insert_link(&links, Duration::hours(1)).await;
+    assert_eq!(
+        links.lookup_issued_id_type(&id).await.unwrap(),
+        Some(ResourceType::Link)
+    );
+    assert!(links.is_reportable_link(&id, Utc::now()).await.unwrap());
+    pool.close().await;
+
+    database_error(links.health_check().await);
+    database_error(links.lookup_issued_id_type(&id).await);
+    database_error(links.reserve_issued_id(&id, ResourceType::Room).await);
+    database_error(links.get_link(&id).await);
+    database_error(links.is_reportable_link(&id, Utc::now()).await);
+    database_error(links.get_analytics(&id, AnalyticsGranularity::Hour).await);
+    database_error(links.list_user_links(Uuid::new_v4()).await);
+    database_error(admin.get_config().await);
+    database_error(admin.get_pow_settings_versioned().await);
+    database_error(admin.get_abuse_report(Uuid::new_v4()).await);
+    database_error(domains.get_domain("example.org").await);
+}
+
+#[tokio::test]
+async fn postgres_outage_cannot_acknowledge_writes_or_cleanup() {
+    use iced_storage::{LinkRepository, PgLinkRepository};
+    let Some((_serial, pool, _)) = connect_real_stack().await else {
+        return;
+    };
+    let links = PgLinkRepository::new(pool.clone());
+    let domains = PgDomainReputationStore::new(pool.clone());
+    let id = super::super::insert_link(&links, Duration::hours(1)).await;
+    let link = links.get_link(&id).await.unwrap().unwrap();
+    pool.close().await;
+
+    database_error(
+        links
+            .rotate_admin_verifier(&id, link.admin_key_version, vec![7; 32])
+            .await,
+    );
+    database_error(
+        links
+            .record_analytics(successful_open(&id, Utc::now()))
+            .await,
+    );
+    database_error(
+        links
+            .expire_and_wipe_destination(&id, link.expires_at)
+            .await,
+    );
+    database_error(links.delete_link_permanently(&id).await);
+    database_error(links.try_acquire_cleanup_advisory_lock().await);
+    database_error(links.purge_expired(link.max_expires_at).await);
+    database_error(domains.purge_older_than(Utc::now()).await);
 }
