@@ -976,8 +976,6 @@
 		hostPeerResumeExpected.clear();
 		receiverResumeTicket = null;
 		receiverResumeCheckpoint = null;
-		hostWs?.close();
-		hostWs = null;
 		receiverWs?.close();
 		receiverWs = null;
 		if (receiverStage !== 'completed') receiverRelay?.stream.cancel();
@@ -987,6 +985,8 @@
 		)) {
 			cleanupPeer(peerId, true);
 		}
+		hostWs?.close();
+		hostWs = null;
 		hostAttemptSeq.clear();
 		hostPakeBudget.unlock();
 		void receiverSession?.free();
