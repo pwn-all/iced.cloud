@@ -912,6 +912,17 @@ describe('host choosing the relay', () => {
 		expect(vi.getTimerCount()).toBe(0);
 	});
 
+	it('asks for a running place on the next dial after approval', async () => {
+		const { lane, lanes } = await relayHost(0);
+		lane.open();
+		expect(lane.sent[0].early).toBe(true);
+		await lane.receive({ error: 'relay_busy' });
+		await click('Send files');
+		await vi.advanceTimersByTimeAsync(300);
+		lanes[1].open();
+		expect(lanes[1].sent[0]).toMatchObject({ ticket: lane.sent[0].ticket, early: false });
+	});
+
 	it('takes a distant lane that pairs after the click', async () => {
 		const { lane, pc } = await offer(1024, 0);
 		await pair(lane);
@@ -1065,9 +1076,15 @@ describe('sending over the relay', () => {
 	});
 
 	it('expires a handed-over relay ticket if the next connection never opens', async () => {
-		const { ws, ticket } = await sendingStream();
+		const { ws, lanes, ticket } = await sendingStream();
+		let ready!: (ticket: string) => void;
+		engine.computeResumeProof.mockReturnValueOnce(new Promise((resolve) => ready = resolve));
 		await authenticate(ws, 'p2');
 		await ws.receive(proof(ticket));
+		ready('lane-ticket');
+		await settle();
+		lanes[3].open();
+		expect(lanes[3].sent[0]).toMatchObject({ ticket: 'lane-ticket', early: false });
 		await ws.receive({ type: 'peer_disconnected', peer_id: 'p2' });
 		expect(button('End Transfer')).toBeDefined();
 		await vi.advanceTimersByTimeAsync(600001);
