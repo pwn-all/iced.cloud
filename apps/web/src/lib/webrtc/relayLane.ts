@@ -1,4 +1,4 @@
-// Bulk lanes over the server's WebSocket relay (crates/api/src/relay.rs).
+// Stream lanes over the server's WebSocket relay (crates/api/src/relay.rs).
 //
 // Chromium pins every WebRTC TCP relay socket at a 128 KiB buffer, so one
 // TURN TCP lane carries at most one receive window per round trip: about
@@ -8,9 +8,6 @@
 //
 // Long UDP routes use it too. Internet routes reorder packets, SCTP takes three
 // overtaking packets for a loss and halves its window, and TCP does not.
-//
-// RelayChannel exposes the subset of RTCDataChannel the transfer engine and
-// the receiver use, so a relay lane plugs into the same scheduling.
 
 import type { AsyncTransferSession } from '@lib/crypto/cryptoWorkerClient';
 import { LOSSY_DIRECT_RTT_MS, MAX_SECONDARY_LANE_ID } from './adaptiveLanes';
@@ -19,7 +16,6 @@ import {
 	unthrottledClearInterval, unthrottledClearTimeout, unthrottledSetInterval, unthrottledSetTimeout
 } from './unthrottledTimer';
 
-/** Whether bulk data does better over the relay than over WebRTC on the route of the control lane. */
 export function relaySuitsRoute(route: { transportDetail: string | null; rttMs: number | null }): boolean {
 	return route.transportDetail === 'TURN TCP/TLS' || (route.rttMs ?? 0) > LOSSY_DIRECT_RTT_MS;
 }
@@ -36,10 +32,8 @@ export function relayStartBytes([host, peer]: readonly [number, number]): number
 	return Math.abs(host - peer) > FAR_GAP_MS ? 64 * 1024 * 1024 : 0;
 }
 
-/** Bulk lanes a host opens over the relay. */
-export const RELAY_LANES = 2;
 /** The server ends a socket that waits longer than twelve seconds for the other side. */
-export const RELAY_PAIR_TIMEOUT_MS = 13_000;
+const RELAY_PAIR_TIMEOUT_MS = 13_000;
 const LOW_POLL_MS = 4;
 // The server closes a socket that sends no hello within 10 s.
 const PRECONNECT_MAX_AGE_MS = 8_000;
@@ -94,11 +88,6 @@ export function relayUrl(signalingUrl: string): string {
 	return signalingUrl.replace(/\/signaling(\?.*)?$/, '/relay');
 }
 
-export function newRelayTicket(): string {
-	const bytes = crypto.getRandomValues(new Uint8Array(32));
-	return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
-}
-
 export function isRelayOffer(msg: unknown): msg is RelayOffer {
 	const m = msg as Partial<RelayOffer> | null;
 	return !!m && Number.isInteger(m.lane) && (m.lane as number) >= 1 && (m.lane as number) <= 8 &&
@@ -111,8 +100,6 @@ export function isRelayOffer(msg: unknown): msg is RelayOffer {
 const MAX_EARLY_BYTES = 32 * 1024 * 1024;
 
 export class RelayChannel extends EventTarget {
-	readonly label: string;
-	binaryType: BinaryType = 'arraybuffer';
 	bufferedAmountLowThreshold = 0;
 	onclose: ((ev: Event) => void) | null = null;
 	private handler: ((ev: MessageEvent) => void) | null = null;
@@ -122,9 +109,8 @@ export class RelayChannel extends EventTarget {
 	private closedFired = false;
 
 	/** `n`: for the keys of this connection. `rttMs`: distances of both browsers from the server. Zero if they share an address. */
-	constructor(private readonly ws: WebSocket, laneId: number, readonly n = 1, readonly rttMs: readonly [number, number] = [0, 0]) {
+	constructor(private readonly ws: WebSocket, readonly n: number, readonly rttMs: readonly [number, number] = [0, 0]) {
 		super();
-		this.label = `iced-relay-lane-${laneId}`;
 		ws.binaryType = 'arraybuffer';
 		ws.addEventListener('message', (ev) => {
 			if (!(ev.data instanceof ArrayBuffer)) return;
@@ -134,7 +120,7 @@ export class RelayChannel extends EventTarget {
 				if (this.earlyBytes > MAX_EARLY_BYTES) this.close();
 				return;
 			}
-			this.deliver(ev.data);
+			this.handler(ev);
 		});
 		ws.addEventListener('close', this.closed);
 		ws.addEventListener('error', this.closed);
@@ -149,10 +135,6 @@ export class RelayChannel extends EventTarget {
 		this.dispatchEvent(ev);
 	};
 
-	get onmessage(): ((ev: MessageEvent) => void) | null {
-		return this.handler;
-	}
-
 	/** Setting a handler first delivers, in order, frames that arrived before it. */
 	set onmessage(fn: ((ev: MessageEvent) => void) | null) {
 		this.handler = fn;
@@ -160,27 +142,11 @@ export class RelayChannel extends EventTarget {
 		const early = this.early;
 		this.early = [];
 		this.earlyBytes = 0;
-		for (const data of early) this.deliver(data);
+		for (const data of early) this.handler?.(new MessageEvent('message', { data }));
 	}
 
-	private deliver(data: ArrayBuffer): void {
-		const out = new MessageEvent('message', { data });
-		this.handler?.(out);
-		this.dispatchEvent(out);
-	}
-
-	/** Whether frames arrived that nobody has read yet. */
-	get hasFrames(): boolean {
-		return this.early.length > 0;
-	}
-
-	get readyState(): RTCDataChannelState {
-		switch (this.ws.readyState) {
-			case WebSocket.CONNECTING: return 'connecting';
-			case WebSocket.OPEN: return 'open';
-			case WebSocket.CLOSING: return 'closing';
-			default: return 'closed';
-		}
+	get open() {
+		return !this.closedFired && this.ws.readyState === WebSocket.OPEN;
 	}
 
 	get bufferedAmount(): number {
@@ -222,7 +188,7 @@ export class RelayChannel extends EventTarget {
 }
 
 /** Connect, authenticate and wait until the server pairs the other side. */
-export function openRelay(url: string, hello: RelayHello, laneId: number, connectMs = RELAY_PAIR_TIMEOUT_MS,
+export function openRelay(url: string, hello: RelayHello, connectMs = RELAY_PAIR_TIMEOUT_MS,
 	signal?: AbortSignal): Promise<RelayChannel> {
 	return new Promise((resolve, reject) => {
 		let ws: WebSocket;
@@ -248,7 +214,7 @@ export function openRelay(url: string, hello: RelayHello, laneId: number, connec
 				}
 				reject(err);
 			} else {
-				resolve(new RelayChannel(ws, laneId, n, rttMs));
+				resolve(new RelayChannel(ws, n!, rttMs));
 			}
 		};
 		const aborted = () => finish(new Error('Relay connection given up.'));
@@ -339,10 +305,10 @@ export class RelayLanes {
 				// The first packet of a new connection is sent again after one, three and seven seconds.
 				// Short attempts find a network that is back sooner, every third one leaves a slow one time.
 				const connectMs = tries++ % 3 ? 3_000 : 10_000;
-				channel = await openRelay(this.url, this.options.hello(ticket, n), id, connectMs, signal);
+				channel = await openRelay(this.url, this.options.hello(ticket, n), connectMs, signal);
 				n = channel.n + 1;
 				const session = await this.session.deriveLane(MAX_SECONDARY_LANE_ID - STREAM_LANES + id, channel.n);
-				if (signal.aborted || channel.readyState !== 'open') {
+				if (signal.aborted || !channel.open) {
 					channel.close();
 					void session.free();
 					if (signal.aborted) tries = 0;

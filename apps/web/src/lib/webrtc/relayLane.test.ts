@@ -1,17 +1,11 @@
 import { describe, expect, it, vi, afterEach } from 'vitest';
 import type { AsyncTransferSession } from '@lib/crypto/cryptoWorkerClient';
-import { RelayLanes, openRelay, preconnectRelay, RelayChannel, isRelayOffer, newRelayTicket, relayUrl } from './relayLane';
+import { RelayLanes, openRelay, preconnectRelay, RelayChannel, isRelayOffer, relayUrl } from './relayLane';
 
 describe('relay lane helpers', () => {
 	it('derives the relay endpoint from the signaling URL', () => {
 		expect(relayUrl('wss://example.test/api/v1/signaling')).toBe('wss://example.test/api/v1/relay');
 		expect(relayUrl('ws://localhost:4173/api/v1/signaling')).toBe('ws://localhost:4173/api/v1/relay');
-	});
-
-	it('creates distinct 256-bit hex tickets', () => {
-		const a = newRelayTicket();
-		expect(a).toMatch(/^[0-9a-f]{64}$/);
-		expect(newRelayTicket()).not.toBe(a);
 	});
 
 	it('accepts only well-formed offers for protocol lanes', () => {
@@ -45,8 +39,7 @@ describe('RelayChannel', () => {
 		channel.onmessage = (ev) => seen.push(new Uint8Array(ev.data as ArrayBuffer)[0]);
 		ws.dispatchEvent(new MessageEvent('message', { data: frame(3) }));
 		expect(seen).toEqual([1, 2, 3]);
-		expect(channel.readyState).toBe('open');
-		expect(channel.label).toBe('iced-relay-lane-1');
+		expect(channel.open).toBe(true);
 	});
 
 	it('reports close once for close and error', () => {
@@ -104,7 +97,7 @@ describe('relay pairing', () => {
 		preconnectRelay(url, 2);
 		expect(opened[0].close).toHaveBeenCalledOnce();
 		expect(opened).toHaveLength(2);
-		const paired = openRelay(url, hello, 2);
+		const paired = openRelay(url, hello);
 		expect(opened[1].send).toHaveBeenCalledWith(JSON.stringify(hello));
 		opened[1].dispatchEvent(new MessageEvent('message', { data: '{"paired":true,"n":1,"rtt_ms":[4,95]}' }));
 		const channel = await paired;
@@ -131,13 +124,13 @@ describe('relay pairing', () => {
 	it('closes on premature data, refusal and pairing timeout', async () => {
 		const opened = sockets();
 		for (const [data, error] of [[new ArrayBuffer(4), 'before pairing'], ['{"error":"busy"}', 'Relay refused: busy']] as const) {
-			const pending = openRelay(url, hello, 1);
+			const pending = openRelay(url, hello);
 			const socket = opened.at(-1)!;
 			socket.dispatchEvent(new MessageEvent('message', { data }));
 			await expect(pending).rejects.toThrow(error);
 			expect(socket.close).toHaveBeenCalledOnce();
 		}
-		const timeout = openRelay(url, hello, 1);
+		const timeout = openRelay(url, hello);
 		vi.advanceTimersByTime(13_000);
 		await expect(timeout).rejects.toThrow('timed out');
 		expect(opened.at(-1)!.close).toHaveBeenCalledOnce();
@@ -145,7 +138,7 @@ describe('relay pairing', () => {
 
 	it.each([undefined, 0, 1.5, 2 ** 31])('refuses an invalid relay key number %s', async (n) => {
 		const opened = sockets();
-		const result = expect(openRelay(url, hello, 1)).rejects.toThrow('number');
+		const result = expect(openRelay(url, hello)).rejects.toThrow('number');
 		await opened[0].reply({ paired: true, n });
 		await result;
 		expect(opened[0].readyState).toBe(3);
@@ -153,7 +146,7 @@ describe('relay pairing', () => {
 
 	it('starts the pairing timeout only after connecting', async () => {
 		const opened = sockets(0);
-		const result = openRelay(url, hello, 1, 3000);
+		const result = openRelay(url, hello, 3000);
 		vi.advanceTimersByTime(2999);
 		expect(opened[0].open()).toEqual(hello);
 		vi.advanceTimersByTime(12999);
@@ -165,7 +158,7 @@ describe('relay pairing', () => {
 	it.each([false, true])('aborts a pending connection, opened %s', async (open) => {
 		const opened = sockets(0);
 		const controller = new AbortController();
-		const result = openRelay(url, hello, 1, 3000, controller.signal);
+		const result = openRelay(url, hello, 3000, controller.signal);
 		if (open) opened[0].open();
 		controller.abort();
 		await expect(result).rejects.toThrow('given up');
