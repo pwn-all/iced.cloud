@@ -192,6 +192,8 @@ export class StreamReceiver extends Endpoint<ReceiveLane> {
 
 	// A paused host can choose this route long before the first byte decides whether to resume.
 	started = false;
+	/** The longest recent wait for data: how silent this line can be without being dead. */
+	gap = 0;
 
 	private start() {
 		if (this.started) return;
@@ -240,6 +242,7 @@ export class StreamReceiver extends Endpoint<ReceiveLane> {
 	}
 
 	protected frame(lane: ReceiveLane, header: OpenedFrameHeader, bytes: Uint8Array) {
+		const silent = this.silence();
 		// A late frame does not shorten a pause that another lane has announced.
 		this.last = Math.max(this.last, performance.now());
 		if (header.frame_type === FRAME_CONTROL) {
@@ -276,6 +279,7 @@ export class StreamReceiver extends Endpoint<ReceiveLane> {
 			}
 			return;
 		}
+		this.gap = Math.max(silent, this.gap * 0.9);
 		const from = header.chunk_index;
 		const end = from + bytes.length;
 		if (header.frame_type !== FRAME_FILE_CHUNK || !bytes.length || bytes.length > LARGE || end > this.win) {

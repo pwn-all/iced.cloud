@@ -3178,8 +3178,7 @@
 			},
 			onProgress: (t) => {
 				if (!current()) return;
-				// Twice the time that one frame on each lane has taken so far.
-				patience = Math.min(60_000, Math.max(RELAY_SILENCE_MS, 1e8 / (t.averageSpeedBps || 1e8)));
+				patience = RELAY_SILENCE_MS;
 				receiverTelemetry = t;
 				if (t.state === 'completed') {
 					transferCompleted();
@@ -3217,7 +3216,7 @@
 		relay.watch = unthrottledSetInterval(() => {
 			if (!stream.started) return;
 			if (stream.laneCount) {
-				if (stream.silence() > patience) {
+				if (stream.silence() > Math.max(patience, Math.min(60_000, 3 * stream.gap))) {
 					// A slow line may need longer than that for one message.
 					patience = Math.min(60_000, 2 * patience);
 					relay.lanes.redial();

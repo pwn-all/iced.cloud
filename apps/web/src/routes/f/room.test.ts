@@ -1391,7 +1391,7 @@ describe('receiving over the relay', () => {
 		expect(dc.log()).toContain('transfer_complete_ack');
 	});
 
-	it.each([true, false])('keeps the longer silence timeout after slow progress, hidden phone %s', async (hidden) => {
+	it.each([true, false])('waits longer on a line that has been silent before, hidden phone %s', async (hidden) => {
 		const { lane } = await receivingStream();
 		if (hidden) {
 			vi.spyOn(navigator, 'userAgent', 'get').mockReturnValue('Android');
@@ -1403,10 +1403,12 @@ describe('receiving over the relay', () => {
 		expect(lane.readyState).toBe(3);
 		await vi.advanceTimersByTimeAsync(150);
 		const next = await pair(FakeSocket.relays[3]);
+		// The new connection gets twice the time for its first frame, and the wait counts from now on.
+		await vi.advanceTimersByTimeAsync(5000);
 		await overRelay(next, streamFrame(512, bytes.slice(512, 768)));
-		await vi.advanceTimersByTimeAsync(7850);
+		await vi.advanceTimersByTimeAsync(14_500);
 		expect(next.readyState).toBe(1);
-		await vi.advanceTimersByTimeAsync(1000);
+		await vi.advanceTimersByTimeAsync(2000);
 		expect(next.readyState).toBe(3);
 	});
 
