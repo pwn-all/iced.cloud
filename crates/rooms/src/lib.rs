@@ -562,6 +562,12 @@ impl RoomService {
             ));
         }
         let room = self.load_active_room_by_uid(&room_uid).await?;
+        if room.room_id != expected_room_id {
+            return Err(ApiError::new(
+                ErrorCode::RoomUnavailable,
+                "This file room invitation has been rotated.",
+            ));
+        }
         if room.state == RoomState::Frozen {
             return Err(ApiError::room_frozen());
         }
@@ -1940,5 +1946,28 @@ mod tests {
         assert_eq!(rot2.new_room_id, rot1.new_room_id);
         assert_eq!(rot2.rotation_epoch, rot1.rotation_epoch);
         assert_eq!(rot2.room_uid, rot1.room_uid);
+    }
+
+    #[tokio::test]
+    async fn rotation_invalidates_outstanding_admissions_even_during_alias_recovery() {
+        let (svc, _) = service();
+        let ip = "198.51.100.8".parse().unwrap();
+        let room = new_room(&svc, "198.51.100.7").await.unwrap();
+        let admission = svc
+            .request_admission(&room.room_id, ip, "Firefox".into(), "Linux".into())
+            .await
+            .unwrap();
+        let rotated = svc
+            .rotate_invitation(&room.room_id, &room.host_token)
+            .await
+            .unwrap();
+        assert_eq!(
+            svc.consume_admission_token(&room.room_id, &admission.admission_token, ip)
+                .await
+                .unwrap_err()
+                .code,
+            ErrorCode::RoomUnavailable
+        );
+        assert!(svc.is_reportable_room(&rotated.new_room_id).await.unwrap());
     }
 }
