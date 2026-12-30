@@ -1,11 +1,18 @@
 import { describe, expect, it, vi } from 'vitest';
 import { AdaptiveLaneController } from '@lib/webrtc/adaptiveLanes';
-import { FRAME_CONTROL, FRAME_FILE_CHUNK, FRAME_FILE_COMPLETE, ReceiverFileSaver, setPendingHostRoom } from '@lib/webrtc/transferEngine';
 import {
-	ADMISSION, FakeChannel, FakePeerConnection, FakeSocket, HOST, alertText, atForm, authenticate, button, click, fetchMock, json, lastRoom, lastSocket,
-	FILE_SIZE, chunkFrame, confirmed, connect, control, crypto, encodeFrame, engine, handshake, hello, interrupted, join, joined, leaveRoom,
-	manifestFrame, open, openHost, overRelay, receiving, reloadHost, sending, settle, submitPin, submitResume, text
+	FRAME_CONTROL, FRAME_FILE_CHUNK, FRAME_FILE_COMPLETE, FRAME_MANIFEST, ReceiverFileSaver, setPendingHostRoom
+} from '@lib/webrtc/transferEngine';
+import {
+	ADMISSION, FILE_SIZE, HOST, FakeChannel, FakePeerConnection, FakeSocket,
+	alertText, atForm, authenticate, button, chunkFrame, click, confirmed, connect, control, crypto,
+	encodeFrame, engine, fetchMock, handshake, hello, interrupted, join, joined, json, lastRoom, lastSocket,
+	leaveRoom, manifestFrame, open, openHost, overRelay, receiving, reloadHost, sending, settle, submitPin,
+	submitResume, text
 } from './roomHelpers';
+
+const encodeQr = vi.hoisted(() => vi.fn(async (_url: string) => '<svg/>'));
+vi.mock('qrcode', () => ({ default: { toString: encodeQr } }));
 
 describe('save folder', () => {
 	it('explains a denied write permission and only requests admission after a writable choice', async () => {
@@ -604,4 +611,117 @@ describe('clipboard permissions', () => {
 		expect(document.querySelector('details [role=alert]')?.textContent).toContain('copy the diagnostics above manually');
 		expect(button('Copied diagnostics')).toBeUndefined();
 	});
+});
+
+it('copies and encodes the rotated invitation without the PIN and lets the host dismiss the QR', async () => {
+	HTMLDialogElement.prototype.showModal ??= () => {};
+	const writeText = clipboard();
+	const url = 'https://one.example/f#hijkmnp';
+	await openHost();
+	fetchMock.mockResolvedValueOnce(json({ new_room_id: 'hijkmnp', new_share_url: url }));
+	await click('Rotate');
+	await click('Copy Link');
+	expect(writeText).toHaveBeenCalledWith(url);
+	expect(button('Copied')).toBeDefined();
+	await vi.advanceTimersByTimeAsync(2_000);
+	expect(button('Copy Link')).toBeDefined();
+
+	await click('QR');
+	await vi.waitFor(() => expect(encodeQr).toHaveBeenCalledWith(url, expect.anything()));
+	const dialog = document.querySelector('dialog')!;
+	expect(dialog.getAttribute('aria-label')).toBe('File Room #hijkmnp');
+	expect(dialog.querySelector('code')?.textContent).toBe(url);
+	dialog.querySelector<HTMLButtonElement>('[aria-label="Close QR dialog"]')!.click();
+	await settle();
+	expect(document.querySelector('dialog')).toBeNull();
+});
+
+describe('transfer diagnostics', () => {
+	it('copies the host report with candidate counts and clears the confirmation after 1.5 seconds', async () => {
+		const writeText = clipboard();
+		const { ws } = await sending();
+		emitIce(lastRoom(), 1, 'host');
+		await ws.receive({ ...ice(2, 0), from_peer_id: 'p1', candidate: candidate(2, 'srflx') });
+		await click('Copy diagnostics');
+		const [report] = writeText.mock.calls[0];
+		expect(report).toContain('[HOST] peer=Firefox/Linux');
+		expect(report).toContain('host=1/0 · mDNS=0/0 · srflx=0/1');
+		expect(report).not.toContain('192.0.2.1');
+		expect(report).toBe(document.querySelector('details pre')?.textContent);
+		await vi.advanceTimersByTimeAsync(1_499);
+		expect(button('Copied diagnostics')).toBeDefined();
+		await vi.advanceTimersByTimeAsync(1);
+		expect(button('Copy diagnostics')).toBeDefined();
+	});
+
+	it('copies receiver errors and the LAN result without signaling the probe candidate', async () => {
+		const writeText = clipboard();
+		const ws = await join();
+		const probe = FakePeerConnection.all.find((pc) => pc.channels.some((c) => c.label === 'iced-lan-prewarm'))!;
+		emitIce(probe, 1, 'host');
+		await settle();
+		expect(probe.connectionState).toBe('closed');
+		expect(ws.types()).not.toContain('rtc_ice_candidate');
+		const dc = await connect(ws);
+		const pc = lastRoom();
+		pc.dispatchEvent(Object.assign(new Event('icecandidateerror'), { errorCode: 701 }));
+		await ws.receive({ ...ice(2, 0), candidate: candidate(2, 'relay') });
+		await dc.receive(manifestFrame(), chunkFrame(0));
+		await click('Copy diagnostics');
+		const [report] = writeText.mock.calls[0];
+		expect(report).toContain('[RECEIVER]');
+		expect(report).toContain('relay=0/1 · err=1(701) · lanProbe=host-candidate');
+		expect(report).toContain('50.0%');
+		expect(report).toBe(document.querySelector('details pre')?.textContent);
+	});
+
+	it('skips local gathering on permission denial but still accepts a transfer', async () => {
+		const query = vi.fn().mockResolvedValue({ state: 'denied' });
+		vi.stubGlobal('navigator', { permissions: { query }, userAgent: 'Firefox' });
+		const ws = await join();
+		expect(query).toHaveBeenCalledWith({ name: 'local-network' });
+		expect(FakePeerConnection.all).toHaveLength(0);
+		const dc = await connect(ws);
+		await dc.receive(manifestFrame(), chunkFrame(0));
+		expect(text()).toContain('lanProbe=permission-denied');
+		expect(text()).toContain('Current: a.bin');
+	});
+});
+
+it('counts both renamed files, names the first collision and leaves the existing file intact', async () => {
+	const created: string[] = [];
+	const writes: number[] = [];
+	const folder = {
+		name: 'Inbox',
+		getFileHandle: async (name: string, opts: { create: boolean }) => {
+			if (!opts.create) {
+				if (name === 'notes.txt') return {};
+				throw new DOMException('No such file', 'NotFoundError');
+			}
+			created.push(name);
+			return {
+				createWritable: async () => ({
+					write: async (bytes: Uint8Array) => { writes.push(...bytes); }, close: async () => {}
+				})
+			};
+		}
+	};
+	vi.stubGlobal('showDirectoryPicker', async () => folder);
+	const dc = await connect(await join());
+	const entries = ['notes.txt', 'why?.txt'].map((relative_path, index) => ({
+		file_id: index + 1, relative_path, size: 1, mime_type: null, sha256_hex: null
+	}));
+	await dc.receive(encodeFrame(FRAME_MANIFEST, new TextEncoder().encode(JSON.stringify({
+		protocol_version: 1, total_files: 2, total_bytes: 2, entries
+	}))));
+	for (const { file_id } of entries) {
+		await dc.receive(encodeFrame(FRAME_FILE_CHUNK, Uint8Array.of(file_id), file_id),
+			encodeFrame(FRAME_FILE_COMPLETE, new Uint8Array(), file_id));
+	}
+	expect(dc.log()).toContain('transfer_complete_ack');
+	expect(created).toEqual([expect.stringMatching(/^iced_\d+_notes\.txt$/), 'why_.txt']);
+	expect(writes).toEqual([1, 2]);
+	expect(text()).toContain('2 files have another name in your folder');
+	expect(text()).toContain(`"notes.txt" is saved as "${created[0]}"`);
+	expect(text()).not.toContain('Check your browser');
 });
