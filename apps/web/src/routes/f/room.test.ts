@@ -526,7 +526,7 @@ describe('host connection to the server', () => {
 		for (let i = 0; i < 12; i++) {
 			const before = FakeSocket.all.length;
 			alive().close();
-			await vi.advanceTimersByTimeAsync(30_000);
+			await vi.advanceTimersByTimeAsync(Math.min(15_000, 1500 * (i + 1)));
 			expect(FakeSocket.all.length).toBe(before + 1);
 		}
 	});
@@ -551,8 +551,28 @@ describe('host connection to the server', () => {
 		window.dispatchEvent(new Event('online'));
 		await settle();
 		expect(FakeSocket.all.length).toBe(2);
+		alive().open();
 		await vi.advanceTimersByTimeAsync(60_000);
 		expect(FakeSocket.all.length).toBe(2);
+	});
+
+	it('retries without waiting for close events after a missed ping and a stalled upgrade', async () => {
+		const ws = await openHost();
+		ws.dead = true;
+		vi.spyOn(ws, 'close').mockImplementation(() => { ws.readyState = FakeSocket.CLOSING; });
+		await vi.advanceTimersByTimeAsync(51_500);
+		const stalled = alive();
+		expect(stalled).not.toBe(ws);
+		vi.spyOn(stalled, 'close').mockImplementation(() => { stalled.readyState = FakeSocket.CLOSING; });
+		await vi.advanceTimersByTimeAsync(9_999);
+		expect(stalled.readyState).toBe(FakeSocket.CONNECTING);
+		await vi.advanceTimersByTimeAsync(1);
+		expect(stalled.readyState).toBe(FakeSocket.CLOSING);
+		await vi.advanceTimersByTimeAsync(3_000);
+		expect(FakeSocket.all).toHaveLength(3);
+		alive().open();
+		await vi.advanceTimersByTimeAsync(60_000);
+		expect(FakeSocket.all).toHaveLength(3);
 	});
 
 	it('notices a connection that died silently', async () => {
@@ -560,7 +580,7 @@ describe('host connection to the server', () => {
 		await vi.advanceTimersByTimeAsync(120_000);
 		expect(FakeSocket.all.length).toBe(1);
 		ws.dead = true;
-		await vi.advanceTimersByTimeAsync(55_000);
+		await vi.advanceTimersByTimeAsync(35_000);
 		expect(ws.readyState).toBe(FakeSocket.CLOSED);
 		expect(FakeSocket.all.length).toBe(2);
 	});
@@ -637,7 +657,7 @@ describe('host connection to the server', () => {
 		await vi.advanceTimersByTimeAsync(1500);
 		await refused('UNAUTHORIZED', taken);
 		expect(text()).toContain('File Room');
-		await vi.advanceTimersByTimeAsync(15_000);
+		await vi.advanceTimersByTimeAsync(3_000);
 		expect(FakeSocket.all.length).toBe(3);
 		alive().open();
 		await alive().receive({ type: 'authenticated', role: 'host', room_id: HOST.roomId, peer_id: HOST.hostPeerId });
@@ -1514,7 +1534,7 @@ describe('receiver resume', () => {
 		expect(lastSocket()).toBe(first);
 		await click('Retry now');
 		expect(first.readyState).toBe(FakeSocket.CLOSED);
-		await vi.advanceTimersByTimeAsync(10_000);
+		await vi.advanceTimersByTimeAsync(9_999);
 		expect(FakeSocket.all.filter((ws) => ws.readyState !== FakeSocket.CLOSED)).toEqual([lastSocket()]);
 		await finish(await connect(await handshake()));
 	});

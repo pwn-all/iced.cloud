@@ -1,6 +1,6 @@
 <script lang="ts">
 	import { onDestroy, onMount } from 'svelte';
-	import { prepareReceiverSignaling } from '@lib/webrtc/receiverStartup';
+	import { closeStalledSocket, openSignalingSocket, prepareReceiverSignaling } from '@lib/webrtc/receiverStartup';
 	import { appPath } from '@lib/paths';
 	import {
 		apiRequest,
@@ -918,7 +918,7 @@
 		return setInterval(() => {
 			if (ws.readyState !== WebSocket.OPEN) return;
 			if (!heard) {
-				ws.close();
+				closeStalledSocket(ws);
 				return;
 			}
 			heard = false;
@@ -952,7 +952,7 @@
 		clearHostReconnectTimer();
 		clearHostPingTimer();
 
-		const ws = new WebSocket(signalingUrl());
+		const ws = openSignalingSocket(signalingUrl());
 		hostWs = ws;
 		hostAuthenticated = false;
 
