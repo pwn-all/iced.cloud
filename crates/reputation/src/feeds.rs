@@ -636,4 +636,145 @@ mod tests {
             (ReputationVerdict::Safe, None)
         );
     }
+
+    async fn lookup(
+        provider: &LocalDenylistProvider,
+        raw: &str,
+    ) -> (ReputationVerdict, Option<String>) {
+        provider
+            .check(&UrlCheckTarget::from_url(&Url::parse(raw).unwrap(), false))
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn csv_feeds_require_active_verified_urls_and_preserve_shared_host_neighbors() {
+        let dir = std::env::temp_dir().join(format!("iced-csv-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("phishtank.csv"),
+            concat!(
+                "phish_id,url,details,time,verified,date,online,target\n",
+                "1,\"https://github.com/account/a,b\",,,YES,,yes,Example\n",
+                "2,https://fake.example/unverified,,,no,,yes,Example\n",
+                "3,https://fake.example/offline,,,yes,,no,Example\n",
+                "4,ftp://fake.example/,,,yes,,yes,Example\n",
+                "5,https://fake.example/incomplete\n"
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("urlhaus.csv"),
+            concat!(
+                "# id,dateadded,url,url_status\n",
+                "1,\"a \"\"quoted\"\" date\",https://files.example/download,online\n",
+                "2,,https://files.example/other,offline\n",
+                "3,,https://danger.example/,ONLINE\n",
+                "4,,https://[,online\n",
+                "5,,https://files.example/missing\n"
+            ),
+        )
+        .unwrap();
+        let store = Arc::new(ThreatFeedStore::from_dir(Some(dir.clone())));
+        std::fs::remove_dir_all(&dir).unwrap();
+        let stats = store.stats();
+        assert_eq!(
+            (
+                stats.loaded_files,
+                stats.phishing_url_count,
+                stats.malware_url_count
+            ),
+            (2, 1, 2)
+        );
+        let provider = LocalDenylistProvider::with_store(store);
+        for (url, reason) in [
+            ("https://github.com/account/a,b", "phishing URL"),
+            ("https://github.com/account/a,b?token=x", "phishing URL"),
+            ("https://files.example/download?key=private", "malware URL"),
+            ("https://danger.example/another", "domain denylist"),
+        ] {
+            let (verdict, why) = lookup(&provider, url).await;
+            assert_eq!(verdict, ReputationVerdict::Malicious, "{url}");
+            assert!(why.unwrap().contains(reason));
+        }
+        for url in [
+            "https://github.com/other",
+            "https://fake.example/unverified",
+            "https://fake.example/offline",
+            "https://files.example/other",
+            "https://sub.danger.example/",
+        ] {
+            assert_eq!(
+                lookup(&provider, url).await,
+                (ReputationVerdict::Safe, None),
+                "{url}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn reload_keeps_the_last_usable_feed_and_reapplies_manual_blocks() {
+        let dir = std::env::temp_dir().join(format!("iced-reload-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("domains.hosts");
+        for name in [
+            ".pending.txt",
+            "pending.txt.part",
+            "pending.json",
+            "stale.tmp",
+        ] {
+            std::fs::write(dir.join(name), "pending.example").unwrap();
+        }
+        std::fs::write(&file,"# hosts\n0.0.0.0 EXAMPLE.org. # entry\n||ads.example^\n*.wild.example\nbad!name.example\nlocal.local\n").unwrap();
+        let store = Arc::new(ThreatFeedStore::from_dir(Some(dir.clone())));
+        let provider = LocalDenylistProvider::with_store(store.clone());
+        assert_eq!(store.stats().loaded_files, 1);
+        assert!(!store.reload_if_changed().unwrap());
+        for url in [
+            "https://sub.example.org/",
+            "https://ads.example/",
+            "https://sub.wild.example/",
+        ] {
+            assert_eq!(
+                lookup(&provider, url).await.0,
+                ReputationVerdict::Malicious,
+                "{url}"
+            );
+        }
+        assert_eq!(
+            lookup(&provider, "https://pending.example/").await.0,
+            ReputationVerdict::Safe
+        );
+        provider.add_blocked_domain("manual.example");
+        provider.add_blocked_url("https://github.com/blocked");
+        let generation = store.stats().generation;
+        for unusable in ["", "! empty\n; header\nlocalhost\n"] {
+            std::fs::write(&file, unusable).unwrap();
+            assert!(!store.reload_if_changed().unwrap());
+            assert_eq!(store.stats().generation, generation);
+            assert_eq!(
+                lookup(&provider, "https://ads.example/").await.0,
+                ReputationVerdict::Malicious
+            );
+        }
+        std::fs::write(&file, "https://next.example/download\n").unwrap();
+        assert!(store.reload_if_changed().unwrap());
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(!store.reload_if_changed().unwrap());
+        assert_eq!(
+            lookup(&provider, "https://ads.example/").await.0,
+            ReputationVerdict::Safe
+        );
+        for url in [
+            "https://manual.example/",
+            "https://github.com/blocked",
+            "https://next.example/download",
+        ] {
+            assert_eq!(
+                lookup(&provider, url).await.0,
+                ReputationVerdict::Malicious,
+                "{url}"
+            );
+        }
+    }
 }
