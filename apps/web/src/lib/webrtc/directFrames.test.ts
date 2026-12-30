@@ -1,6 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
 import type { AsyncTransferSession } from '@lib/crypto/cryptoWorkerClient';
-import { ADAPTIVE_STRIPE_MIN_BYTES } from './adaptiveLanes';
 import { HostFileSender, ReceiverFileSaver } from './transferEngine';
 import { CHUNK_PAYLOAD_BYTES, FRAME_CONTROL, FRAME_FILE_CHUNK, DIRECT_COLD_PACING_BPS, type ConnectionDetails } from './protocolFrames';
 
@@ -44,19 +43,6 @@ describe('direct file frame negotiation', () => {
 		for (const rttMs of [null, NaN, Infinity, 1, 15]) expect(choose({ ...direct, rttMs })).toBe(false);
 		expect(choose({ ...direct, connectionType: 'Secure Relay' })).toBe(false);
 		expect(choose({ ...direct, connectionType: 'Unknown' })).toBe(false);
-	});
-
-	it('uses them on the WebSocket relay even if nothing is known about a direct route', async () => {
-		const unknown = { ...direct, connectionType: 'Connecting' as const, rttMs: null };
-		const choose = async (max: number, bytes: number) => {
-			const sender = await ready(max);
-			sender.useRelayRoute();
-			return sender['shouldUseDirectFrames'](unknown, bytes);
-		};
-		expect(await choose(payload, size)).toBe(true);
-		expect(await choose(payload, ADAPTIVE_STRIPE_MIN_BYTES)).toBe(true);
-		expect(await choose(payload, ADAPTIVE_STRIPE_MIN_BYTES - 1)).toBe(false);
-		expect(await choose(0, size)).toBe(false);
 	});
 
 	it.each([16, 35, 36, 70, 90, 110, 200, 300, 380])('uses negotiated frames at %i ms', async rttMs => {

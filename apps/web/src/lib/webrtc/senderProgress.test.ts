@@ -2,8 +2,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { AsyncTransferSession } from '@lib/crypto/cryptoWorkerClient';
 import { ADAPTIVE_STRIPE_MIN_BYTES } from './adaptiveLanes';
 import { DEFAULT_HOST_CTRL_MAX_FRAMES } from './admissionGuards';
-import { CHUNK_PAYLOAD_BYTES, encodeReceivedBitmap, FRAME_WIRE_OVERHEAD_BYTES, HASH_SLICE_BYTES } from './protocolFrames';
-import { FRAME_CONTROL, FRAME_FILE_CHUNK, FRAME_FILE_COMPLETE, HostFileSender, ReceiverFileSaver } from './transferEngine';
+import { CHUNK_PAYLOAD_BYTES, encodeReceivedBitmap, HASH_SLICE_BYTES } from './protocolFrames';
+import { FRAME_CONTROL, FRAME_FILE_CHUNK, FRAME_FILE_COMPLETE, HostFileSender } from './transferEngine';
 
 const pc = { connectionState: 'connected', getStats: async () => new Map() } as unknown as RTCPeerConnection;
 const session = {
@@ -252,56 +252,6 @@ describe('sender delivery watchdog', () => {
 		}
 	});
 
-	it('stops relay retries at the last free slot even when the browser queue drains immediately', async () => {
-		const sender = new HostFileSender();
-		const dc = channel();
-		sender['dedicatedControlLane'] = true;
-		await feedback(sender, { type: 'manifest_ready' });
-		sender.attachLane(2, pc, dc as unknown as RTCDataChannel, session, true);
-		const lane = sender['lanes'].get(2)!;
-		const limit = sender['getLaneOutstandingLimit'](lane);
-		for (let i = 0; i <= limit; i++) {
-			const rec = { ...missingChunk(i < 2 ? -1 : 2), key: '1:' + i, chunkIndex: i };
-			sender['outstandingChunks'].set(rec.key, rec);
-			if (i < 2) sender['queueRetryChunk'](rec);
-		}
-		await sender['drainRetriesOnLane'](lane, lane.highWater, 0);
-		expect(dc.send).toHaveBeenCalledOnce();
-		expect(sender['retryChunks']).toHaveLength(1);
-		expect(sender['selectReadyLane'](lane.highWater, 0, true, 43, true, true)).toBeNull();
-		await feedback(sender, { type: 'progress', current_file_id: 1, contiguous_chunk_index: 1 });
-		await sender['drainRetriesOnLane'](lane, lane.highWater, 0);
-		expect(dc.send).toHaveBeenCalledTimes(2);
-	});
-
-	it('keeps arrivals pending authentication across two lane losses and retries only missing data', async () => {
-		const sender = new HostFileSender();
-		for (const id of [1, 2]) {
-			sender.attachLane(id, pc, channel() as unknown as RTCDataChannel, session, true);
-			const lane = sender['lanes'].get(id)!;
-			const rec = { ...missingChunk(id), key: '1:' + (id - 1), chunkIndex: id - 1 };
-			sender['outstandingChunks'].set(rec.key, rec);
-			sender['laneSend'](lane, rec.bytes, rec);
-			if (id === 1) sender['queueRetryChunk'](rec);
-		}
-		const missing = { ...missingChunk(2), key: '1:2', chunkIndex: 2 };
-		sender['outstandingChunks'].set(missing.key, missing);
-		sender['laneSend'](sender['lanes'].get(2)!, missing.bytes, missing);
-		await feedback(sender, { type: 'rx_receipt', lane_rx_bytes: { 1: 1, 2: 1 } });
-		sender.detachLane(1);
-		sender.detachLane(2);
-		await vi.advanceTimersByTimeAsync(5000);
-		sender['evaluateLaneHealthAndRecovery'](performance.now(), 1, 0, true);
-		const replacement = channel();
-		sender.attachLane(1, pc, replacement as unknown as RTCDataChannel, session, true);
-		await sender['drainRetriesOnLane'](sender['lanes'].get(1)!, 65536, 0);
-		expect(replacement.send).toHaveBeenCalledOnce();
-		expect(missing.attempts).toBe(2);
-		expect(sender['outstandingChunks'].size).toBe(3);
-		await feedback(sender, { type: 'progress', current_file_id: 1, contiguous_chunk_index: 3 });
-		expect(sender['outstandingChunks'].size).toBe(0);
-	});
-
 	it('retries a stalled frame despite an equal byte total from the previous lane', () => {
 		const sender = new HostFileSender();
 		const attach = () => {
@@ -352,17 +302,6 @@ describe('sender delivery watchdog', () => {
 		expect(sender['directInflightBytes']()).toBe(0);
 		expect(delivered).toHaveBeenCalledTimes(3);
 		sender['stopRttPings']();
-	});
-
-	it('keeps WebSocket lanes unpaced when the control RTT drops into direct range', () => {
-		const sender = new HostFileSender();
-		sender['directCcEnabled'] = true;
-		sender['currentCachedConn'].connectionType = 'Direct P2P';
-		sender['currentCachedConn'].rttMs = 49;
-		sender.attachLane(1, pc, channel() as unknown as RTCDataChannel, session, true);
-		const relay = sender['lanes'].get(1)!;
-		expect(relay.pacingRateBps).toBe(0);
-		expect(relay.highWater).toBe(1024 * 1024);
 	});
 
 	it.each(['direct', 'relay'])('keeps a working %s lane when optional recycling is declined', (route) => {
@@ -462,25 +401,6 @@ describe('sender delivery watchdog', () => {
 		evaluate(true);
 		expect(lane.health).toBe('quarantined');
 		expect(sender['retryChunks']).toHaveLength(10);
-	});
-
-	it('restores a suspect WebSocket lane without shrinking its send buffer', async () => {
-		const sender = new HostFileSender();
-		for (const id of [1, 2]) sender.attachLane(id, pc, channel() as unknown as RTCDataChannel, session, true);
-		const lane = sender['lanes'].get(1)!;
-		const initial = lane.highWater;
-		const evaluate = () => sender['evaluateLaneHealthAndRecovery'](performance.now(), 1, 0, false);
-		await vi.advanceTimersByTimeAsync(5_000);
-		sender['outstandingChunks'].set('1:0', missingChunk(1));
-		await vi.advanceTimersByTimeAsync(2_500);
-		await feedback(sender, { type: 'progress', lane_auth_bytes: { 2: 65536 } });
-		evaluate();
-		expect(lane.health).toBe('suspect');
-		await feedback(sender, { type: 'progress', current_file_id: 1, contiguous_chunk_index: 1,
-			lane_auth_bytes: { 1: 65536, 2: 65536 } });
-		evaluate();
-		expect(lane.health).toBe('healthy');
-		expect(lane.highWater).toBe(initial);
 	});
 
 	it('keeps a slow pressure-blocked lane, then evacuates its missing chunk after delivery stops', async () => {
@@ -624,71 +544,6 @@ describe('receiver limits', () => {
 		await done;
 	});
 
-	it.each([false, true])('bounds small relay files before mobile credit arrives (rejectResume=%s)', async rejectResume => {
-		const sender = new HostFileSender();
-		sender.useRelayRoute();
-		const dc = channel();
-		const done = sender.sendFiles(pc, dc as unknown as RTCDataChannel, session,
-			items(Array(120).fill(65472)), () => {}, { rejectResume });
-		await vi.advanceTimersByTimeAsync(100);
-		expect(sent(dc, FRAME_FILE_CHUNK)).toBe(rejectResume ? 0 : 64);
-		await feedback(sender, { type: 'manifest_ready', initial_credit_bytes: 6 * 1024 * 1024,
-			max_chunk_payload_bytes: 65472, max_reorder_bytes: 4 * 1024 * 1024 });
-		await vi.advanceTimersByTimeAsync(100);
-		expect(sent(dc, FRAME_FILE_CHUNK)).toBe(96);
-		await feedback(sender, { type: 'credit', bytes: 24 * 65472 });
-		await vi.advanceTimersByTimeAsync(100);
-		expect(sent(dc, FRAME_FILE_COMPLETE)).toBe(120);
-		await feedback(sender, { type: 'transfer_complete_ack', files: 120, bytes: 120 * 65472 });
-		await done;
-	});
-
-	it('charges the early relay prefix against negotiated credit and keeps bulk behind manifest_ready', async () => {
-		const sender = new HostFileSender();
-		sender.useRelayRoute();
-		const dc = channel(), bulk = channel();
-		sender.attachLane(1, pc, bulk as unknown as RTCDataChannel, session, true);
-		const done = sender.sendFiles(pc, dc as unknown as RTCDataChannel, session, items([5 * 1024 * 1024]),
-			() => {}, { dedicatedControlLane: true });
-		const stopped = expect(done).rejects.toThrow(/cancelled/);
-		await vi.advanceTimersByTimeAsync(500);
-		const prefix = sent(dc, FRAME_FILE_CHUNK);
-		expect(prefix).toBeGreaterThan(0);
-		const credit = 4608 * 1024;
-		expect(prefix * 65472).toBeLessThanOrEqual(4 * 1024 * 1024);
-		expect(sent(bulk, FRAME_FILE_CHUNK)).toBe(0);
-		await feedback(sender, { type: 'manifest_ready', initial_credit_bytes: credit,
-			max_chunk_payload_bytes: 65472, max_reorder_bytes: 8 * 1024 * 1024 });
-		await vi.advanceTimersByTimeAsync(500);
-		expect(sent(bulk, FRAME_FILE_CHUNK)).toBe(Math.floor(credit / 65472) - prefix);
-		sender.cancel();
-		await stopped;
-	});
-
-	it('starts a large relay file in 64 KiB frames before readiness and charges them to mobile credit', async () => {
-		const sender = new HostFileSender();
-		sender.useRelayRoute();
-		const main = channel(), bulk = channel();
-		sender.attachLane(1, pc, bulk as unknown as RTCDataChannel, session, true);
-		const done = sender.sendFiles(pc, main as unknown as RTCDataChannel, session, items([10 * 1024 * 1024]),
-			() => {}, { dedicatedControlLane: true });
-		const stopped = expect(done).rejects.toThrow(/cancelled/);
-		await vi.advanceTimersByTimeAsync(324);
-		const early = sent(main, FRAME_FILE_CHUNK);
-		const earlyBulk = sent(bulk, FRAME_FILE_CHUNK);
-		const payload = sender['negotiatedPayloadBytes'];
-		const credit = 6 * 1024 * 1024;
-		await feedback(sender, { type: 'manifest_ready', initial_credit_bytes: credit,
-			max_chunk_payload_bytes: 65472, max_reorder_bytes: 8 * 1024 * 1024 });
-		await vi.advanceTimersByTimeAsync(100);
-		sender.cancel();
-		await stopped;
-		expect(early).toBe(64);
-		expect(earlyBulk).toBe(0);
-		expect(payload).toBe(65472);
-		expect(sent(main, FRAME_FILE_CHUNK) + sent(bulk, FRAME_FILE_CHUNK)).toBe(Math.floor(credit / payload));
-	});
-
 	it('sends no data of a large transfer until the receiver is ready, and gives up after 45 s', async () => {
 		const sender = new HostFileSender();
 		const dc = channel();
@@ -700,39 +555,6 @@ describe('receiver limits', () => {
 		await check;
 		expect(sent(dc, FRAME_FILE_CHUNK)).toBe(0);
 		expect(vi.getTimerCount()).toBe(0);
-	});
-
-	it.each([0, 2])('negotiates large relay frames at offset zero only with a capable receiver (file %i)', async currentFileId => {
-		const saver = new ReceiverFileSaver(null);
-		const size = 4 * 1024 * 1024;
-		const checkpoint = {
-			completedFileIds: [1], currentFileId, byteOffset: 0, expectedChunkIndex: 0,
-			prefixSha256Hex: '', transferredBytes: size, totalBytes: 2 * size
-		};
-		vi.spyOn(saver, 'getResumeCheckpoint').mockResolvedValue(checkpoint).mockResolvedValueOnce({
-			...checkpoint, completedFileIds: Array.from({ length: 3450 }, (_, i) => i + 1)
-		});
-		const receiver = channel();
-		const resume = () => saver.sendResumeRequest(receiver as unknown as RTCDataChannel,
-			{ ...session, sealFrame: async (_t, _id, _idx, _flags, payload) => payload });
-		await resume();
-		expect(receiver.send.mock.calls[0][0].byteLength + FRAME_WIRE_OVERHEAD_BYTES).toBeLessThanOrEqual(16384);
-		saver.useRelayRoute();
-		await resume();
-		const request = JSON.parse(new TextDecoder().decode(receiver.send.mock.calls[1][0]));
-		for (const legacy of [false, true]) {
-			const sender = new HostFileSender();
-			sender.useRelayRoute();
-			const dc = channel();
-			if (legacy) delete request.max_chunk_payload_bytes;
-			await feedback(sender, request);
-			const done = sender.sendFiles(pc, dc as unknown as RTCDataChannel, session, items([size, size]),
-				() => {}, { expectResumeRequest: true });
-			await vi.advanceTimersByTimeAsync(100);
-			expect(sent(dc, FRAME_FILE_CHUNK)).toBe(legacy ? 258 : 65);
-			await feedback(sender, { type: 'transfer_complete_ack', files: 2, bytes: 2 * size });
-			await done;
-		}
 	});
 
 	it.each(['late', 'missing'])('preserves the checkpoint when a resume request is %s', async (arrival) => {
@@ -797,122 +619,13 @@ describe('receiver limits', () => {
 		expect(bulk.send.mock.calls.length).toBeGreaterThan(before);
 	});
 
-	it('fills relay batches without ICE stats and stops at the remaining receiver credit', async () => {
-		const sender = new HostFileSender();
-		sender.useRelayRoute();
-		const main = channel(), bulk = channel();
-		const sealFrameBatch = vi.fn(session.sealFrameBatch);
-		sender.attachLane(1, pc, bulk as unknown as RTCDataChannel, { ...session, sealFrameBatch }, true);
-		await feedback(sender, { type: 'manifest_ready' });
-		sender['flowCreditBytes'] = 17 * CHUNK_PAYLOAD_BYTES;
-		const file = new File([new Uint8Array(4 * 1024 * 1024)], 'f');
-		file.stream = () => new ReadableStream({
-			pull(controller) { controller.enqueue(new Uint8Array(65536)); }
-		});
-		const done = sender.sendFiles(pc, main as unknown as RTCDataChannel, session,
-			[{ fileId: 1, relativePath: 'f', file, size: file.size, mimeType: '' }], () => {}, { dedicatedControlLane: true });
-		const stopped = expect(done).rejects.toThrow(/cancelled/);
-		await vi.advanceTimersByTimeAsync(500);
-		sender.cancel();
-		await stopped;
-		expect(sent(bulk, FRAME_FILE_CHUNK) + sent(main, FRAME_FILE_CHUNK)).toBe(17);
-		expect(sealFrameBatch.mock.calls[0][0]).toHaveLength(16);
-	});
-
-	it('does not resend a relay control file behind its own completion marker', async () => {
-		const sender = new HostFileSender();
-		sender.useRelayRoute();
-		const dc = channel();
-		await feedback(sender, { type: 'manifest_ready', max_chunk_payload_bytes: 65472,
-			max_reorder_bytes: 8 * 1024 * 1024 });
-		const size = 4 * 1024 * 1024;
-		const done = sender.sendFiles(pc, dc as unknown as RTCDataChannel, session, items([size, size]),
-			() => {}, { dedicatedControlLane: true });
-		await vi.advanceTimersByTimeAsync(5000);
-		expect(sent(dc, FRAME_FILE_COMPLETE)).toBe(2);
-		expect(sent(dc, FRAME_FILE_CHUNK)).toBe(2 * 65);
-		await feedback(sender, { type: 'file_complete_ack', file_id: 1 });
-		await vi.advanceTimersByTimeAsync(100);
-		await feedback(sender, { type: 'file_complete_ack', file_id: 2 });
-		await feedback(sender, { type: 'transfer_complete_ack', files: 2, bytes: 2 * size });
-		await done;
-	});
-
-	it('keeps relay control available across bulk lane loss', () => {
-		const sender = new HostFileSender();
-		sender.useRelayRoute();
-		sender['dedicatedControlLane'] = true;
-		sender['onRequestLaneReplacement'] = vi.fn();
-		sender.attachLane(1, pc, channel() as unknown as RTCDataChannel, session, true);
-		expect(sender.isControlPlaneDedicated()).toBe(false);
-		sender.detachLane(1);
-		expect(sender['onRequestLaneReplacement']).toHaveBeenCalledWith(1, 'all_bulk_lanes_lost');
-		expect(sender.isControlPlaneDedicated()).toBe(false);
-	});
-
-	it('keeps sending full relay batches on L0 after a bulk lane opens', async () => {
-		const sender = new HostFileSender();
-		sender.useRelayRoute();
-		await feedback(sender, { type: 'manifest_ready' });
-		const main = channel(), bulk = channel();
-		main.send.mockImplementation(([type]) => {
-			if (type === FRAME_FILE_CHUNK && !sender.getActiveBulkLaneCount()) main.bufferedAmount = 8 * 1024 * 1024;
-		});
-		const file = new File([new Uint8Array(ADAPTIVE_STRIPE_MIN_BYTES)], 'f');
-		const done = sender.sendFiles(pc, main as unknown as RTCDataChannel, session,
-			[{ fileId: 1, relativePath: 'f', file, size: file.size, mimeType: '' }], () => {}, { dedicatedControlLane: true });
-		const stopped = expect(done).rejects.toThrow(/cancelled/);
-		await vi.advanceTimersByTimeAsync(20);
-		const early = sent(main, FRAME_FILE_CHUNK);
-		expect(early).toBe(16);
-		const primary = sender['lanes'].get(0)!;
-		expect(primary.highWater).toBe(1024 * 1024);
-		sender.attachLane(1, pc, bulk as unknown as RTCDataChannel, session, true);
-		main.bufferedAmount = 0;
-		await vi.advanceTimersByTimeAsync(200);
-		const outstanding = sender['outstandingChunks'].count(0);
-		sender.cancel();
-		await stopped;
-		expect(sent(main, FRAME_FILE_CHUNK)).toBeGreaterThan(early);
-		expect(outstanding).toBe(sent(main, FRAME_FILE_CHUNK));
-		expect(sent(bulk, FRAME_FILE_CHUNK)).toBeGreaterThan(0);
-	});
-
-	it('seals frames for a WebSocket relay lane in batches', async () => {
-		const sender = new HostFileSender();
-		const batches: number[] = [];
-		const lane = { ...session, sealFrameBatch: async (batch: unknown[]) => {
-			batches.push(batch.length);
-			return batch.map(() => Uint8Array.of(FRAME_FILE_CHUNK));
-		} } as unknown as AsyncTransferSession;
-		const file = new File([new Uint8Array(ADAPTIVE_STRIPE_MIN_BYTES)], 'f');
-		await feedback(sender, { type: 'manifest_ready' });
-		sender.attachLane(1, pc, channel() as unknown as RTCDataChannel, lane, true);
-		const relayed = { connectionState: 'connected', getStats: async () => new Map<string, object>([
-			['t', { type: 'transport', selectedCandidatePairId: 'p' }],
-			['p', { id: 'p', type: 'candidate-pair', state: 'succeeded', currentRoundTripTime: 0.2, localCandidateId: 'l', remoteCandidateId: 'r' }],
-			['l', { candidateType: 'relay', relayProtocol: 'tls' }], ['r', { candidateType: 'relay' }]
-		]) } as unknown as RTCPeerConnection;
-		const done = sender.sendFiles(relayed, channel() as unknown as RTCDataChannel, session,
-			[{ fileId: 1, relativePath: 'f', file, size: file.size, mimeType: '' }], () => {}, { dedicatedControlLane: true });
-		const stopped = expect(done).rejects.toThrow(/cancelled/);
-		await vi.advanceTimersByTimeAsync(500);
-		sender.cancel();
-		await stopped;
-		expect(Math.max(...batches)).toBe(16);
-	});
-
 	it.each([
-		{ relay: true, size: 65537, count: 90, window: 84 },
-		{ relay: true, size: 1024 * 1024, count: 5, window: 5 },
-		{ relay: true, size: 2 * 1024 * 1024, count: 3, window: 3 },
-		{ relay: true, size: 3 * 1024 * 1024, count: 5, window: 5 },
-		{ relay: false, size: 320 * 1024, count: 16, window: 11 }
-	])('pipelines $size-byte files within the ACK budget (relay=$relay)', async ({ relay, size, count, window }) => {
+		{ size: 1, count: 128, window: 127 },
+		{ size: 320 * 1024, count: 16, window: 11 }
+	])('pipelines $size-byte files within the ACK budget', async ({ size, count, window }) => {
 		const sender = new HostFileSender();
-		if (relay) sender.useRelayRoute();
 		const dc = channel(), bulk = channel();
-		sender.attachLane(1, pc, bulk as unknown as RTCDataChannel, session, relay);
+		sender.attachLane(1, pc, bulk as unknown as RTCDataChannel, session);
 		await feedback(sender, { type: 'manifest_ready', max_chunk_payload_bytes: 65472,
 			initial_credit_bytes: 16 * 1024 * 1024 });
 		const done = sender.sendFiles(pc, dc as unknown as RTCDataChannel, session, items(Array(count).fill(size)),
@@ -924,30 +637,6 @@ describe('receiver limits', () => {
 		await vi.advanceTimersByTimeAsync(100);
 		expect(sent(dc, FRAME_FILE_COMPLETE)).toBe(count);
 		await feedback(sender, { type: 'transfer_complete_ack', files: count, bytes: size * count });
-		await done;
-	});
-
-	it('leaves room for late relay limits alongside trailing credit and the final transfer ACK', async () => {
-		const sender = new HostFileSender();
-		sender.useRelayRoute();
-		const dc = channel();
-		await feedback(sender, { type: 'manifest_ready', max_chunk_payload_bytes: 65472,
-			max_reorder_bytes: 8 * 1024 * 1024, initial_credit_bytes: 12 * 1024 * 1024 });
-		const sizes = [8 * 1024 * 1024 - 65536, 65537, 65537, ...Array(124).fill(1)];
-		const done = sender.sendFiles(pc, dc as unknown as RTCDataChannel, session, items(sizes),
-			() => {}, { dedicatedControlLane: true });
-		await vi.advanceTimersByTimeAsync(100);
-		expect(sent(dc, FRAME_FILE_CHUNK)).toBe(64);
-		await feedback(sender, { type: 'progress', current_file_id: 1, contiguous_chunk_index: 64 });
-		await vi.advanceTimersByTimeAsync(100);
-		expect(sent(dc, FRAME_FILE_COMPLETE)).toBe(1);
-		await feedback(sender, { type: 'file_complete_ack', file_id: 1 });
-		await vi.advanceTimersByTimeAsync(100);
-		expect(sent(dc, FRAME_FILE_COMPLETE)).toBe(sizes.length - 1);
-		await feedback(sender, { type: 'file_complete_ack', file_id: 2 });
-		await vi.advanceTimersByTimeAsync(100);
-		expect(sent(dc, FRAME_FILE_COMPLETE)).toBe(sizes.length);
-		await feedback(sender, { type: 'transfer_complete_ack', files: sizes.length, bytes: sizes.reduce((a, b) => a + b) });
 		await done;
 	});
 
@@ -969,33 +658,6 @@ describe('receiver limits', () => {
 		const stopped = expect(done).rejects.toThrow(/cancelled/);
 		sender.cancel();
 		await stopped;
-	});
-
-	it('pipelines a small-file run on L0 and drains its ACKs before returning to bulk', async () => {
-		const sender = new HostFileSender();
-		const dc = channel();
-		const bulk = channel();
-		sender.attachLane(1, pc, bulk as unknown as RTCDataChannel, session, true);
-		await feedback(sender, { type: 'manifest_ready' });
-		const sizes = [65537, 65536, 1024, 65537];
-		const done = sender.sendFiles(pc, dc as unknown as RTCDataChannel, session, items(sizes),
-			() => {}, { dedicatedControlLane: true });
-		await vi.advanceTimersByTimeAsync(100);
-		expect(sent(bulk, FRAME_FILE_CHUNK)).toBe(5);
-		await feedback(sender, { type: 'file_complete_ack', file_id: 1 });
-		await vi.advanceTimersByTimeAsync(100);
-		expect(sent(dc, FRAME_FILE_CHUNK)).toBe(6);
-		expect(sent(dc, FRAME_FILE_COMPLETE)).toBe(3);
-		expect(sender['outstandingChunks'].size).toBe(0);
-		await feedback(sender, { type: 'file_complete_ack', file_id: 2 });
-		await vi.advanceTimersByTimeAsync(100);
-		expect(sent(bulk, FRAME_FILE_CHUNK)).toBe(5);
-		await feedback(sender, { type: 'file_complete_ack', file_id: 3 });
-		await vi.advanceTimersByTimeAsync(100);
-		expect(sent(bulk, FRAME_FILE_CHUNK)).toBe(10);
-		await feedback(sender, { type: 'file_complete_ack', file_id: 4 });
-		await feedback(sender, { type: 'transfer_complete_ack', files: 4, bytes: sizes.reduce((a, b) => a + b) });
-		await done;
 	});
 
 	it('keeps thousands of small files below the frame limit of the receiver queue', async () => {
@@ -1020,16 +682,6 @@ describe('receiver limits', () => {
 		expect(sent(dc, FRAME_FILE_COMPLETE)).toBe(total);
 		await feedback(sender, { type: 'transfer_complete_ack', files: total, bytes: 0 });
 		await done;
-	});
-
-	it('answers a receiver that asks for a sign', async () => {
-		const sender = new HostFileSender();
-		const dc = channel();
-		sender['controlDc'] = dc as unknown as RTCDataChannel;
-		sender['controlSession'] = session;
-		await feedback(sender, { type: 'ping' });
-		await vi.advanceTimersByTimeAsync(1);
-		expect(sent(dc, FRAME_CONTROL)).toBe(1);
 	});
 
 	it('ignores feedback about lanes and files that do not exist', async () => {

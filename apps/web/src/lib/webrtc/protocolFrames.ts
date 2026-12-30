@@ -42,7 +42,8 @@ export const DIRECT_MIN_HIGH_WATER = 256 * 1024; // 256 KiB floor on direct path
 export const DIRECT_INIT_HIGH_WATER = 512 * 1024; // 512 KiB cold-start on direct/LAN
 export const DIRECT_MAX_HIGH_WATER = 2 * 1024 * 1024; // 2 MiB ceiling per lane for high-throughput LAN
 
-export const MAX_SACK_BITMAP_CHUNKS = 1032; // The 16 MiB relay window holds 1,028 legacy payloads.
+export const DESKTOP_MAX_REORDER_BYTES = 8 * 1024 * 1024;
+const MAX_SACK_BITMAP_CHUNKS = Math.ceil(DESKTOP_MAX_REORDER_BYTES / CHUNK_PAYLOAD_BYTES) + 32;
 export const MAX_REORDER_WINDOW_CHUNKS = 256; // ~4 MiB mobile / ~8 MiB desktop bounded reorder cap
 export const HASH_SLICE_BYTES = 1024 * 1024;
 
@@ -279,7 +280,6 @@ const RTT_PROBE_BYTES = 8;
 
 const RX_RECEIPT_MAGIC = 0x69637278; // 'icrx'
 const RX_RECEIPT_INTERVAL_MS = 5;
-const CONTROL_RECEIPT_INTERVAL_MS = 100;
 
 /**
  * Receiver side of the probe channel: echoes probes and reports how many
@@ -296,22 +296,14 @@ export interface RttEcho {
 	resetLane(laneId: number): void;
 }
 
-export function openRttEcho(
-	pc: RTCPeerConnection,
-	sendControlReceipt?: (totals: Record<string, number>) => void
-): RttEcho {
+export function openRttEcho(pc: RTCPeerConnection): RttEcho {
 	const channel = openRttChannel(pc, true);
 	const totals = new Map<number, number>();
 	let timer: UnthrottledTimerHandle | null = null;
 	let lastSent = -Infinity;
 	const flush = () => {
 		timer = null;
-		if (!totals.size) return;
-		if (channel?.readyState !== 'open') {
-			sendControlReceipt?.(Object.fromEntries(totals));
-			return;
-		}
-		if (channel.bufferedAmount > 4096) return;
+		if (!totals.size || channel?.readyState !== 'open' || channel.bufferedAmount > 4096) return;
 		const buf = new ArrayBuffer(5 + 9 * totals.size);
 		const view = new DataView(buf);
 		view.setUint32(0, RX_RECEIPT_MAGIC);
@@ -334,10 +326,7 @@ export function openRttEcho(
 		noteLaneBytes(laneId, bytes) {
 			if (laneId <= 0 || laneId > 255) return;
 			totals.set(laneId, (totals.get(laneId) ?? 0) + bytes);
-			if (channel?.readyState !== 'open') {
-				if (sendControlReceipt && !timer) timer = unthrottledSetTimeout(flush, CONTROL_RECEIPT_INTERVAL_MS);
-				return;
-			}
+			if (channel?.readyState !== 'open') return;
 			const wait = RX_RECEIPT_INTERVAL_MS - (performance.now() - lastSent);
 			if (wait <= 0) {
 				unthrottledClearTimeout(timer);

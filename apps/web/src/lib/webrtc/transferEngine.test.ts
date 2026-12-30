@@ -369,13 +369,6 @@ describe('Round-2 P0 crypto framing, security caps, and transport-loss lifecycle
 });
 
 describe('Dedicated Control Plane (L0), Selective ACK Bitmap, Quarantine & Recovery', () => {
-	it('acknowledges the last legacy frame in a 16 MiB relay window', () => {
-		const last = Math.floor(16 * 1024 * 1024 / CHUNK_PAYLOAD_BYTES) - 1;
-		const sack = encodeReceivedBitmap(0, new Map([[last, true]]));
-		expect(sack).not.toBeNull();
-		expect(isBitmapBitSet(decodeReceivedBitmap(sack!.bitmapB64), last)).toBe(true);
-	});
-
 	it('encodes and decodes sparse out-of-order Selective ACK bitmaps accurately across 256+ chunk spans', () => {
 		const reorder = new Map<number, Uint8Array>([
 			[101, new Uint8Array(1)],

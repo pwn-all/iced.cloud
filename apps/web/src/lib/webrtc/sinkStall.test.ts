@@ -9,13 +9,12 @@ const LANES = [1, 2, 3, 4];
 /** A new lane needs this long for ICE, DTLS and SCTP. */
 const RECONNECT_MS = 300;
 
-type Route = 'direct' | 'relay' | 'relay-control';
+type Route = 'direct' | 'relay';
 interface Scenario {
 	route: Route;
 	/** The disk of the receiver blocks for this long after 16 MiB. */
 	stallMs?: number;
-	slowOpen?: boolean;
-	/** These lanes lose everything after the first burst. Only relay sockets close. */
+	/** These lanes lose everything after the first burst. */
 	deadLanes?: number[];
 	/** A receiver that never opened the probe channel sends no receipts. */
 	receipts?: boolean;
@@ -49,15 +48,12 @@ const session = {
 const crypto = session as unknown as AsyncTransferSession;
 
 /** Real sender and receiver over simulated lanes, in virtual time. */
-async function transfer({ route, stallMs = 0, slowOpen = false, deadLanes = [], receipts = true }: Scenario) {
+async function transfer({ route, stallMs = 0, deadLanes = [], receipts = true }: Scenario) {
 	vi.useFakeTimers();
 	const payload = new Uint8Array(SIZE);
 	for (let i = 0; i < SIZE; i += 4096) payload[i] = i / 4096;
 	const rttMs = route === 'direct' ? 20 : 60;
-	const relayControl = route === 'relay-control';
-	const pc = (relayControl ? {
-		connectionState: 'failed', iceConnectionState: 'failed', getStats: async () => new Map()
-	} : {
+	const pc = {
 		connectionState: 'connected', iceConnectionState: 'connected', sctp: { maxMessageSize: 262144 },
 		getStats: async () => new Map<string, Record<string, unknown>>([
 			['t', { type: 'transport', selectedCandidatePairId: 'p' }],
@@ -65,7 +61,7 @@ async function transfer({ route, stallMs = 0, slowOpen = false, deadLanes = [], 
 			['l', route === 'direct' ? { candidateType: 'host', protocol: 'udp' } : { candidateType: 'relay', protocol: 'udp', relayProtocol: 'tls' }],
 			['r', { candidateType: route === 'direct' ? 'host' : 'relay', protocol: 'udp' }]
 		])
-	}) as unknown as RTCPeerConnection;
+	} as unknown as RTCPeerConnection;
 
 	let written = 0;
 	let intact = true;
@@ -73,7 +69,6 @@ async function transfer({ route, stallMs = 0, slowOpen = false, deadLanes = [], 
 	const saver = new ReceiverFileSaver({
 		getFileHandle: async (_name: string, { create }: { create: boolean }) => {
 			if (!create) throw new DOMException('No such file', 'NotFoundError');
-			if (slowOpen) await new Promise(resolve => setTimeout(resolve, 30_000));
 			return { createWritable: async () => ({
 				async write(bytes: Uint8Array) {
 					if (stallMs && !stalled && written >= 16 * MIB) {
@@ -88,9 +83,7 @@ async function transfer({ route, stallMs = 0, slowOpen = false, deadLanes = [], 
 				close: async () => {}, abort: async () => {}
 			}) };
 		}
-	} as unknown as FileSystemDirectoryHandle, {
-		onRelayOffer: relayControl ? ({ lane }) => replaceLane(lane) : undefined
-	});
+	} as unknown as FileSystemDirectoryHandle);
 
 	const sender = new HostFileSender();
 	const errors: string[] = [];
@@ -99,20 +92,12 @@ async function transfer({ route, stallMs = 0, slowOpen = false, deadLanes = [], 
 		readyState: 'open', bufferedAmount: 0, bufferedAmountLowThreshold: 0, send, close: () => {}
 	}) as unknown as RTCDataChannel & { bufferedAmount: number };
 
-	let controlReceipts = 0;
 	const feedback = channel((wire) => {
-		if (JSON.parse(new TextDecoder().decode(wire.subarray(overhead))).type === 'rx_receipt') controlReceipts++;
 		setTimeout(() => jobs.push(sender.handleReceiverControlFrame(crypto, wire).catch((e) => errors.push(String(e)))), rttMs / 2);
 	});
 	const hostProbe = channel(() => {});
 	const probe = channel((data) => setTimeout(() => hostProbe.onmessage?.({ data } as unknown as MessageEvent), rttMs / 2));
-	if (relayControl) {
-		Object.assign(probe, { readyState: 'connecting' });
-		sender.useRelayRoute();
-		saver.useRelayRoute();
-	}
-	const echo = openRttEcho({ createDataChannel: () => probe } as unknown as RTCPeerConnection,
-		(totals) => saver.sendRelayReceipt(totals));
+	const echo = openRttEcho({ createDataChannel: () => probe } as unknown as RTCPeerConnection);
 
 	let duplicateBytes = 0;
 	const seen = new Set<number>();
@@ -121,7 +106,6 @@ async function transfer({ route, stallMs = 0, slowOpen = false, deadLanes = [], 
 	function lane(id: number, dead: boolean) {
 		let sent = 0;
 		let busyUntil = 0;
-		if (relayControl && dead) setTimeout(() => sender.detachLane(id), 220);
 		const dc = channel((wire) => {
 			sent += wire.length;
 			const lost = dead && sent > 4 * MIB / LANES.length;
@@ -148,13 +132,11 @@ async function transfer({ route, stallMs = 0, slowOpen = false, deadLanes = [], 
 	function replaceLane(id: number) {
 		setTimeout(() => {
 			if (done) return;
-			pairing.delete(id);
 			echo.resetLane(id);
-			sender.attachLane(id, pc, lane(id, false), crypto, relayControl);
+			sender.attachLane(id, pc, lane(id, false), crypto);
 		}, RECONNECT_MS);
 	}
-	for (const id of relayControl ? [1, 2] : LANES) sender.attachLane(id, pc, lane(id, deadLanes.includes(id)), crypto, relayControl);
-	if (relayControl) await saver.enableRelayLimits(feedback, crypto);
+	for (const id of LANES) sender.attachLane(id, pc, lane(id, deadLanes.includes(id)), crypto);
 
 	const file = {
 		stream: () => new ReadableStream<Uint8Array>({
@@ -167,25 +149,18 @@ async function transfer({ route, stallMs = 0, slowOpen = false, deadLanes = [], 
 	} as unknown as File;
 	const started = performance.now();
 	let done = 0;
-	const pairing = new Set<number>();
 	const sending = sender.sendFiles(pc, lane(0, false), crypto,
 		[{ fileId: 1, relativePath: 'big.bin', file, size: SIZE, mimeType: '' }], () => {}, {
-			dedicatedControlLane: true, rttChannel: relayControl ? null : hostProbe,
+			dedicatedControlLane: true, rttChannel: hostProbe,
 			onRequestLaneReplacement: (id) => {
-				if (relayControl) {
-					if (pairing.has(id)) return false;
-					pairing.add(id);
-					sender.detachLane(id);
-				}
 				replaced.push(id);
-				if (relayControl) void sender.sendRelayOffer({ lane: id, incarnation: replaced.length + 1, ticket: 'ab'.repeat(32) });
-				else replaceLane(id);
+				replaceLane(id);
 				return true;
 			}
 		}).catch((e) => errors.push(e.message)).then(() => { done = performance.now(); });
 	while (!done && performance.now() - started < 120_000) await vi.advanceTimersByTimeAsync(20);
 	await sending;
-	return { errors, intact, written, duplicateBytes, replaced, controlReceipts };
+	return { errors, intact, written, duplicateBytes, replaced };
 }
 
 afterEach(() => vi.useRealTimers());
@@ -207,23 +182,6 @@ it('sends receipts on arrival despite a late timer and flushes the last frame on
 	expect(totals).toEqual([100, 300]);
 	vi.advanceTimersByTime(20);
 	expect(totals).toEqual([100, 300, 400]);
-});
-
-it('waits out a 15 s disk stall with control and both bulk lanes on the WebSocket relay', async () => {
-	const result = await transfer({ route: 'relay-control', stallMs: 15_000 });
-	expect(result).toMatchObject({ errors: [], intact: true, written: SIZE, replaced: [], duplicateBytes: 0 });
-});
-
-it('survives repeated relay replacements while opening the destination takes 30 s', async () => {
-	const result = await transfer({ route: 'relay-control', slowOpen: true, deadLanes: [1, 2] });
-	expect(result).toMatchObject({ errors: [], intact: true, written: SIZE });
-	expect(result.replaced.length).toBeGreaterThan(2);
-	expect(result.duplicateBytes).toBeGreaterThan(0);
-});
-
-it('leaves the host ACK queue free of control receipts when the disk keeps up', async () => {
-	const result = await transfer({ route: 'relay-control' });
-	expect(result).toMatchObject({ errors: [], written: SIZE, controlReceipts: 0 });
 });
 
 describe.each(['direct', 'relay'] as const)('receiver disk on a %s path', (route) => {

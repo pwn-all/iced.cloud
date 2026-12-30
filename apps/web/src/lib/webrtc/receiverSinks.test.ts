@@ -3,7 +3,6 @@ import type { AsyncTransferSession } from '@lib/crypto/cryptoWorkerClient';
 import { holdTempFile, sweepStaleTempFiles } from './opfsTemp';
 import {
 	FLAG_FINAL_CHUNK,
-	FRAME_CONTROL,
 	FRAME_FILE_CHUNK,
 	FRAME_FILE_COMPLETE,
 	FRAME_MANIFEST,
@@ -173,23 +172,6 @@ describe('saving into a chosen folder', () => {
 		await rx.finish();
 		expect(dir.files.get('next.txt')).toBe('full');
 		await expect(rx.start()).rejects.toThrow('Duplicate manifest');
-	});
-
-	it('handles a replacement relay offer while an L0 chunk waits for the file to open', async () => {
-		const dir = new FakeDirectory();
-		const onRelayOffer = vi.fn();
-		const rx = receiver(dir, { 'file.txt': 'data' }, { onRelayOffer });
-		rx.saver.useRelayRoute();
-		await rx.start();
-		const chunk = rx.chunk();
-		const offer = { lane: 1, incarnation: 2, ticket: 'ab'.repeat(32) };
-		const control = rx.receive(FRAME_CONTROL, json({ type: 'relay_offer', ...offer }));
-		const finish = rx.finish();
-		await rx.saver.waitForLaneDecryptIdle(0);
-		expect(onRelayOffer).toHaveBeenCalledWith(offer);
-		expect(dir.files.size).toBe(0);
-		await Promise.all([chunk, control, finish]);
-		expect(dir.files.get('file.txt')).toBe('data');
 	});
 
 	it('keeps both files when two receivers save the same name at the same time', async () => {

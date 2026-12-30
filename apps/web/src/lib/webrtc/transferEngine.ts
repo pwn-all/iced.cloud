@@ -10,7 +10,6 @@ import type { AsyncSha256Handle, AsyncTransferSession } from '@lib/crypto/crypto
 import { type createBoundedSerialQueue, DEFAULT_HOST_CTRL_MAX_FRAMES } from './admissionGuards';
 import { isValidPublicId } from '@lib/crypto/p2pCrypto';
 import { delayedRelayLimit, relayPressure, updateRelayWindow, type RelayWindowState } from './relayWindow';
-import { isRelayOffer, type RelayOffer } from './relayLane';
 import { holdTempFile } from './opfsTemp';
 import { isIosDevice } from './wakeLock';
 import {
@@ -32,6 +31,7 @@ import {
 
 import {
 	CHUNK_PAYLOAD_BYTES,
+	DESKTOP_MAX_REORDER_BYTES,
 	DIRECT_COLD_HIGH_WATER,
 	DIRECT_COLD_PACING_BPS,
 	DIRECT_MAX_HIGH_WATER,
@@ -76,7 +76,6 @@ import {
 	decodeRttProbe,
 	decodeRxReceipt,
 	type ConnectionDetails,
-	type ConnectionTypeLabel,
 	type FileManifest,
 	type FileManifestEntry,
 	type HostSendOptions,
@@ -156,46 +155,17 @@ function supportsDirectFrames(pc: RTCPeerConnection): boolean {
 // Relay lanes keep their dedicated TURN UDP/TCP controllers. Tests of the
 // per-lane direct logic switch it off.
 export const directRateSettings = { enabled: true };
-// Paths at or below DIRECT_RATE_MAX_RTT_MS (initial ICE RTT) use the shared
-// controller. Above it, the per-lane windows still ramp SCTP associations
-// faster in the lab, so they keep that logic.
-/** Burst allowance for the shared direct pacer. Covers timer jitter without dumping a window. */
-// A WebSocket relay lane is an ordinary autotuned TCP connection. Keep about
-// 1 MiB in the browser queue. Its kernel and the proxies behind it accept far
-// more, so bufferedAmount says nothing about how fast a lane drains: on a
-// phone one lane ran at 0.5 MB/s next to one at 3 MB/s and queued 15 s of
-// data that held the whole file. Size each lane's window to its own rate.
-const RELAY_WS_HIGH_WATER = 1024 * 1024;
-const RELAY_WS_WINDOW_FRAMES = 1024;
-const RELAY_WS_START_FRAMES = 256;
-const RELAY_WS_MIN_FRAMES = 48;
-/** Frames sealed per worker call. Single frames protect the small sockets of WebRTC relays only. */
-const RELAY_WS_BATCH_FRAMES = 16;
-/** In-flight data per relay lane, in multiples of its delivery-rate x ACK-delay product. */
-const RELAY_WS_WINDOW_GAIN = 2;
 // Frames a cold long TCP relay lane may have unconfirmed before its first
 // delivery. It fits a stock relay's pinned 128 KiB socket buffer.
 const RELAY_START_FRAMES = 4;
 const DIRECT_PACE_BURST_MS = 4;
 const DIRECT_PACE_MAX_BURST_MS = 12;
 
-/** The route badge names the route of the file data. The control lane can stay on a direct one. */
-function shownRoute(connectionType: ConnectionTypeLabel, transportDetail: string | null, relayWs: boolean) {
-	return relayWs
-		? { connectionType: 'Secure Relay' as const, transportDetail: 'WebSocket' } : { connectionType, transportDetail };
-}
-
 const STRIPE_BLOCK_CHUNKS = 8; // ~128 KiB dynamic work-pull block per lane
 const CRYPTO_BATCH_CHUNKS = 4;
 const FAST_DIRECT_BATCH_CHUNKS = 8;
 const FAST_DIRECT_RATE = 16 * 1024 * 1024;
 const MOBILE_MAX_REORDER_BYTES = 4 * 1024 * 1024; // 4 MiB hard cap on mobile out-of-order buffer
-const DESKTOP_MAX_REORDER_BYTES = 8 * 1024 * 1024; // 8 MiB hard cap on desktop out-of-order buffer
-// Relay lanes are autotuned TCP connections. At 300-400 ms the credit and
-// reorder windows, not the path, bound them: 4 MiB in flight is ~6 MB/s.
-// A receiver raises both once its first relay lane pairs.
-const RELAY_MAX_REORDER_BYTES = 16 * 1024 * 1024;
-const RELAY_FLOW_CREDIT_BYTES = 16 * 1024 * 1024;
 const MAX_WIRE_FRAME_BYTES = 256 * 1024; // Hard receiver cap per incoming wire frame (anti-OOM)
 const MAX_QUEUED_RECEIVER_FRAMES = 4096; // Hard receiver cap on total queued encrypted/pending frames
 const QUEUED_WIRE_HEADROOM_BYTES = 512 * 1024; // Extra headroom over two credit windows
@@ -340,11 +310,6 @@ interface ActiveLane {
 	stunSamples?: number;
 	/** A long TCP relay lane has reached its feedback window after slow start on this path. */
 	relayStartDone?: boolean;
-	/** Lane over the server's WebSocket relay (relayLane.ts). TCP paces it. */
-	relayWs?: boolean;
-	relayPeakBps?: number;
-	relayMinAckMs?: number;
-	relayFilterAt?: number;
 }
 
 /**
@@ -395,7 +360,6 @@ export class HostFileSender {
 	private progressBaselineAt = 0;
 	private lastUniqueAuthAt = 0;
 	private lastContiguousAt = 0;
-	private lastControlAt = 0;
 	private manifestReady = false;
 	private peerSupportsDirectFrames = false;
 	private dedicatedControlLane = false;
@@ -405,8 +369,6 @@ export class HostFileSender {
 	private onRequestLaneReplacement?: (laneId: number, reason: string) => boolean | void;
 	private onPeerReady?: (peer: { relayWs: boolean }) => void;
 	private peerSupportsRelayWs = false;
-	private pendingRelayLimits: { credit: unknown; reorder: unknown } | null = null;
-	private relayLimitsApplied = false;
 	private controlDc: RTCDataChannel | null = null;
 	private controlSession: AsyncTransferSession | null = null;
 	private negotiatedMaxCreditBytes = INITIAL_FLOW_CREDIT_BYTES;
@@ -547,7 +509,7 @@ export class HostFileSender {
 
 	/** Direct UDP bulk lanes share `directCc`. Relay and TCP lanes keep their own controllers. */
 	private isDirectCcLane(lane: ActiveLane): boolean {
-		if (!directRateSettings.enabled || !this.directCcEnabled || lane.laneId === 0 || lane.relayWs) return false;
+		if (!directRateSettings.enabled || !this.directCcEnabled || lane.laneId === 0) return false;
 		const ct = this.laneRoute(lane).connectionType;
 		return (ct === 'Local network' || ct === 'Direct P2P') && !this.laneUsesTcp(lane);
 	}
@@ -735,14 +697,13 @@ export class HostFileSender {
 	}
 
 	private laneUsesTcp(lane: ActiveLane): boolean {
-		if (lane.relayWs) return false;
 		// v1 only signals the receiver's L0 TURN transport. Use it as a hint
 		// when the selected bulk pair actually has a remote relay leg.
 		return this.isTcpTurnRoute(this.laneRoute(lane), lane.path?.remoteRelay ?? true);
 	}
 
 	private async refreshLanePath(lane: ActiveLane): Promise<void> {
-		if (lane.polling || lane.closed || lane.relayWs) return;
+		if (lane.polling || lane.closed) return;
 		lane.polling = true;
 		try {
 			const path = await readConnectionPath(lane.pc);
@@ -1062,7 +1023,6 @@ export class HostFileSender {
 
 	private steadyLaneOutstandingLimit(lane: ActiveLane, fallbackOnly: boolean, delayCap = true): number {
 		const scale = this.negotiatedPayloadBytes === DIRECT_PAYLOAD_BYTES ? DIRECT_FRAME_SCALE : 1;
-		if (lane.relayWs) return this.relayWsWindow(lane);
 		if (lane.laneId === 0) return 256 / scale;
 		if (!fallbackOnly && this.isDirectCcLane(lane)) {
 			// One shared window across direct lanes for data that has left the
@@ -1148,12 +1108,11 @@ export class HostFileSender {
 		laneId: number,
 		pc: RTCPeerConnection,
 		dc: RTCDataChannel,
-		session: AsyncTransferSession,
-		relayWs = false
+		session: AsyncTransferSession
 	): boolean {
 		if (this.cancelled || laneId === 0 || dc.readyState !== 'open') return false;
 		// A late or replacement association cannot change the file's chunk indices.
-		if (this.negotiatedPayloadBytes === DIRECT_PAYLOAD_BYTES && !relayWs && !supportsDirectFrames(pc)) return false;
+		if (this.negotiatedPayloadBytes === DIRECT_PAYLOAD_BYTES && !supportsDirectFrames(pc)) return false;
 		const existing = this.lanes.get(laneId);
 		if (existing && !existing.closed) {
 			this.detachLane(laneId);
@@ -1204,15 +1163,7 @@ export class HostFileSender {
 				dc.removeEventListener('error', onDrop);
 			}
 		};
-		if (relayWs) {
-			this.usedRelayWs = true;
-			lane.relayWs = true;
-			lane.highWater = RELAY_WS_HIGH_WATER;
-			lane.pacingRateBps = 0;
-			lane.discardCeilingHw = RELAY_WS_HIGH_WATER;
-		}
 		this.lanes.set(laneId, lane);
-		if (relayWs) this.applyRelayLimits();
 		if (this.isDirectCcLane(lane)) this.syncDirectLanes();
 		void this.refreshLanePath(lane);
 		this.hasEverOpenedBulkLane = true;
@@ -1224,21 +1175,12 @@ export class HostFileSender {
 		return true;
 	}
 
-	/** Tell the receiver over the encrypted control lane how to join a relay lane. */
-	async sendRelayOffer(offer: { lane: number; incarnation: number; ticket: string }): Promise<boolean> {
-		return this.sendControlJson({ type: 'relay_offer', ...offer });
-	}
-
-	/** Sent again when the invitation changes. Older receivers ignore the room ID. */
+	/** Sent again when the invitation changes. */
 	async sendResumeTicket(ticket: string, roomId?: string): Promise<boolean> {
-		return this.sendControlJson({ type: 'resume_ticket', ticket, room_id: roomId });
-	}
-
-	private async sendControlJson(message: object): Promise<boolean> {
 		const dc = this.controlDc;
 		const session = this.controlSession;
 		if (!dc || !session || dc.readyState !== 'open' || this.cancelled) return false;
-		const payload = new TextEncoder().encode(JSON.stringify(message));
+		const payload = new TextEncoder().encode(JSON.stringify({ type: 'resume_ticket', ticket, room_id: roomId }));
 		const wire = await session.sealFrame(FRAME_CONTROL, 0, 0n, 0, payload);
 		if (dc.readyState !== 'open' || this.cancelled) return false;
 		dc.send(wire as unknown as ArrayBufferView<ArrayBuffer>);
@@ -1300,9 +1242,6 @@ export class HostFileSender {
 			}
 			this.lastZeroBulkReplaceReqAt = now;
 			this.onRequestLaneReplacement?.(laneId, 'all_bulk_lanes_lost');
-		} else if (lane.relayWs && !this.cancelled && !this.bulkDeliveryComplete()) {
-			// Relay transfers have no WebRTC scaler to replenish a lost lane.
-			this.onRequestLaneReplacement?.(laneId, 'relay_closed');
 		}
 		this.wakeAll();
 	}
@@ -1357,7 +1296,7 @@ export class HostFileSender {
 
 	/** Give WebRTC replacements four seconds before sharing their control channel with file data. */
 	isControlPlaneDedicated(): boolean {
-		if (!this.dedicatedControlLane || this.controlOnRelay) return false;
+		if (!this.dedicatedControlLane) return false;
 		if (this.getActiveBulkLaneCount() > 0) return true;
 		if (!this.hasEverOpenedBulkLane) return false;
 		if (this.zeroBulkLanesSince === 0) return true;
@@ -1372,139 +1311,27 @@ export class HostFileSender {
 	private shouldUseDirectFrames(route: ConnectionDetails, totalBytes: number): boolean {
 		// Keep the short-RTT fast start. Above it, adapt pacing and the
 		// outstanding window while keeping file offsets stable across lanes.
-		// Every receiver that can pair L0 over the relay supports 64 KiB frames.
-		return (this.manifestReady ? this.peerSupportsDirectFrames : this.controlOnRelay) &&
-			totalBytes >= (this.controlOnRelay ? ADAPTIVE_STRIPE_MIN_BYTES : DIRECT_FRAME_MIN_BYTES) &&
-			(this.usedRelayWs || ((route.connectionType === 'Local network' || route.connectionType === 'Direct P2P') &&
-				Number.isFinite(route.rttMs) && route.rttMs !== null && route.rttMs > 15)) &&
+		return this.manifestReady && this.peerSupportsDirectFrames && totalBytes >= DIRECT_FRAME_MIN_BYTES &&
+			(route.connectionType === 'Local network' || route.connectionType === 'Direct P2P') &&
+			Number.isFinite(route.rttMs) && route.rttMs !== null && route.rttMs > 15 &&
 			this.canUseDirectFrames();
 	}
 
 	private canUseDirectFrames(): boolean {
 		for (const lane of this.lanes.values()) {
-			if (lane.closed || lane.relayWs) continue;
+			if (lane.closed) continue;
 			if (!supportsDirectFrames(lane.pc)) return false;
 		}
 		return true;
 	}
 
-	// Like BBR: twice the lane's peak delivery rate times its lowest ACK
-	// delay. A lane that can go faster then doubles its rate every ACK cycle,
-	// at capacity it queues about one such product, and a slow lane holds
-	// only twice what it delivers per cycle. On a phone behind a tunnel the
-	// lowest ACK delay was 1.1-1.5 s, so no fixed time target fits.
-	private usedRelayWs = false;
-	/** The control lane runs over the WebSocket relay too. It takes frames of any size. */
-	private controlOnRelay = false;
-	useRelayRoute(): void {
-		this.usedRelayWs = this.controlOnRelay = true;
-	}
-
-	/** The relay ends a pair that carried nothing for a minute, for example during a pause. */
-	keepControlAlive(): Promise<boolean> {
-		return this.sendControlJson({ type: 'keepalive' });
-	}
-
-	private relayWsWindow(lane: ActiveLane): number {
-		const scale = this.negotiatedPayloadBytes === DIRECT_PAYLOAD_BYTES ? DIRECT_FRAME_SCALE : 1;
-		if (lane.lastAuthBytes <= lane.initialAuthBytes || lane.recentAuthRateBps <= 0) return RELAY_WS_START_FRAMES / scale;
-		const now = performance.now();
-		const dt = Math.max(0, (now - (lane.relayFilterAt ?? now)) / 1000);
-		lane.relayFilterAt = now;
-		// Peak decays 10% per second; the ACK floor may rise 2% per second.
-		lane.relayPeakBps = Math.max(lane.recentAuthRateBps, (lane.relayPeakBps ?? 0) * Math.pow(0.9, dt));
-		const ack = lane.ackP25Ms ?? lane.ackP50Ms;
-		if (ack !== null && ack > 0) {
-			lane.relayMinAckMs = Math.min(ack, (lane.relayMinAckMs ?? ack) * (1 + 0.02 * dt));
-		}
-		const minAckSec = Math.max(0.25, (lane.relayMinAckMs ?? 1000) / 1000);
-		let frames = Math.ceil(RELAY_WS_WINDOW_GAIN * lane.relayPeakBps * minAckSec / this.negotiatedPayloadBytes);
-		// Through proxies and tunnels a lane's throughput kept rising with
-		// in-flight data well past that product: on the phone two lanes
-		// moved 5.8 MB/s with 16 MiB in flight and 4.4 MB/s with the BBR
-		// window. The risk of a deep window is one lane falling behind its
-		// siblings, so a lane that keeps up may use an even share of credit.
-		// The first rate samples are far too low. Do not shrink the first window because of them
-		// while nothing queues up in the lane, or it takes the whole transfer to grow again.
-		if (lane.ackP50Ms === null || this.relayLaneIsPrompt(lane)) frames = Math.max(frames, RELAY_WS_START_FRAMES / scale);
-		if (this.relayLaneKeepsUp(lane)) {
-			frames = Math.max(frames, Math.floor(this.negotiatedMaxCreditBytes / this.relayWsLaneCount() / this.negotiatedPayloadBytes));
-		}
-		return Math.max(RELAY_WS_MIN_FRAMES / scale, Math.min(RELAY_WS_WINDOW_FRAMES / scale, frames));
-	}
-
-	private relayWsLaneCount(): number {
-		let n = 0;
-		for (const l of this.lanes.values()) if (l.relayWs && !l.closed && l.health === 'healthy') n++;
-		return Math.max(1, n);
-	}
-
-	// Within 60% of the fastest relay lane's rate and with ACKs at most
-	// 1.5 times (plus 300 ms) those of the quickest one.
-	private relayLaneKeepsUp(lane: ActiveLane): boolean {
-		let bestRate = 0;
-		for (const l of this.lanes.values()) {
-			if (l.relayWs && !l.closed && l.health === 'healthy') bestRate = Math.max(bestRate, l.recentAuthRateBps);
-		}
-		return lane.recentAuthRateBps >= 0.6 * bestRate && this.relayLaneIsPrompt(lane);
-	}
-
-	/** Whether it confirms about as early as its fastest sibling, so nothing queues up in it. */
-	private relayLaneIsPrompt(lane: ActiveLane): boolean {
-		if (lane.health !== 'healthy' || lane.ackP50Ms === null) return false;
-		let bestAck = Infinity;
-		for (const l of this.lanes.values()) {
-			if (l.relayWs && !l.closed && l.health === 'healthy' && l.ackP50Ms !== null) bestAck = Math.min(bestAck, l.ackP50Ms);
-		}
-		return lane.ackP50Ms <= 1.5 * bestAck + 300;
-	}
-
-	private bestRelayWsAckMs(): number {
-		let best = Infinity;
-		for (const lane of this.lanes.values()) {
-			if (lane.relayWs && !lane.closed && lane.health === 'healthy' && lane.ackP50Ms !== null) {
-				best = Math.min(best, lane.ackP50Ms);
-			}
-		}
-		return best;
-	}
-
-	private hasRelayLane(): boolean {
-		for (const lane of this.lanes.values()) if (lane.relayWs && !lane.closed) return true;
-		return false;
-	}
-
-	private applyRelayLimits(): void {
-		const pending = this.pendingRelayLimits;
-		if (!pending || !this.hasRelayLane()) return;
-		this.pendingRelayLimits = null;
-		this.relayLimitsApplied = true;
-		const credit = typeof pending.credit === 'number' && pending.credit > this.negotiatedMaxCreditBytes
-			? pending.credit : undefined;
-		const reorder = typeof pending.reorder === 'number' && pending.reorder > this.negotiatedMaxReorderBytes
-			? pending.reorder : undefined;
-		this.applyNegotiatedReceiverLimits(credit, reorder, true);
-		this.wakeAll();
-	}
-
-	private applyNegotiatedReceiverLimits(initialCreditBytes: unknown, maxReorderBytes: unknown, relay = this.hasRelayLane()): void {
-		// manifest_ready can arrive after relay_limits. Never lower them again.
-		if (this.relayLimitsApplied) {
-			if (typeof maxReorderBytes === 'number' && maxReorderBytes <= this.negotiatedMaxReorderBytes) maxReorderBytes = undefined;
-			if (typeof initialCreditBytes === 'number' && initialCreditBytes <= this.negotiatedMaxCreditBytes) initialCreditBytes = undefined;
-			relay = true;
-		}
+	private applyNegotiatedReceiverLimits(initialCreditBytes: unknown, maxReorderBytes: unknown): void {
 		if (typeof maxReorderBytes === 'number' && maxReorderBytes >= 512 * 1024) {
-			const clampedReorderBytes = Math.min(relay ? RELAY_MAX_REORDER_BYTES : DESKTOP_MAX_REORDER_BYTES,
-				Math.floor(maxReorderBytes));
-			this.negotiatedMaxReorderBytes = clampedReorderBytes;
+			this.negotiatedMaxReorderBytes = Math.min(DESKTOP_MAX_REORDER_BYTES, Math.floor(maxReorderBytes));
 			this.setPayloadBytes(this.negotiatedPayloadBytes);
 		}
 		if (typeof initialCreditBytes === 'number' && initialCreditBytes >= 1024 * 1024) {
-			const negotiatedCredit = Math.min(
-				relay ? RELAY_FLOW_CREDIT_BYTES : DESKTOP_FLOW_CREDIT_BYTES,
-				Math.floor(initialCreditBytes)
-			);
+			const negotiatedCredit = Math.min(DESKTOP_FLOW_CREDIT_BYTES, Math.floor(initialCreditBytes));
 			const delta = negotiatedCredit - this.negotiatedMaxCreditBytes;
 			this.negotiatedMaxCreditBytes = negotiatedCredit;
 			// The ordered channel may already have spent part of this window.
@@ -1721,7 +1548,6 @@ export class HostFileSender {
 			sack_base?: number;
 			sack_bitmap?: string;
 			lane_auth_bytes?: Record<string, number>;
-			lane_rx_bytes?: Record<string, number>;
 			relay_protocol?: string | null;
 			max_reorder_bytes?: number;
 			initial_credit_bytes?: number;
@@ -1737,12 +1563,6 @@ export class HostFileSender {
 		};
 
 		const now = performance.now();
-		this.lastControlAt = now;
-		if (msg.type === 'ping') {
-			void this.keepControlAlive().catch(() => {});
-			return;
-		}
-
 		if (msg.type === 'manifest_ready') {
 			if (this.manifestReady) return;
 			this.peerSupportsDirectFrames = msg.max_chunk_payload_bytes === DIRECT_PAYLOAD_BYTES;
@@ -1753,19 +1573,6 @@ export class HostFileSender {
 			this.peerSupportsRelayWs = msg.relay_ws === 1;
 			this.onPeerReady?.({ relayWs: this.peerSupportsRelayWs });
 			this.wakeAll();
-		} else if (msg.type === 'rx_receipt' && msg.lane_rx_bytes) {
-			// Batched control receipts are too coarse for the direct rate controller.
-			const totals = new Map<number, number>();
-			for (const [id, lane] of this.lanes) {
-				const bytes = msg.lane_rx_bytes[id];
-				if (id > 0 && lane.relayWs && Number.isSafeInteger(bytes) && bytes >= 0) totals.set(id, bytes);
-			}
-			this.onRxReceipt(totals);
-		} else if (msg.type === 'relay_limits') {
-			// The receiver raised its limits for relay lanes. Apply them once one
-			// is attached here; it can pair on the receiver first.
-			this.pendingRelayLimits = { credit: msg.initial_credit_bytes, reorder: msg.max_reorder_bytes };
-			this.applyRelayLimits();
 		} else if (msg.type === 'credit' || msg.type === 'progress') {
 			this.ctrlFramesReceived += 1;
 			if (msg.type === 'credit' && typeof msg.bytes === 'number' && msg.bytes > 0) {
@@ -2166,7 +1973,7 @@ export class HostFileSender {
 
 	private hasDeliveringSibling(owner: ActiveLane, since: number): boolean {
 		for (const other of this.lanes.values()) {
-			if (other !== owner && !other.frontierProbe && (other.laneId > 0 || other.relayWs) && !other.closed && !other.draining &&
+			if (other !== owner && !other.frontierProbe && other.laneId > 0 && !other.closed && !other.draining &&
 				other.health === 'healthy' && other.dc.readyState === 'open' &&
 				other.lastAuthBytes > other.initialAuthBytes &&
 				other.lastAuthProgressAt > Math.max(since, other.pathStartedAt)) return true;
@@ -2254,7 +2061,7 @@ export class HostFileSender {
 		let deliveringLanes = 0;
 		for (const lane of this.lanes.values()) {
 			if (
-				(lane.laneId > 0 || lane.relayWs) &&
+				lane.laneId > 0 &&
 				!lane.closed &&
 				!lane.draining &&
 				lane.health !== 'quarantined' &&
@@ -2298,7 +2105,7 @@ export class HostFileSender {
 			const delivering = lane.lastAuthBytes > lane.initialAuthBytes && nowMs - lane.lastAuthProgressAt <= 2_500;
 			const hasOtherDelivering = deliveringLanes > (delivering ? 1 : 0);
 			const otherHealthyBulkCount =
-				this.getActiveBulkLaneCount() + Number(this.controlOnRelay) - (lane.health !== 'quarantined' ? 1 : 0);
+				this.getActiveBulkLaneCount() - (lane.health !== 'quarantined' ? 1 : 0);
 			const effectiveQuarantineMs = Math.max(4 * frameMs,
 				otherHealthyBulkCount > 0 ? quarantineThresholdMs : soloDeadThresholdMs);
 
@@ -2352,7 +2159,7 @@ export class HostFileSender {
 							this.laneRoute(lane).connectionType === 'Direct P2P'
 								? DIRECT_MIN_HIGH_WATER
 								: RELAY_MIN_HIGH_WATER;
-						if (!lane.relayWs) lane.highWater = Math.min(lane.highWater, Math.max(minHw, Math.floor(lane.highWater * 0.75)));
+						lane.highWater = Math.min(lane.highWater, Math.max(minHw, Math.floor(lane.highWater * 0.75)));
 					}
 					// A slow lane can have a full buffer and an old gap while still delivering.
 					// Rescue the gap early, but only quarantine after sustained delivery silence.
@@ -2453,12 +2260,9 @@ export class HostFileSender {
 		if (this.outstandingChunks.size > 0 && (anyImpaired || nearReorderPressure || atEof)) {
 			const impairedCandidates: OutstandingChunkRecord[] = [];
 			const healthyGapCandidates: OutstandingChunkRecord[] = [];
-			const relayAckBestMs = this.bestRelayWsAckMs();
 			for (const rec of this.outstandingChunks.values()) {
 				if (rec.fileId !== currentFileId) continue;
 				if (this.retryKeys.has(rec.key) || this.hasArrived(rec)) continue;
-				// L0 must drain before FileComplete can arrive. A lost L0 ends the attempt.
-				if (this.controlOnRelay && rec.lastLaneId === 0) continue;
 				const owner = this.lanes.get(rec.lastLaneId);
 				if (owner?.health === 'suspect' && rec.chunkIndex >= this.receiverContiguousChunkIndex + 4) continue;
 				if (owner && !owner.closed && owner.health === 'healthy' &&
@@ -2481,21 +2285,16 @@ export class HostFileSender {
 				const rtt = Math.max(controlRtt, owner?.minRttMs ?? 0);
 				const rescueCooldownMs = Math.max(900, Math.min(2_500, rtt * 4));
 				const ageMs = nowMs - rec.lastSentAt;
-				// A healthy relay lane is one ordered TCP stream: its frames are
-				// queued, not lost. A copy would only add to the same queue,
-				// unless that queue is far behind the fastest relay lane.
-				const orderedHealthy = !ownerImpaired && owner?.relayWs === true &&
-					ageMs < Math.max(2_000, 3 * relayAckBestMs);
 				// Repeating speculative copies fills a slow receiver's queue and keeps
 				// resetting the send time used to detect a stalled lane.
-				if (ownerImpaired || (atEof && !orderedHealthy && rec.attempts === 1)) {
+				if (ownerImpaired || (atEof && rec.attempts === 1)) {
 					const cooldown = ownerImpaired
 						? rescueCooldownMs
 						: Math.max(1_000, Math.min(3_500, rtt * 4 + ownerDrainMs * 0.8));
 					if (ageMs >= cooldown) {
 						impairedCandidates.push(rec);
 					}
-				} else if (!orderedHealthy && nearReorderPressure && rec.chunkIndex < this.receiverContiguousChunkIndex + 4) {
+				} else if (nearReorderPressure && rec.chunkIndex < this.receiverContiguousChunkIndex + 4) {
 					const healthyCooldown = Math.max(1_800, Math.min(6_000, rtt * 5 + ownerDrainMs * 1.15));
 					if (ageMs >= healthyCooldown) {
 						healthyGapCandidates.push(rec);
@@ -2582,7 +2381,6 @@ export class HostFileSender {
 			) {
 				break;
 			}
-			if (targetLane.relayWs && this.outstandingChunks.count(targetLane.laneId) >= this.getLaneOutstandingLimit(targetLane)) break;
 			const nextItem = this.retryChunks[0];
 			const nextWireBytes = nextItem.bytes.byteLength + FRAME_WIRE_OVERHEAD_BYTES;
 			if (!this.laneCanAdmitWire(targetLane, retryHighWater, nextWireBytes)) {
@@ -2679,8 +2477,7 @@ export class HostFileSender {
 					true,
 					this.negotiatedPayloadBytes + FRAME_WIRE_OVERHEAD_BYTES,
 					true,
-					// Repeating a full WebSocket window before evacuation can overflow a stalled receiver.
-					!this.hasRelayLane()
+					true
 				);
 				if (retryLane && await this.drainRetriesOnLane(retryLane, retryHw, Math.floor(retryHw / 2))) continue;
 				if (this.retryChunks.length && !this.completedFileAckSet.has(fileId)) {
@@ -3024,7 +2821,7 @@ export class HostFileSender {
 				lane.session.getTxControlSeq() >= REKEY_TRIGGER_SEQ)) continue;
 
 			const outCnt = this.outstandingChunks.count(lane.laneId);
-			if ((lane.relayWs || (!ignoreOutCap && lane.laneId > 0)) && outCnt >= this.getLaneOutstandingLimit(lane)) {
+			if (!ignoreOutCap && lane.laneId > 0 && outCnt >= this.getLaneOutstandingLimit(lane)) {
 				continue;
 			}
 
@@ -3047,14 +2844,14 @@ export class HostFileSender {
 			if (best.early) return bestSuspect;
 			// Under elevated reorder pressure (>=70% lead), avoid assigning NEW work to a heavily skewed lane
 			// if its delivery estimate exceeds the fastest sibling by > 1 base RTT (let it drain cleanly!).
-			if (leadRatio >= 0.7 && healthyCandidates.length === 1 && !ignoreOutCap && (allowSecondary || !this.controlOnRelay)) {
+			if (leadRatio >= 0.7 && healthyCandidates.length === 1 && !ignoreOutCap) {
 				// Check if a faster healthy sibling exists (even if temporarily paced/busy) so we don't freeze lead!
 				let bestActiveSiblingScore = Infinity;
 				let medianBaseRttSec = best.baseRttSec;
 				const rtts: number[] = [];
 				for (const other of this.lanes.values()) {
 					if (
-						(other.laneId === 0 && !other.relayWs) ||
+						other.laneId === 0 ||
 						other.laneId === best.lane.laneId ||
 						other.closed ||
 						other.draining ||
@@ -3202,16 +2999,13 @@ export class HostFileSender {
 				this.directCcDecided = true;
 			}
 		}
-		let watermarks = this.controlOnRelay
-			? { high: RELAY_WS_HIGH_WATER, low: RELAY_WS_HIGH_WATER / 2 }
-			: getBackpressureWatermarks(cachedConn.connectionType);
+		let watermarks = getBackpressureWatermarks(cachedConn.connectionType);
 		this.currentHighWater = watermarks.high;
 
 		const initNow = performance.now();
 		const onPrimaryLow = () => this.wakeAll();
 		const primaryLane: ActiveLane = {
 			laneId: 0,
-			relayWs: this.controlOnRelay,
 			pc,
 			dc,
 			session,
@@ -3235,8 +3029,8 @@ export class HostFileSender {
 			ackP50Ms: null,
 			fullBufStrikes: 0,
 			packetsDiscardedOnSend: 0,
-			discardCeilingHw: this.controlOnRelay ? RELAY_WS_HIGH_WATER : RELAY_MAX_HIGH_WATER,
-			pacingRateBps: this.controlOnRelay ? 0 : RELAY_TCP_INIT_PACING_BPS,
+			discardCeilingHw: RELAY_MAX_HIGH_WATER,
+			pacingRateBps: RELAY_TCP_INIT_PACING_BPS,
 			nextSendAllowedAt: initNow,
 			lastPacingAdjustAt: initNow,
 			reservedWireBytes: 0,
@@ -3312,7 +3106,6 @@ export class HostFileSender {
 			}
 		}
 
-		let earlyRelay = false;
 		if (!resumePlan) {
 			chunkPayloadBytes = this.computeSafeChunkPayloadBytes(pc);
 			const manifestBytes = encodeManifest(files);
@@ -3339,17 +3132,15 @@ export class HostFileSender {
 			const firstBatch = Math.max(MAX_UNACKED_FRAMES, 1 + Math.ceil(SMALL_FILE_BYTES / chunkPayloadBytes));
 			const fitsQueue = Number(mIdx) + 2 + firstBatch <= MAX_QUEUED_RECEIVER_FRAMES;
 			const needsLimits = this.dedicatedControlLane || totalBytes >= DIRECT_FRAME_MIN_BYTES ||
-				(totalBytes >= ADAPTIVE_STRIPE_MIN_BYTES && (this.controlOnRelay || !fitsQueue || files.some(f => f.size > SMALL_FILE_BYTES)));
-			earlyRelay = this.controlOnRelay && fitsQueue && needsLimits &&
-				!options?.expectResumeRequest && !options?.rejectResume;
-			if (!earlyRelay && needsLimits) {
+				(totalBytes >= ADAPTIVE_STRIPE_MIN_BYTES && (!fitsQueue || files.some(f => f.size > SMALL_FILE_BYTES)));
+			if (needsLimits) {
 				await this.waitForManifestReady(dc);
 			}
 			if (this.cancelled) return;
 		}
 
 		if (this.dedicatedControlLane) {
-			if (!this.controlOnRelay) await this.waitForFirstBulkLane(dc, 8_000);
+			await this.waitForFirstBulkLane(dc, 8_000);
 			if (this.cancelled) return;
 			this.startRttPings(options?.rttChannel);
 		}
@@ -3457,7 +3248,7 @@ export class HostFileSender {
 				const confirmedRate = hasReceiverFeedback ? cur : 0;
 				const activeDataCount = Math.max(1, this.getActiveLaneCount());
 				const tcpTurn = this.isTcpTurnRoute(cachedConn);
-				const targetMarks = this.controlOnRelay ? watermarks : getBackpressureWatermarks(
+				const targetMarks = getBackpressureWatermarks(
 					cachedConn.connectionType,
 					confirmedRate,
 					cachedConn.rttMs,
@@ -3527,7 +3318,7 @@ export class HostFileSender {
 				this.syncDirectLanes();
 				for (const lane of this.lanes.values()) {
 					if (lane.laneId === 0 || lane.closed || lane.draining || lane.health !== 'healthy') continue;
-					if (this.isDirectCcLane(lane) || lane.relayWs) continue;
+					if (this.isDirectCcLane(lane)) continue;
 					const route = this.laneRoute(lane);
 					const tcpTurn = this.laneUsesTcp(lane);
 					const isDirectConn = route.connectionType === 'Local network' || route.connectionType === 'Direct P2P';
@@ -3732,7 +3523,7 @@ export class HostFileSender {
 							? `,q=${Math.round((l.dc.bufferedAmount / l.recentAuthRateBps) * 1000)}ms`
 							: '';
 					const stunTag = l.stunAvgMs !== undefined ? `,stun=${Math.round(l.stunAvgMs)}ms#${l.stunSamples ?? 0}` : '';
-					const pathTag = l.relayWs ? ',path=ws-relay' : stunTag + (l.path ? `,path=${this.laneUsesTcp(l) ? 'tcp-turn' :
+					const pathTag = stunTag + (l.path ? `,path=${this.laneUsesTcp(l) ? 'tcp-turn' :
 						l.path.details.connectionType === 'Secure Relay' ? 'turn' : 'direct'}#${l.pathEpoch}` : '');
 					const startWin = this.relayStartWindow(l);
 					const windowTag = startWin !== null && outCap === startWin ? ',win=start'
@@ -3775,7 +3566,8 @@ export class HostFileSender {
 				currentFileName: activeFileName,
 				filesCompleted,
 				totalFiles: files.length,
-				...shownRoute(cachedConn.connectionType, transportLabel, this.usedRelayWs),
+				connectionType: cachedConn.connectionType,
+				transportDetail: transportLabel,
 				rttMs: cachedConn.rttMs,
 				activeLanes: this.getActiveLaneCount(),
 				senderBufferedBytes: buffered,
@@ -3797,7 +3589,8 @@ export class HostFileSender {
 			currentFileName: activeFileName,
 			filesCompleted,
 			totalFiles: files.length,
-			...shownRoute(cachedConn.connectionType, this.resolveTransportLabel(cachedConn), this.usedRelayWs),
+			connectionType: cachedConn.connectionType,
+			transportDetail: this.resolveTransportLabel(cachedConn),
 			rttMs: cachedConn.rttMs,
 			activeLanes: this.getActiveLaneCount(),
 			senderBufferedBytes: 0,
@@ -3817,9 +3610,6 @@ export class HostFileSender {
 		let transferCompleted = false;
 		try {
 			const relayPeers: ActiveLane[] = [];
-			// Even at 64 KiB, the cold relay window fits mobile credit alongside a queued manifest.
-			const availableCredit = () => earlyRelay && !this.manifestReady
-				? 64 * chunkPayloadBytes - queuedBytes : this.flowCreditBytes;
 			const waitForSchedulerCapacity = async (
 				fileId: number,
 				chunkIdx: number,
@@ -3881,7 +3671,7 @@ export class HostFileSender {
 						}
 					}
 
-					const hasCredit = availableCredit() >= payloadLen;
+					const hasCredit = this.flowCreditBytes >= payloadLen;
 					const withinReorder = !trackOrder || reorderLead < this.negotiatedMaxReorderChunks;
 					const allowSecondary = allowBulk && this.manifestReady;
 					const dedicatedCtrl = allowSecondary && this.isControlPlaneDedicated();
@@ -3903,7 +3693,7 @@ export class HostFileSender {
 						!(preferredLane.laneId === 0 && dedicatedCtrl) &&
 						(preferredLane.laneId === 0 || allowSecondary) &&
 						(preferredLane.laneId === 0 || nowMs >= preferredLane.nextSendAllowedAt) &&
-						((preferredLane.laneId === 0 && !preferredLane.relayWs) ||
+						(preferredLane.laneId === 0 ||
 							this.outstandingChunks.count(preferredLane.laneId) <
 								this.getLaneOutstandingLimit(preferredLane)) &&
 						this.laneCanAdmitWire(
@@ -3941,7 +3731,7 @@ export class HostFileSender {
 						let anyOutBlocked = false;
 						for (const cand of this.lanes.values()) {
 							if (
-								(cand.laneId > 0 || cand.relayWs) &&
+								cand.laneId > 0 &&
 								!cand.closed &&
 								!cand.draining &&
 								cand.health === 'healthy' &&
@@ -4046,7 +3836,6 @@ export class HostFileSender {
 
 				if (this.cancelled) return false;
 				if (lane.closed || lane.dc.readyState !== 'open') {
-					if (lane.laneId === 0 && lane.relayWs) throw new Error('Primary DataChannel closed during transfer.');
 					// Lane closed mid-encrypt -> record in outstandingChunks & requeue cleanly (credit already reserved!)
 					const now = performance.now();
 					for (const b of batch) {
@@ -4126,16 +3915,13 @@ export class HostFileSender {
 				let bytesRemaining = Math.max(0, item.size - startOffset);
 				// A resumed file with a tiny tail can still take minutes to close.
 				const frames = 1 + Math.max(1, Math.ceil(item.size / chunkPayloadBytes));
-				// A late relay_limits can share the control queue with file ACKs.
-				const budget = MAX_UNACKED_FRAMES - Number(this.dedicatedControlLane && !this.relayLimitsApplied);
 				// Fit two files in the ACK window without tying the folder to one slow SCTP association.
-				const orderedLimit = Math.min((Math.floor(budget / 2) - 1) * chunkPayloadBytes,
-					this.controlOnRelay ? Infinity :
-					this.hasRelayLane() || (cachedConn.rttMs ?? 0) > SHORT_DIRECT_RTT_MS ? SMALL_FILE_BYTES : 1024 * 1024);
+				const orderedLimit = Math.min((Math.floor(MAX_UNACKED_FRAMES / 2) - 1) * chunkPayloadBytes,
+					(cachedConn.rttMs ?? 0) > SHORT_DIRECT_RTT_MS ? SMALL_FILE_BYTES : 1024 * 1024);
 				orderedRun = this.dedicatedControlLane && item.size <= orderedLimit &&
 					(orderedRun || files[index + 1]?.size <= orderedLimit);
 				// A bulk lane could overtake the last FileComplete on L0.
-				while (unackedFiles.length && (unackedFrames + frames > budget ||
+				while (unackedFiles.length && (unackedFrames + frames > MAX_UNACKED_FRAMES ||
 					(this.dedicatedControlLane && !orderedRun))) {
 					const oldest = unackedFiles.shift()!;
 					await this.waitForFileCompleteAck(dc, oldest.fileId, watermarks.high, watermarks.low, oldest.size);
@@ -4152,7 +3938,7 @@ export class HostFileSender {
 
 				if (startOffset < item.size || (item.size === 0 && !isResumedFile)) {
 					const sourceBlob = startOffset > 0 ? item.file.slice(startOffset) : item.file;
-					const reader = (this.usedRelayWs || this.isTcpTurnRoute(cachedConn) || (cachedConn.rttMs ?? 0) > LOSSY_DIRECT_RTT_MS) &&
+					const reader = (this.isTcpTurnRoute(cachedConn) || (cachedConn.rttMs ?? 0) > LOSSY_DIRECT_RTT_MS) &&
 						sourceBlob.size >= 4 * 1024 * 1024 &&
 						typeof sourceBlob.arrayBuffer === 'function' && typeof sourceBlob.slice === 'function'
 						? relayFileReader(sourceBlob, chunkPayloadBytes)
@@ -4194,13 +3980,11 @@ export class HostFileSender {
 							);
 
 							const route = this.laneRoute(chosen);
-							const wsBatch = chosen.relayWs
-								? RELAY_WS_BATCH_FRAMES / (chunkPayloadBytes === DIRECT_PAYLOAD_BYTES ? DIRECT_FRAME_SCALE : 1) : 0;
-							const relay = !wsBatch && route.connectionType === 'Secure Relay';
+							const relay = route.connectionType === 'Secure Relay';
 							const highRttDirect = route.connectionType === 'Direct P2P' && (route.rttMs ?? 0) >= 40;
 							if (blockRemaining <= 0 || chosen !== currentBlockLane || relay) {
 								const stripe = highRttDirect ? 4 : STRIPE_BLOCK_CHUNKS;
-								blockRemaining = wsBatch || (relay ? 1 : chunkPayloadBytes === DIRECT_PAYLOAD_BYTES ? stripe / DIRECT_FRAME_SCALE : stripe);
+								blockRemaining = relay ? 1 : chunkPayloadBytes === DIRECT_PAYLOAD_BYTES ? stripe / DIRECT_FRAME_SCALE : stripe;
 							}
 							// Strict wire-size admission: NEVER overshoot the chosen lane's own highWater!
 							const laneHw = chosen.laneId > 0 ? chosen.highWater : watermarks.high;
@@ -4221,35 +4005,34 @@ export class HostFileSender {
 								this.outstandingChunks.size > 0 ||
 								this.isControlPlaneDedicated();
 							const reorderRoom = !trackOrder
-								? wsBatch || CRYPTO_BATCH_CHUNKS
+								? CRYPTO_BATCH_CHUNKS
 								: Math.max(
 										1,
 										this.negotiatedMaxReorderChunks -
 											(chunkIndex - this.receiverContiguousChunkIndex)
 									);
-							const creditChunks = Math.max(1, Math.floor(availableCredit() / chunkPayloadBytes));
+							const creditChunks = Math.max(1, Math.floor(this.flowCreditBytes / chunkPayloadBytes));
 							const availChunks = Math.floor((pendingBuf.byteLength - pendingOffset) / chunkPayloadBytes);
 							// On Secure Relay (TURN TCP/TLS & TURN UDP) OR any cold bulk lane (before first confirmed delivery),
 							// emit 1 frame per send step; on warmed WAN Direct P2P (>=40ms RTT) cap at 2 frames.
 							const isChosenCold = chosen.laneId > 0 && chosen.lastAuthBytes <= chosen.initialAuthBytes;
 							const outRoomChunks =
-								chosen.laneId > 0 || chosen.relayWs
+								chosen.laneId > 0
 									? Math.max(
 											1,
 											this.getLaneOutstandingLimit(chosen) -
 												this.outstandingChunks.count(chosen.laneId)
 										)
 									: CRYPTO_BATCH_CHUNKS;
-							const batchCap = wsBatch ? wsBatch
-								: relay || isChosenCold
-									? 1
-									: highRttDirect
-										? chosen.pacingRateBps >= 4 * 1024 * 1024
-											? 2
-											: 1
-										: this.ctrlFramesReceived > 0
-											? this.directBatchLimit(chosen)
-											: 2;
+							const batchCap = relay || isChosenCold
+								? 1
+								: highRttDirect
+									? chosen.pacingRateBps >= 4 * 1024 * 1024
+										? 2
+										: 1
+									: this.ctrlFramesReceived > 0
+										? this.directBatchLimit(chosen)
+										: 2;
 							const groupSize = Math.min(1 + relayPeers.length, reorderRoom, creditChunks, availChunks);
 							const maxBatch = groupSize > 1 ? groupSize : Math.min(
 								batchCap,
@@ -4423,7 +4206,8 @@ export class HostFileSender {
 			currentFileName: '',
 			filesCompleted,
 			totalFiles: files.length,
-			...shownRoute(connDetails.connectionType, this.resolveTransportLabel(connDetails), this.usedRelayWs),
+			connectionType: connDetails.connectionType,
+			transportDetail: this.resolveTransportLabel(connDetails),
 			rttMs: connDetails.rttMs,
 			activeLanes: this.getActiveLaneCount(),
 			postQuantumActive: true,
@@ -4514,8 +4298,8 @@ export class ReceiverFileSaver {
 	// Multi-lane bounded reorder buffer (strictly byte-bounded to protect mobile RAM)
 	private reorderMap = new Map<number, Uint8Array>();
 	private reorderBytes = 0;
-	private maxReorderBytes = MOBILE_MAX_REORDER_BYTES;
-	private initialCreditBytes = MOBILE_FLOW_CREDIT_BYTES;
+	private readonly maxReorderBytes: number;
+	private readonly initialCreditBytes: number;
 	private pendingFileCompleteId = 0;
 
 	private creditAccumBytes = 0;
@@ -4548,7 +4332,6 @@ export class ReceiverFileSaver {
 	private pendingDecryptCount = 0;
 	private queuedWireBytes = 0;
 	private queuedFrameCount = 0;
-	private bulkReceiptPending = false;
 
 	// Per-lane decrypt queues run in parallel in Crypto Worker; sinkQueue serializes file/reorder state
 	private laneDecryptQueues = new Map<number, Promise<void>>();
@@ -4561,15 +4344,7 @@ export class ReceiverFileSaver {
 	private createSha256?: () => Promise<AsyncSha256Handle>;
 	private onResumeTicket?: (ticket: string, roomId: string | null) => void;
 	private onResumeState?: (accepted: boolean, checkpoint: ResumeCheckpoint | null) => void;
-	private onRelayOffer?: (offer: RelayOffer) => void;
 	private onRenamed?: (original: string, saved: string) => void;
-	private relayLimits = false;
-	private relayRoute = false;
-	useRelayRoute(): void {
-		this.relayRoute = this.relayLimits = true;
-		this.setWindow();
-	}
-
 
 	constructor(
 		dirHandle: FileSystemDirectoryHandle | null,
@@ -4577,8 +4352,6 @@ export class ReceiverFileSaver {
 			createSha256?: () => Promise<AsyncSha256Handle>;
 			onResumeTicket?: (ticket: string, roomId: string | null) => void;
 			onResumeState?: (accepted: boolean, checkpoint: ResumeCheckpoint | null) => void;
-			/** Join a bulk lane over the server's WebSocket relay (relayLane.ts). */
-			onRelayOffer?: (offer: RelayOffer) => void;
 			/** A file got another path in the chosen folder than the sender gave it. */
 			onRenamed?: (original: string, saved: string) => void;
 		}
@@ -4589,17 +4362,10 @@ export class ReceiverFileSaver {
 		this.createSha256 = opts?.createSha256;
 		this.onResumeTicket = opts?.onResumeTicket;
 		this.onResumeState = opts?.onResumeState;
-		this.onRelayOffer = opts?.onRelayOffer;
 		this.onRenamed = opts?.onRenamed;
-		this.setWindow();
-	}
-
-	private setWindow(): void {
 		const isMobile = isMobileDevice();
-		this.maxReorderBytes = this.relayRoute ? RELAY_MAX_REORDER_BYTES
-			: isMobile ? MOBILE_MAX_REORDER_BYTES : DESKTOP_MAX_REORDER_BYTES;
-		this.initialCreditBytes = this.relayRoute ? RELAY_FLOW_CREDIT_BYTES
-			: isMobile ? MOBILE_FLOW_CREDIT_BYTES : DESKTOP_FLOW_CREDIT_BYTES;
+		this.maxReorderBytes = isMobile ? MOBILE_MAX_REORDER_BYTES : DESKTOP_MAX_REORDER_BYTES;
+		this.initialCreditBytes = isMobile ? MOBILE_FLOW_CREDIT_BYTES : DESKTOP_FLOW_CREDIT_BYTES;
 	}
 
 	private clearControlFeedbackTimer(): void {
@@ -4715,8 +4481,6 @@ export class ReceiverFileSaver {
 			await this.flushDiskBatch();
 			const cp = await this.getResumeCheckpoint();
 			if (!cp) return null;
-			this.relayLimits = this.relayRoute = false;
-			this.setWindow();
 			this.suspended = true;
 			return cp;
 		} catch (err) {
@@ -4738,9 +4502,6 @@ export class ReceiverFileSaver {
 		const payload = new TextEncoder().encode(
 			JSON.stringify({
 				type: 'resume_request',
-				// A WebRTC checkpoint can already fill the negotiated SCTP message.
-				max_chunk_payload_bytes: this.relayRoute && cp.byteOffset === 0 && cp.expectedChunkIndex === 0
-					? DIRECT_PAYLOAD_BYTES : undefined,
 				// A partial prefix contains only full frames. A final short frame
 				// needs large geometry only if its index differs from legacy v1.
 				chunk_payload_bytes: cp.byteOffset > cp.expectedChunkIndex * CHUNK_PAYLOAD_BYTES
@@ -4891,14 +4652,12 @@ export class ReceiverFileSaver {
 		}
 		const reservedBytes = wire.byteLength;
 		this.queuedFrameCount += 1;
-		if (laneId > 0) this.bulkReceiptPending = true;
 		this.queuedWireBytes += reservedBytes;
 		let released = false;
 		const releaseBudget = () => {
 			if (released) return;
 			released = true;
 			this.queuedFrameCount = Math.max(0, this.queuedFrameCount - 1);
-			if (!this.queuedFrameCount) this.bulkReceiptPending = false;
 			this.queuedWireBytes = Math.max(0, this.queuedWireBytes - reservedBytes);
 		};
 
@@ -4906,18 +4665,11 @@ export class ReceiverFileSaver {
 		this.activePrimarySession = primarySession;
 		this.pendingDecryptCount += 1;
 
-		let bypassDisk = false;
 		const prevDecrypt = this.laneDecryptQueues.get(laneId) ?? Promise.resolve();
 		const decryptJob = prevDecrypt.then(async () => {
 			if (this.aborted || this.suspending) return null;
 			try {
-				const opened = await laneSession.openFrame(wire, { transferOwnership: true });
-				if (this.relayRoute && laneId === 0 && opened.header.frame_type === FRAME_CONTROL) {
-					// Replacement offers can expire behind a disk write. Resume decisions still need the sink in order.
-					const { type } = JSON.parse(new TextDecoder().decode(opened.plaintext));
-					bypassDisk = type === 'relay_offer' || type === 'resume_ticket' || type === 'keepalive';
-				}
-				return opened;
+				return await laneSession.openFrame(wire, { transferOwnership: true });
 			} catch (err) {
 				this.aborted = true;
 				this.clearControlFeedbackTimer();
@@ -4962,7 +4714,6 @@ export class ReceiverFileSaver {
 						releaseBudget();
 					}
 				};
-				if (bypassDisk) return handle();
 				const next = this.sinkQueue.then(handle);
 				this.sinkQueue = next.catch(() => {});
 				return next;
@@ -5053,25 +4804,6 @@ export class ReceiverFileSaver {
 		}
 	}
 
-	/** Raise the in-flight limits once a relay lane carries data (see RELAY_MAX_REORDER_BYTES). */
-	async enableRelayLimits(primaryDc: RTCDataChannel, primarySession: AsyncTransferSession): Promise<void> {
-		if (this.relayLimits || this.aborted) return;
-		this.relayLimits = true;
-		this.maxReorderBytes = Math.max(this.maxReorderBytes, RELAY_MAX_REORDER_BYTES);
-		this.initialCreditBytes = Math.max(this.initialCreditBytes, RELAY_FLOW_CREDIT_BYTES);
-		try {
-			await this.sendPrimaryControlJson(primaryDc, primarySession, {
-				type: 'relay_limits',
-				initial_credit_bytes: this.initialCreditBytes,
-				max_reorder_bytes: this.maxReorderBytes
-			});
-		} catch (err) {
-			// Let the next relay lane announce them again.
-			this.relayLimits = false;
-			throw err;
-		}
-	}
-
 	private sendPrimaryControlJson(
 		primaryDc: RTCDataChannel,
 		primarySession: AsyncTransferSession,
@@ -5094,20 +4826,6 @@ export class ReceiverFileSaver {
 		});
 		this.controlSendQueue = job.catch(() => {});
 		return job;
-	}
-
-	/** The host answers at once. If nothing comes after this, the connection hangs. */
-	askForSign(): void {
-		if (!this.activePrimaryDc || !this.activePrimarySession) return;
-		void this.sendPrimaryControlJson(this.activePrimaryDc, this.activePrimarySession, { type: 'ping' }).catch(() => {});
-	}
-
-	sendRelayReceipt(totals: Record<string, number>): void {
-		const dc = this.activePrimaryDc;
-		const session = this.activePrimarySession;
-		// After the bulk ACK, ordered files can use every slot in the host control queue.
-		if (!this.relayLimits || !this.bulkReceiptPending || !dc || !session) return;
-		void this.sendPrimaryControlJson(dc, session, { type: 'rx_receipt', lane_rx_bytes: totals }).catch(() => {});
 	}
 
 	private async sendControlFeedback(
@@ -5210,7 +4928,6 @@ export class ReceiverFileSaver {
 		this.expectedChunkIndex = 0;
 		this.pendingFileCompleteId = 0;
 		this.completedFileIds.add(entry.file_id);
-		this.bulkReceiptPending = false;
 
 		return finalizeMs;
 	}
@@ -5391,7 +5108,8 @@ export class ReceiverFileSaver {
 			currentFileName: entry.relative_path,
 			filesCompleted: this.completedFileIds.size,
 			totalFiles: this.manifest.total_files,
-			...shownRoute(connDetails.connectionType, connDetails.transportDetail, this.relayLimits || this.relayRoute),
+			connectionType: connDetails.connectionType,
+			transportDetail: connDetails.transportDetail,
 			rttMs: connDetails.rttMs,
 			activeLanes: this.activeLaneCount,
 			receiverBacklogBytes: 0,
@@ -5433,8 +5151,6 @@ export class ReceiverFileSaver {
 			if (msg.type === 'resume_ticket' && typeof msg.ticket === 'string' && msg.ticket.length >= 32) {
 				const roomId = typeof msg.room_id === 'string' && isValidPublicId(msg.room_id) ? msg.room_id : null;
 				this.onResumeTicket?.(msg.ticket, roomId);
-			} else if (msg.type === 'relay_offer') {
-				if (isRelayOffer(msg)) this.onRelayOffer?.({ lane: msg.lane, incarnation: msg.incarnation, ticket: msg.ticket });
 			} else if (msg.type === 'resume_accepted') {
 				const current = this.entryById.get(this.currentFileId);
 				if (current) await this.checkOpfsSpace(current.size - this.currentFileBytes);
@@ -5494,7 +5210,6 @@ export class ReceiverFileSaver {
 			// Authenticated readiness barrier: unlocks secondary parallel lanes + negotiates byte budgets
 			await this.sendPrimaryControlJson(primaryDc, primarySession, {
 				type: 'manifest_ready',
-				...(this.onRelayOffer ? { relay_ws: 1 } : {}),
 				max_chunk_payload_bytes: DIRECT_PAYLOAD_BYTES,
 				max_reorder_bytes: this.maxReorderBytes,
 				initial_credit_bytes: this.initialCreditBytes
@@ -5651,7 +5366,8 @@ export class ReceiverFileSaver {
 					currentFileName: entry.relative_path,
 					filesCompleted: this.completedFileIds.size,
 					totalFiles: this.manifest.total_files,
-					...shownRoute(this.cachedConn.connectionType, this.cachedConn.transportDetail, this.relayLimits || this.relayRoute),
+					connectionType: this.cachedConn.connectionType,
+					transportDetail: this.cachedConn.transportDetail,
 					rttMs: this.cachedConn.rttMs,
 					activeLanes: this.activeLaneCount,
 					receiverBacklogBytes: this.diskBatchBytes + this.reorderBytes,
