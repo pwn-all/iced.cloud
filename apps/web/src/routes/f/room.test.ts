@@ -896,6 +896,29 @@ describe('sending over the relay', () => {
 		expect(ws.types().filter((t) => t === 'host_approve_peer')).toHaveLength(1);
 	});
 
+	it('does not retry an approval after a receiver cancels before the echo', async () => {
+		const { ws, lane } = await relayHost();
+		ws.confirmApprovals = false;
+		await click('Send files');
+		await overRelay(lane, { type: 'cancel' });
+		await vi.advanceTimersByTimeAsync(61000);
+		expect(ws.types().filter((t) => t === 'host_approve_peer')).toHaveLength(1);
+		expect(ws.types()).not.toContain('rtc_offer');
+		expect(button('Send files')).toBeUndefined();
+	});
+
+	it('keeps sending when the checkpoint confirmed approval before the server echo', async () => {
+		const { ws, lanes, ticket } = await sendingStream();
+		await authenticate(ws, 'p2');
+		const lane = await pair(lanes[3]);
+		await overRelay(lane, { type: 'ack', at: 512, win: 4096, rx: 0, saved: 0 });
+		await ws.receive(proof(ticket));
+		expect(lane.data[0].at).toBe(512);
+		await vi.advanceTimersByTimeAsync(61000);
+		expect(ws.types().filter((t) => t === 'host_approve_peer')).toHaveLength(2);
+		expect(button('Send files')).toBeUndefined();
+	});
+
 	it('repeats an unconfirmed approval without starting another stream', async () => {
 		const { ws, lane } = await relayHost();
 		ws.confirmApprovals = false;
@@ -904,6 +927,8 @@ describe('sending over the relay', () => {
 		expect(ws.types().filter((t) => t === 'host_approve_peer')).toHaveLength(2);
 		expect(ws.types()).not.toContain('rtc_offer');
 		expect(lane.controls.filter((c) => c.type === 'ticket')).toHaveLength(1);
+		await vi.advanceTimersByTimeAsync(51000);
+		expect(button('Send files')).toBeUndefined();
 	});
 
 	it('shows a sustained outage, clears it on recovery and ends after ten minutes offline', async () => {

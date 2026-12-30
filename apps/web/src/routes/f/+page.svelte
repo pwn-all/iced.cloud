@@ -1505,16 +1505,17 @@
 		const session = hostSessions.get(peerId);
 		if (!session || pendingHostAuth.has(peerId) || hostWs?.readyState !== WebSocket.OPEN) return;
 		hostWs.send(JSON.stringify({ type: 'host_approve_peer', peer_id: peerId }));
-		void startHostConnection(peerId, false, session);
 		// Try once more before the receiver gives up, then allow two keepalive ticks to detect a dead socket.
 		confirmWithin(peerId, again ? 50_000 : 10_000, () => {
 			if (!again) return sendHostApproval(peerId, true);
 			clearPeerTimer(confirmTimers, peerId);
+			if (hostRelays.get(peerId)?.running) return;
 			hostSenders.get(peerId)?.markTransportLost();
 			closeHostPc(peerId);
 			updatePeer(peerId, { stage: 'awaiting_host_approval', connStage: null, stageDeadlineMs: null });
 			errorMsg = 'The server did not confirm approval. Please press Send again.';
 		});
+		void startHostConnection(peerId, false, session);
 	}
 
 	/** The server's echo, or a sign of the receiver, who got the offer only because of the approval. */
@@ -1592,6 +1593,7 @@
 		relay.lanes.close();
 		// Otherwise the receiver has come back on a new connection, or this side has cancelled.
 		if (hostResumeTickets.get(ticket.ticket) !== ticket || ticket.peerId !== peerId) return;
+		confirmApproval(peerId);
 		revokeHostTicketsForPeer(peerId);
 		if (hostRelays.get(peerId) === relay) hostRelays.delete(peerId);
 		const { telemetry } = peers.find((p) => p.peerId === peerId) ?? {};
