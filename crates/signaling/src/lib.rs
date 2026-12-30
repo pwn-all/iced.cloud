@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use tokio::sync::{mpsc, Notify, RwLock};
 
@@ -291,12 +291,13 @@ struct LocalHostHandle {
     lease: HostLease,
     active_room_id: Arc<RwLock<String>>,
     tx: mpsc::Sender<ServerSignal>,
-    /// Receivers this host was told about and that it still takes for present.
-    receivers: std::sync::Mutex<HashSet<String>>,
+    /// A true entry means this host owes the receiver a ServerHello. During an
+    /// outage only those admissions can be abandoned without a store lookup.
+    receivers: std::sync::Mutex<HashMap<String, bool>>,
 }
 
 impl LocalHostHandle {
-    fn receivers(&self) -> std::sync::MutexGuard<'_, HashSet<String>> {
+    fn receivers(&self) -> std::sync::MutexGuard<'_, HashMap<String, bool>> {
         self.receivers.lock().unwrap_or_else(|e| e.into_inner())
     }
 
@@ -304,7 +305,18 @@ impl LocalHostHandle {
         match &signal {
             ServerSignal::PeerJoined { peer_id, .. } => {
                 let mut receivers = self.receivers();
-                receivers.insert(peer_id.clone());
+                receivers.entry(peer_id.clone()).or_default();
+                slot.send(signal);
+            }
+            ServerSignal::CryptoClientHello { from_peer_id, .. } => {
+                self.receivers().insert(from_peer_id.clone(), true);
+                slot.send(signal);
+            }
+            ServerSignal::PeerAuthUpdated { peer_id, .. }
+            | ServerSignal::PeerApproved { peer_id } => {
+                if let Some(waiting) = self.receivers().get_mut(peer_id) {
+                    *waiting = false;
+                }
                 slot.send(signal);
             }
             ServerSignal::PeerDisconnected { peer_id } => {
@@ -319,6 +331,8 @@ impl LocalHostHandle {
 }
 
 struct LocalPeerHandle {
+    // The host may have marked the guess in the store but lost the reply before dispatch.
+    hello_sent: bool,
     active_room_id: Arc<RwLock<String>>,
     tx: mpsc::Sender<ServerSignal>,
 }
@@ -423,11 +437,23 @@ impl DeduplicationCache {
     }
 }
 
-#[derive(PartialEq)]
-enum HostCheckRetry {
-    Never,
-    AfterFirstRead,
-    Bounded,
+// A failed dispatch may already have reached the other page. Retry only the checks before it.
+async fn check_signal<T, F>(mut check: impl FnMut() -> F) -> Result<T, ApiError>
+where
+    F: std::future::Future<Output = Result<T, ApiError>>,
+{
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            match check().await {
+                Err(e) if e.code == ErrorCode::ServiceUnavailable => {
+                    tokio::time::sleep(Duration::from_millis(250)).await
+                }
+                result => return result,
+            }
+        }
+    })
+    .await
+    .map_err(|_| ApiError::new(ErrorCode::ServiceUnavailable, "Room store unavailable."))?
 }
 
 /// The answer to a host whose lease is not in the store. Only a takeover is final: a host page that
@@ -498,9 +524,11 @@ pub struct SignalingHub {
     room_closures: AtomicU64,
     bus_resyncs: AtomicU64,
     #[cfg(test)]
+    paused_until: std::sync::Mutex<Option<tokio::time::Instant>>,
+    #[cfg(test)]
     fail_next_peer_read: std::sync::atomic::AtomicBool,
     #[cfg(test)]
-    lose_peer_cas_reply: std::sync::atomic::AtomicBool,
+    lose_write_reply: std::sync::atomic::AtomicBool,
 }
 
 impl SignalingHub {
@@ -540,9 +568,11 @@ impl SignalingHub {
             room_closures: AtomicU64::new(0),
             bus_resyncs: AtomicU64::new(0),
             #[cfg(test)]
+            paused_until: Default::default(),
+            #[cfg(test)]
             fail_next_peer_read: Default::default(),
             #[cfg(test)]
-            lose_peer_cas_reply: Default::default(),
+            lose_write_reply: Default::default(),
         }
     }
 
@@ -787,8 +817,9 @@ impl SignalingHub {
                 };
                 if let Some(tx) = tx {
                     let is_server_hello = matches!(signal, ServerSignal::CryptoServerHello { .. });
-                    match tokio::time::timeout(CLUSTER_SEND_TIMEOUT, tx.send(signal)).await {
-                        Ok(Ok(())) => {
+                    match tokio::time::timeout(CLUSTER_SEND_TIMEOUT, tx.reserve()).await {
+                        Ok(Ok(slot)) => {
+                            self.enqueue_peer(&room_uid, &peer_id, slot, signal).await;
                             if let Some(ref id) = msg_id {
                                 self.dedup.mark_seen(id);
                             }
@@ -797,13 +828,14 @@ impl SignalingHub {
                         _ => {
                             // Off the list at once, so it cannot hold up the listener again. The
                             // rest waits for the store and the host.
-                            self.remove_local_peer(&room_uid, &peer_id).await;
+                            let peer = self.remove_local_peer(&room_uid, &peer_id).await;
                             let hub = Arc::clone(self);
                             tokio::spawn(async move {
                                 if is_server_hello {
-                                    hub.abandon_admission(&room_uid, &peer_id).await;
-                                } else {
-                                    hub.disconnect_peer(&room_uid, &peer_id).await;
+                                    hub.abandon_admission(&room_uid, &peer_id, None).await;
+                                } else if let Some(peer) = peer {
+                                    hub.finish_disconnect(&room_uid, &peer_id, peer.hello_sent)
+                                        .await;
                                 }
                             });
                         }
@@ -869,7 +901,10 @@ impl SignalingHub {
                         uid.clone(),
                         local.host.as_ref().map(|h| h.lease.clone()),
                         local.peers.keys().cloned().collect(),
-                        local.host.as_ref().map(|h| h.receivers().clone()),
+                        local
+                            .host
+                            .as_ref()
+                            .map(|h| h.receivers().keys().cloned().collect()),
                     )
                 })
                 .collect()
@@ -990,7 +1025,7 @@ impl SignalingHub {
                     if let Some(host) = &local.host {
                         let mut receivers = host.receivers();
                         for peer_id in known_receivers.difference(&live_ids) {
-                            if receivers.contains(peer_id) {
+                            if receivers.contains_key(peer_id) {
                                 let Ok(slot) = host.tx.try_reserve() else {
                                     break;
                                 };
@@ -1195,7 +1230,9 @@ impl SignalingHub {
             .ok_or_else(|| {
                 ApiError::new(ErrorCode::RoomUnavailable, "Target peer disconnected.")
             })?;
-            deliver_local(&tx, signal).await
+            self.enqueue_peer(room_uid, &peer.peer_id, reserve_local(&tx).await?, signal)
+                .await;
+            Ok(())
         } else {
             let msg_id = is_critical_signal(&signal).then(|| self.next_outbox_msg_id());
             let env = ClusterEnvelope::ToPeer {
@@ -1315,67 +1352,21 @@ impl SignalingHub {
         }
     }
 
-    fn retry_host_checks(signal: &ClientSignal) -> HostCheckRetry {
-        // The host sends these once. After dispatch a failed write may already have reached the peer.
-        match signal {
-            ClientSignal::RtcOffer { lane_id: 0, .. } | ClientSignal::CryptoServerHello { .. } => {
-                HostCheckRetry::Bounded
-            }
-            ClientSignal::HostRejectPeer { .. } => HostCheckRetry::AfterFirstRead,
-            _ => HostCheckRetry::Never,
-        }
+    #[cfg(test)]
+    fn store_paused(&self) -> bool {
+        self.paused_until
+            .lock()
+            .unwrap()
+            .is_some_and(|until| tokio::time::Instant::now() < until)
     }
 
-    async fn verify_host_generation<F, P, T>(
-        retry: HostCheckRetry,
-        expected_generation: u64,
-        mut read: impl FnMut() -> F,
-        mut prepare: impl FnMut(String) -> P,
-    ) -> Result<(HostLease, T), ApiError>
-    where
-        F: std::future::Future<Output = Result<Option<HostLease>, ApiError>>,
-        P: std::future::Future<Output = Result<T, ApiError>>,
-    {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
-        // A rejection can still succeed after waiting for the shared connection to reconnect.
-        let mut first = if retry == HostCheckRetry::AfterFirstRead {
-            Some(read().await)
-        } else {
-            None
-        };
-        let check = async {
-            loop {
-                let current = match first.take() {
-                    Some(result) => result,
-                    None => read().await,
-                };
-                let result = match current {
-                    Ok(Some(lease)) if lease.generation == expected_generation => {
-                        let lease_json = serde_json::to_string(&lease).map_err(|_| {
-                            ApiError::new(ErrorCode::InternalError, "Lease encode failed.")
-                        })?;
-                        prepare(lease_json).await.map(|value| (lease, value))
-                    }
-                    Err(e) => Err(e),
-                    other => return Err(host_lease_lost(&other)),
-                };
-                match result {
-                    Err(e)
-                        if retry != HostCheckRetry::Never
-                            && e.code == ErrorCode::ServiceUnavailable =>
-                    {
-                        tokio::time::sleep(Duration::from_millis(250)).await;
-                    }
-                    result => return result,
-                }
-            }
-        };
-        if retry == HostCheckRetry::Never {
-            return check.await;
+    async fn signal_lease(&self, room_uid: &str) -> Result<Option<HostLease>, ApiError> {
+        #[cfg(test)]
+        if self.store_paused() {
+            return Err(ApiError::new(ErrorCode::ServiceUnavailable, "timeout"));
         }
-        tokio::time::timeout_at(deadline, check)
-            .await
-            .map_err(|_| ApiError::new(ErrorCode::ServiceUnavailable, "Room store unavailable."))?
+        self.room_service.load_active_room_by_uid(room_uid).await?;
+        self.room_service.get_host_lease(room_uid).await
     }
 
     async fn load_live_peer(
@@ -1408,15 +1399,15 @@ impl SignalingHub {
         Ok((raw, rec))
     }
 
-    async fn mutate_peer_cas<T, F>(
+    async fn mutate_peer_cas<F>(
         &self,
         room_uid: &str,
         peer_id: &str,
         host_fence: Option<(&str, &str)>,
         mut mutator: F,
-    ) -> Result<(DistributedPeerRecord, T), ApiError>
+    ) -> Result<DistributedPeerRecord, ApiError>
     where
-        F: FnMut(&mut DistributedPeerRecord) -> Result<T, ApiError>,
+        F: FnMut(&mut DistributedPeerRecord) -> Result<(), ApiError>,
     {
         let zkey = room_peers_zset_key(room_uid);
         let hkey = room_peer_data_hash_key(room_uid);
@@ -1428,7 +1419,7 @@ impl SignalingHub {
                 }
                 Err(e) => return Err(e),
             };
-            let out = mutator(&mut rec)?;
+            mutator(&mut rec)?;
             let next_raw = serde_json::to_string(&rec)
                 .map_err(|_| ApiError::new(ErrorCode::InternalError, "Peer encode failed."))?;
             match self
@@ -1440,12 +1431,10 @@ impl SignalingHub {
                     ApiError::new(ErrorCode::ServiceUnavailable, "Room store unavailable.")
                 })? {
                 #[cfg(test)]
-                PeerCasOutcome::Applied
-                    if self.lose_peer_cas_reply.swap(false, Ordering::Relaxed) =>
-                {
+                PeerCasOutcome::Applied if self.lose_write_reply.swap(false, Ordering::Relaxed) => {
                     return Err(ApiError::new(ErrorCode::ServiceUnavailable, "timeout"));
                 }
-                PeerCasOutcome::Applied => return Ok((rec, out)),
+                PeerCasOutcome::Applied => return Ok(rec),
                 PeerCasOutcome::FencedOut => {
                     let current = self.room_service.get_host_lease(room_uid).await;
                     return Err(host_lease_lost(&current));
@@ -1612,7 +1601,7 @@ impl SignalingHub {
                 continue;
             };
             if p.is_stranded(Some(lease.generation)) {
-                self.abandon_admission(&room_uid, &p.peer_id).await;
+                self.abandon_admission(&room_uid, &p.peer_id, None).await;
                 continue;
             }
             let joined = ServerSignal::PeerJoined {
@@ -1767,6 +1756,7 @@ impl SignalingHub {
                 LocalPeerHandle {
                     active_room_id: active_room_id.clone(),
                     tx,
+                    hello_sent: false,
                 },
             );
         }
@@ -1901,55 +1891,42 @@ impl SignalingHub {
         host_generation: u64,
         signal: ClientSignal,
     ) -> Result<(), ApiError> {
-        // Verify authoritative room state is still active (R7) AND host generation matches.
-        let retry = Self::retry_host_checks(&signal);
-        let read = || async {
-            self.room_service.load_active_room_by_uid(room_uid).await?;
-            self.room_service.get_host_lease(room_uid).await
-        };
-        if let ClientSignal::RtcOffer {
-            to_peer_id,
-            sdp,
-            stage,
-            attempt_id,
-            lane_id,
-            lane_incarnation,
-        } = signal
-        {
-            let (lease, peer) =
-                Self::verify_host_generation(retry, host_generation, read, |_| async {
-                    validate_lane(lane_id, lane_incarnation)?;
-                    self.verify_approved_peer(room_uid, &to_peer_id).await
-                })
-                .await?;
-            return self
-                .route_to_peer(
-                    room_uid,
-                    &peer,
-                    ServerSignal::RtcOffer {
-                        from_peer_id: lease.host_peer_id,
-                        sdp,
-                        stage,
-                        attempt_id,
-                        lane_id,
-                        lane_incarnation,
-                    },
-                )
-                .await;
-        }
-        let lease_key = room_host_lease_key(room_uid);
-        if let ClientSignal::CryptoServerHello {
-            to_peer_id,
-            payload,
-        } = signal
-        {
-            let (lease, (peer, ())) = Self::verify_host_generation(
-                retry,
-                host_generation,
-                read,
-                async |lease_json: String| {
-                    let host_fence = Some((lease_key.as_str(), lease_json.as_str()));
-                    self.mutate_peer_cas(room_uid, &to_peer_id, host_fence, |p| {
+        let rejected = matches!(signal, ClientSignal::HostRejectPeer { .. });
+        let target = OnceLock::new();
+        let checked = check_signal(|| async {
+            let lease = match self.signal_lease(room_uid).await? {
+                Some(lease) if lease.generation == host_generation => lease,
+                other => return Err(host_lease_lost(&Ok(other))),
+            };
+            let lease_key = room_host_lease_key(room_uid);
+            let lease_json = serde_json::to_string(&lease)
+                .map_err(|_| ApiError::new(ErrorCode::InternalError, "Lease encode failed."))?;
+            let fence = Some((lease_key.as_str(), lease_json.as_str()));
+            let peer = match &signal {
+                ClientSignal::RtcOffer {
+                    to_peer_id,
+                    lane_id,
+                    lane_incarnation,
+                    ..
+                }
+                | ClientSignal::RtcIceCandidate {
+                    to_peer_id,
+                    lane_id,
+                    lane_incarnation,
+                    ..
+                } => {
+                    validate_lane(*lane_id, *lane_incarnation)?;
+                    self.approved_peer(room_uid, to_peer_id)
+                        .await
+                        .map_err(|e| match e.code {
+                            ErrorCode::Unauthorized => {
+                                ApiError::new(ErrorCode::BadRequest, "Target peer not found.")
+                            }
+                            _ => e,
+                        })?
+                }
+                ClientSignal::CryptoServerHello { to_peer_id, .. } => {
+                    self.mutate_peer_cas(room_uid, to_peer_id, fence, |p| {
                         if p.stage != PeerAuthStage::Authenticating {
                             return Err(ApiError::new(
                                 ErrorCode::Forbidden,
@@ -1959,107 +1936,29 @@ impl SignalingHub {
                         p.received_server_hello = true;
                         Ok(())
                     })
-                    .await
-                },
-            )
-            .await?;
-            let sent = self
-                .route_to_peer(
-                    room_uid,
-                    &peer,
-                    ServerSignal::CryptoServerHello {
-                        from_peer_id: lease.host_peer_id,
-                        payload,
-                    },
-                )
-                .await;
-            if sent.is_err() {
-                self.abandon_admission(room_uid, &to_peer_id).await;
-            }
-            return sent;
-        }
-        let (lease, lease_json) =
-            Self::verify_host_generation(retry, host_generation, read, |json| async { Ok(json) })
-                .await?;
-        let host_fence = Some((lease_key.as_str(), lease_json.as_str()));
-
-        match signal {
-            ClientSignal::HostAuthOutcome {
-                peer_id,
-                authenticated,
-            } => {
-                if authenticated {
-                    let (peer, _) = self
-                        .mutate_peer_cas(room_uid, &peer_id, host_fence, |p| {
-                            // Repeating the outcome sends the notices again if they got lost
-                            if !matches!(
-                                p.stage,
-                                PeerAuthStage::Authenticating | PeerAuthStage::AwaitingHostApproval
-                            ) {
-                                return Err(ApiError::new(
-                                    ErrorCode::Forbidden,
-                                    "Peer is not in authenticating stage.",
-                                ));
-                            }
-                            p.stage = PeerAuthStage::AwaitingHostApproval;
-                            Ok(())
-                        })
-                        .await?;
-                    let msg = ServerSignal::PeerAuthUpdated {
-                        peer_id,
-                        stage: PeerAuthStage::AwaitingHostApproval,
-                    };
-                    self.route_to_peer(room_uid, &peer, msg.clone()).await?;
-                    let _ = self.route_to_host(room_uid, &lease, msg).await;
-                    Ok(())
-                } else {
-                    // Atomically remove peer with exact host-lease fence so a superseded host cannot
-                    // evict a peer after takeover AND a single admission causes AT MOST 1 strike!
-                    let prev_json = match self
-                        .room_service
-                        .ephemeral()
-                        .remove_peer(
-                            &room_peers_zset_key(room_uid),
-                            &room_peer_data_hash_key(room_uid),
-                            &peer_id,
-                            host_fence,
-                        )
-                        .await
-                        .map_err(|_| {
-                            ApiError::new(ErrorCode::ServiceUnavailable, "Room store unavailable.")
-                        })? {
-                        PeerRemoveOutcome::FencedOut => {
-                            let current = self.room_service.get_host_lease(room_uid).await;
-                            return Err(host_lease_lost(&current));
-                        }
-                        PeerRemoveOutcome::Removed(prev) => prev,
-                    };
-                    self.forget_receiver(room_uid, &peer_id).await;
-                    let Some(raw) = prev_json else {
-                        return Ok(());
-                    };
-                    let Ok(peer) = serde_json::from_str::<DistributedPeerRecord>(&raw) else {
-                        return Ok(());
-                    };
-                    let _ = self
-                        .route_to_peer_inner(
-                            room_uid,
-                            &peer,
-                            ServerSignal::Error {
-                                code: ErrorCode::AuthenticationFailed,
-                                message: "Authentication failed. Incorrect PIN or password.".into(),
-                            },
-                            false,
-                        )
-                        .await;
-                    self.remove_local_peer(room_uid, &peer_id).await;
-                    self.record_failed_guess(room_uid, &peer).await
+                    .await?
                 }
-            }
-            ClientSignal::HostApprovePeer { peer_id } => {
-                let (peer, _) = self
-                    .mutate_peer_cas(room_uid, &peer_id, host_fence, |p| {
-                        // Repeating the approval sends the notice again if it got lost
+                ClientSignal::HostAuthOutcome {
+                    peer_id,
+                    authenticated: true,
+                } => {
+                    self.mutate_peer_cas(room_uid, peer_id, fence, |p| {
+                        if !matches!(
+                            p.stage,
+                            PeerAuthStage::Authenticating | PeerAuthStage::AwaitingHostApproval
+                        ) {
+                            return Err(ApiError::new(
+                                ErrorCode::Forbidden,
+                                "Peer is not in authenticating stage.",
+                            ));
+                        }
+                        p.stage = PeerAuthStage::AwaitingHostApproval;
+                        Ok(())
+                    })
+                    .await?
+                }
+                ClientSignal::HostApprovePeer { peer_id } => {
+                    self.mutate_peer_cas(room_uid, peer_id, fence, |p| {
                         if !matches!(
                             p.stage,
                             PeerAuthStage::AwaitingHostApproval | PeerAuthStage::Approved
@@ -2072,78 +1971,169 @@ impl SignalingHub {
                         p.stage = PeerAuthStage::Approved;
                         Ok(())
                     })
-                    .await?;
-                let msg = ServerSignal::PeerApproved { peer_id };
-                self.route_to_peer(room_uid, &peer, msg.clone()).await?;
-                let _ = self.route_to_host(room_uid, &lease, msg).await;
-                Ok(())
-            }
-            ClientSignal::HostRejectPeer { peer_id } => {
-                let prev = match self
-                    .room_service
-                    .ephemeral()
-                    .remove_peer(
-                        &room_peers_zset_key(room_uid),
-                        &room_peer_data_hash_key(room_uid),
-                        &peer_id,
-                        host_fence,
-                    )
-                    .await
-                    .map_err(|_| {
-                        ApiError::new(ErrorCode::ServiceUnavailable, "Room store unavailable.")
-                    })? {
-                    PeerRemoveOutcome::FencedOut => {
-                        let current = self.room_service.get_host_lease(room_uid).await;
-                        return Err(host_lease_lost(&current));
-                    }
-                    PeerRemoveOutcome::Removed(prev) => prev,
-                };
-                self.forget_receiver(room_uid, &peer_id).await;
-                if let Some(raw) = prev {
-                    if let Ok(peer) = serde_json::from_str::<DistributedPeerRecord>(&raw) {
-                        let _ = self
-                            .route_to_peer_inner(
-                                room_uid,
-                                &peer,
-                                ServerSignal::PeerRejected {
-                                    peer_id: peer_id.clone(),
-                                },
-                                false,
-                            )
-                            .await;
-                    }
+                    .await?
                 }
-                self.remove_local_peer(room_uid, &peer_id).await;
-                Ok(())
+                ClientSignal::HostRejectPeer { peer_id }
+                | ClientSignal::HostAuthOutcome {
+                    peer_id,
+                    authenticated: false,
+                } => {
+                    // A retry after a lost removal reply finds no record to route the rejection by.
+                    if rejected && target.get().is_none() {
+                        match self.load_live_peer(room_uid, peer_id).await {
+                            Ok((_, peer)) => {
+                                let _ = target.set(peer);
+                            }
+                            Err(e) if e.code == ErrorCode::Unauthorized => {
+                                return Ok((lease, None))
+                            }
+                            Err(e) => return Err(e),
+                        }
+                    }
+                    let removed = self
+                        .room_service
+                        .ephemeral()
+                        .remove_peer(
+                            &room_peers_zset_key(room_uid),
+                            &room_peer_data_hash_key(room_uid),
+                            peer_id,
+                            fence,
+                        )
+                        .await
+                        .map_err(|_| {
+                            ApiError::new(ErrorCode::ServiceUnavailable, "Room store unavailable.")
+                        })?;
+                    #[cfg(test)]
+                    if self.lose_write_reply.swap(false, Ordering::Relaxed) {
+                        return Err(ApiError::new(ErrorCode::ServiceUnavailable, "timeout"));
+                    }
+                    let PeerRemoveOutcome::Removed(prev) = removed else {
+                        return Err(host_lease_lost(
+                            &self.room_service.get_host_lease(room_uid).await,
+                        ));
+                    };
+                    let peer = prev
+                        .and_then(|raw| serde_json::from_str(&raw).ok())
+                        .or_else(|| target.get().cloned());
+                    return Ok((lease, peer));
+                }
+                _ => {
+                    return Err(ApiError::new(
+                        ErrorCode::Forbidden,
+                        "Signal message not permitted for Host role.",
+                    ))
+                }
+            };
+            Ok((lease, Some(peer)))
+        })
+        .await;
+        if let ClientSignal::CryptoServerHello { to_peer_id, .. } = &signal {
+            // A timeout can precede even the lease check. Only abandon a handshake
+            // this host was asked to answer, and fence removal against a takeover.
+            let pending = self
+                .local_rooms
+                .read()
+                .await
+                .get(room_uid)
+                .and_then(|r| r.host.as_ref())
+                .filter(|h| h.lease.generation == host_generation)
+                .filter(|h| {
+                    h.receivers()
+                        .get_mut(to_peer_id)
+                        .is_some_and(std::mem::take)
+                })
+                .map(|h| h.lease.clone());
+            if checked
+                .as_ref()
+                .is_err_and(|e| e.code == ErrorCode::ServiceUnavailable)
+            {
+                if let Some(lease) = pending {
+                    self.abandon_admission(room_uid, to_peer_id, Some(&lease))
+                        .await;
+                }
             }
+        }
+        let (lease, peer) = checked?;
+        let from_peer_id = lease.host_peer_id.clone();
+        let msg = match signal {
+            ClientSignal::HostRejectPeer { peer_id }
+            | ClientSignal::HostAuthOutcome {
+                peer_id,
+                authenticated: false,
+            } => {
+                self.forget_receiver(room_uid, &peer_id).await;
+                let Some(peer) = peer else { return Ok(()) };
+                let msg = if rejected {
+                    ServerSignal::PeerRejected {
+                        peer_id: peer_id.clone(),
+                    }
+                } else {
+                    ServerSignal::Error {
+                        code: ErrorCode::AuthenticationFailed,
+                        message: "Authentication failed. Incorrect PIN or password.".into(),
+                    }
+                };
+                let _ = self.route_to_peer_inner(room_uid, &peer, msg, false).await;
+                self.remove_local_peer(room_uid, &peer_id).await;
+                if !rejected {
+                    self.record_failed_guess(room_uid, &peer).await?;
+                }
+                return Ok(());
+            }
+            ClientSignal::HostAuthOutcome { peer_id, .. } => ServerSignal::PeerAuthUpdated {
+                peer_id,
+                stage: PeerAuthStage::AwaitingHostApproval,
+            },
+            ClientSignal::HostApprovePeer { peer_id } => ServerSignal::PeerApproved { peer_id },
+            ClientSignal::CryptoServerHello { payload, .. } => ServerSignal::CryptoServerHello {
+                from_peer_id,
+                payload,
+            },
+            ClientSignal::RtcOffer {
+                sdp,
+                stage,
+                attempt_id,
+                lane_id,
+                lane_incarnation,
+                ..
+            } => ServerSignal::RtcOffer {
+                from_peer_id,
+                sdp,
+                stage,
+                attempt_id,
+                lane_id,
+                lane_incarnation,
+            },
             ClientSignal::RtcIceCandidate {
-                to_peer_id,
                 candidate,
                 attempt_id,
                 lane_id,
                 lane_incarnation,
-            } => {
-                validate_lane(lane_id, lane_incarnation)?;
-                let peer = self.verify_approved_peer(room_uid, &to_peer_id).await?;
-                self.route_to_peer(
-                    room_uid,
-                    &peer,
-                    ServerSignal::RtcIceCandidate {
-                        from_peer_id: lease.host_peer_id,
-                        candidate,
-                        attempt_id,
-                        lane_id,
-                        lane_incarnation,
-                    },
-                )
-                .await
-            }
-            ClientSignal::Ping => Ok(()),
-            _ => Err(ApiError::new(
-                ErrorCode::Forbidden,
-                "Signal message not permitted for Host role.",
-            )),
+                ..
+            } => ServerSignal::RtcIceCandidate {
+                from_peer_id,
+                candidate,
+                attempt_id,
+                lane_id,
+                lane_incarnation,
+            },
+            _ => unreachable!(),
+        };
+        let Some(peer) = peer else { return Ok(()) };
+        if matches!(
+            msg,
+            ServerSignal::PeerAuthUpdated { .. } | ServerSignal::PeerApproved { .. }
+        ) {
+            self.route_to_peer(room_uid, &peer, msg.clone()).await?;
+            let _ = self.route_to_host(room_uid, &lease, msg).await;
+            return Ok(());
         }
+        let hello = matches!(msg, ServerSignal::CryptoServerHello { .. });
+        let sent = self.route_to_peer(room_uid, &peer, msg).await;
+        if hello && sent.is_err() {
+            self.abandon_admission(room_uid, &peer.peer_id, None).await;
+        }
+        sent
     }
 
     pub async fn handle_peer_signal(
@@ -2152,98 +2142,16 @@ impl SignalingHub {
         peer_id: &str,
         signal: ClientSignal,
     ) -> Result<(), ApiError> {
-        // Verify authoritative room state is still active on every peer signal (R7).
-        let _room = self.room_service.load_active_room_by_uid(room_uid).await?;
-        // A late candidate or secondary answer must not tear down the primary channel.
-        let optional = match &signal {
-            ClientSignal::RtcIceCandidate {
-                lane_id,
-                lane_incarnation,
-                ..
-            } => {
-                validate_lane(*lane_id, *lane_incarnation)?;
-                true
-            }
-            ClientSignal::RtcAnswer {
-                lane_id,
-                lane_incarnation,
-                ..
-            } => {
-                validate_lane(*lane_id, *lane_incarnation)?;
-                *lane_id != 0
-            }
-            _ => false,
-        };
-        let Some(host_lease) = self.room_service.get_host_lease(room_uid).await? else {
-            if optional {
-                return self.verify_peer_is_approved(room_uid, peer_id).await;
-            }
-            return Err(ApiError::new(ErrorCode::RoomUnavailable, "Host offline."));
-        };
-
-        let result = match signal {
-            ClientSignal::CryptoClientHello { payload } => {
-                let _ = self
-                    .mutate_peer_cas(room_uid, peer_id, None, |p| {
-                        if p.stage != PeerAuthStage::Authenticating || p.sent_hello {
-                            return Err(ApiError::new(
-                                ErrorCode::Forbidden,
-                                "Only one handshake ClientHello is allowed per admission.",
-                            ));
-                        }
-                        p.sent_hello = true;
-                        p.hello_generation = host_lease.generation;
-                        Ok(())
-                    })
-                    .await?;
-                if let Err(err) = self
-                    .route_to_host(
-                        room_uid,
-                        &host_lease,
-                        ServerSignal::CryptoClientHello {
-                            from_peer_id: peer_id.to_string(),
-                            payload,
-                        },
-                    )
-                    .await
-                {
-                    self.abandon_admission(room_uid, peer_id).await;
-                    return Err(err);
-                }
-                Ok(())
-            }
-            ClientSignal::CryptoClientConfirm { payload } => {
-                let _ = self
-                    .mutate_peer_cas(room_uid, peer_id, None, |p| {
-                        if p.stage != PeerAuthStage::Authenticating
-                            || !p.sent_hello
-                            || p.sent_confirm
-                        {
-                            return Err(ApiError::new(
-                                ErrorCode::Forbidden,
-                                "Only one handshake confirmation is allowed per admission.",
-                            ));
-                        }
-                        p.sent_confirm = true;
-                        Ok(())
-                    })
-                    .await?;
-                if let Err(err) = self
-                    .route_to_host(
-                        room_uid,
-                        &host_lease,
-                        ServerSignal::CryptoClientConfirm {
-                            from_peer_id: peer_id.to_string(),
-                            payload,
-                        },
-                    )
-                    .await
-                {
-                    self.abandon_admission(room_uid, peer_id).await;
-                    return Err(err);
-                }
-                Ok(())
-            }
+        let from_peer_id = peer_id.to_string();
+        let msg = match signal {
+            ClientSignal::CryptoClientHello { payload } => ServerSignal::CryptoClientHello {
+                from_peer_id,
+                payload,
+            },
+            ClientSignal::CryptoClientConfirm { payload } => ServerSignal::CryptoClientConfirm {
+                from_peer_id,
+                payload,
+            },
             ClientSignal::CryptoResumeProof { proof } => {
                 if proof.len() != 64 || !proof.bytes().all(|b| b.is_ascii_hexdigit()) {
                     return Err(ApiError::new(
@@ -2251,104 +2159,135 @@ impl SignalingHub {
                         "Invalid resume proof format.",
                     ));
                 }
-                let _ = self
-                    .mutate_peer_cas(room_uid, peer_id, None, |p| {
-                        if p.stage != PeerAuthStage::AwaitingHostApproval || p.sent_resume_proof {
-                            return Err(ApiError::new(
-                                ErrorCode::Forbidden,
-                                "Resume proof is only allowed once after fresh authentication.",
-                            ));
-                        }
-                        p.sent_resume_proof = true;
-                        Ok(())
-                    })
-                    .await?;
-                if let Err(err) = self
-                    .route_to_host(
-                        room_uid,
-                        &host_lease,
-                        ServerSignal::CryptoResumeProof {
-                            from_peer_id: peer_id.to_string(),
-                            proof,
-                        },
-                    )
-                    .await
-                {
-                    self.abandon_admission(room_uid, peer_id).await;
-                    return Err(err);
+                ServerSignal::CryptoResumeProof {
+                    from_peer_id,
+                    proof,
                 }
-                Ok(())
             }
-            // STRICT SECURITY GATE: SDP and ICE candidates are FORBIDDEN before Host approval!
             ClientSignal::RtcAnswer {
                 sdp,
                 attempt_id,
                 lane_id,
                 lane_incarnation,
                 ..
-            } => {
-                self.verify_peer_is_approved(room_uid, peer_id).await?;
-                self.route_to_host(
-                    room_uid,
-                    &host_lease,
-                    ServerSignal::RtcAnswer {
-                        from_peer_id: peer_id.to_string(),
-                        sdp,
-                        attempt_id,
-                        lane_id,
-                        lane_incarnation,
-                    },
-                )
-                .await
-            }
+            } => ServerSignal::RtcAnswer {
+                from_peer_id,
+                sdp,
+                attempt_id,
+                lane_id,
+                lane_incarnation,
+            },
             ClientSignal::RtcIceCandidate {
                 candidate,
                 attempt_id,
                 lane_id,
                 lane_incarnation,
                 ..
-            } => {
-                self.verify_peer_is_approved(room_uid, peer_id).await?;
-                self.route_to_host(
-                    room_uid,
-                    &host_lease,
-                    ServerSignal::RtcIceCandidate {
-                        from_peer_id: peer_id.to_string(),
-                        candidate,
-                        attempt_id,
-                        lane_id,
-                        lane_incarnation,
-                    },
-                )
-                .await
+            } => ServerSignal::RtcIceCandidate {
+                from_peer_id,
+                candidate,
+                attempt_id,
+                lane_id,
+                lane_incarnation,
+            },
+            _ => {
+                return Err(ApiError::new(
+                    ErrorCode::Forbidden,
+                    "Privileged host command rejected for peer connection.",
+                ))
             }
-            ClientSignal::Ping => Ok(()),
-            // Peer can NEVER spoof Host commands!
-            _ => Err(ApiError::new(
-                ErrorCode::Forbidden,
-                "Privileged host command rejected for peer connection.",
-            )),
         };
+        let rtc = matches!(
+            msg,
+            ServerSignal::RtcAnswer { .. } | ServerSignal::RtcIceCandidate { .. }
+        );
+        let optional = matches!(
+            msg,
+            ServerSignal::RtcAnswer { lane_id: 1.., .. } | ServerSignal::RtcIceCandidate { .. }
+        );
+        // Only this message may finish its own write after losing the CAS reply.
+        let attempted = OnceLock::new();
+        let checked = check_signal(|| async {
+            let lease = self.signal_lease(room_uid).await?;
+            if !optional && lease.is_none() {
+                return Err(ApiError::new(ErrorCode::RoomUnavailable, "Host offline."));
+            }
+            match &msg {
+                ServerSignal::RtcAnswer {
+                    lane_id,
+                    lane_incarnation,
+                    ..
+                }
+                | ServerSignal::RtcIceCandidate {
+                    lane_id,
+                    lane_incarnation,
+                    ..
+                } => {
+                    validate_lane(*lane_id, *lane_incarnation)?;
+                    self.approved_peer(room_uid, peer_id).await?;
+                }
+                _ => {
+                    let generation = lease.as_ref().unwrap().generation;
+                    let retry = attempted.get() == Some(&generation);
+                    self.mutate_peer_cas(room_uid, peer_id, None, |p| {
+                        match &msg {
+                            ServerSignal::CryptoClientHello { .. }
+                                if p.stage == PeerAuthStage::Authenticating
+                                    && (!p.sent_hello || retry) =>
+                            {
+                                p.sent_hello = true;
+                                p.hello_generation = generation;
+                            }
+                            ServerSignal::CryptoClientConfirm { .. }
+                                if p.stage == PeerAuthStage::Authenticating
+                                    && p.sent_hello
+                                    && (!p.sent_confirm || retry) =>
+                            {
+                                p.sent_confirm = true;
+                            }
+                            ServerSignal::CryptoResumeProof { .. }
+                                if p.stage == PeerAuthStage::AwaitingHostApproval
+                                    && (!p.sent_resume_proof || retry) =>
+                            {
+                                p.sent_resume_proof = true;
+                            }
+                            _ => {
+                                return Err(ApiError::new(
+                                    ErrorCode::Forbidden,
+                                    "Handshake message repeated or out of order.",
+                                ))
+                            }
+                        }
+                        let _ = attempted.set(generation);
+                        Ok(())
+                    })
+                    .await?;
+                }
+            }
+            Ok(lease)
+        })
+        .await;
+        let result = match checked {
+            Ok(Some(lease)) => self.route_to_host(room_uid, &lease, msg).await,
+            Ok(None) => return Ok(()),
+            Err(e) if e.code != ErrorCode::ServiceUnavailable => return Err(e),
+            Err(e) => Err(e),
+        };
+        if !rtc && result.is_err() {
+            self.abandon_admission(room_uid, peer_id, None).await;
+        }
         match result {
             Err(e) if optional && e.code == ErrorCode::RoomUnavailable => Ok(()),
             other => other,
         }
     }
 
-    async fn verify_approved_peer(
+    async fn approved_peer(
         &self,
         room_uid: &str,
-        to_peer_id: &str,
+        peer_id: &str,
     ) -> Result<DistributedPeerRecord, ApiError> {
-        let (_, peer) = self
-            .load_live_peer(room_uid, to_peer_id)
-            .await
-            .map_err(|e| match e.code {
-                ErrorCode::Unauthorized => {
-                    ApiError::new(ErrorCode::BadRequest, "Target peer not found.")
-                }
-                _ => e,
-            })?;
+        let (_, peer) = self.load_live_peer(room_uid, peer_id).await?;
         if peer.stage != PeerAuthStage::Approved {
             return Err(ApiError::new(
                 ErrorCode::Forbidden,
@@ -2356,17 +2295,6 @@ impl SignalingHub {
             ));
         }
         Ok(peer)
-    }
-
-    async fn verify_peer_is_approved(&self, room_uid: &str, peer_id: &str) -> Result<(), ApiError> {
-        let (_, peer) = self.load_live_peer(room_uid, peer_id).await?;
-        if peer.stage != PeerAuthStage::Approved {
-            return Err(ApiError::new(
-                ErrorCode::Forbidden,
-                "WebRTC SDP/ICE negotiation is forbidden prior to authentication and Host approval.",
-            ));
-        }
-        Ok(())
     }
 
     /// Count a failed PIN attempt of `peer`, unless it never got the ServerHello to test a PIN with
@@ -2482,20 +2410,35 @@ impl SignalingHub {
         }
     }
 
-    async fn remove_local_peer(
+    async fn enqueue_peer(
         &self,
         room_uid: &str,
         peer_id: &str,
-    ) -> Option<mpsc::Sender<ServerSignal>> {
-        let mut map = self.local_rooms.write().await;
-        let mut removed_tx = None;
-        if let Some(local) = map.get_mut(room_uid) {
-            removed_tx = local.peers.remove(peer_id).map(|p| p.tx);
-            if local.host.is_none() && local.peers.is_empty() {
-                map.remove(room_uid);
+        slot: mpsc::Permit<'_, ServerSignal>,
+        signal: ServerSignal,
+    ) {
+        if matches!(signal, ServerSignal::CryptoServerHello { .. }) {
+            let mut rooms = self.local_rooms.write().await;
+            if let Some(peer) = rooms
+                .get_mut(room_uid)
+                .and_then(|r| r.peers.get_mut(peer_id))
+            {
+                peer.hello_sent = true;
+                slot.send(signal);
             }
+        } else {
+            slot.send(signal);
         }
-        removed_tx
+    }
+
+    async fn remove_local_peer(&self, room_uid: &str, peer_id: &str) -> Option<LocalPeerHandle> {
+        let mut map = self.local_rooms.write().await;
+        let local = map.get_mut(room_uid)?;
+        let removed_peer = local.peers.remove(peer_id);
+        if local.host.is_none() && local.peers.is_empty() {
+            map.remove(room_uid);
+        }
+        removed_peer
     }
 
     /// The host turned this receiver away itself and needs no notice that it is gone.
@@ -2508,7 +2451,19 @@ impl SignalingHub {
 
     /// End an admission whose handshake cannot finish because a message got lost on our side. The
     /// receiver connects again with a new one, and nobody is blamed for a wrong PIN.
-    async fn abandon_admission(&self, room_uid: &str, peer_id: &str) {
+    async fn abandon_admission(&self, room_uid: &str, peer_id: &str, lease: Option<&HostLease>) {
+        let lease = lease.map(|l| serde_json::to_string(l).expect("serializable lease"));
+        let gone = ServerSignal::PeerDisconnected {
+            peer_id: peer_id.to_string(),
+        };
+        if let Some(peer) = self.remove_local_peer(room_uid, peer_id).await {
+            send_notice(&peer.tx, gone.clone());
+        }
+        #[cfg(test)]
+        if self.store_paused() {
+            return;
+        }
+        let key = room_host_lease_key(room_uid);
         let removed = self
             .room_service
             .ephemeral()
@@ -2516,19 +2471,19 @@ impl SignalingHub {
                 &room_peers_zset_key(room_uid),
                 &room_peer_data_hash_key(room_uid),
                 peer_id,
-                None,
+                lease.as_deref().map(|value| (key.as_str(), value)),
             )
             .await;
-        let gone = ServerSignal::PeerDisconnected {
-            peer_id: peer_id.to_string(),
-        };
-        if let Some(tx) = self.remove_local_peer(room_uid, peer_id).await {
-            send_notice(&tx, gone.clone());
-        } else if let Ok(PeerRemoveOutcome::Removed(Some(raw))) = &removed {
+        if lease.is_some() && !matches!(removed, Ok(PeerRemoveOutcome::Removed(_))) {
+            return;
+        }
+        if let Ok(PeerRemoveOutcome::Removed(Some(raw))) = &removed {
             if let Ok(peer) = serde_json::from_str::<DistributedPeerRecord>(raw) {
-                let _ = self
-                    .route_to_peer_inner(room_uid, &peer, gone.clone(), false)
-                    .await;
+                if peer.node_id != self.node_id {
+                    let _ = self
+                        .route_to_peer_inner(room_uid, &peer, gone.clone(), false)
+                        .await;
+                }
             }
         }
         if let Ok(Some(lease)) = self.room_service.get_host_lease(room_uid).await {
@@ -2557,7 +2512,7 @@ impl SignalingHub {
         };
         for peer in handshakes {
             if peer.is_stranded(lease.as_ref().map(|l| l.generation)) {
-                self.abandon_admission(room_uid, &peer.peer_id).await;
+                self.abandon_admission(room_uid, &peer.peer_id, None).await;
             }
         }
     }
@@ -2627,8 +2582,14 @@ impl SignalingHub {
     /// Disconnect Peer: removes local handle, removes peer from Valkey roster, and notifies Host
     /// even if Host is connected to a DIFFERENT replica!
     pub async fn disconnect_peer(&self, room_uid: &str, peer_id: &str) {
-        self.remove_local_peer(room_uid, peer_id).await;
+        // An abandoned handshake may still be in the store if its removal timed out.
+        if let Some(peer) = self.remove_local_peer(room_uid, peer_id).await {
+            self.finish_disconnect(room_uid, peer_id, peer.hello_sent)
+                .await;
+        }
+    }
 
+    async fn finish_disconnect(&self, room_uid: &str, peer_id: &str, hello_sent: bool) {
         let removed = self
             .room_service
             .ephemeral()
@@ -2644,9 +2605,11 @@ impl SignalingHub {
             if let Ok(Some(host_lease)) = self.room_service.get_host_lease(room_uid).await {
                 // The host cannot report this one: a receiver that sees a wrong PIN just leaves.
                 // Without a host the handshake could not finish, which is not the peer's fault.
-                if let Ok(peer) = serde_json::from_str::<DistributedPeerRecord>(&raw) {
-                    if let Err(e) = self.record_failed_guess(room_uid, &peer).await {
-                        tracing::warn!(error = %e, "Could not count an abandoned PIN attempt");
+                if hello_sent {
+                    if let Ok(peer) = serde_json::from_str::<DistributedPeerRecord>(&raw) {
+                        if let Err(e) = self.record_failed_guess(room_uid, &peer).await {
+                            tracing::warn!(error = %e, "Could not count an abandoned PIN attempt");
+                        }
                     }
                 }
                 let _ = self
@@ -3664,12 +3627,16 @@ mod tests {
         let room = cluster.host_room().await;
 
         // The ServerHello tells a guesser whether the PIN was right, so leaving after it counts
-        let (guesser, _rx) = cluster.join(&room, "198.51.100.10", 8).await;
+        let (guesser, mut rx) = cluster.join(&room, "198.51.100.10", 8).await;
         cluster.peer_says_hello(&room, &guesser).await;
         cluster
             .host_sends(&room, server_hello(&guesser))
             .await
             .unwrap();
+        assert!(matches!(
+            next(&mut rx).await,
+            ServerSignal::CryptoServerHello { .. }
+        ));
         cluster.peer_hub.disconnect_peer(&room.uid, &guesser).await;
         assert_eq!(cluster.strikes(&room).await, 1);
 
@@ -3928,31 +3895,204 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn primary_offer_survives_a_store_timeout() {
-        let cluster = TwoReplicas::start().await;
-        let room = cluster.host_room().await;
-        let lease = cluster.rooms.get_host_lease(&room.uid).await.unwrap();
-        for lane_id in [0, 1] {
-            let [offer, ..] = lane_signals("peer", lane_id);
-            let mut reads = [
-                Err(ApiError::new(ErrorCode::ServiceUnavailable, "timeout")),
-                Ok(lease.clone()),
-            ]
-            .into_iter();
-            let result = SignalingHub::verify_host_generation(
-                SignalingHub::retry_host_checks(&offer),
-                room.generation,
-                || std::future::ready(reads.next().unwrap()),
-                |_| async { Ok(()) },
-            )
-            .await;
-            if lane_id == 1 {
-                assert_eq!(result.unwrap_err().code, ErrorCode::ServiceUnavailable);
-            } else {
-                assert_eq!(Some(result.unwrap().0), lease);
+    fn client_confirm() -> ClientSignal {
+        ClientSignal::CryptoClientConfirm {
+            payload: "ok".into(),
+        }
+    }
+
+    fn resume_proof() -> ClientSignal {
+        ClientSignal::CryptoResumeProof {
+            proof: "ab".repeat(32),
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn both_sides_send_once_through_a_store_pause() {
+        for seconds in [5, 8] {
+            let c = TwoReplicas::start().await;
+            let mut room = c.host_room().await;
+            let hub = &c.host_hub;
+            let (peer, mut rx) = c.join_on(hub, &room, "198.51.100.11", 8).await;
+            next(&mut room.host_rx).await;
+            let [offer, answer, ice] = lane_signals(&peer, 0);
+            let host = &mut room.host_rx;
+            let hello = ClientSignal::CryptoClientHello {
+                payload: "hi".into(),
+            };
+            let approve = ClientSignal::HostApprovePeer {
+                peer_id: peer.clone(),
+            };
+            let reject = ClientSignal::HostRejectPeer {
+                peer_id: peer.clone(),
+            };
+            for (from_host, signal, expected) in [
+                (false, hello, "crypto_client_hello"),
+                (true, server_hello(&peer), "crypto_server_hello"),
+                (false, client_confirm(), "crypto_client_confirm"),
+                (true, auth_outcome(&peer, true), "peer_auth_updated"),
+                (false, resume_proof(), "crypto_resume_proof"),
+                (true, approve, "peer_approved"),
+                (true, offer, "rtc_offer"),
+                (false, answer, "rtc_answer"),
+                (true, ice.clone(), "rtc_ice_candidate"),
+                (false, ice, "rtc_ice_candidate"),
+                (true, reject, "peer_rejected"),
+            ] {
+                let start = tokio::time::Instant::now();
+                let pause = Duration::from_secs(seconds);
+                *hub.paused_until.lock().unwrap() = Some(start + pause);
+                let result = if from_host {
+                    hub.handle_host_signal(&room.uid, room.generation, signal.clone())
+                        .await
+                } else {
+                    hub.handle_peer_signal(&room.uid, &peer, signal.clone())
+                        .await
+                };
+                assert!(result.is_ok(), "{signal:?}: {result:?}");
+                assert!((pause..=pause + Duration::from_millis(250)).contains(&start.elapsed()));
+                let msg = if from_host {
+                    next(&mut rx).await
+                } else {
+                    next(host).await
+                };
+                assert_eq!(serde_json::to_value(msg).unwrap()["type"], expected);
+                assert!(rx.try_recv().is_err());
+                if let Ok(echo) = host.try_recv() {
+                    assert!(matches!(
+                        echo,
+                        ServerSignal::PeerAuthUpdated { .. } | ServerSignal::PeerApproved { .. }
+                    ));
+                }
+                assert!(host.try_recv().is_err());
             }
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn expired_handshake_checks_end_the_attempt_without_a_pin_strike() {
+        for step in 0..3 {
+            let c = TwoReplicas::start().await;
+            let room = c.host_room().await;
+            let hub = &c.host_hub;
+            let (peer, mut rx) = c.join_on(hub, &room, "198.51.100.11", 8).await;
+            hub.handle_peer_signal(
+                &room.uid,
+                &peer,
+                ClientSignal::CryptoClientHello {
+                    payload: "hi".into(),
+                },
+            )
+            .await
+            .unwrap();
+            if step >= 1 {
+                c.host_sends(&room, server_hello(&peer)).await.unwrap();
+                next(&mut rx).await;
+            }
+            if step == 2 {
+                c.host_sends(&room, auth_outcome(&peer, true))
+                    .await
+                    .unwrap();
+                next(&mut rx).await;
+            }
+            let start = tokio::time::Instant::now();
+            *hub.paused_until.lock().unwrap() = Some(start + Duration::from_secs(20));
+            let result = match step {
+                0 => c.host_sends(&room, server_hello(&peer)).await,
+                1 => {
+                    hub.handle_peer_signal(&room.uid, &peer, client_confirm())
+                        .await
+                }
+                _ => {
+                    hub.handle_peer_signal(&room.uid, &peer, resume_proof())
+                        .await
+                }
+            };
+            assert_eq!(result.unwrap_err().code, ErrorCode::ServiceUnavailable);
+            assert_eq!(start.elapsed(), Duration::from_secs(15));
+            assert!(is_farewell(&rx.try_recv().unwrap(), &peer));
+            hub.disconnect_peer(&room.uid, &peer).await;
+            assert_eq!(c.strikes(&room).await, 0);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_undelivered_server_hello_on_another_replica_is_not_a_guess() {
+        let c = TwoReplicas::start().await;
+        let room = c.host_room().await;
+        let (peer, mut rx) = c.join(&room, "198.51.100.11", 8).await;
+        c.peer_says_hello(&room, &peer).await;
+        let hub = &c.host_hub;
+        hub.lose_write_reply.store(true, Ordering::Relaxed);
+        let (result, _) = tokio::join!(c.host_sends(&room, server_hello(&peer)), async {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            *hub.paused_until.lock().unwrap() =
+                Some(tokio::time::Instant::now() + Duration::from_secs(20));
+        });
+        assert_eq!(result.unwrap_err().code, ErrorCode::ServiceUnavailable);
+        assert!(rx.try_recv().is_err());
+        c.peer_hub.disconnect_peer(&room.uid, &peer).await;
+        assert_eq!(c.strikes(&room).await, 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_late_server_hello_timeout_cannot_erase_a_delivered_guess() {
+        let c = TwoReplicas::start().await;
+        let room = c.host_room().await;
+        let hub = &c.host_hub;
+        let (peer, mut rx) = c.join_on(hub, &room, "198.51.100.11", 8).await;
+        hub.handle_peer_signal(
+            &room.uid,
+            &peer,
+            ClientSignal::CryptoClientHello {
+                payload: "hi".into(),
+            },
+        )
+        .await
+        .unwrap();
+        c.host_sends(&room, server_hello(&peer)).await.unwrap();
+        next(&mut rx).await;
+        *hub.paused_until.lock().unwrap() =
+            Some(tokio::time::Instant::now() + Duration::from_secs(20));
+        c.host_sends(&room, server_hello(&peer)).await.unwrap_err();
+        assert!(rx.try_recv().is_err());
+        hub.disconnect_peer(&room.uid, &peer).await;
+        assert_eq!(c.strikes(&room).await, 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_lost_removal_reply_still_delivers_the_rejection() {
+        let c = TwoReplicas::start().await;
+        let room = c.host_room().await;
+        let (peer_id, mut rx) = c.join(&room, "198.51.100.11", 8).await;
+        c.host_hub.lose_write_reply.store(true, Ordering::Relaxed);
+        c.host_sends(&room, ClientSignal::HostRejectPeer { peer_id })
+            .await
+            .unwrap();
+        assert!(matches!(
+            next(&mut rx).await,
+            ServerSignal::PeerRejected { .. }
+        ));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_host_takeover_during_a_pause_fences_the_old_rejection() {
+        let c = TwoReplicas::start().await;
+        let room = c.host_room().await;
+        let (peer, mut rx) = c.join_on(&c.host_hub, &room, "198.51.100.11", 8).await;
+        *c.host_hub.paused_until.lock().unwrap() =
+            Some(tokio::time::Instant::now() + Duration::from_secs(5));
+        let reject = ClientSignal::HostRejectPeer { peer_id: peer };
+        let (result, _) = tokio::join!(c.host_sends(&room, reject), async {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            c.rooms
+                .claim_host_lease(&room.uid, "host", "node-peer")
+                .await
+                .unwrap();
+        });
+        assert!(is_takeover(&result.unwrap_err()));
+        assert!(rx.try_recv().is_err());
     }
 
     #[tokio::test]
@@ -3987,9 +4127,7 @@ mod tests {
         let c = TwoReplicas::start().await;
         let room = c.host_room().await;
         let (peer, mut rx) = c.join_on(&c.host_hub, &room, "198.51.100.11", 8).await;
-        c.host_hub
-            .lose_peer_cas_reply
-            .store(true, Ordering::Relaxed);
+        c.host_hub.lose_write_reply.store(true, Ordering::Relaxed);
         c.host_sends(&room, server_hello(&peer)).await.unwrap();
         let (_, record) = c.host_hub.load_live_peer(&room.uid, &peer).await.unwrap();
         assert!(record.received_server_hello);
@@ -4000,42 +4138,7 @@ mod tests {
         assert!(rx.try_recv().is_err());
     }
 
-    #[tokio::test]
-    async fn reject_survives_a_store_timeout_but_not_a_host_takeover() {
-        let cluster = TwoReplicas::start().await;
-        let room = cluster.host_room().await;
-        let reject = ClientSignal::HostRejectPeer {
-            peer_id: "peer".into(),
-        };
-        for takeover in [false, true] {
-            let first = std::cell::Cell::new(true);
-            let result = SignalingHub::verify_host_generation(
-                SignalingHub::retry_host_checks(&reject),
-                room.generation,
-                || async {
-                    if first.replace(false) {
-                        return Err(ApiError::new(ErrorCode::ServiceUnavailable, "timeout"));
-                    }
-                    if takeover {
-                        cluster
-                            .rooms
-                            .claim_host_lease(&room.uid, "host", "node-peer")
-                            .await?;
-                    }
-                    cluster.rooms.get_host_lease(&room.uid).await
-                },
-                |_| async { Ok(()) },
-            )
-            .await;
-            if takeover {
-                assert!(is_takeover(&result.unwrap_err()));
-            } else {
-                assert_eq!(result.unwrap().0.generation, room.generation);
-            }
-        }
-    }
-
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_lapsed_lease_is_not_final_for_host_or_receiver() {
         let cluster = TwoReplicas::start().await;
         let mut room = cluster.host_room().await;
@@ -4474,6 +4577,7 @@ mod tests {
         assert!(
             matches!(next(&mut rx).await, ServerSignal::CryptoServerHello {payload,..} if payload=="server-hello")
         );
+        c.host_hub.lose_write_reply.store(true, Ordering::Relaxed);
         send(confirm.clone()).await.unwrap();
         assert_eq!(send(confirm).await.unwrap_err().code, ErrorCode::Forbidden);
         assert!(

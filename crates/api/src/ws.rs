@@ -343,26 +343,29 @@ async fn handle_signaling_socket(
                     continue;
                 }
 
-                let res = match &role {
-                    WsRole::Host { room_uid, lease } => {
-                        state
-                            .signaling
-                            .handle_host_signal(room_uid, lease.generation, signal)
-                            .await
-                    }
-                    WsRole::Peer { room_uid, peer_id } => {
-                        let answering =
-                            matches!(signal, ClientSignal::RtcAnswer { lane_id: 0, .. });
-                        let result = state
-                            .signaling
-                            .handle_peer_signal(room_uid, peer_id, signal)
-                            .await;
-                        if answering && result.is_ok() {
-                            primary_answer = Some(Instant::now());
+                let res = while_checking(&out_tx, async {
+                    match &role {
+                        WsRole::Host { room_uid, lease } => {
+                            state
+                                .signaling
+                                .handle_host_signal(room_uid, lease.generation, signal)
+                                .await
                         }
-                        result
+                        WsRole::Peer { room_uid, peer_id } => {
+                            let answering =
+                                matches!(signal, ClientSignal::RtcAnswer { lane_id: 0, .. });
+                            let result = state
+                                .signaling
+                                .handle_peer_signal(room_uid, peer_id, signal)
+                                .await;
+                            if answering && result.is_ok() {
+                                primary_answer = Some(Instant::now());
+                            }
+                            result
+                        }
                     }
-                };
+                })
+                .await;
                 if let Err(err) = res {
                     let terminal = matches!(
                         err.code,
@@ -412,6 +415,39 @@ async fn handle_signaling_socket(
         let _ = tokio::time::timeout(Duration::from_millis(250), &mut writer).await;
         writer.abort();
     }
+}
+
+async fn while_checking<T>(
+    tx: &mpsc::Sender<ServerSignal>,
+    check: impl std::future::Future<Output = T>,
+) -> T {
+    // A waking page allows five seconds for a reply. Its ping queues behind this signal.
+    tokio::pin!(check);
+    loop {
+        tokio::select! {
+            result = &mut check => return result,
+            _ = tokio::time::sleep(Duration::from_secs(1)) => {
+                let _ = tx.try_send(ServerSignal::Pong);
+            }
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn long_checks_keep_a_waking_page_alive() {
+    let (tx, mut rx) = mpsc::channel(8);
+    let start = tokio::time::Instant::now();
+    let check = while_checking(&tx, tokio::time::sleep(Duration::from_secs(15)));
+    let listen = async {
+        while start.elapsed() < Duration::from_secs(12) {
+            let msg = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+                .await
+                .unwrap();
+            assert!(matches!(msg, Some(ServerSignal::Pong)));
+        }
+    };
+    tokio::join!(check, listen);
+    assert_eq!(start.elapsed(), Duration::from_secs(15));
 }
 
 async fn send_signal(
