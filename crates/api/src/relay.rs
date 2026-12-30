@@ -54,6 +54,7 @@ const RELAY_UNUSED_TIMEOUT: Duration = Duration::from_secs(300);
 /// distant receiver with text messages that the page ignores. The first files leave in one flight
 /// then, not in steps of 10, 20, 40... packets with a round trip each. BBR keeps the window.
 const WARM_UP_MIN_RTT: Duration = Duration::from_millis(30);
+const WARM_UP_PING: &[u8] = b"warm";
 const WARM_UP_MSG_BYTES: usize = 16 * 1024;
 /// Messages in the last step. 1 + 2 + 4 + 8 of them are a quarter of a megabyte, on each lane.
 const WARM_UP_LAST_STEP: u32 = 8;
@@ -701,7 +702,7 @@ async fn forward(
                     WARM_UP_MSG.clone()
                 } else {
                     asked = Instant::now();
-                    Message::Ping(Vec::new().into())
+                    Message::Ping(WARM_UP_PING.into())
                 }
             }
             _ = peer_pong.notified(), if warm_up.is_some() && left == 0 => {
@@ -724,7 +725,7 @@ async fn forward(
                     }
                     msg
                 }
-                Some(Ok(Message::Pong(_))) if to == Side::Host => {
+                Some(Ok(Message::Pong(data))) if to == Side::Host && data == WARM_UP_PING => {
                     peer_pong.notify_one();
                     continue;
                 }
@@ -1010,11 +1011,15 @@ mod tests {
         pong_after: Duration,
         host: impl Stream<Item = Result<Message, axum::Error>> + Unpin,
     ) -> Vec<usize> {
+        use futures_util::FutureExt;
         let flow = flow(Instant::now(), 0);
         let steps = Mutex::new(vec![0]);
         let used = std::cell::Cell::new(false);
         let tx = futures_util::sink::unfold((), |(), msg| {
-            let ping = matches!(msg, Message::Ping(_));
+            let ping = match &msg {
+                Message::Ping(data) => Some(data.clone()),
+                _ => None,
+            };
             match msg {
                 Message::Text(text) => {
                     assert_eq!(text.len(), WARM_UP_MSG_BYTES);
@@ -1024,11 +1029,17 @@ mod tests {
                 Message::Binary(_) => used.set(true),
                 _ => steps.lock().unwrap().push(0),
             }
-            let pong = &flow.peer_pong;
+            let flow = &flow;
             async move {
-                if ping {
+                if let Some(data) = ping {
+                    let pong = async |data| {
+                        let rx = futures_util::stream::iter([Ok(Message::Pong(data))]);
+                        forward(rx, &mut Vec::new(), flow, Side::Host, None).await;
+                    };
+                    pong(Default::default()).await;
+                    assert!(flow.peer_pong.notified().now_or_never().is_none());
                     tokio::time::sleep(pong_after).await;
-                    pong.notify_one();
+                    pong(data).await;
                 }
                 Ok::<_, ()>(())
             }
