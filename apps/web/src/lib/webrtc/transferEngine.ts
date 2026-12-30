@@ -529,7 +529,7 @@ export class HostFileSender {
 	private directNetInflightBytes(): number {
 		let queued = 0;
 		for (const l of this.lanes.values()) {
-			if (!l.closed && this.isDirectCcLane(l)) queued += l.dc.bufferedAmount;
+			if (!l.closed && l.health !== 'quarantined' && this.isDirectCcLane(l)) queued += l.dc.bufferedAmount;
 		}
 		return Math.max(0, this.directInflightBytes() - queued);
 	}

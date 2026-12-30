@@ -310,6 +310,17 @@ describe('host connection to the server', () => {
 		expect(rows()).toEqual(['Name p1: rejected']);
 	});
 
+	it('repeats a rejection that the server could not store', async () => {
+		const ws = await openHost();
+		await authenticate(ws);
+		await click('Reject');
+		await ws.receive({ type: 'error', code: 'SERVICE_UNAVAILABLE', message: 'Room store unavailable.' });
+		await vi.advanceTimersByTimeAsync(2500);
+		expect(ws.types().filter((t) => t === 'host_reject_peer')).toHaveLength(2);
+		await vi.advanceTimersByTimeAsync(10_000);
+		expect(ws.types().filter((t) => t === 'host_reject_peer')).toHaveLength(2);
+	});
+
 	it('drops the receivers that left while it was gone, and only those', async () => {
 		const ws = await openHost();
 		await ws.receive(joined('handshake'));
@@ -984,6 +995,28 @@ describe('host choosing the relay', () => {
 		const lane = await pair(lanes.at(-1)!, near);
 		expect(lane.data[0]?.at).toBe(0);
 		expect(pc.connectionState).toBe('closed');
+	});
+
+	it('gives the relay its time after a long absence of the host', async () => {
+		const { ws, pc, lanes } = await offer(1024, 0);
+		await vi.advanceTimersByTimeAsync(9000);
+		ws.close();
+		// The lanes fail as well, with longer and longer pauses.
+		for (let s = 0; s < 21; s++) {
+			lanes.at(-1)!.close();
+			await vi.advanceTimersByTimeAsync(1000);
+		}
+		expect(text()).toContain('No connection to the server');
+		for (let s = 0; s < 10 && lastSocket().readyState; s++) await vi.advanceTimersByTimeAsync(1000);
+		lanes.at(-1)!.close();
+		const dialled = lanes.length;
+		lastSocket().open();
+		await lastSocket().receive({ type: 'authenticated' }, joined('p1', 'approved'));
+		await vi.advanceTimersByTimeAsync(2100);
+		expect(pc.connectionState).not.toBe('closed');
+		expect(lanes.length).toBeGreaterThan(dialled);
+		const lane = await pair(lanes.at(-1)!, near);
+		expect(lane.data[0]?.at).toBe(0);
 	});
 
 	it('takes a distant lane that pairs after the click', async () => {

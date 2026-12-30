@@ -444,13 +444,14 @@ function pair(files: SelectedFileItem[], storage = disk()) {
 	rx.socket.close();
 	const progress = vi.fn();
 	const sender = new StreamSender(files, progress);
-	const lanes: { host: Socket; peer: Socket }[] = [];
+	const lanes: { host: Socket; peer: Socket; peerSession: AsyncTransferSession }[] = [];
 	function attach(id: number, delay = 40, rate = 20000) {
 		const host = new Socket(), peer = new Socket();
-		lanes.push({ host, peer });
+		const link = peer.lane(id);
+		lanes.push({ host, peer, peerSession: link.session });
 		connect(host, peer, delay, rate);
 		connect(peer, host, delay, rate);
-		rx.receiver.attach(peer.lane(id));
+		rx.receiver.attach(link);
 		sender.attach(host.lane(id));
 		return { host, peer };
 	}
@@ -579,6 +580,9 @@ describe('stream sender', () => {
 		expect(payload(host)).toBe(first);
 		expect(p.receiver.silence()).toBeLessThan(0);
 		p.sender.resume();
+		expect(p.receiver.silence()).toBeLessThan(-10_000);
+		await vi.advanceTimersByTimeAsync(100);
+		expect(p.receiver.silence()).toBeGreaterThan(-2000);
 		await vi.advanceTimersByTimeAsync(3000);
 		expect(p.files.size).toBe(1);
 		expect(await result).toBe('completed');
@@ -672,6 +676,27 @@ describe('relay recovery', () => {
 		expect(p.progress.mock.lastCall![0].transferredBytes).toBeGreaterThan(400_000);
 		await vi.advanceTimersByTimeAsync(25_000);
 		expect(await result).toBe('completed');
+	});
+
+	it('notices a lane whose frames get lost although reports still come back on it', async () => {
+		const p = pair(selection(new Uint8Array(48 * MiB)));
+		const { host, peer } = p.attach(1, 40, 2000);
+		p.attach(2, 40, 1000);
+		const failed = vi.fn();
+		p.sender.start(true).catch(failed);
+		await vi.advanceTimersByTimeAsync(1000);
+		host.send = () => {};
+		await vi.advanceTimersByTimeAsync(2000); // What is on the way still arrives.
+		const { rx } = peer.controls().at(-1);
+		for (let s = 0; s < 8 && !host.closed; s++) {
+			peer.send(await p.lanes[0].peerSession.sealFrame(FRAME_CONTROL, 0, 0n, 0,
+				encoder.encode(JSON.stringify({ type: 'ack', rx, at: 0, win: 16 * MiB, saved: 0 }))));
+			await vi.advanceTimersByTimeAsync(1000);
+		}
+		expect(failed).not.toHaveBeenCalled();
+		expect(host.closed).toBe(true);
+		expect(p.lanes[1].host.closed).toBe(false);
+		p.sender.close();
 	});
 
 	it('notices a dead lane soon although its first megabyte took long', async () => {
@@ -885,6 +910,20 @@ describe('checkpoint races', () => {
 		expect(p.files.size).toBe(2);
 		expect(await result).toBe('completed');
 		expect(await p.files.get('file-0')!.bytes()).toEqual(Uint8Array.of(7));
+	});
+
+	it('drops a file of which only the end is unconfirmed when the host cancels before resuming', async () => {
+		const storage = disk();
+		const receive_ = direct(storage.saver);
+		await receive_(FRAME_MANIFEST, encodeManifest(selection(Uint8Array.of(7), new Uint8Array())));
+		await receive_(FRAME_FILE_CHUNK, Uint8Array.of(7));
+		await storage.saver.suspendForReconnect();
+		const p = receive(storage);
+		expect(p.receiver.complete).toBe(false);
+		const abort = vi.spyOn(storage.saver, 'abort');
+		await p.push(0, encoder.encode('{"type":"cancel"}'), FRAME_CONTROL);
+		expect(abort).toHaveBeenCalled();
+		expect(p.onEnd).toHaveBeenCalledOnce();
 	});
 
 	it('finishes from a completed checkpoint which arrived before start', async () => {

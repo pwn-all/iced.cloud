@@ -188,6 +188,29 @@ describe('relay pairing', () => {
 		expect(opened.every((ws) => ws.readyState === 3)).toBe(true);
 	});
 
+	it('skips the pause after a refusal when a transfer needs a lane, and disturbs no attempt', async () => {
+		const { lanes, opened } = await dial();
+		for (const wait of [300, 1000, 3000]) {
+			opened.at(-1)!.open();
+			lanes.wake();
+			expect(opened.at(-1)!.close).not.toHaveBeenCalled();
+			await opened.at(-1)!.reply({ error: 'relay_busy' });
+			await vi.advanceTimersByTimeAsync(wait);
+		}
+		opened.at(-1)!.open();
+		await opened.at(-1)!.reply({ error: 'relay_busy' });
+		await vi.advanceTimersByTimeAsync(100);
+		expect(opened).toHaveLength(4);
+		lanes.wake();
+		await vi.advanceTimersByTimeAsync(0);
+		expect(opened).toHaveLength(5);
+		opened[4].open();
+		await opened[4].reply({ paired: true, n: 1 });
+		lanes.wake();
+		expect(opened[4].close).not.toHaveBeenCalled();
+		lanes.close();
+	});
+
 	it('spaces refusals from dial to dial and counts consecutive unpaired replies', async () => {
 		const { lanes, opened } = await dial();
 		for (const [i, wait] of [300, 1000, 3000, 5000, 5000].entries()) {

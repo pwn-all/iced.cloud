@@ -268,6 +268,8 @@ export class RelayLanes {
 	ready = new Promise<void>((resolve) => (this.paired = resolve));
 	private readonly channels = new Set<RelayChannel>();
 	private closed = false;
+	/** The first lane waits for its next attempt. */
+	private resting = false;
 	private dial = new AbortController();
 
 	constructor(private readonly url: string, private readonly session: AsyncTransferSession,
@@ -290,7 +292,9 @@ export class RelayLanes {
 			const { signal } = this.dial;
 			let channel: RelayChannel | undefined;
 			try {
+				if (id === 1) this.resting = true;
 				await pause(started + REDIAL_MS[Math.min(tries, REDIAL_MS.length - 1)] - performance.now(), signal);
+				if (id === 1) this.resting = false;
 				signal.throwIfAborted();
 				started = performance.now();
 				// The first packet of a new connection is sent again after one, three and seven seconds.
@@ -337,6 +341,11 @@ export class RelayLanes {
 		this.dial.abort();
 		this.dial = new AbortController();
 		for (const channel of this.channels) channel.close();
+	}
+
+	/** A transfer needs a lane now: skip the pause after an attempt that has failed. */
+	wake(): void {
+		if (this.resting && !this.channels.size) this.redial();
 	}
 
 	/** Dial no more. Open lanes belong to the stream, which may still have something to say. */

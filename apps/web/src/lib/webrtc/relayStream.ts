@@ -207,7 +207,7 @@ export class StreamReceiver extends Endpoint<ReceiveLane> {
 	}
 
 	/** Everything has arrived, though the disk may still be busy. The host can leave. */
-	get complete() { return this.at === this.end; }
+	get complete() { return this.active && this.at === this.end; }
 
 	attach(link: StreamLane) {
 		const lane = new ReceiveLane(link);
@@ -796,7 +796,8 @@ export class StreamSender extends Endpoint<SendLane> {
 			this.slowest = Math.max(now - lane.asked!, this.slowest * 0.9);
 			this.patience.delete(lane.link.id);
 		}
-		lane.asked = lane.pending.length ? now : undefined;
+		// A report about the disk alone does not show that the frames of this lane arrive.
+		if (bytes || !lane.pending.length) lane.asked = lane.pending.length ? now : undefined;
 		if (ack.have || this.missing.size > 512) {
 			for (const pos of this.missing) {
 				if (pos < this.at || ack.have?.some(([from, to]) => from <= pos && pos < to)) this.missing.delete(pos);
@@ -826,7 +827,7 @@ export class StreamSender extends Endpoint<SendLane> {
 	private heartbeat(lane: SendLane) {
 		lane.control({ type: 'keepalive', next: this.paused ? 20000 : 2000 });
 		lane.last = performance.now();
-		if (lane.answered) lane.asked ??= lane.last;
+		if (lane.answered || this.resumed) lane.asked ??= lane.last;
 	}
 
 	private tick() {
@@ -882,7 +883,7 @@ export class StreamSender extends Endpoint<SendLane> {
 	resume() {
 		if (!this.paused || this.stopped) return;
 		this.paused = false;
-		if (this.resumed) for (const lane of this.lanes.values()) this.heartbeat(lane);
+		if (this.answered) for (const lane of this.lanes.values()) this.heartbeat(lane);
 		if (!this.waiting) this.report();
 		this.pump();
 	}

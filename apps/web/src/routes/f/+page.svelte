@@ -660,9 +660,10 @@
 		if (hostReconnectTimer && hostData && navigator.onLine !== false) {
 			clearHostReconnectTimer();
 			void startHostSignaling(hostData);
-		} else if (hostWs?.readyState === WebSocket.OPEN && document.visibilityState === 'visible') {
+		}
+		for (const ws of [hostWs, receiverWs]) {
+			if (ws?.readyState !== WebSocket.OPEN || document.visibilityState !== 'visible') continue;
 			// The connection can have died with the old network. Do not wait for two regular pings.
-			const ws = hostWs;
 			let heard = false;
 			ws.addEventListener('message', () => (heard = true), { once: true });
 			ws.send(JSON.stringify({ type: 'ping' }));
@@ -1476,7 +1477,7 @@
 						// Errors have no peer ID. Only unconfirmed outcomes and approvals can need a retry.
 						for (const { peerId, stage } of peers) {
 							const again = pendingHostAuth.has(peerId) ? sendHostAuthOutcome
-								: stage === 'approving' ? sendHostApproval : null;
+								: stage === 'approving' ? sendHostApproval : stage === 'rejected' ? rejectPeer : null;
 							if (again) confirmWithin(peerId, 2_500, () => again(peerId));
 						}
 					}
@@ -1787,6 +1788,8 @@
 		if (relay?.stream.started) return;
 		const totalBytes = hostData.files.reduce((acc, f) => acc + f.size, 0);
 		if (relay?.stream.laneCount && totalBytes <= relayStartBytes(relay.lanes.rttMs)) return sendOverRelay(peerId, relay);
+		// A relay that had no place for waiting pairs may have one for this transfer.
+		relay?.lanes.wake();
 
 		// Still in the click, so that the browser asks for the local network before the ICE timers begin.
 		if (!hostPeerResumeExpected.has(peerId)) void prewarmLocalNetworkAccess();
@@ -1844,6 +1847,7 @@
 		routeTimers.set(peerId, timers);
 		const after = (fn: () => void, ms: number) => timers.push(unthrottledSetTimeout(fn, ms));
 		let awaitingRelay = false;
+		let offline = false;
 		const relayReady = () => !!relay?.stream.laneCount;
 		/** Leave ICE for the relay if that is ready within `waitMs`. */
 		const takeRelay = async (waitMs = 0) => {
@@ -1861,9 +1865,12 @@
 		const escalateOrFail = () => {
 			// ICE and the connection report the same failure one after the other.
 			if (opened || escalated || awaitingRelay || hostActiveAttempt.get(peerId) !== attemptId) return;
-			if (relay && hostWs?.readyState !== WebSocket.OPEN) {
-				// The host itself is offline. Give the relay its time once the network is back.
-				offeredAt = performance.now();
+			const wasOffline = offline;
+			offline = hostWs?.readyState !== WebSocket.OPEN;
+			// Without a network of its own the host waits, and gives the relay its time once that is back.
+			if (relay && (offline || wasOffline)) offeredAt = performance.now();
+			if (relay && !offline && wasOffline) relay.lanes.wake();
+			if (relay && offline) {
 				updatePeer(peerId, { connError: 'No connection to the server. The transfer starts as soon as it is back.' });
 			}
 			const graceMs = RELAY_GRACE_MS + offeredAt - performance.now();
@@ -2322,7 +2329,7 @@
 					if (relaySuitsRoute(route)) await takeRelay(offeredAt + RELAY_GRACE_MS - performance.now());
 					// TURN passes a server as well, and the lanes through this one are open and faster.
 					else if (route.connectionType === 'Secure Relay') await takeRelay();
-					if (!opened) void beginTransfer();
+					if (!opened && dc.readyState === 'open') void beginTransfer();
 				});
 			};
 			const offer = await pc.createOffer();
@@ -2926,6 +2933,7 @@
 						} else if (msg.type === 'peer_approved') {
 							// The first files can be faster than this notice.
 							if (receiverRelay?.stream.started || receiverStage === 'transferring') return;
+							receiverRelay?.lanes.wake();
 							if (!isReconnect) {
 								receiverStage = 'connected';
 							}
@@ -3675,7 +3683,10 @@
 			}
 		}
 
+		// The relay may have won meanwhile.
+		if (receiverPc !== pc) return;
 		const ans = await pc.createAnswer();
+		if (receiverPc !== pc) return;
 		await pc.setLocalDescription(ans);
 		if (
 			receiverPc === pc &&
