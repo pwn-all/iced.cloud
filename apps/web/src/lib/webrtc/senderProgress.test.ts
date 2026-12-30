@@ -929,6 +929,26 @@ describe('receiver limits', () => {
 		await done;
 	});
 
+	it('uses bulk lanes for a folder of documents over long WebRTC routes', async () => {
+		const sender = new HostFileSender();
+		const main = channel(), bulk = channel();
+		const wan = { ...pc, getStats: async () => new Map<string, object>([
+			['p', { id: 'p', type: 'candidate-pair', state: 'succeeded', nominated: true,
+				currentRoundTripTime: 0.1, localCandidateId: 'l', remoteCandidateId: 'r' }],
+			['l', { candidateType: 'srflx', protocol: 'udp' }], ['r', { candidateType: 'srflx' }]
+		]) } as RTCPeerConnection;
+		sender.attachLane(1, wan, bulk as unknown as RTCDataChannel, session);
+		await feedback(sender, { type: 'manifest_ready' });
+		const done = sender.sendFiles(wan, main as unknown as RTCDataChannel, session,
+			items(Array(16).fill(320 * 1024)), () => {}, { dedicatedControlLane: true });
+		await vi.advanceTimersByTimeAsync(100);
+		expect(sent(bulk, FRAME_FILE_CHUNK)).toBeGreaterThan(0);
+		expect(sent(main, FRAME_FILE_CHUNK)).toBe(0);
+		const stopped = expect(done).rejects.toThrow(/cancelled/);
+		sender.cancel();
+		await stopped;
+	});
+
 	it('pipelines a small-file run on L0 and drains its ACKs before returning to bulk', async () => {
 		const sender = new HostFileSender();
 		const dc = channel();

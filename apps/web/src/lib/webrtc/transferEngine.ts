@@ -4126,10 +4126,10 @@ export class HostFileSender {
 				const frames = 1 + Math.max(1, Math.ceil(item.size / chunkPayloadBytes));
 				// A late relay_limits can share the control queue with file ACKs.
 				const budget = MAX_UNACKED_FRAMES - Number(this.dedicatedControlLane && !this.relayLimitsApplied);
-				// Fit two complete files in the ACK window. Keep larger files on fast
-				// WebSocket bulk lanes when the ordered channel still runs over SCTP.
+				// Fit two files in the ACK window without tying the folder to one slow SCTP association.
 				const orderedLimit = Math.min((Math.floor(budget / 2) - 1) * chunkPayloadBytes,
-					this.controlOnRelay ? Infinity : this.hasRelayLane() ? SMALL_FILE_BYTES : 1024 * 1024);
+					this.controlOnRelay ? Infinity :
+					this.hasRelayLane() || (cachedConn.rttMs ?? 0) > SHORT_DIRECT_RTT_MS ? SMALL_FILE_BYTES : 1024 * 1024);
 				orderedRun = this.dedicatedControlLane && item.size <= orderedLimit &&
 					(orderedRun || files[index + 1]?.size <= orderedLimit);
 				// A bulk lane could overtake the last FileComplete on L0.
