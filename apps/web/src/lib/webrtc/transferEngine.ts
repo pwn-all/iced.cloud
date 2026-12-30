@@ -4420,6 +4420,43 @@ export class HostFileSender {
 	}
 }
 
+let warmedOpfs: Promise<FileSystemDirectoryHandle | null> | undefined;
+
+export function warmOpfsSupport(): void {
+	warmedOpfs = probeOpfsSupport();
+	void warmedOpfs.catch(() => {});
+}
+
+async function probeOpfsSupport(): Promise<FileSystemDirectoryHandle | null> {
+	if (typeof navigator === 'undefined' || !navigator.storage?.getDirectory) {
+		return null;
+	}
+	try {
+		const root = await navigator.storage.getDirectory();
+		const probeName = `iced_probe_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+		const release = await holdTempFile(probeName);
+		try {
+			const fh = await root.getFileHandle(probeName, { create: true });
+			if (typeof fh.createWritable !== 'function') return null;
+			const w = await fh.createWritable();
+			try {
+				await w.close();
+			} catch (err) {
+				await w.abort().catch(() => {});
+				throw err;
+			}
+		} finally {
+			await root.removeEntry(probeName).catch(() => {});
+			release();
+		}
+		return root;
+	} catch (err) {
+		if (isQuotaExceeded(err)) throw opfsQuotaError(err);
+		// OPFS unavailable
+	}
+	return null;
+}
+
 /**
  * Streaming PQ-encrypted Receiver supporting:
  * - Parallel per-lane off-thread AEAD decryption (strict per-lane seq verification)
@@ -4917,38 +4954,14 @@ export class ReceiverFileSaver {
 	}
 
 	private ensureOpfsSupport(): Promise<boolean> {
-		return this.opfsProbe ??= this.probeOpfsSupport();
-	}
-
-	private async probeOpfsSupport(): Promise<boolean> {
-		if (typeof navigator === 'undefined' || !navigator.storage?.getDirectory) {
-			return false;
+		if (!this.opfsProbe) {
+			this.opfsProbe = (warmedOpfs ?? probeOpfsSupport()).then(root => {
+				this.opfsRoot = root;
+				return root !== null;
+			});
+			warmedOpfs = undefined;
 		}
-		try {
-			const root = await navigator.storage.getDirectory();
-			const probeName = `iced_probe_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
-			const release = await holdTempFile(probeName);
-			try {
-				const fh = await root.getFileHandle(probeName, { create: true });
-				if (typeof fh.createWritable !== 'function') return false;
-				const w = await fh.createWritable();
-				try {
-					await w.close();
-				} catch (err) {
-					await w.abort().catch(() => {});
-					throw err;
-				}
-			} finally {
-				await root.removeEntry(probeName).catch(() => {});
-				release();
-			}
-			this.opfsRoot = root;
-			return true;
-		} catch (err) {
-			if (isQuotaExceeded(err)) throw opfsQuotaError(err);
-			// OPFS unavailable
-		}
-		return false;
+		return this.opfsProbe;
 	}
 
 	private async abortActiveWriter(): Promise<void> {

@@ -9,7 +9,8 @@ import {
 	FRAME_FILE_CHUNK,
 	FRAME_FILE_COMPLETE,
 	FRAME_MANIFEST,
-	ReceiverFileSaver
+	ReceiverFileSaver,
+	warmOpfsSupport
 } from './transferEngine';
 
 function setup(destination: 'opfs' | 'directory' | 'memory' = 'opfs') {
@@ -155,6 +156,19 @@ describe('Receiver OPFS storage quota', () => {
 			expect(rx.sent).toEqual(['manifest_ready']);
 		}
 	);
+
+	it('reuses the approval-time probe and reports its quota failure only at the manifest', async () => {
+		const getDirectory = vi.fn().mockRejectedValue(quotaError);
+		vi.stubGlobal('navigator', { storage: { getDirectory } });
+		warmOpfsSupport();
+		expect(getDirectory).toHaveBeenCalledOnce();
+		await Promise.resolve();
+		const rx = setup();
+		await expect(rx.manifest(1)).rejects.toThrow(/storage quota/i);
+		expect(rx.sent).toEqual([]);
+		expect(rx.getDirectory).not.toHaveBeenCalled();
+		await setup().manifest(1);
+	});
 
 	it('shares the pending storage probe and reports an early quota error at the manifest', async () => {
 		vi.useFakeTimers();
