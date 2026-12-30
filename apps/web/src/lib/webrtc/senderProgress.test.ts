@@ -360,6 +360,25 @@ describe('sender delivery watchdog', () => {
 		expect(sender['retryChunks']).toHaveLength(10);
 	});
 
+	it('restores a suspect WebSocket lane without shrinking its send buffer', async () => {
+		const sender = new HostFileSender();
+		for (const id of [1, 2]) sender.attachLane(id, pc, channel() as unknown as RTCDataChannel, session, true);
+		const lane = sender['lanes'].get(1)!;
+		const initial = lane.highWater;
+		const evaluate = () => sender['evaluateLaneHealthAndRecovery'](performance.now(), 1, 0, false);
+		await vi.advanceTimersByTimeAsync(5_000);
+		sender['outstandingChunks'].set('1:0', missingChunk(1));
+		await vi.advanceTimersByTimeAsync(2_500);
+		await feedback(sender, { type: 'progress', lane_auth_bytes: { 2: 65536 } });
+		evaluate();
+		expect(lane.health).toBe('suspect');
+		await feedback(sender, { type: 'progress', current_file_id: 1, contiguous_chunk_index: 1,
+			lane_auth_bytes: { 1: 65536, 2: 65536 } });
+		evaluate();
+		expect(lane.health).toBe('healthy');
+		expect(lane.highWater).toBe(initial);
+	});
+
 	it('keeps a slow pressure-blocked lane, then evacuates its missing chunk after delivery stops', async () => {
 		const sender = new HostFileSender();
 		const dc = channel();

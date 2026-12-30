@@ -2337,7 +2337,7 @@ export class HostFileSender {
 							this.laneRoute(lane).connectionType === 'Direct P2P'
 								? DIRECT_MIN_HIGH_WATER
 								: RELAY_MIN_HIGH_WATER;
-						lane.highWater = Math.min(lane.highWater, Math.max(minHw, Math.floor(lane.highWater * 0.75)));
+						if (!lane.relayWs) lane.highWater = Math.min(lane.highWater, Math.max(minHw, Math.floor(lane.highWater * 0.75)));
 					}
 					// A slow lane can have a full buffer and an old gap while still delivering.
 					// Rescue the gap early, but only quarantine after sustained delivery silence.
