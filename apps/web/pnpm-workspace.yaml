@@ -1,0 +1,3 @@
+# Newer than a day when it was adopted. Its provenance names Svelte's own release workflow.
+minimumReleaseAgeExclude:
+  - svelte@5.63.1
