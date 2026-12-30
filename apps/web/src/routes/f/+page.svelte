@@ -211,10 +211,11 @@
 	const hostLaneScaleTimers = new Map<string, UnthrottledTimerHandle>();
 	const hostLaneDrainTimers = new Map<string, Map<number, ReturnType<typeof setTimeout>>>();
 	const hostIceDiags = new Map<string, IceDiagSummary>();
-	const approvalIce = new Map<string, Promise<void>>();
 	let hostIceRenewal: Promise<RTCIceServer[] | null> | null = null;
 	const pendingHostAuth = new Set<string>();
 	const hostStageTimers = new Map<string, UnthrottledTimerHandle>();
+	/** Outcomes and approvals that nobody has confirmed yet. */
+	const confirmTimers = new Map<string, UnthrottledTimerHandle>();
 	const hostSenders = new Map<string, HostFileSender>();
 	const hostAttemptSeq = new Map<string, number>();
 	const emptyRemoteTimers = new Map<string, ReturnType<typeof setTimeout>>();
@@ -569,12 +570,15 @@
 		cleanupAll();
 	});
 
-	function clearHostStageTimer(peerId: string) {
-		const tmr = hostStageTimers.get(peerId);
-		if (tmr) {
-			unthrottledClearTimeout(tmr);
-			hostStageTimers.delete(peerId);
-		}
+	function clearPeerTimer(timers: Map<string, UnthrottledTimerHandle>, peerId: string) {
+		unthrottledClearTimeout(timers.get(peerId));
+		timers.delete(peerId);
+	}
+	const clearHostStageTimer = (peerId: string) => clearPeerTimer(hostStageTimers, peerId);
+
+	function confirmWithin(peerId: string, ms: number, late: () => void) {
+		clearPeerTimer(confirmTimers, peerId);
+		confirmTimers.set(peerId, unthrottledSetTimeout(late, ms));
 	}
 
 	function clearHostPingTimer() {
@@ -868,7 +872,7 @@
 		void hostRelayControl.get(peerId)?.then((channel) => channel?.close());
 		hostRelayControl.delete(peerId);
 		pendingHostAuth.delete(peerId);
-		approvalIce.delete(peerId);
+		clearPeerTimer(confirmTimers, peerId);
 		hostSenders.get(peerId)?.cancel();
 		hostSenders.delete(peerId);
 		closeHostPc(peerId);
@@ -1185,11 +1189,7 @@
 				break;
 			}
 			case 'peer_approved': {
-				const pid = String(msg.peer_id);
-				const session = hostSessions.get(pid);
-				if (!session || peers.find((p) => p.peerId === pid)?.stage !== 'approving') break;
-				updatePeer(pid, { stage: 'approved', connStage: 'lan' });
-				await startHostConnection(pid, false, session);
+				confirmApproval(String(msg.peer_id));
 				break;
 			}
 			case 'peer_auth_updated': {
@@ -1284,6 +1284,7 @@
 					}
 					pendingHostAuth.add(fromPeer);
 					sendHostAuthOutcome(fromPeer);
+					void renewHostIce();
 				} catch {
 					await hsEntry.hs.free();
 					hostPakeBudget.forgetPeer(fromPeer);
@@ -1376,6 +1377,7 @@
 					}
 					break;
 				}
+				confirmApproval(fromPeer);
 				const pc = hostPcs.get(fromPeer);
 				if (pc && pc.signalingState === 'have-local-offer') {
 					try {
@@ -1482,9 +1484,7 @@
 						for (const { peerId, stage } of peers) {
 							const again = pendingHostAuth.has(peerId) ? sendHostAuthOutcome
 								: stage === 'approving' ? sendHostApproval : null;
-							if (!again) continue;
-							clearHostStageTimer(peerId);
-							hostStageTimers.set(peerId, unthrottledSetTimeout(() => again(peerId), 2_500));
+							if (again) confirmWithin(peerId, 2_500, () => again(peerId));
 						}
 					}
 				}
@@ -1534,43 +1534,41 @@
 
 	function confirmHostAuth(peerId: string) {
 		if (!pendingHostAuth.delete(peerId)) return;
-		clearHostStageTimer(peerId);
+		clearPeerTimer(confirmTimers, peerId);
 		if (peers.find((p) => p.peerId === peerId)?.stage === 'approving') sendHostApproval(peerId);
 	}
 
 	function sendHostAuthOutcome(peerId: string) {
-		clearHostStageTimer(peerId);
+		clearPeerTimer(confirmTimers, peerId);
 		if (!hostAuthenticated || hostWs?.readyState !== WebSocket.OPEN) return;
-		// Without a server error, allow an old receiver's 13s relay preconnect to
-		// expire first. A duplicate notice makes it pair the same ticket twice.
-		hostStageTimers.set(peerId, unthrottledSetTimeout(() => sendHostAuthOutcome(peerId), 14_000));
+		confirmWithin(peerId, 10_000, () => sendHostAuthOutcome(peerId));
 		hostWs.send(JSON.stringify({
 			type: 'host_auth_outcome', peer_id: peerId, authenticated: true, sas_code: null
 		}));
 	}
 
-	function sendHostApproval(peerId: string) {
-		if (pendingHostAuth.has(peerId) || hostWs?.readyState !== WebSocket.OPEN) return;
-		clearHostStageTimer(peerId);
-		const ws = hostWs;
-		if (!approvalIce.has(peerId)) {
-			const renewal = renewHostIce();
-			if (renewal) approvalIce.set(peerId, renewal);
-		}
-		const request = JSON.stringify({ type: 'host_approve_peer', peer_id: peerId });
-		const failed = () => {
-			approvalIce.delete(peerId);
-			hostStageTimers.delete(peerId);
-			updatePeer(peerId, { stage: 'awaiting_host_approval' });
+	/** The offer goes out right behind the approval. A distant host saves a round trip to the server. */
+	function sendHostApproval(peerId: string, again = false) {
+		const session = hostSessions.get(peerId);
+		if (!session || pendingHostAuth.has(peerId) || hostWs?.readyState !== WebSocket.OPEN) return;
+		hostWs.send(JSON.stringify({ type: 'host_approve_peer', peer_id: peerId }));
+		void startHostConnection(peerId, false, session);
+		// Try once more before the receiver gives up, then allow two keepalive ticks to detect a dead socket.
+		confirmWithin(peerId, again ? 50_000 : 10_000, () => {
+			if (!again) return sendHostApproval(peerId, true);
+			clearPeerTimer(confirmTimers, peerId);
+			hostSenders.get(peerId)?.markTransportLost();
+			closeHostPc(peerId);
+			updatePeer(peerId, { stage: 'awaiting_host_approval', connStage: null, stageDeadlineMs: null });
 			errorMsg = 'The server did not confirm approval. Please press Send again.';
-		};
-		// Only the host's echo may be lost. Retry before the receiver's offer deadline,
-		// then allow two keepalive ticks to detect a dead socket.
-		hostStageTimers.set(peerId, unthrottledSetTimeout(() => {
-			hostStageTimers.set(peerId, unthrottledSetTimeout(failed, 50_000));
-			if (hostWs === ws && ws?.readyState === WebSocket.OPEN) ws.send(request);
-		}, 10_000));
-		ws?.send(request);
+		});
+	}
+
+	/** The server's echo, or a sign of the receiver, who got the offer only because of the approval. */
+	function confirmApproval(peerId: string) {
+		if (peers.find((p) => p.peerId === peerId)?.stage !== 'approving') return;
+		clearPeerTimer(confirmTimers, peerId);
+		updatePeer(peerId, { stage: 'approved' });
 	}
 
 	// One bulk lane over the WebSocket relay. The ticket travels to the
@@ -1779,13 +1777,13 @@
 	async function startHostConnection(peerId: string, includeTcpTurn: boolean, session: AsyncTransferSession) {
 		if (!hostData || hostSessions.get(peerId) !== session) return;
 
+		// The attempt before a repeated approval may already be sending.
+		hostSenders.get(peerId)?.markTransportLost();
 		closeHostPc(peerId);
 		const attemptId = (hostAttemptSeq.get(peerId) ?? 0) + 1;
 		hostAttemptSeq.set(peerId, attemptId);
 		hostActiveAttempt.set(peerId, attemptId);
-		const renewal = approvalIce.get(peerId);
-		approvalIce.delete(peerId);
-		await (renewal ?? renewHostIce());
+		await renewHostIce();
 		if (hostSessions.get(peerId) !== session || hostActiveAttempt.get(peerId) !== attemptId) return;
 		if (hostWs?.readyState !== WebSocket.OPEN) {
 			updatePeer(peerId, {
@@ -2123,6 +2121,7 @@
 			const bindControl = () => {
 				dc.onmessage = (msgEv) => {
 					if (hostPcs.get(peerId) !== pc) return;
+					if (confirmTimers.has(peerId)) confirmApproval(peerId);
 					dispatchHostCtrl(msgEv.data);
 				};
 				dc.onclose = handleFailure;

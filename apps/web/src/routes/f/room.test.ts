@@ -99,9 +99,9 @@ describe('host approval', () => {
 		await authenticate(ws);
 		ws.dead = true;
 		await click('Send files');
-		expect(ws.types().at(-1)).toBe('host_approve_peer');
+		// The offer does not wait for the server's echo.
+		expect(ws.types().slice(-2)).toEqual(['host_approve_peer', 'rtc_offer']);
 		expect(button('Send files')).toBeUndefined();
-		expect(FakePeerConnection.rooms).toHaveLength(0);
 
 		await vi.advanceTimersByTimeAsync(52_000);
 		const next = lastSocket();
@@ -111,8 +111,8 @@ describe('host approval', () => {
 			{ type: 'authenticated', role: 'host' }, joined('p1', 'approved'),
 			{ type: 'peer_auth_updated', peer_id: 'p1', stage: 'approved' }
 		);
-		expect(next.last('host_approve_peer')).toMatchObject({ peer_id: 'p1' });
-		expect(next.last('rtc_offer')).toBeUndefined();
+		// The first offer may have been lost with the connection.
+		expect(next.types().slice(-2)).toEqual(['host_approve_peer', 'rtc_offer']);
 		const asked = () => next.types().filter((type) => type === 'host_approve_peer').length;
 		expect(asked()).toBe(1);
 		await next.receive({ type: 'error', code: 'SERVICE_UNAVAILABLE', message: 'Room store unavailable.' });
@@ -122,10 +122,21 @@ describe('host approval', () => {
 		await click('Send files');
 		const sent = next.types().length;
 		await vi.advanceTimersByTimeAsync(10_000);
-		expect(next.types().slice(sent)).toEqual(['host_approve_peer']);
+		expect(next.types().slice(sent)).toEqual(['host_approve_peer', 'rtc_offer']);
 		const approval = { type: 'peer_approved', peer_id: 'p1' };
 		await next.receive(approval, approval);
-		expect(FakePeerConnection.rooms).toHaveLength(1);
+		await vi.advanceTimersByTimeAsync(11_000);
+		expect(next.types().slice(sent)).toEqual(['host_approve_peer', 'rtc_offer']);
+	});
+
+	it('takes the answer of the receiver for a confirmation, too', async () => {
+		const ws = await openHost();
+		await authenticate(ws);
+		ws.confirmApprovals = false;
+		await click('Send files');
+		await ws.receive({ type: 'rtc_answer', from_peer_id: 'p1', sdp: 'v=0', attempt_id: 1 });
+		await vi.advanceTimersByTimeAsync(11_000);
+		expect(ws.types().filter((type) => type === 'host_approve_peer')).toHaveLength(1);
 	});
 
 	it('says why Send cannot run while the server is unreachable', async () => {
@@ -2159,23 +2170,11 @@ describe('TURN login of the server', () => {
 		expect(asked()).toHaveLength(1);
 	});
 
-	it('renews TURN during approval and uses the old login if that request failed', async () => {
-		const ws = await hostAfter(HOUR);
-		ws.confirmApprovals = false;
-		fetchMock.mockRejectedValueOnce(new TypeError('Failed to fetch'));
-		await click('Send files');
-		expect(asked()).toHaveLength(1);
-		expect(FakePeerConnection.rooms).toHaveLength(0);
-		await ws.receive({ type: 'peer_approved', peer_id: 'p1' });
-		expect(asked()).toHaveLength(1);
-		expect(used()).toEqual(['old', 'mine']);
-	});
-
-	it('is renewed before a connection when it ended, beside the own servers of the user', async () => {
-		await hostAfter(2 * HOUR);
+	it('is renewed while the host compares the code when it ended, beside the own servers of the user', async () => {
 		fetchMock.mockImplementation(async () => json({ ice_servers: [stun, login('new')] }));
-		await click('Send files');
+		await hostAfter(2 * HOUR);
 		expect(asked()).toEqual([['/api/v1/rooms/ice', { room_id: HOST.roomId, host_token: 'host-token' }]]);
+		await click('Send files');
 		expect(used()).toEqual(['new', 'mine']);
 		await vi.advanceTimersByTimeAsync(20_000);
 		expect(FakePeerConnection.rooms).toHaveLength(2);
