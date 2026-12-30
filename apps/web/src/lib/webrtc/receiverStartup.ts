@@ -24,12 +24,13 @@ const MAX_CONNECT_MS = 3_000;
 let typing: { url: string; ws: WebSocket; at: number } | null = null;
 
 /** Called with every key of the PIN: a distant receiver then saves three round trips. */
-export function preopenSignaling(url: string): void {
+export function preopenSignaling(url: string): WebSocket {
 	const age = performance.now() - (typing?.at ?? 0);
 	if (typing?.url === url && (typing.ws.readyState === WebSocket.OPEN ? age < MAX_AGE_MS
-		: typing.ws.readyState === WebSocket.CONNECTING && age < MAX_CONNECT_MS)) return;
+		: typing.ws.readyState === WebSocket.CONNECTING && age < MAX_CONNECT_MS)) return typing.ws;
 	typing?.ws.close();
 	typing = { url, ws: openSignalingSocket(url), at: performance.now() };
+	return typing.ws;
 }
 
 // Called only after the receiver submits the PIN and accepts the save location.

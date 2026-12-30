@@ -13,9 +13,7 @@
 // the receiver use, so a relay lane plugs into the same scheduling.
 
 import { LOSSY_DIRECT_RTT_MS } from './adaptiveLanes';
-import {
-	unthrottledClearInterval, unthrottledClearTimeout, unthrottledSetInterval, unthrottledSetTimeout
-} from './unthrottledTimer';
+import { unthrottledClearInterval, unthrottledSetInterval } from './unthrottledTimer';
 
 /** Whether bulk data does better over the relay than over WebRTC on the route of the control lane. */
 export function relaySuitsRoute(route: { transportDetail: string | null; rttMs: number | null }): boolean {
@@ -222,21 +220,6 @@ export class RelayChannel extends EventTarget {
 		unthrottledClearInterval(this.lowTimer);
 		this.lowTimer = null;
 	}
-}
-
-/** Whether a new connection to the relay comes up. An old one can hang long after the network is back. */
-export function relayReachable(url: string): Promise<boolean> {
-	return new Promise((resolve) => {
-		const ws = new WebSocket(url);
-		const done = (up: boolean) => {
-			unthrottledClearTimeout(timer);
-			ws.close();
-			resolve(up);
-		};
-		const timer = unthrottledSetTimeout(() => done(false), 3_000);
-		ws.addEventListener('open', () => done(true));
-		ws.addEventListener('error', () => done(false));
-	});
 }
 
 /**

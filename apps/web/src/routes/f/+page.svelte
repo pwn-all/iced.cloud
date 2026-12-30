@@ -91,7 +91,6 @@
 		openRelay,
 		preconnectRelay,
 		relayControlTicket,
-		relayReachable,
 		relaySuitsRoute,
 		relayUrl,
 		type RelayChannel,
@@ -2604,10 +2603,10 @@
 	}
 
 	/** The transfer channel closed. Before the first file the host may still offer another route. */
-	function handleReceiverChannelClosed(pc: RTCPeerConnection) {
+	function handleReceiverChannelClosed(pc: RTCPeerConnection, delayMs = 1_200) {
 		if (receiverPc !== pc || receiverSuspending()) return;
 		if (receiverStage === 'transferring') {
-			void triggerReceiverReconnect(pc);
+			void triggerReceiverReconnect(pc, delayMs);
 		} else if (receiverStage === 'connected' || receiverStage === 'reconnecting') {
 			continueReconnectWindow();
 			expectReceiverProgress(5_000, 'Connection lost before the transfer started. Please try again.');
@@ -2627,7 +2626,7 @@
 		}
 	}
 
-	async function triggerReceiverReconnect(failedPc: RTCPeerConnection) {
+	async function triggerReceiverReconnect(failedPc: RTCPeerConnection, delayMs: number) {
 		// P0 single-entry synchronous guard BEFORE any await (prevents concurrent pc/dc error races!)
 		if (receiverSuspending()) return;
 		if (receiverRoomEnded && receiverPc === failedPc && receiverStage === 'transferring') {
@@ -2665,7 +2664,7 @@
 		// Suspension waits for Chrome to finish checking a file that's already closing.
 		runReconnectWindow(Math.min(2_147_483_647, RECEIVER_RECONNECT_GRACE_MS + activeReceiverSaver.fileCloseAllowanceMs()));
 		// The server connection stays until the next attempt. It can still say that the host ended this.
-		await suspendAndReconnect(1200);
+		await suspendAndReconnect(delayMs);
 	}
 
 	/** Leave this resume attempt, keep the partial file and start the next one. */
@@ -3817,11 +3816,12 @@
 					const deliver = bindPrimary(dc);
 					let heardAt = 0;
 					let longestGap = 0;
-					let probing = false;
+					let asked = false;
 					dc.onmessage = (msgEv) => {
 						const now = performance.now();
 						if (heardAt) longestGap = Math.max(now - heardAt, 0.9 * longestGap);
 						heardAt = now;
+						asked = false;
 						// The host chooses the control lane by sending its first frame there.
 						if (receiverPc === pc && receiverPrimaryDc !== dc) {
 							acceptedPrimaryDc = true;
@@ -3836,21 +3836,19 @@
 								const quiet = Math.min(RELAY_SILENCE_MS, Math.max(RELAY_QUIET_MS, 3 * longestGap));
 								const silent = () => performance.now() - heardAt;
 								if ((receiverStage !== 'transferring' && receiverStage !== 'reconnecting') || silent() < quiet) return;
-								const leave = () => {
+								const leave = (delayMs?: number) => {
 									unthrottledClearInterval(watch);
-									handleReceiverChannelClosed(pc);
+									handleReceiverChannelClosed(pc, delayMs);
 								};
 								if (silent() >= RELAY_SILENCE_MS) return leave();
-								if (silent() < quiet + 4_000) return saver.askForSign();
-								if (probing) return;
+								if (!asked) {
+									asked = true;
+									return saver.askForSign();
+								}
 								// After an outage TCP tries again only after up to twice its length. If the server
-								// answers on a new connection, resuming there is faster.
-								probing = true;
-								void relayReachable(relayUrl(signalingUrl())).then((up) => {
-									probing = false;
-									if (up && receiverPc === pc && receiverPrimaryDc === dc && silent() >= quiet) leave();
-								});
-							}, 2_000);
+								// answers on a new connection, the transfer goes on there.
+								if (preopenSignaling(signalingUrl()).readyState === WebSocket.OPEN) leave(0);
+							}, 1_500);
 							if (saver.isSuspended()) pauseReconnectWindow();
 							else expectReceiverProgress(60_000, fileListLate);
 							nameCheckpoint(dc);

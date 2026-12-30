@@ -1782,7 +1782,7 @@ describe('control lane over the relay', () => {
 		await vi.advanceTimersByTimeAsync(50_000);
 		overRelay(relay, control({ type: 'keepalive' }));
 		await vi.advanceTimersByTimeAsync(50_000);
-		expect(lastSocket()).toBe(ws);
+		expect(relay.readyState).toBe(FakeSocket.OPEN);
 		await vi.advanceTimersByTimeAsync(25_000);
 		expect(relay.readyState).toBe(FakeSocket.CLOSED);
 		expect(lastSocket()).not.toBe(ws);
@@ -1790,31 +1790,36 @@ describe('control lane over the relay', () => {
 
 	it('resumes on a new connection when the old one hangs after an outage', async () => {
 		const relay = await receivingOverRelay();
-		const before = FakeSocket.relays.length;
-		await vi.advanceTimersByTimeAsync(6_000);
+		const joinedOver = lastSocket();
+		await vi.advanceTimersByTimeAsync(6_500);
 		expect(relay.frames).toContain('ping');
-		await vi.advanceTimersByTimeAsync(4_000);
+		await vi.advanceTimersByTimeAsync(1_500);
 		// Still no network: the new connection does not come up, and nothing changes.
-		expect(FakeSocket.relays).toHaveLength(before + 1);
-		await vi.advanceTimersByTimeAsync(3_000);
+		const first = lastSocket();
+		expect(first).not.toBe(joinedOver);
+		await vi.advanceTimersByTimeAsync(4_500);
 		expect(relay.readyState).toBe(FakeSocket.OPEN);
-		await vi.advanceTimersByTimeAsync(2_000);
-		expect(FakeSocket.relays).toHaveLength(before + 2);
-		FakeSocket.relays.at(-1)!.open();
-		await settle();
+		const second = lastSocket();
+		expect(second).not.toBe(first);
+		second.open();
+		await vi.advanceTimersByTimeAsync(1_500);
 		expect(relay.readyState).toBe(FakeSocket.CLOSED);
 		expect(text()).toContain('Connection interrupted');
+		// The return goes over the connection that has just come up.
+		await settle();
+		expect(lastSocket()).toBe(second);
+		expect(second.types()).toContain('auth_peer');
 	});
 
 	it('stays when the host only had nothing to say', async () => {
 		const relay = await receivingOverRelay();
-		const before = FakeSocket.relays.length;
+		const socket = lastSocket();
 		for (let i = 0; i < 10; i++) {
-			await vi.advanceTimersByTimeAsync(8_000);
+			await vi.advanceTimersByTimeAsync(6_500);
 			overRelay(relay, control({ type: 'keepalive' }));
 			await settle();
 		}
-		expect(FakeSocket.relays).toHaveLength(before);
+		expect(lastSocket()).toBe(socket);
 		expect(relay.readyState).toBe(FakeSocket.OPEN);
 	});
 
