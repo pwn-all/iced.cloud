@@ -1,3 +1,4 @@
+use axum::serve::ListenerExt;
 use iced_api::{routes::build_router, AppState};
 use iced_core::{AppConfig, SystemClock};
 use iced_geoip::{CompositeIpIntelligence, MaxMindGeoIpProvider};
@@ -246,7 +247,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing::info!(addr = %config.bind_addr, listen_backlog = 4096, "iced.cloud API listening");
 
     axum::serve(
-        listener,
+        listener.tap_io(configure_stream),
         router.into_make_service_with_connect_info::<SocketAddr>(),
     )
     .with_graceful_shutdown(shutdown_signal())
@@ -275,4 +276,24 @@ async fn shutdown_signal() {
         _ = ctrl_c => {},
         _ = terminate => {},
     }
+}
+
+fn configure_stream(stream: &mut tokio::net::TcpStream) {
+    if let Err(e) = stream.set_nodelay(true) {
+        tracing::warn!(error = %e, "Failed to set TCP_NODELAY");
+    }
+}
+
+#[tokio::test]
+async fn accepted_sockets_send_small_frames_immediately() {
+    use axum::serve::Listener;
+    let mut listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .unwrap()
+        .tap_io(configure_stream);
+    let _client = tokio::net::TcpStream::connect(listener.local_addr().unwrap())
+        .await
+        .unwrap();
+    let (stream, _) = listener.accept().await;
+    assert!(stream.nodelay().unwrap());
 }
