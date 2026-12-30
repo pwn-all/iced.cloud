@@ -697,6 +697,7 @@ export class HostFileSender {
 		if (!any) return;
 		this.directCc.onAckBatchEnd(now, this.directNetInflightBytes());
 		this.syncDirectLanes();
+		if (this.currentBlockedBy === 'outstanding') this.wakeAll();
 	}
 
 	/** The receiver's page holds this chunk, but its disk may still be busy. A copy would only fill its queue. */

@@ -598,6 +598,29 @@ describe('receiver limits', () => {
 		await done;
 	});
 
+	it('resumes a full direct window on a receipt before the scheduler timer fires', async () => {
+		const sender = new HostFileSender();
+		const bulk = channel();
+		const lan = { ...pc, getStats: async () => new Map<string, object>([
+			['p', { id: 'p', type: 'candidate-pair', state: 'succeeded', nominated: true,
+				currentRoundTripTime: 0.002, localCandidateId: 'l', remoteCandidateId: 'r' }],
+			['l', { candidateType: 'host', protocol: 'udp' }], ['r', { candidateType: 'host' }]
+		]) } as RTCPeerConnection;
+		sender.attachLane(1, lan, bulk as unknown as RTCDataChannel, session);
+		await feedback(sender, { type: 'manifest_ready' });
+		const done = sender.sendFiles(lan, channel() as unknown as RTCDataChannel, session,
+			items([2 * 1024 * 1024]), () => {}, { dedicatedControlLane: true });
+		const stopped = expect(done).rejects.toThrow(/cancelled/);
+		await vi.advanceTimersByTimeAsync(12);
+		expect(sender['currentBlockedBy']).toBe('outstanding');
+		const before = bulk.send.mock.calls.length;
+		sender['onRxReceipt'](new Map([[1, sender['lanes'].get(1)!.txBytes!]]));
+		await vi.advanceTimersByTimeAsync(1);
+		sender.cancel();
+		await stopped;
+		expect(bulk.send.mock.calls.length).toBeGreaterThan(before);
+	});
+
 	it('fills relay batches without ICE stats and stops at the remaining receiver credit', async () => {
 		const sender = new HostFileSender();
 		sender.useRelayRoute();
