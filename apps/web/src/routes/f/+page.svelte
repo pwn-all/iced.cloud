@@ -273,7 +273,7 @@
 
 	// From the approval until the transfer ends or no route works.
 	$: hasActiveHostTransfer = peers.some(
-		(p) => p.stage === 'approved' && p.connStage !== null &&
+		(p) => p.stage === 'approving' || p.stage === 'approved' && p.connStage !== null &&
 			p.telemetry?.state !== 'completed' && p.telemetry?.state !== 'cancelled'
 	);
 	$: transferScreenAwakeNeeded =
@@ -1062,7 +1062,8 @@
 				const pid = String(msg.peer_id);
 				const existing = peers.find((p) => p.peerId === pid);
 				if (existing) {
-					// Host reconnect replay: preserve local transfer/approval state
+					// The store can say approved before the receiver was notified.
+					if (existing.stage === 'approving') sendHostApproval(pid);
 					updatePeer(pid, {
 						peerName: String(msg.peer_name),
 						browserFamily: String(msg.browser_family),
@@ -1085,6 +1086,14 @@
 					telemetry: null
 				};
 				peers = [...peers, peer];
+				break;
+			}
+			case 'peer_approved': {
+				const pid = String(msg.peer_id);
+				const session = hostSessions.get(pid);
+				if (!session || peers.find((p) => p.peerId === pid)?.stage !== 'approving') break;
+				updatePeer(pid, { stage: 'approved', connStage: 'lan' });
+				await startHostConnection(pid, false, session);
 				break;
 			}
 			case 'peer_auth_updated': {
@@ -1226,7 +1235,7 @@
 					updatePeer(previous, { stage: 'disconnected', mayReturn: false });
 					hostPeerResumeExpected.add(fromPeer);
 					noticeMsg = 'Reconnected peer verified with fresh post-quantum keys — resuming from checkpoint.';
-					await approveAndSendToPeer(fromPeer);
+					approveAndSendToPeer(fromPeer);
 				} else {
 					hostPeerResumeUnknown.add(fromPeer);
 					noticeMsg = 'A receiver wants to continue an interrupted transfer that this page cannot verify. Compare the SAS code first. Send starts it again from the beginning.';
@@ -1386,9 +1395,9 @@
 		}
 	}
 
-	async function approveAndSendToPeer(peerId: string) {
-		const session = hostSessions.get(peerId);
-		if (!hostData || !session) return;
+	function approveAndSendToPeer(peerId: string) {
+		if (!hostData || !hostSessions.has(peerId) ||
+			peers.find((p) => p.peerId === peerId)?.stage !== 'awaiting_host_approval') return;
 		if (hostWs?.readyState !== WebSocket.OPEN) {
 			errorMsg = 'Not connected to the server. Wait for the reconnect, then press Send again.';
 			return;
@@ -1403,19 +1412,26 @@
 			void prewarmLocalNetworkAccess();
 		}
 
-		// Explicitly authorize this single peer on signaling server -> unlocks SDP/ICE!
-		hostWs.send(JSON.stringify({ type: 'host_approve_peer', peer_id: peerId }));
-		updatePeer(peerId, {
-			stage: 'approved',
-			connStage: 'lan',
-			failedStages: [],
-			connectedStage: null,
-			stageDeadlineMs: null,
-			connError: null
-		});
+		updatePeer(peerId, { stage: 'approving' });
+		sendHostApproval(peerId);
+	}
 
-		// P0: Single Simultaneous ICE connection gathering host/LAN + STUN + UDP TURN (3478/443) together!
-		await startHostConnection(peerId, false, session);
+	function sendHostApproval(peerId: string) {
+		clearHostStageTimer(peerId);
+		const ws = hostWs;
+		const request = JSON.stringify({ type: 'host_approve_peer', peer_id: peerId });
+		const failed = () => {
+			hostStageTimers.delete(peerId);
+			updatePeer(peerId, { stage: 'awaiting_host_approval' });
+			errorMsg = 'The server did not confirm approval. Please press Send again.';
+		};
+		// Only the host's echo may be lost. Retry before the receiver's offer deadline,
+		// then allow two keepalive ticks to detect a dead socket.
+		hostStageTimers.set(peerId, setTimeout(() => {
+			hostStageTimers.set(peerId, setTimeout(failed, 50_000));
+			if (hostWs === ws && ws?.readyState === WebSocket.OPEN) ws.send(request);
+		}, 10_000));
+		ws?.send(request);
 	}
 
 	// One bulk lane over the WebSocket relay. The ticket travels to the

@@ -29,6 +29,7 @@ class FakeSocket extends EventTarget {
 	bufferedAmount = 0;
 	/** Like after a network change that nobody told the browser about. */
 	dead = false;
+	confirmApprovals = true;
 	sent: Array<Record<string, unknown>> = [];
 	onopen: (() => void) | null = null;
 	onclose: (() => void) | null = null;
@@ -42,6 +43,9 @@ class FakeSocket extends EventTarget {
 		if (this.readyState !== 1) throw new Error('Socket is not open.');
 		const message = JSON.parse(data);
 		this.sent.push(message);
+		if (message.type === 'host_approve_peer' && !this.dead && this.confirmApprovals) {
+			queueMicrotask(() => this.deliver({ type: 'peer_approved', peer_id: message.peer_id }));
+		}
 		if (message.type === 'ping' && !this.dead) queueMicrotask(() => this.deliver({ type: 'pong' }));
 	}
 	private deliver(message: object) {
@@ -390,6 +394,36 @@ describe('host approval', () => {
 		await ws.receive(confirmed('p1'));
 		expect(engine.hostHandshakeRespond).toHaveBeenCalledOnce();
 		expect(button('Send files')).toBeUndefined();
+	});
+
+	it('repeats an unconfirmed approval after reconnect and lets the host retry a failed one', async () => {
+		const ws = await openHost();
+		await authenticate(ws);
+		ws.dead = true;
+		await click('Send files');
+		expect(ws.types().at(-1)).toBe('host_approve_peer');
+		expect(button('Send files')).toBeUndefined();
+		expect(FakePeerConnection.rooms).toHaveLength(0);
+
+		await vi.advanceTimersByTimeAsync(52_000);
+		const next = lastSocket();
+		next.confirmApprovals = false;
+		next.open();
+		await next.receive(
+			{ type: 'authenticated', role: 'host' }, joined('p1', 'approved'),
+			{ type: 'peer_auth_updated', peer_id: 'p1', stage: 'approved' }
+		);
+		expect(next.last('host_approve_peer')).toMatchObject({ peer_id: 'p1' });
+		expect(next.last('rtc_offer')).toBeUndefined();
+		await next.receive({ type: 'error', code: 'SERVICE_UNAVAILABLE', message: 'Room store unavailable.' });
+		await vi.advanceTimersByTimeAsync(60_000);
+		await click('Send files');
+		const sent = next.types().length;
+		await vi.advanceTimersByTimeAsync(10_000);
+		expect(next.types().slice(sent)).toEqual(['host_approve_peer']);
+		const approval = { type: 'peer_approved', peer_id: 'p1' };
+		await next.receive(approval, approval);
+		expect(FakePeerConnection.rooms).toHaveLength(1);
 	});
 
 	it('says why Send cannot run while the server is unreachable', async () => {

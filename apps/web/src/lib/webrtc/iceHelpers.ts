@@ -76,7 +76,7 @@ export interface PeerRow {
 	peerName: string;
 	browserFamily: string;
 	osLabel: string;
-	stage: 'authenticating' | 'awaiting_host_approval' | 'approved' | 'rejected' | 'disconnected';
+	stage: 'authenticating' | 'awaiting_host_approval' | 'approving' | 'approved' | 'rejected' | 'disconnected';
 	sasCode: string | null;
 	connStage: ConnectionStage | null;
 	failedStages: ConnectionStage[];
