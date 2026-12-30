@@ -1490,8 +1490,11 @@ describe('receiving over the relay', () => {
 		} else if (end === 'cancel') {
 			await overRelay(lane, { type: 'cancel' });
 			expect(alertText()).toContain('The host cancelled');
-		} else if (end === 'leave') await leaveRoom();
-		else if (end === 'error') {
+		} else if (end === 'leave') {
+			await leaveRoom();
+			await settle();
+			expect(lane.controls.at(-1)).toEqual({ type: 'cancel' });
+		} else if (end === 'error') {
 			await overRelay(lane, streamFrame(bytes.length, Uint8Array.of(1)));
 			expect(alertText()).toContain('past stream end');
 		} else {
