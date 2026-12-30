@@ -265,4 +265,29 @@ mod tests {
         assert_eq!(generated.len(), 8);
         assert!(validate_credential(&generated, CredentialKind::Pin).is_ok());
     }
+
+    #[test]
+    fn credential_length_and_strength_use_characters_and_the_selected_policy() {
+        use CredentialKind::*;
+        use CredentialPolicyError::*;
+        use CredentialStrength::*;
+        assert_eq!(validate_credential("839204317", Pin), Ok(Acceptable));
+        assert_eq!(validate_credential("8392043175", Pin), Ok(Strong));
+        assert_eq!(validate_credential("8392043175", Password), Ok(Acceptable));
+        assert_eq!(
+            validate_credential("83920９", Pin),
+            Err(InvalidPinCharacters)
+        );
+        assert_eq!(validate_credential("aéøöñ", Password), Err(TooShort));
+        let long = "café".repeat(64);
+        assert_eq!(validate_credential(&long, Password), Ok(Strong));
+        assert_eq!(validate_credential(&(long + "!"), Password), Err(TooLong));
+        for weak in ["öööööö", "zQzQzQ", "pOtPoT", "qqrrtt", "ponmlk", "ertyuio"] {
+            assert_eq!(
+                validate_credential(weak, Password),
+                Err(WeakPattern),
+                "{weak}"
+            );
+        }
+    }
 }

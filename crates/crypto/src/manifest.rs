@@ -325,4 +325,65 @@ mod tests {
         };
         assert!(good_manifest.validate().is_ok());
     }
+
+    #[test]
+    fn file_count_ids_and_byte_totals_must_agree_without_overflow() {
+        use ManifestError::*;
+        let mut manifest = FileManifest {
+            protocol_version: crate::PROTOCOL_VERSION,
+            total_files: 0,
+            total_bytes: 0,
+            entries: vec![],
+        };
+        assert_eq!(manifest.validate(), Err(EmptyManifest));
+        let entry = |id| ManifestEntry {
+            file_id: id,
+            relative_path: format!("one/two/file-{id}"),
+            size: 1,
+            mime_type: None,
+            sha256_hex: None,
+        };
+        manifest.entries = vec![entry(1), entry(2)];
+        manifest.total_bytes = 2;
+        assert_eq!(manifest.validate(), Err(TotalSizeMismatch));
+        manifest.total_files = 2;
+        assert_eq!(manifest.validate(), Ok(()));
+        for id in [0, 1] {
+            manifest.entries[1].file_id = id;
+            assert_eq!(manifest.validate(), Err(DuplicateFileId(id)));
+        }
+        manifest.entries[1] = entry(2);
+        manifest.total_bytes = 0;
+        assert_eq!(manifest.validate(), Err(TotalSizeMismatch));
+        manifest.entries[0].size = u64::MAX;
+        assert_eq!(manifest.validate(), Err(TotalSizeMismatch));
+        manifest.entries = (1..=10_000).map(entry).collect();
+        manifest.total_files = 10_000;
+        manifest.total_bytes = 10_000;
+        assert_eq!(manifest.validate(), Ok(()));
+        manifest.entries.push(entry(10_001));
+        manifest.total_files += 1;
+        manifest.total_bytes += 1;
+        assert_eq!(manifest.validate(), Err(TooManyFiles));
+    }
+
+    #[test]
+    fn portable_path_limits_count_bytes_and_segments_separately() {
+        let bytes = "é".repeat(512);
+        let deep = format!("{}file", "d/".repeat(31));
+        for path in [&bytes, &deep] {
+            assert_eq!(sanitize_relative_path(path).unwrap(), *path);
+        }
+        for path in [
+            bytes + "a",
+            format!("d/{deep}"),
+            "docs/item:part".into(),
+            "folder./file".into(),
+        ] {
+            assert!(matches!(
+                sanitize_relative_path(&path),
+                Err(ManifestError::UnsafePath(_))
+            ));
+        }
+    }
 }
