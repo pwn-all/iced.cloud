@@ -2858,7 +2858,7 @@
 							msg.type === 'peer_auth_updated' &&
 							msg.stage === 'awaiting_host_approval'
 						) {
-							if (authConfirmed) return;
+							if (authConfirmed || receiverRelay?.stream.started) return;
 							authConfirmed = true;
 							if (isReconnect && receiverResumeTicket && receiverSession) {
 								const proof = await crypto.computeResumeProof(
@@ -2877,7 +2877,7 @@
 							}
 						} else if (msg.type === 'peer_approved') {
 							// The first files can be faster than this notice.
-							if (receiverRelay?.stream.started) return;
+							if (receiverRelay?.stream.started || receiverStage === 'transferring') return;
 							if (!isReconnect) {
 								receiverStage = 'connected';
 							}
@@ -2887,7 +2887,6 @@
 							receiverTurnAttemptCount = 0;
 							expectReceiverProgress(60_000, 'The host did not start the transfer in time. Please try again.');
 						} else if (msg.type === 'peer_rejected') {
-							if (receiverStage === 'completed') return;
 							endRejectedReceiver();
 						} else if (msg.type === 'rtc_offer') {
 							const laneId = msg.lane_id;
@@ -2984,9 +2983,7 @@
 							}
 						} else if (msg.type === 'error') {
 							const reason = String(msg.message || 'Signaling error');
-							if (receiverStage === 'completed') {
-								return;
-							} else if (receiverStage === 'transferring') {
+							if (receiverStage === 'transferring') {
 								// The files arrive over the peer connection. The server cannot end them.
 								noticeMsg = `${reason} The running transfer continues over the peer connection.`;
 							} else if (receiverStage === 'connected') {
@@ -3419,7 +3416,7 @@
 			? TURN_TLS_FALLBACK_TIMEOUT_MS
 			: SIMULTANEOUS_ICE_TIMEOUT_MS;
 		// The host has chosen the relay before this notice came.
-		if (receiverRelay?.stream.started) return;
+		if (receiverRelay?.stream.started || receiverStage === 'completed') return;
 		const isResumingTransfer = Boolean(activeReceiverSaver?.isSuspended());
 		closeReceiverPc(attemptId, isResumingTransfer || !!receiverRelay);
 		receiverLaneIncarnations.clear();

@@ -1061,6 +1061,19 @@ describe('receiving over the relay', () => {
 		await expectReleased();
 	});
 
+	it('keeps receiving when the authentication notice arrives behind the first files', async () => {
+		fetchMock.mockImplementation(async () => json({ ...ADMISSION, hosted_relay: true }));
+		await open();
+		await submitPin();
+		const ws = lastSocket();
+		ws.open();
+		await ws.receive({ type: 'authenticated' }, { type: 'crypto_server_hello', payload: '{}' });
+		const lane = await pair(FakeSocket.relays[0]);
+		await overRelay(lane, first);
+		await ws.receive({ type: 'peer_auth_updated', stage: 'awaiting_host_approval' });
+		expect(text()).toContain('a.bin');
+	});
+
 	it('accepts files before approval without an offer and ignores late signaling', async () => {
 		const { ws, lane } = await receivingStream();
 		expect(lane.controls.at(-1)).toMatchObject({ type: 'ack', at: 512 });
@@ -1071,6 +1084,42 @@ describe('receiving over the relay', () => {
 		expect(text()).toContain('Files 1/1');
 		await vi.advanceTimersByTimeAsync(61000);
 		expect(text()).toContain('Files 1/1');
+	});
+
+	it.each(['relay', 'direct'])('keeps the suspended file when an offer races a pair and %s wins', async (winner) => {
+		const { dc } = await receiving();
+		fetchMock.mockImplementation(async () => json({ ...ADMISSION, hosted_relay: true }));
+		dc.close();
+		await vi.advanceTimersByTimeAsync(1201);
+		const ws = await handshake();
+		const lane = await pair(FakeSocket.relays[0]);
+		const at = 4 + manifestBytes().length + FILE_SIZE / 2;
+		expect(lane.controls[0]).toMatchObject({ type: 'ack', at });
+		const direct = await connect(ws, 1, false);
+		expect(direct.log()).toEqual([]);
+		if (winner === 'relay') {
+			await overRelay(lane, { type: 'keepalive', next: 2000 }, streamFrame(at, new Uint8Array(FILE_SIZE / 2)));
+			expect(direct.readyState).toBe('closed');
+			expect(lane.controls.at(-1)).toMatchObject({ saved: 1, at: at + FILE_SIZE / 2 });
+		} else {
+			await direct.receive(control({ type: 'resume_ticket', ticket: TICKET }));
+			expect(lane.readyState).toBe(3);
+			expect(direct.log()).toEqual(['resume_request']);
+			await direct.receive(control({ type: 'resume_accepted' }), chunkFrame(1, true),
+				encodeFrame(FRAME_FILE_COMPLETE, new Uint8Array(), 1));
+		}
+		expect(text()).toContain('Files 1/1');
+	});
+
+	it('ignores a delayed approval while a direct resume is already receiving files', async () => {
+		await interrupted();
+		const ws = await handshake();
+		const dc = await connect(ws);
+		await dc.receive(control({ type: 'resume_accepted' }));
+		await ws.receive(approved);
+		await vi.advanceTimersByTimeAsync(61000);
+		await dc.receive(chunkFrame(1, true), encodeFrame(FRAME_FILE_COMPLETE, new Uint8Array(), 1));
+		expect(dc.log()).toContain('transfer_complete_ack');
 	});
 
 	it('can still use the highest WebRTC lane after all three relay lanes paired', async () => {
@@ -1177,6 +1226,7 @@ describe('receiving over the relay', () => {
 
 	it.each([true, false])('keeps completed lanes until goodbye or thirty seconds, goodbye %s', async (bye) => {
 		const { lane } = await receivingStream();
+		await vi.advanceTimersByTimeAsync(1100); // Allow for the shared download burst limit.
 		await overRelay(lane, rest);
 		expect(lane.controls.at(-1)).toMatchObject({ at: bytes.length, saved: 1 });
 		await vi.advanceTimersByTimeAsync(bye ? 1000 : 29999);
