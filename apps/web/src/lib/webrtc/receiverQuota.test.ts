@@ -66,7 +66,7 @@ function setup(destination: 'opfs' | 'directory' | 'memory' = 'opfs') {
 		}), 0);
 	const chunk = (size: number, id = 1, index = 0) =>
 		receive(FRAME_FILE_CHUNK, new Uint8Array(size), id, index);
-	const finish = () => receive(FRAME_FILE_COMPLETE, new Uint8Array());
+	const finish = (id = 1) => receive(FRAME_FILE_COMPLETE, new Uint8Array(), id);
 	const resume = () => receive(FRAME_CONTROL, json({ type: 'resume_accepted' }), 0);
 	return {
 		estimate, getDirectory, probe, writer, root, getFile, saver, sent, onManifest,
@@ -103,9 +103,31 @@ describe('Receiver OPFS storage quota', () => {
 		expect(rx.sent).toEqual(['manifest_ready', 'file_complete_ack', 'credit']);
 		rx.estimate.mockResolvedValue({ quota: 100, usage: 100 });
 		await expect(rx.chunk(40, 2)).rejects.toThrow(/storage quota/i);
-		expect(rx.root.removeEntry).not.toHaveBeenCalledWith(temporaryFile);
-		await vi.advanceTimersByTimeAsync(60_000);
 		expect(rx.root.removeEntry).toHaveBeenCalledWith(temporaryFile);
+		expect(rx.estimate).toHaveBeenCalledTimes(3);
+	});
+
+	it('reclaims only the oldest exported file when it makes room for the next one', async () => {
+		vi.useFakeTimers();
+		vi.stubGlobal('URL', { createObjectURL: () => 'blob:test', revokeObjectURL: vi.fn() });
+		vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
+		const rx = setup();
+		await rx.manifest(50, 30, 40);
+		await rx.chunk(50);
+		await rx.finish();
+		await rx.chunk(30, 2);
+		await rx.finish(2);
+		const first = rx.root.getFileHandle.mock.calls[1][0];
+		const second = rx.root.getFileHandle.mock.calls[3][0];
+		rx.estimate.mockImplementation(async () => ({
+			quota: 100, usage: rx.root.removeEntry.mock.calls.some(([name]) => name === first) ? 40 : 90
+		}));
+		await rx.chunk(40, 3);
+		expect(rx.root.removeEntry).toHaveBeenLastCalledWith(first);
+		expect(URL.revokeObjectURL).toHaveBeenCalledOnce();
+		await vi.advanceTimersByTimeAsync(60_000);
+		expect(rx.root.removeEntry.mock.calls.slice(1)).toEqual([[first], [second]]);
+		expect(URL.revokeObjectURL).toHaveBeenCalledTimes(2);
 	});
 
 	it.each([{}, { quota: NaN, usage: 0 }, { quota: 20, usage: -1 }])(

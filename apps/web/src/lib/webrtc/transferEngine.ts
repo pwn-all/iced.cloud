@@ -4366,6 +4366,7 @@ export class ReceiverFileSaver {
 	private opfsChecked = false;
 	private currentOpfsName: string | null = null;
 	private releaseOpfsFile: (() => void) | null = null;
+	private exportedOpfsFiles = new Set<() => Promise<void>>();
 	// The empty file that reserves a name in the chosen folder until close() fills it.
 	/** The name in the chosen folder of every folder of this transfer. */
 	private readonly folderNames = new Map<string, string>();
@@ -4817,6 +4818,11 @@ export class ReceiverFileSaver {
 			return;
 		}
 		if (requiredBytes > available) {
+			const oldest = this.exportedOpfsFiles.values().next().value;
+			if (oldest) {
+				await oldest();
+				return this.checkOpfsSpace(requiredBytes);
+			}
 			throw new Error(
 				`Insufficient browser storage quota. A file needs ${requiredBytes.toLocaleString()} bytes, but only about ${available.toLocaleString()} bytes are available. ${OPFS_QUOTA_HELP}`
 			);
@@ -5531,14 +5537,24 @@ export class ReceiverFileSaver {
 			} finally {
 				a.remove();
 			}
-			// Hand cleanup to the timer only after export succeeds.
+			// Only successful exports can make room for a later file.
 			const release = this.releaseOpfsFile;
 			this.currentOpfsName = null;
 			this.releaseOpfsFile = null;
-			setTimeout(() => {
+			const exported = this.exportedOpfsFiles;
+			let removal: Promise<void> | undefined;
+			const cleanup = () => {
+				if (removal) return removal;
+				clearTimeout(timer);
 				URL.revokeObjectURL(url);
-				void root.removeEntry(tmpName).catch(() => {}).finally(() => release?.());
-			}, 60_000);
+				removal = root.removeEntry(tmpName).catch(() => {}).finally(() => {
+					exported.delete(cleanup);
+					release?.();
+				});
+				return removal;
+			};
+			const timer = setTimeout(cleanup, 60_000);
+			exported.add(cleanup);
 		} else if (this.currentWriter) {
 			await this.currentWriter.close();
 			this.currentWriter = null;
