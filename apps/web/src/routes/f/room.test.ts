@@ -984,6 +984,17 @@ describe('host choosing the relay', () => {
 		expect(button('Pause')).toBeDefined();
 	});
 
+	it('waits for a receiver that changes its network during ICE, whichever connection closes first', async () => {
+		const { ws, lanes, lane } = await offer();
+		lane.close();
+		await ws.receive({ type: 'peer_disconnected', peer_id: 'p1' });
+		expect(button('Pause')).toBeDefined();
+		await vi.advanceTimersByTimeAsync(5000);
+		const back = await pair(lanes.findLast((l) => !l.readyState)!, near);
+		expect(back.controls[0].type).toBe('ticket');
+		expect(back.data[0]?.at).toBe(0);
+	});
+
 	it('keeps the attempt when the host is offline at the 12 second deadline', async () => {
 		const { ws, pc, lanes } = await offer(1024, 0);
 		await vi.advanceTimersByTimeAsync(9000);
@@ -1561,19 +1572,48 @@ describe('receiving over the relay', () => {
 		await pairTimeouts(lane);
 		expect(atForm()).toBe(false);
 		expect(text()).toContain('Connection interrupted');
-		await vi.advanceTimersByTimeAsync(100_000);
+		await vi.advanceTimersByTimeAsync(90_000);
+		expect(atForm()).toBe(false);
+		await pairTimeouts(FakeSocket.relays.findLast((l) => l.sent[0]?.ticket === lane.sent[0].ticket)!);
+		await vi.advanceTimersByTimeAsync(2000);
 		expect(atForm()).toBe(true);
 		expect(alertText()).toContain('The host left before the first file arrived');
 		await expectReleased();
+	});
+
+	it('keeps a partial file list through a long outage of its own', async () => {
+		const { lane } = await relayReceiver();
+		await overRelay(lane, ticket);
+		for (const l of FakeSocket.relays) l.close();
+		await vi.advanceTimersByTimeAsync(400_000);
+		expect(atForm()).toBe(false);
+		await vi.advanceTimersByTimeAsync(201_000);
+		expect(atForm()).toBe(true);
+	});
+
+	it('ends with ICE if the relay has no place any more', async () => {
+		const { ws } = await relayReceiver();
+		await ws.receive(approved, offer);
+		for (const l of FakeSocket.relays) l.close();
+		for (let s = 0; s < 14; s++) {
+			for (const l of FakeSocket.relays.filter((l) => !l.readyState)) {
+				l.open();
+				await l.receive({ error: 'relay_busy' });
+			}
+			await vi.advanceTimersByTimeAsync(1000);
+		}
+		expect(atForm()).toBe(true);
 	});
 
 	it('waits at the end of ICE for a host that is offline, if the relay works', async () => {
 		const { ws, lane } = await relayReceiver();
 		await ws.receive(approved, offer);
 		for (const l of FakeSocket.relays) l.close();
-		await vi.advanceTimersByTimeAsync(30_000);
+		await vi.advanceTimersByTimeAsync(100_000);
 		expect(atForm()).toBe(false);
-		const back = FakeSocket.relays.find((l) => !l.readyState && l !== lane)!;
+		const dialling = () => FakeSocket.relays.findLast((l) => !l.readyState && l !== lane);
+		for (let s = 0; s < 6 && !dialling(); s++) await vi.advanceTimersByTimeAsync(1000);
+		const back = dialling()!;
 		await pair(back);
 		await overRelay(back, ticket, first);
 		expect(text()).toContain('a.bin');

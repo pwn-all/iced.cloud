@@ -1492,7 +1492,7 @@
 				const peerRow = peers.find((p) => p.peerId === pid);
 				const relay = hostRelays.get(pid);
 				// ICE needs the connection that is gone, the relay does not.
-				if (relay?.stream.laneCount && !relay.stream.started && hostSessions.has(pid) && !hostTransferRunning(pid) &&
+				if (relay?.lanes.works && !relay.stream.started && hostSessions.has(pid) && !hostTransferRunning(pid) &&
 					(peerRow?.stage === 'approving' || peerRow?.stage === 'approved')) void sendOverRelay(pid, relay);
 				if (hostTransferRunning(pid)) {
 					// Preserve active direct P2P transfer even if signaling WebSocket dropped
@@ -2945,7 +2945,8 @@
 							receiverConnStage = 'lan';
 							receiverFailedStages = [];
 							receiverConnectedStage = null;
-							expectReceiverProgress(60_000, 'The host did not start the transfer in time. Please try again.');
+							expectReceiverProgress(receiverRelay?.lanes.works ? HOST_ABSENCE_MS : 60_000,
+								'The host did not start the transfer in time. Please try again.');
 						} else if (msg.type === 'peer_rejected') {
 							endRejectedReceiver();
 						} else if (msg.type === 'rtc_offer') {
@@ -3239,7 +3240,7 @@
 			if (stream.complete) return;
 			if (relay.lanes.outageMs >= RELAY_GIVE_UP_MS) {
 				endReceiverAttempt('The connection did not come back within ten minutes. Please restart the transfer.');
-			} else if (receiverStage === 'connected' && relay.lanes.outageMs > HOST_ABSENCE_MS) {
+			} else if (receiverStage === 'connected' && relay.lanes.alone >= 2 && relay.lanes.outageMs > HOST_ABSENCE_MS) {
 				endReceiverAttempt('The host left before the first file arrived. Please try again.');
 			} else if (receiverStage === 'transferring' && relay.lanes.alone >= 2 && receiverResumeTicket && !receiverUnavailable()) {
 				// The server answers, but the host is not there: its page may have been reloaded.
@@ -3489,7 +3490,8 @@
 		receiverConnectedStage = null;
 		receiverStageDeadlineMs = Date.now() + stageTimeoutMs;
 		continueReconnectWindow();
-		expectReceiverProgress(60_000, 'The host did not start the transfer in time. Please try again.');
+		expectReceiverProgress(!includeTcpTurn && receiverRelay?.lanes.works ? HOST_ABSENCE_MS : 60_000,
+			'The host did not start the transfer in time. Please try again.');
 		receiverFailedStages = includeTcpTurn ? ['lan', 'p2p'] : [];
 
 		const diag = createEmptyIceDiag();
@@ -3518,8 +3520,10 @@
 				? 'Unable to connect via LAN, Direct P2P, or STUN/TURN relay.'
 				: 'Direct (LAN) and Direct P2P could not traverse NAT/firewall. Ask Host to enable STUN/TURN fallback.';
 			// The host turns to the relay for the same reason, unless it is offline for a moment.
-			if (isResumingTransfer && !receiverRelay?.stream.laneCount) void retryReceiverReconnect();
-			else if (receiverRelay?.lanes.works) expectReceiverProgress(isResumingTransfer ? RELAY_GRACE_MS : 50_000, reason);
+			if (isResumingTransfer) {
+				if (receiverRelay?.stream.laneCount) expectReceiverProgress(RELAY_GRACE_MS, reason);
+				else void retryReceiverReconnect();
+			} else if (!includeTcpTurn && receiverRelay?.lanes.works) expectReceiverProgress(HOST_ABSENCE_MS, reason);
 			else endReceiverAttempt(reason);
 		};
 		if (isFinalAttempt) {

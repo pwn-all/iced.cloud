@@ -337,7 +337,8 @@ export class RelayLanes {
 				channel?.close();
 				if (id === 1) {
 					this.alone = /pair_timeout/.test(String(err)) ? this.alone + 1 : 0;
-					this.works ||= this.alone > 0;
+					// A full relay may stay full.
+					this.works = this.alone > 0 || (this.works && !/relay_busy/.test(String(err)));
 					if (this.wanted) tries = 0;
 					this.wanted = false;
 				}
