@@ -169,7 +169,11 @@ export class FakePeerConnection extends EventTarget {
 		this.remoteDescription = d;
 		this.signalingState = d.type === 'answer' ? 'stable' : 'have-remote-offer';
 	}
-	async addIceCandidate() {}
+	readonly candidates: RTCIceCandidateInit[] = [];
+	async addIceCandidate(candidate: RTCIceCandidateInit) {
+		if (!this.remoteDescription) throw new DOMException('Missing remote description', 'InvalidStateError');
+		this.candidates.push(candidate);
+	}
 	async getStats() {
 		return new Map();
 	}

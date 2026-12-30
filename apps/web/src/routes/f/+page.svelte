@@ -299,7 +299,7 @@
 	// Receiver secondary parallel PQ lanes (laneId >= 1)
 	const receiverLanePcs = new Map<number, RTCPeerConnection>();
 	const receiverLaneSessions = new Map<number, AsyncTransferSession>();
-	const receiverLanePendingIce = new Map<number, RTCIceCandidateInit[]>();
+	const receiverLanePendingIce = new Map<number, { incarnation: number; candidate: RTCIceCandidateInit }[]>();
 	const receiverRelayLanes = new Map<number, RelayChannel>();
 	const receiverLaneIncarnations = new Map<number, number>();
 	let activeReceiverSaver: ReceiverFileSaver | null = null;
@@ -3070,13 +3070,17 @@
 								if (receiverActiveAttempt !== null && attemptId !== receiverActiveAttempt) {
 									return;
 								}
+								// A replacement can gather ICE before its offer reaches us.
+								const current = receiverLaneIncarnations.get(laneId) ?? 0;
+								const incarnation = typeof msg.lane_incarnation === 'number'
+									? msg.lane_incarnation : current || 1;
 								const lanePc = receiverLanePcs.get(laneId);
-								if (lanePc && lanePc.remoteDescription) {
+								if (incarnation === current && lanePc?.remoteDescription) {
 									await lanePc.addIceCandidate(cand).catch(() => {});
-								} else {
+								} else if (incarnation > current) {
 									const list = receiverLanePendingIce.get(laneId) ?? [];
 									if (list.length < 128) {
-										list.push(cand);
+										list.push({ incarnation, candidate: cand });
 										receiverLanePendingIce.set(laneId, list);
 									}
 								}
@@ -3408,7 +3412,6 @@
 			const cleanupReceiverLane = () => {
 				if (receiverLanePcs.get(laneId) !== lanePc) return;
 				receiverLanePcs.delete(laneId);
-				receiverLanePendingIce.delete(laneId);
 				lanePc.onicecandidate = null;
 				lanePc.ondatachannel = null;
 				lanePc.onconnectionstatechange = null;
@@ -3519,9 +3522,11 @@
 
 			await lanePc.setRemoteDescription({ type: 'offer', sdp });
 			const queued = receiverLanePendingIce.get(laneId) ?? [];
-			receiverLanePendingIce.delete(laneId);
-			for (const cand of queued) {
-				await lanePc.addIceCandidate(cand).catch(() => {});
+			const future = queued.filter((item) => item.incarnation > laneIncarnation);
+			if (future.length) receiverLanePendingIce.set(laneId, future);
+			else receiverLanePendingIce.delete(laneId);
+			for (const { incarnation, candidate } of queued) {
+				if (incarnation === laneIncarnation) await lanePc.addIceCandidate(candidate).catch(() => {});
 			}
 			const ans = await lanePc.createAnswer();
 			await lanePc.setLocalDescription(ans);

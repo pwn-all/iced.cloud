@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import { ReceiverFileSaver, setPendingHostRoom } from '@lib/webrtc/transferEngine';
 import {
-	ADMISSION, FakeSocket, HOST, alertText, atForm, button, click, fetchMock, json, lastSocket,
+	ADMISSION, FakeSocket, HOST, alertText, atForm, button, click, fetchMock, json, lastRoom, lastSocket,
 	FILE_SIZE, chunkFrame, confirmed, connect, control, crypto, engine, handshake, hello, interrupted, join, joined, leaveRoom,
 	manifestFrame, open, openHost, receiving, reloadHost, sending, settle, submitPin, submitResume, text
 } from './roomHelpers';
@@ -246,5 +246,42 @@ describe('receiver checkpoint failures', () => {
 		await dc.receive(chunkFrame(0));
 		expect(text()).toContain('Current: fresh.bin');
 		expect(document.querySelector('[role=progressbar]')?.getAttribute('aria-valuenow')).toBe('25');
+	});
+});
+
+const offer = (lane_id: number, lane_incarnation = 1, attempt_id = 1, stage = 'auto') => ({
+	type: 'rtc_offer', from_peer_id: HOST.hostPeerId, sdp: 'v=0', stage, attempt_id, lane_id, lane_incarnation
+});
+const candidate = (id: number, type = 'host') => ({
+	candidate: `candidate:${id} 1 udp 2122260223 192.0.2.1 ${5000 + id} typ ${type}`, sdpMid: '0'
+});
+const ice = (id: number, lane_id: number, lane_incarnation = 1, attempt_id = 1) => ({
+	type: 'rtc_ice_candidate', from_peer_id: HOST.hostPeerId, candidate: candidate(id),
+	lane_id, lane_incarnation, attempt_id
+});
+
+describe('receiver ICE', () => {
+	it('routes early and late candidates to the matching replacement of a lane', async () => {
+		const { ws } = await receiving();
+		await ws.receive(offer(1));
+		const first = lastRoom();
+		await ws.receive(ice(1, 1), ice(2, 1, 2), offer(1, 2));
+		const replacement = lastRoom();
+		await ws.receive(ice(3, 1), ice(4, 1, 2));
+		expect(first.connectionState).toBe('closed');
+		expect(first.candidates).toEqual([candidate(1)]);
+		expect(replacement.candidates).toEqual([candidate(2), candidate(4)]);
+		expect(ws.last('rtc_answer')).toMatchObject({ lane_id: 1, lane_incarnation: 2 });
+	});
+
+	it('keeps queued ICE for a later offer through a failed lane and accepts untagged ICE for the current one', async () => {
+		const { ws } = await receiving();
+		await ws.receive(ice(1, 1, 2), offer(1));
+		const first = lastRoom();
+		expect(first.candidates).toEqual([]);
+		first.connectionState = 'failed';
+		first.onconnectionstatechange!();
+		await ws.receive(offer(1, 2), { ...ice(2, 1), lane_incarnation: undefined });
+		expect(lastRoom().candidates).toEqual([candidate(1), candidate(2)]);
 	});
 });
