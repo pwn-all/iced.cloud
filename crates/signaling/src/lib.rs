@@ -2176,11 +2176,13 @@ impl SignalingHub {
     ) -> Result<(), ApiError> {
         // Verify authoritative room state is still active on every peer signal (R7).
         let _room = self.room_service.load_active_room_by_uid(room_uid).await?;
-        let host_lease = self
-            .room_service
-            .get_host_lease(room_uid)
-            .await?
-            .ok_or_else(|| ApiError::new(ErrorCode::RoomUnavailable, "Host offline."))?;
+        let Some(host_lease) = self.room_service.get_host_lease(room_uid).await? else {
+            // Late candidates must not close a receiver while its channel is still opening.
+            if matches!(signal, ClientSignal::RtcIceCandidate { .. }) {
+                return Ok(());
+            }
+            return Err(ApiError::new(ErrorCode::RoomUnavailable, "Host offline."));
+        };
 
         match signal {
             ClientSignal::CryptoClientHello { payload } => {
@@ -2369,6 +2371,10 @@ impl SignalingHub {
                     },
                 )
                 .await
+                .or_else(|e| match e.code {
+                    ErrorCode::RoomUnavailable => Ok(()),
+                    _ => Err(e),
+                })
             }
             ClientSignal::Ping => Ok(()),
             // Peer can NEVER spoof Host commands!

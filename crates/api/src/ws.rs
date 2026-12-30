@@ -380,10 +380,6 @@ async fn handle_signaling_socket(
     // Fenced cleanup on disconnect (superseded host sockets can never clear live host lease!)
     let shutting_down = *shutdown.borrow();
     match role {
-        WsRole::Host { room_uid, lease } if shutting_down => {
-            // A missing host lease makes late ICE terminal on other replicas. A new host replaces it.
-            state.signaling.remove_local_host(&room_uid, &lease).await;
-        }
         WsRole::Peer { room_uid, peer_id } if shutting_down => {
             // A missing roster entry cancels a channel still opening after the answer.
             // Allow the browser's 12s ICE and 6s DTLS windows.

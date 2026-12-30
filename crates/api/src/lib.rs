@@ -1061,9 +1061,23 @@ mod tests {
             .unwrap();
         assert!(live(&waiting_id).await.unwrap().is_none());
         assert!(live(&connecting_id).await.unwrap().is_some());
-        assert!(state.rooms.get_host_lease(&uid).await.unwrap().is_some());
+        assert!(state.rooms.get_host_lease(&uid).await.unwrap().is_none());
         let room = state.rooms.load_active_room_by_uid(&uid).await.unwrap();
-        assert!(room.reconnect_deadline.is_none());
+        assert!(room.reconnect_deadline.is_some());
+
+        // A receiver on another replica can still be gathering candidates.
+        let ice = iced_signaling::ClientSignal::RtcIceCandidate {
+            to_peer_id: room.host_peer_id,
+            candidate: serde_json::json!({"candidate": "late"}),
+            attempt_id: Some(1),
+            lane_id: None,
+            lane_incarnation: None,
+        };
+        state
+            .signaling
+            .handle_peer_signal(&uid, &connecting_id, ice)
+            .await
+            .unwrap();
     }
 
     #[tokio::test]
