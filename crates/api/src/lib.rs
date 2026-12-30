@@ -401,6 +401,8 @@ impl AppState {
 
 #[cfg(test)]
 mod tests {
+    mod permissions;
+
     use super::*;
     use axum::{
         body::Body,
@@ -430,7 +432,15 @@ mod tests {
         link_repo: Arc<dyn LinkRepository>,
         acct_repo: Arc<dyn AccountRepository>,
     ) -> (axum::Router, Arc<AppState>, Arc<MemoryAdminRepository>) {
-        let config = Arc::new(AppConfig::for_testing());
+        configured_app(AppConfig::for_testing(), link_repo, acct_repo)
+    }
+
+    fn configured_app(
+        config: AppConfig,
+        link_repo: Arc<dyn LinkRepository>,
+        acct_repo: Arc<dyn AccountRepository>,
+    ) -> (axum::Router, Arc<AppState>, Arc<MemoryAdminRepository>) {
+        let config = Arc::new(config);
         let clock = Arc::new(FixedClock::new(Utc::now()));
         let admin_repo = Arc::new(MemoryAdminRepository::new());
         let ephemeral = Arc::new(MemoryEphemeralStore::new(clock.clone()));
