@@ -1029,18 +1029,17 @@ describe('sending over the relay', () => {
 	it('shows a sustained outage, clears it on recovery and ends after ten minutes offline', async () => {
 		const { lanes } = await sendingStream();
 		for (const l of lanes) l.close();
-		await vi.advanceTimersByTimeAsync(3000);
+		await vi.advanceTimersByTimeAsync(2999);
 		expect(text()).not.toContain('Connection lost');
-		await vi.advanceTimersByTimeAsync(2000);
+		await vi.advanceTimersByTimeAsync(1);
 		expect(text()).toContain('Connection lost');
 		const back = await pair(lanes.find((l) => !l.readyState)!);
-		await vi.advanceTimersByTimeAsync(1000);
 		expect(text()).not.toContain('Connection lost');
 		expect(back.data[0].at).toBe(0);
 		back.close();
 		await vi.advanceTimersByTimeAsync(599000);
 		expect(button('Pause')).toBeDefined();
-		await vi.advanceTimersByTimeAsync(4000);
+		await vi.advanceTimersByTimeAsync(1000);
 		expect(text()).toContain('did not come back in time');
 		await expectReleased();
 	});
@@ -1279,7 +1278,7 @@ describe('receiving over the relay', () => {
 		expect(text()).toContain('Connection interrupted');
 		await vi.advanceTimersByTimeAsync(596000);
 		expect(atForm()).toBe(false);
-		await vi.advanceTimersByTimeAsync(4000);
+		await vi.advanceTimersByTimeAsync(1000);
 		expect(alertText()).toContain('ten minutes');
 		await expectReleased();
 	});

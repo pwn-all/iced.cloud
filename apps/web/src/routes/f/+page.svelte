@@ -1577,7 +1577,10 @@
 				hello: (ticket, n) => ({
 					role: 'host', room_id: hostData!.roomId, host_token: hostData!.hostToken, ticket, early: !relay.stream.started, n
 				}),
-				onLane: (lane) => relay.stream.attach(lane)
+				onLane: (lane) => {
+					if (relay.stream.started && !relay.stream.laneCount) updatePeer(peerId, { connError: null });
+					relay.stream.attach(lane);
+				}
 			})
 		};
 		hostRelays.set(peerId, relay);
@@ -1599,17 +1602,10 @@
 			connStage: 'turn', connectedStage: 'turn', failedStages: failedStagesForWinner('turn'),
 			stageDeadlineMs: null, connError: null, mayReturn: false
 		});
-		let downSince = 0;
 		const watch = unthrottledSetInterval(() => {
-			if (relay.stream.laneCount) {
-				if (downSince) updatePeer(peerId, { connError: null });
-				downSince = 0;
-				return;
-			}
-			const now = performance.now();
-			downSince ||= now;
-			if (now - downSince > RELAY_GIVE_UP_MS) closeHostRelay(peerId);
-			else if (now - downSince > 3_000) {
+			const down = relay.lanes.outageMs;
+			if (down >= RELAY_GIVE_UP_MS) closeHostRelay(peerId);
+			else if (down >= 3_000) {
 				updatePeer(peerId, { connError: 'Connection lost. The transfer goes on as soon as both devices are online again.' });
 			}
 		}, 1_000);
@@ -3184,12 +3180,9 @@
 		};
 		receiverRelay = relay;
 
-		let downSince = 0;
 		relay.watch = unthrottledSetInterval(() => {
-			const now = performance.now();
 			if (!stream.started) return;
 			if (stream.laneCount) {
-				downSince = 0;
 				if (stream.silence() > patience) {
 					// A slow line may need longer than that for one message.
 					patience = Math.min(60_000, 2 * patience);
@@ -3197,13 +3190,12 @@
 				}
 				return;
 			}
-			downSince ||= now;
-			if (now - downSince > RELAY_GIVE_UP_MS) {
+			if (relay.lanes.outageMs >= RELAY_GIVE_UP_MS) {
 				endReceiverAttempt('The connection did not come back within ten minutes. Please restart the transfer.');
 			} else if (relay.lanes.alone >= 2 && receiverResumeTicket && !receiverUnavailable()) {
 				// The server answers, but the host is not there: its page may have been reloaded.
 				void triggerReceiverReconnect(receiverPc, 0);
-			} else if (now - downSince > 1_500) {
+			} else if (relay.lanes.outageMs > 1_500) {
 				noticeMsg = INTERRUPTED;
 			}
 		}, 1_000);

@@ -272,6 +272,9 @@ export class RelayLanes {
 	rttMs: readonly [number, number] = [0, 0];
 	/** How often in a row the server had nobody to pair the first lane with, for twelve seconds each. */
 	alone = 0;
+	private downSince = performance.now();
+	get outageMs() { return this.channels.size ? 0 : performance.now() - this.downSince; }
+
 	private paired!: () => void;
 	ready = new Promise<void>((resolve) => (this.paired = resolve));
 	private readonly channels = new Set<RelayChannel>();
@@ -326,7 +329,10 @@ export class RelayLanes {
 				this.paired();
 				await gone;
 				this.channels.delete(up);
-				if (!this.channels.size) this.ready = new Promise((resolve) => (this.paired = resolve));
+				if (!this.channels.size) {
+					this.downSince = performance.now();
+					this.ready = new Promise((resolve) => (this.paired = resolve));
+				}
 				tries = 1;
 				started = performance.now();
 			} catch (err) {
