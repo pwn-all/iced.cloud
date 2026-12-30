@@ -242,31 +242,17 @@ impl RoomService {
     }
 
     fn build_turn_ice_server(&self) -> Option<IceServerConfig> {
-        let raw = self.config.turn_server_url.as_ref()?;
-        let urls: Vec<String> = raw
-            .split(',')
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .collect();
-        if urls.is_empty() {
-            return None;
-        }
-        let (username, credential) = if let Some(ref secret) = self.config.turn_shared_secret {
-            let expiry = self.clock.now().timestamp() + 3600;
-            let tag = &generate_token()[..10];
-            let uname = format!("{expiry}:{tag}");
-            let mut mac = Hmac::<Sha1>::new_from_slice(secret.expose().as_bytes())
-                .expect("HMAC accepts any key size");
-            mac.update(uname.as_bytes());
-            let cred = BASE64.encode(mac.finalize().into_bytes());
-            (Some(uname), Some(cred))
-        } else {
-            (None, None)
-        };
+        let (urls, secret) = self.config.turn_server().ok()?;
+        let expiry = self.clock.now().timestamp() + 3600;
+        let tag = &generate_token()[..10];
+        let username = format!("{expiry}:{tag}");
+        let mut mac = Hmac::<Sha1>::new_from_slice(secret.expose().as_bytes())
+            .expect("HMAC accepts any key size");
+        mac.update(username.as_bytes());
         Some(IceServerConfig {
             urls,
-            username,
-            credential,
+            username: Some(username),
+            credential: Some(BASE64.encode(mac.finalize().into_bytes())),
         })
     }
 
@@ -1614,6 +1600,33 @@ mod tests {
         let repo = Arc::new(MemoryLinkRepository::new());
         let svc = RoomService::new(config, clock.clone(), repo, ephemeral, rl);
         (svc, clock)
+    }
+
+    #[tokio::test]
+    async fn automatic_direct_only_advertises_usable_turn_servers() {
+        let (mut svc, _) = service();
+        let urls = "turn:relay.example:3478, turns:relay.example:5349";
+        Arc::make_mut(&mut svc.config).turn_server_url = Some(urls.into());
+        for secret in [None, Some("123456789012345")] {
+            Arc::make_mut(&mut svc.config).turn_shared_secret =
+                secret.map(iced_common::SecretString::new);
+            let ice = svc
+                .ice_servers_for_mode(ConnectionMode::AutomaticDirect, true)
+                .unwrap();
+            assert_eq!(ice.len(), svc.config.stun_servers.len());
+        }
+        Arc::make_mut(&mut svc.config).turn_shared_secret =
+            Some(iced_common::SecretString::new("1234567890123456"));
+        let turn = svc.build_turn_ice_server().unwrap();
+        assert_eq!(
+            turn.urls,
+            ["turn:relay.example:3478", "turns:relay.example:5349"]
+        );
+        assert!(turn.username.is_some() && turn.credential.is_some());
+
+        Arc::make_mut(&mut svc.config).turn_server_url =
+            Some("turn:relay.example,stun:bad.example".into());
+        assert!(svc.build_turn_ice_server().is_none());
     }
 
     async fn new_room(svc: &RoomService, ip: &str) -> Result<CreateRoomResponse, ApiError> {

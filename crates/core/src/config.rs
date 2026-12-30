@@ -217,7 +217,7 @@ impl AppConfig {
             .map(|v| v.eq_ignore_ascii_case("true") || v == "1")
             .unwrap_or(false);
 
-        Ok(Self {
+        let config = Self {
             bind_addr,
             public_base_url,
             allowed_origins,
@@ -336,7 +336,39 @@ impl AppConfig {
             admin_setup_token,
             production_mode,
             registration_enabled,
-        })
+        };
+        if production_mode && config.turn_server_url.is_some() {
+            config.turn_server()?;
+        }
+        Ok(config)
+    }
+
+    pub fn turn_server(&self) -> Result<(Vec<String>, &SecretString), ConfigError> {
+        let raw = self
+            .turn_server_url
+            .as_deref()
+            .ok_or(ConfigError::MissingEnv("ICED_TURN_SERVER_URL"))?;
+        let mut urls = Vec::new();
+        for url in raw.split(',').map(str::trim) {
+            if !url.starts_with("turn:") && !url.starts_with("turns:") {
+                return Err(ConfigError::InvalidEnv(
+                    "ICED_TURN_SERVER_URL",
+                    "each URL must start with turn: or turns:".into(),
+                ));
+            }
+            urls.push(url.to_owned());
+        }
+        let secret = self
+            .turn_shared_secret
+            .as_ref()
+            .filter(|secret| secret.len() >= 16)
+            .ok_or_else(|| {
+                ConfigError::InvalidEnv(
+                    "ICED_TURN_SHARED_SECRET",
+                    "must be at least 16 bytes when ICED_TURN_SERVER_URL is set".into(),
+                )
+            })?;
+        Ok((urls, secret))
     }
 
     /// Construct a deterministic test configuration (never used in production).
