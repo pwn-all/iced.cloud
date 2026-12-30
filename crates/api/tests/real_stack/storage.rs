@@ -193,3 +193,48 @@ async fn conflicting_country_policies_do_not_partially_apply_in_memory() {
     assert!(link.geo_allow_countries.is_empty());
     assert!(link.geo_block_countries.is_empty());
 }
+
+#[tokio::test]
+async fn retrying_link_creation_cannot_overwrite_the_owner_or_verifier() {
+    use iced_storage::{LinkRepository, MemoryLinkRepository};
+    let repo = MemoryLinkRepository::new();
+    let mut link = super::super::link_record(Duration::hours(1));
+    let owner = Uuid::new_v4();
+    link.owner_user_id = Some(owner);
+    let id = link.id.clone();
+    repo.reserve_issued_id(&id, iced_common::ResourceType::Link)
+        .await
+        .unwrap();
+    repo.create_link(link.clone()).await.unwrap();
+    let mut conflicting = link.clone();
+    conflicting.owner_user_id = None;
+    conflicting.admin_verifier.fill(9);
+    assert!(repo.create_link(conflicting).await.is_err());
+    let saved = repo.get_link(&id).await.unwrap().unwrap();
+    assert_eq!(saved.owner_user_id, Some(owner));
+    assert_eq!(saved.admin_verifier, link.admin_verifier);
+    assert_eq!(repo.list_user_links(owner).await.unwrap()[0].id, id);
+    assert!(repo.delete_link_permanently(&id).await.unwrap());
+    assert!(repo.list_user_links(owner).await.unwrap().is_empty());
+    assert!(repo
+        .reserve_issued_id(&id, iced_common::ResourceType::Room)
+        .await
+        .is_err());
+}
+
+#[tokio::test]
+async fn a_link_cannot_replace_a_room_reservation() {
+    use iced_storage::{LinkRepository, MemoryLinkRepository};
+    let repo = MemoryLinkRepository::new();
+    let link = super::super::link_record(Duration::hours(1));
+    let id = link.id.clone();
+    repo.reserve_issued_id(&id, iced_common::ResourceType::Room)
+        .await
+        .unwrap();
+    assert!(repo.create_link(link).await.is_err());
+    assert_eq!(
+        repo.lookup_issued_id_type(&id).await.unwrap(),
+        Some(iced_common::ResourceType::Room)
+    );
+    assert!(repo.get_link(&id).await.unwrap().is_none());
+}

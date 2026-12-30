@@ -1500,6 +1500,11 @@ impl LinkRepository for MemoryLinkRepository {
 
     async fn create_link(&self, record: CreateLinkRecord) -> Result<(), StorageError> {
         let mut st = self.state.lock().await;
+        if st.links.contains_key(&record.id)
+            || st.issued_ids.get(&record.id) == Some(&ResourceType::Room)
+        {
+            return Err(StorageError::IdCollision);
+        }
         st.issued_ids.insert(record.id.clone(), ResourceType::Link);
         let id = record.id.clone();
         st.links.insert(
