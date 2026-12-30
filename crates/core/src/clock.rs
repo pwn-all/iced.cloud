@@ -39,3 +39,14 @@ impl Clock for FixedClock {
         *self.0.read().expect("clock lock poisoned")
     }
 }
+
+#[test]
+fn resetting_a_shared_clock_replaces_the_elapsed_time() {
+    let start = DateTime::from_timestamp(1_700_000_000, 0).unwrap();
+    let clock = FixedClock::new(start);
+    let reader: &dyn Clock = &clock;
+    clock.advance(chrono::Duration::minutes(1));
+    assert_eq!(reader.now(), start + chrono::Duration::seconds(60));
+    clock.set(start);
+    assert_eq!(reader.now(), start);
+}
