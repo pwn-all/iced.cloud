@@ -745,6 +745,12 @@ mod tests {
             lookup(&provider, "https://pending.example/").await.0,
             ReputationVerdict::Safe
         );
+        provider.add_blocked_domain("removed.example");
+        assert_eq!(
+            lookup(&provider, "https://removed.example/").await.0,
+            ReputationVerdict::Malicious
+        );
+        store.remove_blocked_domain(" Removed.Example. ");
         provider.add_blocked_domain("manual.example");
         provider.add_blocked_url("https://github.com/blocked");
         let generation = store.stats().generation;
@@ -763,6 +769,10 @@ mod tests {
         assert!(!store.reload_if_changed().unwrap());
         assert_eq!(
             lookup(&provider, "https://ads.example/").await.0,
+            ReputationVerdict::Safe
+        );
+        assert_eq!(
+            lookup(&provider, "https://removed.example/").await.0,
             ReputationVerdict::Safe
         );
         for url in [

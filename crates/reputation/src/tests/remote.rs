@@ -59,8 +59,9 @@ async fn domain_providers_send_only_the_host_or_origin() {
             while !headers.ends_with("\r\n\r\n") {
                 assert_ne!(reader.read_line(&mut headers).await.unwrap(), 0);
             }
-            let headers = headers.to_ascii_lowercase();
+
             let length = headers
+                .to_ascii_lowercase()
                 .lines()
                 .find_map(|s| s.strip_prefix("content-length: "))
                 .unwrap_or("0")
@@ -89,11 +90,13 @@ async fn domain_providers_send_only_the_host_or_origin() {
         assert!(!headers.contains("private-") && !body.contains("private-"));
         match provider.name() {
             "virustotal_domain" => {
-                assert!(headers.starts_with("get /api/v3/domains/files.example http/"));
-                assert!(headers.contains("\r\nx-apikey: fixture-key\r\n"));
+                assert!(headers.starts_with("GET /api/v3/domains/files.example HTTP/"));
+                assert!(headers
+                    .to_ascii_lowercase()
+                    .contains("\r\nx-apikey: fixture-key\r\n"));
             }
             "google_safe_browsing" => {
-                assert!(headers.starts_with("post /v4/threatmatches:find?key=fixture-key http/"));
+                assert!(headers.starts_with("POST /v4/threatMatches:find?key=fixture-key HTTP/"));
                 let json: serde_json::Value = serde_json::from_str(&body).unwrap();
                 assert_eq!(
                     json["threatInfo"]["threatEntries"],
@@ -101,12 +104,14 @@ async fn domain_providers_send_only_the_host_or_origin() {
                 );
             }
             "urlhaus_host" => {
-                assert!(headers.starts_with("post /v1/host/ http/"));
-                assert!(headers.contains("\r\nauth-key: fixture-key\r\n"));
+                assert!(headers.starts_with("POST /v1/host/ HTTP/"));
+                assert!(headers
+                    .to_ascii_lowercase()
+                    .contains("\r\nauth-key: fixture-key\r\n"));
                 assert_eq!(body, "host=files.example");
             }
             "google_webrisk" => {
-                assert!(headers.starts_with("get /v1/uris:search?"));
+                assert!(headers.starts_with("GET /v1/uris:search?"));
                 let params = headers
                     .split_once('?')
                     .unwrap()
@@ -117,10 +122,19 @@ async fn domain_providers_send_only_the_host_or_origin() {
                 let pairs: Vec<_> = url::form_urlencoded::parse(params.as_bytes()).collect();
                 assert!(pairs.contains(&("uri".into(), "https://files.example/".into())));
                 assert!(pairs.contains(&("key".into(), "fixture-key".into())));
-                assert_eq!(pairs.iter().filter(|(k, _)| k == "threattypes").count(), 3);
+                let mut types: Vec<_> = pairs
+                    .iter()
+                    .filter(|(key, _)| key == "threatTypes")
+                    .map(|(_, value)| value.as_ref())
+                    .collect();
+                types.sort_unstable();
+                assert_eq!(
+                    types,
+                    ["MALWARE", "SOCIAL_ENGINEERING", "UNWANTED_SOFTWARE"]
+                );
             }
             "phishtank" => {
-                assert!(headers.starts_with("post /checkurl/ http/"));
+                assert!(headers.starts_with("POST /checkurl/ HTTP/"));
                 assert_eq!(
                     body,
                     "url=https%3A%2F%2Ffiles.example%2F&format=json&app_key=fixture-key"
@@ -211,8 +225,16 @@ async fn urlhaus_does_not_condemn_an_entire_shared_host() {
 
 #[tokio::test]
 async fn google_threat_reasons_identify_the_matching_categories() {
-    let body = r#"{"matches":[{"threatType":"SOCIAL_ENGINEERING"},{"threatType":"MALWARE"},{"threatType":"MALWARE"},{}],"threat":{"threatTypes":["MALWARE","SOCIAL_ENGINEERING"]}}"#;
-    let (base, _) = http_server("200 OK", body.into(), Duration::ZERO).await;
+    let body = serde_json::json!({
+        "matches":[
+            {"threatType":"SOCIAL_ENGINEERING"},
+            {"threatType":"MALWARE"},
+            {"threatType":"MALWARE"},
+            {}
+        ],
+        "threat":{"threatTypes":["MALWARE","SOCIAL_ENGINEERING"]}
+    });
+    let (base, _) = http_server("200 OK", body.to_string(), Duration::ZERO).await;
     let gsb = GoogleSafeBrowsingProvider::with_base_url(SecretString::new("key"), base.clone());
     let risk = GoogleWebRiskProvider::with_base_url(SecretString::new("key"), base);
     for provider in [&gsb as &dyn ReputationProvider, &risk] {
@@ -231,7 +253,10 @@ async fn vt_preserves_counts_and_distinguishes_weak_and_strong_signals() {
         (2, 0, Suspicious),
         (3, 0, Malicious),
     ] {
-        let body = serde_json::json!({"data":{"attributes":{"creation_date":-1,"last_analysis_stats":{"malicious":malicious,"suspicious":suspicious}}}});
+        let body = serde_json::json!({"data":{"attributes":{
+            "creation_date":-1,
+            "last_analysis_stats":{"malicious":malicious,"suspicious":suspicious}
+        }}});
         let (base, _) = http_server("200 OK", body.to_string(), Duration::ZERO).await;
         let vt = VirusTotalProvider::with_base_url(
             SecretString::new("key"),
@@ -262,16 +287,24 @@ async fn vt_daily_budget_is_shared_across_clients_and_counts_unknown_domains() {
             1,
         )
     };
+    let day = Utc::now().date_naive();
     let unknown = client()
         .check_domain_detailed("unknown.example")
         .await
         .unwrap();
     assert_eq!(unknown.verdict, Safe);
     assert_eq!((unknown.malicious, unknown.suspicious), (None, None));
-    assert!(
-        matches!(client().check_domain_detailed("another.example").await,Err(ReputationError::RateLimited(reason)) if reason.contains("daily"))
+    let mut next = client().check_domain_detailed("another.example").await;
+    // The provider uses UTC calendar days, even with an in-memory quota store.
+    let crossed_midnight = next.is_ok() && Utc::now().date_naive() != day;
+    if crossed_midnight {
+        next = client().check_domain_detailed("third.example").await;
+    }
+    assert!(matches!(next,Err(ReputationError::RateLimited(reason)) if reason.contains("daily")));
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        if crossed_midnight { 2 } else { 1 }
     );
-    assert_eq!(hits.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test]
