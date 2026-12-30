@@ -969,6 +969,19 @@ describe('host choosing the relay', () => {
 		expect(button('Pause')).toBeDefined();
 	});
 
+	it('keeps the attempt when the host is offline at the 12 second deadline', async () => {
+		const { ws, pc, lanes } = await offer(1024, 0);
+		await vi.advanceTimersByTimeAsync(9000);
+		ws.close();
+		await vi.advanceTimersByTimeAsync(3500);
+		expect(pc.connectionState).not.toBe('closed');
+		lastSocket().open();
+		await lastSocket().receive({ type: 'authenticated' }, joined('p1', 'approved'));
+		const lane = await pair(lanes.at(-1)!, near);
+		expect(lane.data[0]?.at).toBe(0);
+		expect(pc.connectionState).toBe('closed');
+	});
+
 	it('takes a distant lane that pairs after the click', async () => {
 		const { lane, pc } = await offer(1024, 0);
 		await pair(lane);
