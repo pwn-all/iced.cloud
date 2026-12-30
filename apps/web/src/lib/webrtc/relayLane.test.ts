@@ -1,22 +1,11 @@
 import { describe, expect, it, vi, afterEach } from 'vitest';
 import type { AsyncTransferSession } from '@lib/crypto/cryptoWorkerClient';
-import { RelayLanes, openRelay, preconnectRelay, RelayChannel, isRelayOffer, relayUrl } from './relayLane';
+import { RelayLanes, openRelay, preconnectRelay, RelayChannel, relayUrl } from './relayLane';
 
 describe('relay lane helpers', () => {
 	it('derives the relay endpoint from the signaling URL', () => {
 		expect(relayUrl('wss://example.test/api/v1/signaling')).toBe('wss://example.test/api/v1/relay');
 		expect(relayUrl('ws://localhost:4173/api/v1/signaling')).toBe('ws://localhost:4173/api/v1/relay');
-	});
-
-	it('accepts only well-formed offers for protocol lanes', () => {
-		const ticket = 'ab'.repeat(32);
-		expect(isRelayOffer({ lane: 1, incarnation: 1, ticket })).toBe(true);
-		expect(isRelayOffer({ lane: 0, incarnation: 1, ticket })).toBe(false);
-		expect(isRelayOffer({ lane: 9, incarnation: 1, ticket })).toBe(false);
-		expect(isRelayOffer({ lane: 2, incarnation: 0, ticket })).toBe(false);
-		expect(isRelayOffer({ lane: 2, incarnation: 1, ticket: ticket.toUpperCase() })).toBe(false);
-		expect(isRelayOffer({ lane: 2, incarnation: 1, ticket: ticket.slice(2) })).toBe(false);
-		expect(isRelayOffer(null)).toBe(false);
 	});
 });
 
@@ -94,7 +83,7 @@ describe('relay pairing', () => {
 		const opened = sockets();
 		preconnectRelay(url);
 		opened[0].readyState = 2;
-		preconnectRelay(url, 2);
+		preconnectRelay(url);
 		expect(opened[0].close).toHaveBeenCalledOnce();
 		expect(opened).toHaveLength(2);
 		const paired = openRelay(url, hello);

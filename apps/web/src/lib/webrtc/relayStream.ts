@@ -505,7 +505,29 @@ export class StreamSender extends Endpoint<SendLane> {
 		if (this.resumed || (this.resolve && this.paused)) this.heartbeat(lane);
 		link.channel.bufferedAmountLowThreshold = MiB / 2;
 		link.channel.addEventListener('bufferedamountlow', this.pump);
+		if (!this.resolve && /Windows/.test(navigator.userAgent)) this.warmUp(lane);
 		this.pump();
+	}
+
+	/**
+	 * Opens the window of the connection before the click, so that the first files leave in one flight.
+	 * Only Windows keeps it through a pause. For the way to the receiver the server does the same.
+	 */
+	private warmUp({ link: { channel } }: SendLane) {
+		const rtt = channel.rttMs[0];
+		if (rtt < 30) return;
+		let kb = 14;
+		let asked = Infinity;
+		const step = () => {
+			const now = performance.now();
+			// A line that needs longer for a step is slow and has its window by now.
+			if (this.resolve || kb > 112 || now - asked > 3 * rtt) return;
+			asked = now;
+			channel.send('-'.repeat(kb * 1024));
+			kb *= 2;
+		};
+		channel.ontext = step;
+		step();
 	}
 
 	start(fresh: boolean): Promise<Result> {

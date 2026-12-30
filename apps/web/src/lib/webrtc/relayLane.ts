@@ -78,21 +78,8 @@ export type RelayHello =
 	/** `n`: the next number from which this side can derive keys. Both use the larger one. */
 	| { role: 'peer'; ticket: string; n: number };
 
-export interface RelayOffer {
-	lane: number;
-	incarnation: number;
-	ticket: string;
-}
-
 export function relayUrl(signalingUrl: string): string {
 	return signalingUrl.replace(/\/signaling(\?.*)?$/, '/relay');
-}
-
-export function isRelayOffer(msg: unknown): msg is RelayOffer {
-	const m = msg as Partial<RelayOffer> | null;
-	return !!m && Number.isInteger(m.lane) && (m.lane as number) >= 1 && (m.lane as number) <= 8 &&
-		Number.isInteger(m.incarnation) && (m.incarnation as number) >= 1 &&
-		typeof m.ticket === 'string' && /^[0-9a-f]{64}$/.test(m.ticket);
 }
 
 // Frames may arrive before the receiver has derived the lane key and set
@@ -102,6 +89,8 @@ const MAX_EARLY_BYTES = 32 * 1024 * 1024;
 export class RelayChannel extends EventTarget {
 	bufferedAmountLowThreshold = 0;
 	onclose: ((ev: Event) => void) | null = null;
+	/** The server has read the text sent before. It forwards none of it. */
+	ontext: (() => void) | null = null;
 	private handler: ((ev: MessageEvent) => void) | null = null;
 	private early: ArrayBuffer[] = [];
 	private earlyBytes = 0;
@@ -113,7 +102,7 @@ export class RelayChannel extends EventTarget {
 		super();
 		ws.binaryType = 'arraybuffer';
 		ws.addEventListener('message', (ev) => {
-			if (!(ev.data instanceof ArrayBuffer)) return;
+			if (!(ev.data instanceof ArrayBuffer)) return this.ontext?.();
 			if (!this.handler) {
 				this.early.push(ev.data);
 				this.earlyBytes += ev.data.byteLength;

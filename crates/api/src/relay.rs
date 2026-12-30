@@ -42,8 +42,7 @@ use tokio::sync::{oneshot, watch, Notify};
 pub const RELAY_MAX_MSG_BYTES: usize = 256 * 1024;
 const RELAY_HELLO_MAX_BYTES: usize = 1024;
 const RELAY_HELLO_TIMEOUT: Duration = Duration::from_secs(10);
-/// How long the first side of a pair waits for the other. Clients give up
-/// after 8 s.
+/// How long the first side of a pair waits for the other.
 const RELAY_PAIR_TIMEOUT: Duration = Duration::from_secs(12);
 /// nginx times out a one-way transfer unless the server also writes to the sender.
 const RELAY_PING_INTERVAL: Duration = Duration::from_secs(20);
@@ -584,13 +583,14 @@ struct Flow<'a> {
     metrics: &'a AppMetrics,
     /// The receiver has read everything sent before a ping.
     peer_pong: Notify,
+    /// The host opens the window of its own connection with text, a step after each answer.
+    host_text: Notify,
     /// Asked before the first binary message: whether the relay has room for it.
     run: &'a (dyn Fn() -> bool + Sync),
 }
 
 /// Forward binary messages both ways until either side closes, the pair goes
-/// idle, the room ends, or a side sends anything else. A slow reader
-/// backs up into the sender's TCP window.
+/// idle or the room ends. A slow reader backs up into the sender's TCP window.
 async fn pipe(
     host: Client,
     peer: Client,
@@ -626,11 +626,12 @@ async fn pipe(
         last: AtomicU64::new(0),
         metrics,
         peer_pong: Notify::new(),
+        host_text: Notify::new(),
         run: &|| pair.run(max_pairs),
     };
     open.cause = tokio::select! {
-        cause = forward(host_rx, peer_tx, &flow, warm_up) => cause,
-        cause = forward(peer_rx, host_tx, &flow, None) => cause,
+        cause = forward(host_rx, peer_tx, &flow, Side::Peer, warm_up) => cause,
+        cause = forward(peer_rx, host_tx, &flow, Side::Host, None) => cause,
         cause = pair.ended(&flow.last) => cause,
     };
 }
@@ -641,6 +642,7 @@ async fn forward(
     mut rx: impl Stream<Item = Result<Message, axum::Error>> + Unpin,
     mut tx: impl Sink<Message> + Unpin,
     flow: &Flow<'_>,
+    to: Side,
     warm_up: Option<Duration>,
 ) -> &'static str {
     let Flow {
@@ -648,6 +650,7 @@ async fn forward(
         last,
         metrics,
         peer_pong,
+        host_text,
         run,
     } = flow;
     let started = *started;
@@ -700,6 +703,7 @@ async fn forward(
                 }
                 continue;
             }
+            _ = host_text.notified(), if to == Side::Host => Message::Text("".into()),
             msg = rx.next() => match msg {
                 Some(Ok(msg @ Message::Binary(_))) => {
                     // Bulk data usually flows one way. Idle means neither direction moved.
@@ -709,12 +713,17 @@ async fn forward(
                     }
                     msg
                 }
-                Some(Ok(Message::Pong(_))) if warm_up.is_none() => {
+                Some(Ok(Message::Pong(_))) if to == Side::Host => {
                     peer_pong.notify_one();
                     continue;
                 }
-                // With text a host opens the window of its own connection before the click
-                Some(Ok(Message::Ping(_) | Message::Pong(_) | Message::Text(_))) => continue,
+                Some(Ok(Message::Text(_))) => {
+                    if to == Side::Peer {
+                        host_text.notify_one();
+                    }
+                    continue;
+                }
+                Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
                 Some(Ok(Message::Close(_))) | None => break "closed",
                 Some(Err(_)) => break "read_error",
             }
@@ -777,6 +786,7 @@ mod tests {
             last: AtomicU64::new(last),
             metrics: &METRICS,
             peer_pong: Notify::new(),
+            host_text: Notify::new(),
             run: &|| true,
         }
     }
@@ -790,7 +800,10 @@ mod tests {
             Err::<(), _>(())
         });
         tokio::pin!(tx);
-        assert_eq!(forward(rx, tx, &unused, None).await, "write_error");
+        assert_eq!(
+            forward(rx, tx, &unused, Side::Peer, None).await,
+            "write_error"
+        );
     }
 
     #[tokio::test]
@@ -811,7 +824,7 @@ mod tests {
             Ok(Message::Close(None))
         });
         tokio::pin!(rx);
-        assert_eq!(forward(rx, tx, &unused, None).await, "closed");
+        assert_eq!(forward(rx, tx, &unused, Side::Peer, None).await, "closed");
     }
 
     #[test]
@@ -846,7 +859,7 @@ mod tests {
             let rx = futures_util::stream::pending();
             tokio::time::timeout(
                 Duration::from_millis(50),
-                forward(rx, &mut sent, &flow, None),
+                forward(rx, &mut sent, &flow, Side::Peer, None),
             )
             .await
         };
@@ -892,7 +905,10 @@ mod tests {
             ..flow(Instant::now(), 0)
         };
         let mut sent = Vec::new();
-        assert_eq!(forward(files(), &mut sent, &full, None).await, "busy");
+        assert_eq!(
+            forward(files(), &mut sent, &full, Side::Peer, None).await,
+            "busy"
+        );
         assert!(matches!(sent.as_slice(), [Message::Close(_)]));
     }
 
@@ -955,7 +971,7 @@ mod tests {
         let mut sent = Vec::new();
         let result = tokio::time::timeout(
             Duration::from_millis(50),
-            forward(rx, &mut sent, &flow, None),
+            forward(rx, &mut sent, &flow, Side::Peer, None),
         )
         .await;
         assert!(result.is_err());
@@ -995,7 +1011,7 @@ mod tests {
         tokio::pin!(tx);
         let _ = tokio::time::timeout(
             Duration::from_millis(200),
-            forward(host, tx, &flow, Some(rtt)),
+            forward(host, tx, &flow, Side::Peer, Some(rtt)),
         )
         .await;
         let steps = steps.lock().unwrap();
@@ -1016,27 +1032,30 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn text_goes_nowhere_and_does_not_make_a_pair_a_used_one() {
+    async fn text_of_the_host_is_answered_not_forwarded() {
         let text = || Ok(Message::Text("-".into()));
-        let mut sent = Vec::new();
-        let used = flow(Instant::now(), 0);
-        let host = futures_util::stream::iter([text(), text()]);
-        assert_eq!(forward(host, &mut sent, &used, None).await, "closed");
-        assert_eq!(used.last.load(Ordering::Relaxed), 0);
-
+        let flow = flow(Instant::now(), 0);
+        let (mut to_peer, mut to_host) = (Vec::new(), Vec::new());
         let from_host = [text(), Ok(Message::Binary(Default::default())), text()];
-        sent.clear();
-        forward(
-            futures_util::stream::iter(from_host),
-            &mut sent,
-            &used,
-            None,
-        )
-        .await;
+        let host = futures_util::stream::iter(from_host);
+        forward(host, &mut to_peer, &flow, Side::Peer, None).await;
         assert!(matches!(
-            sent.as_slice(),
+            to_peer.as_slice(),
             [Message::Binary(_), Message::Close(_)]
         ));
+        let peer = futures_util::stream::pending();
+        let answers = forward(peer, &mut to_host, &flow, Side::Host, None);
+        let _ = tokio::time::timeout(Duration::from_millis(50), answers).await;
+        assert_eq!(to_host, [Message::Text("".into())]);
+    }
+
+    #[tokio::test]
+    async fn text_does_not_turn_a_waiting_pair_into_a_running_one() {
+        let flow = flow(Instant::now(), 0);
+        let host = futures_util::stream::iter([Ok(Message::Text("-".into()))]);
+        let cause = forward(host, &mut Vec::new(), &flow, Side::Peer, None).await;
+        assert_eq!(cause, "closed");
+        assert_eq!(flow.last.load(Ordering::Relaxed), 0);
     }
 
     #[test]

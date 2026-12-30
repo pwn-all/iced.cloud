@@ -163,7 +163,10 @@ function receive(storage = disk()) {
 }
 
 beforeEach(() => { vi.useFakeTimers(); });
-afterEach(() => { vi.useRealTimers(); });
+afterEach(() => {
+	vi.useRealTimers();
+	vi.unstubAllGlobals();
+});
 
 describe('stream receiver', () => {
 	it('announces the chosen route on the ticket even when data waits for Resume', async () => {
@@ -320,6 +323,40 @@ describe('stream sender', () => {
 		for (const [i, part] of parts.entries()) {
 			expect(Buffer.compare(await p.files.get(items[i].relativePath)!.bytes(), part)).toBe(0);
 		}
+	});
+
+	describe('before the click', () => {
+		/** Sizes of the texts in KB. The server answers each after `answer` ms, the click comes at `click`. */
+		async function filler(userAgent: string, rtt: number, answer: number, click = Infinity) {
+			vi.stubGlobal('navigator', { userAgent });
+			const sender = new StreamSender(selection(new Uint8Array(1)), noop);
+			const socket = Object.assign(new Socket(), { rttMs: [rtt, 0], ontext: () => {} });
+			const texts: number[] = [];
+			socket.send = (data: Uint8Array | string) => {
+				if (typeof data !== 'string') return;
+				texts.push(data.length / 1024);
+				setTimeout(() => socket.ontext(), answer);
+			};
+			sender.attach(socket.lane(1));
+			for (let ms = 0; ms < 2000; ms += 10) {
+				if (ms === click) void sender.start(true);
+				await vi.advanceTimersByTimeAsync(10);
+			}
+			sender.close();
+			return texts;
+		}
+		const windows = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)';
+
+		it('opens the window of a distant Windows host in steps', async () => {
+			expect(await filler(windows, 90, 120)).toEqual([14, 28, 56, 112]);
+		});
+
+		it('stops on a slow line, with the click, and where it would not help', async () => {
+			expect(await filler(windows, 90, 280)).toEqual([14]);
+			expect(await filler(windows, 90, 100, 150)).toEqual([14, 28]);
+			expect(await filler(windows, 20, 25)).toEqual([]);
+			expect(await filler('Mozilla/5.0 (X11; Linux x86_64)', 90, 120)).toEqual([]);
+		});
 	});
 
 	it('spreads 200 KB before any answer', async () => {
