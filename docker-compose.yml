@@ -16,6 +16,12 @@ x-relay-sysctls: &relay-sysctls
   net.ipv4.tcp_max_syn_backlog: 8192
   net.ipv4.tcp_rmem: 4096 131072 16777216
   net.ipv4.tcp_wmem: 4096 16384 16777216
+  # The relay opens the window of a waiting receiver before its first files
+  net.ipv4.tcp_slow_start_after_idle: 0
+  net.ipv4.tcp_fin_timeout: 15
+  net.ipv4.tcp_keepalive_time: 120
+  net.ipv4.tcp_keepalive_intvl: 30
+  net.ipv4.tcp_keepalive_probes: 4
 
 services:
   postgres:

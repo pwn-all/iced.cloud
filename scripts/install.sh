@@ -754,6 +754,8 @@ PUBLIC_BASE_URL="https://${DOMAIN}"
 COOKIE_SECURE="true"
 ENV_MODE="production"
 if [[ "${DOMAIN}" == "localhost" || "${DOMAIN}" == "127.0.0.1" ]]; then
+  # Caddy's certificate and the allowed origin must name the same address
+  DOMAIN="localhost"
   PUBLIC_BASE_URL="https://localhost"
 fi
 OLD_BASE_URL="$(old_env ICED_PUBLIC_BASE_URL)"
