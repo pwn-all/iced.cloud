@@ -97,6 +97,7 @@
 	import {
 		unthrottledClearInterval,
 		unthrottledSetInterval,
+		unthrottledSetTimeout,
 		type UnthrottledTimerHandle
 	} from '@lib/webrtc/unthrottledTimer';
 	import { ScreenWakeLockController, type WakeLockState } from '@lib/webrtc/wakeLock';
@@ -397,6 +398,8 @@
 		wakeLock = new ScreenWakeLockController((s) => {
 			wakeLockState = s;
 		});
+		// The first call loads the timer worker, a round trip that a transfer should not pay.
+		unthrottledSetTimeout(() => {}, 0);
 		if (typeof document !== 'undefined') {
 			document.addEventListener('visibilitychange', handleWakeOrOnline);
 		}
@@ -1455,7 +1458,8 @@
 	function approveAndSendToPeer(peerId: string) {
 		if (!hostData || !hostSessions.has(peerId) ||
 			peers.find((p) => p.peerId === peerId)?.stage !== 'awaiting_host_approval') return;
-		if (hostWs?.readyState !== WebSocket.OPEN) {
+		// A returning receiver needs no click. The roster after the reconnect sends its approval.
+		if (hostWs?.readyState !== WebSocket.OPEN && !hostPeerResumeExpected.has(peerId)) {
 			errorMsg = 'Not connected to the server. Wait for the reconnect, then press Send again.';
 			return;
 		}
@@ -1837,7 +1841,10 @@
 						if (hostPcs.get(peerId) !== pc) return;
 						emptyRemoteTimers.delete(peerId);
 						if (opened || escalated) return;
-						if (early && (!canLeaveUdp() || !canShortenIceGrace(pc, diag) || !noRemoteIcePath(pc, diag))) {
+						// Neighbours connect well before the first check, even without an outside address.
+						const noPath = relayPaired ? missingUdpPath(pc, diag)
+							: canLeaveUdp() && canShortenIceGrace(pc, diag) && noRemoteIcePath(pc, diag);
+						if (early && !noPath) {
 							emptyRemoteTimers.set(peerId, setTimeout(() => check(false),
 								EMPTY_REMOTE_ICE_GRACE_MS - ANDROID_ICE_CHECK_MS));
 							return;
@@ -2067,7 +2074,8 @@
 			// Only a small transfer leaves a working direct route. A large one keeps its control lane
 			// there, where a restart of the server does not end it. The receiver of a resumed one
 			// speaks first, on the channel that opens, so that takes the relay only without UDP.
-			const mayLeaveDirect = totalBytes < ADAPTIVE_STRIPE_MIN_BYTES && !hostPeerResumeExpected.has(peerId);
+			const mayLeaveDirect = totalBytes < ADAPTIVE_STRIPE_MIN_BYTES &&
+				!hostPeerResumeExpected.has(peerId) && !hostPeerResumeUnknown.has(peerId);
 			let relayAlive: ReturnType<typeof unthrottledSetInterval> | null = null;
 			let relayControl: Promise<RelayChannel | null> = Promise.resolve(null);
 			if (hostData.hostedRelay !== false && !includeTcpTurn) {
@@ -2091,10 +2099,12 @@
 					dc = channel as unknown as RTCDataChannel;
 					hostDcs.set(peerId, dc);
 					relayControlled.add(pc);
+					relayProven.add(pc);
 					sender.useRelayRoute();
 					bindControl();
 					relayAlive = unthrottledSetInterval(() => {
 						if (dc.readyState === 'open') void sender.keepControlAlive().catch(() => {});
+						else if (relayAlive !== null) unthrottledClearInterval(relayAlive);
 					}, RELAY_KEEPALIVE_MS);
 					void beginTransfer();
 					return true;
@@ -2266,13 +2276,15 @@
 									}, cooldown);
 									return false;
 								}
+								const useRelay = (hostRelayLanes.get(peerId)?.has(laneId) || relayCarriesBulk) && bulkRelayUsable(pc);
+								// A slow lane is better than none while a new one cannot be offered.
+								if (!useRelay && hostWs?.readyState !== WebSocket.OPEN) return false;
 								lastLaneReplacedAt.set(laneId, nowRep);
-								const wasRelay = hostRelayLanes.get(peerId)?.has(laneId) || relayCarriesBulk;
 								// Detaching the last lane can request its replacement synchronously.
 								openingLanes.add(laneId);
 								closeSingleHostLane(peerId, laneId);
 								openingLanes.delete(laneId);
-								if (wasRelay && bulkRelayUsable(pc)) {
+								if (useRelay) {
 									void openRelayLane(laneId).then((ok) => {
 										if (ok) return;
 										openWebRtcLane(laneId);
@@ -2329,7 +2341,7 @@
 			if (hostPcs.get(peerId) !== pc || hostActiveAttempt.get(peerId) !== attemptId) return;
 
 			offeredAt = performance.now();
-			offered = true;
+			offered = hostWs.readyState === WebSocket.OPEN;
 			hostWs.send(
 				JSON.stringify({
 					type: 'rtc_offer',
@@ -3480,7 +3492,7 @@
 		expectReceiverProgress(60_000, 'The host did not start the transfer in time. Please try again.');
 		// A TCP retry means no UDP path: the host will offer relay lanes as soon
 		// as the control lane opens. Overlap their handshakes with its setup.
-		if (includeTcpTurn) preconnectRelay(relayUrl(signalingUrl()));
+		if (includeTcpTurn && receiverRelayAllowed) preconnectRelay(relayUrl(signalingUrl()));
 		receiverFailedStages = includeTcpTurn ? ['lan', 'p2p'] : [];
 
 		const diag = createEmptyIceDiag();
@@ -3619,7 +3631,7 @@
 				if (saver.isSuspended()) pauseReconnectWindow();
 				else expectReceiverProgress(60_000, fileListLate);
 				const details = await detectConnectionDetails(pc);
-				if (receiverPc !== pc || receiverActiveAttempt !== attemptId) return;
+				if (receiverPc !== pc || receiverPrimaryDc !== dc || receiverActiveAttempt !== attemptId) return;
 				const winnerStage = mapConnTypeToStage(
 					details.connectionType,
 					includeTcpTurn ? 'turn' : 'p2p'
@@ -3722,7 +3734,8 @@
 							receiverStageDeadlineMs = null;
 							const watch = unthrottledSetInterval(() => {
 								if (receiverPc !== pc || receiverPrimaryDc !== dc || receiverStage === 'completed') return unthrottledClearInterval(watch);
-								if (receiverStage !== 'transferring' || performance.now() - heardAt < RELAY_SILENCE_MS) return;
+								if ((receiverStage !== 'transferring' && receiverStage !== 'reconnecting') ||
+									performance.now() - heardAt < RELAY_SILENCE_MS) return;
 								unthrottledClearInterval(watch);
 								handleReceiverChannelClosed(pc);
 							}, 10_000);
@@ -3734,6 +3747,8 @@
 						}
 						deliver(msgEv);
 					};
+					// It may have closed while its frames waited here.
+					if (relay.readyState !== 'open') dc.onclose?.(new Event('close'));
 				})
 				.catch(() => {
 					// The other routes do not need it.
