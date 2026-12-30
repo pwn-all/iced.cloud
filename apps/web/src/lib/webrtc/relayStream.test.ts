@@ -1,11 +1,12 @@
 // @vitest-environment node
+import { createHash } from 'node:crypto';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { AsyncTransferSession } from '@lib/crypto/cryptoWorkerClient';
 import {
 	encodeManifest, FLAG_FINAL_CHUNK, FRAME_CONTROL, FRAME_FILE_CHUNK, FRAME_MANIFEST, MAX_MANIFEST_BYTES,
 	type SelectedFileItem
 } from './protocolFrames';
-import { ReceiverFileSaver } from './transferEngine';
+import { HostFileSender, ReceiverFileSaver } from './transferEngine';
 import { StreamSender, StreamReceiver, type StreamLane } from './relayStream';
 
 function selection(...parts: Uint8Array<ArrayBuffer>[]): SelectedFileItem[] {
@@ -15,7 +16,7 @@ function selection(...parts: Uint8Array<ArrayBuffer>[]): SelectedFileItem[] {
 	});
 }
 
-function disk() {
+function disk(opts?: ConstructorParameters<typeof ReceiverFileSaver>[1]) {
 	const files = new Map<string, Blob>();
 	const close = vi.fn(async () => {});
 	const abort = vi.fn(async () => {});
@@ -36,7 +37,7 @@ function disk() {
 			};
 		},
 		removeEntry: async () => {}
-	} as unknown as FileSystemDirectoryHandle);
+	} as unknown as FileSystemDirectoryHandle, opts);
 	return { files, saver, close, abort };
 }
 
@@ -68,6 +69,55 @@ describe('stream saver', () => {
 		expect(files.size).toBe(3);
 		expect(await files.get('file-1')!.bytes()).toEqual(Uint8Array.of(7, 8));
 		expect(await saver.suspendForReconnect()).toBeNull();
+	});
+
+	it.each([16_320, 65_472])('continues a stream prefix over WebRTC with %i byte chunks', async payload => {
+		const createSha256 = async () => {
+			const hash = createHash('sha256');
+			return {
+				update: async (bytes: Uint8Array) => { hash.update(bytes); },
+				snapshotHex: async () => hash.copy().digest('hex'), free: validate
+			};
+		};
+		const { saver, files } = disk({ createSha256 });
+		const data = Uint8Array.from({ length: 150_000 }, (_, i) => i % 251);
+		const items = selection(data, new Uint8Array());
+		const header = prefix(items);
+		const start = 70_000;
+		const stream = new Uint8Array(header.length + start);
+		stream.set(header);
+		stream.set(data.subarray(0, start), header.length);
+		const step = payload === 16_320 ? 12_000 : stream.length;
+		for (let i = 0; i < stream.length; i += step) {
+			await saver.acceptStream(stream.subarray(i, i + step), validate, noop);
+		}
+		expect(await saver.suspendForReconnect()).toMatchObject({ byteOffset: start });
+
+		const sender = new HostFileSender();
+		const pc = { sctp: { maxMessageSize: 65536 }, getStats: async () => new Map() } as unknown as RTCPeerConnection;
+		const crypto = Object.assign(session(), { getTxDataSeq: () => 0n, getTxControlSeq: () => 0n });
+		const control = {
+			getTxControlSeq: () => 0n, sealFrame: async (...args: unknown[]) => args[4],
+			openFrame: async (plaintext: Uint8Array) => ({ header: { frame_type: FRAME_CONTROL }, plaintext })
+		} as unknown as AsyncTransferSession;
+		const peer = { readyState: 'open', send: (wire: Uint8Array) => sender.handleReceiverControlFrame(control, wire) } as unknown as RTCDataChannel;
+		const sent: Uint8Array[] = [];
+		const host = Object.assign(new EventTarget(), {
+			readyState: 'open', bufferedAmount: 0,
+			send(wire: Uint8Array) {
+				sent.push(wire);
+				return saver.enqueueEncryptedFrame(pc, peer, crypto, control, wire, validate, noop, noop);
+			}
+		}) as unknown as RTCDataChannel;
+		await saver.sendResumeRequest(peer, control);
+		const done = sender.sendFiles(pc, host, crypto, items, noop, { expectResumeRequest: true, createSha256 });
+		await vi.advanceTimersByTimeAsync(500);
+		expect(JSON.parse(decoder.decode(sent[0].subarray(18))).type).toBe('resume_accepted');
+		expect(offset(sent[1])).toBe(Math.ceil(start / payload));
+		expect(sent[1].length - 18).toBe(payload);
+		await done;
+		expect(Buffer.compare(await files.get('file-0')!.bytes(), data)).toBe(0);
+		expect(files.get('file-1')?.size).toBe(0);
 	});
 
 	it('continues a WebRTC checkpoint with the same open writer', async () => {

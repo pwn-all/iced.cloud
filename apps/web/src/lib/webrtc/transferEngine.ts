@@ -2594,10 +2594,6 @@ export class HostFileSender {
 		) {
 			return null;
 		}
-		// Enforce chunk-boundary alignment & exact offset <-> chunk index consistency
-		if (req.byte_offset < activeFile.size && req.byte_offset % chunkPayloadBytes !== 0) {
-			return null;
-		}
 		// An empty file still has one chunk, which the receiver may already have.
 		const gotEmptyChunk = activeFile.size === 0 && req.expected_chunk_index === 1;
 		if (!gotEmptyChunk && req.expected_chunk_index !== Math.ceil(req.byte_offset / chunkPayloadBytes)) {
@@ -4426,13 +4422,14 @@ export class ReceiverFileSaver {
 	): Promise<boolean> {
 		const cp = await this.getResumeCheckpoint();
 		if (!cp || dc.readyState !== 'open') return false;
+		// Relay pieces can start and end anywhere within a file.
+		const payloadBytes = cp.byteOffset > cp.expectedChunkIndex * CHUNK_PAYLOAD_BYTES
+			? DIRECT_PAYLOAD_BYTES : CHUNK_PAYLOAD_BYTES;
+		this.expectedChunkIndex = cp.expectedChunkIndex = Math.ceil(cp.byteOffset / payloadBytes);
 		const payload = new TextEncoder().encode(
 			JSON.stringify({
 				type: 'resume_request',
-				// A partial prefix contains only full frames. A final short frame
-				// needs large geometry only if its index differs from 16 KiB framing.
-				chunk_payload_bytes: cp.byteOffset > cp.expectedChunkIndex * CHUNK_PAYLOAD_BYTES
-					? DIRECT_PAYLOAD_BYTES : undefined,
+				chunk_payload_bytes: payloadBytes === DIRECT_PAYLOAD_BYTES ? payloadBytes : undefined,
 				completed_file_ids: cp.completedFileIds,
 				current_file_id: cp.currentFileId,
 				byte_offset: cp.byteOffset,
