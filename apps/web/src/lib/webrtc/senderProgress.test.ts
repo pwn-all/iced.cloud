@@ -632,7 +632,7 @@ describe('receiver limits', () => {
 	});
 
 	it.each([
-		{ size: 1, count: 128, window: 127 },
+		{ size: CHUNK_PAYLOAD_BYTES, count: 127, window: 126 },
 		{ size: 320 * 1024, count: 16, window: 11 }
 	])('pipelines $size-byte files within the ACK budget', async ({ size, count, window }) => {
 		const sender = new HostFileSender();

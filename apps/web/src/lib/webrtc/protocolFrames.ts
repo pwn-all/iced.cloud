@@ -287,7 +287,10 @@ export interface RttEcho {
 	resetLane(laneId: number): void;
 }
 
-export function openRttEcho(pc: RTCPeerConnection): RttEcho {
+export function openRttEcho(
+	pc: RTCPeerConnection,
+	_unused?: (totals: Record<string, number>) => void
+): RttEcho {
 	const channel = openRttChannel(pc);
 	const totals = new Map<number, number>();
 	let timer: UnthrottledTimerHandle | null = null;
@@ -347,7 +350,7 @@ export function decodeRxReceipt(data: unknown): Map<number, number> | null {
 	return out;
 }
 
-export function openRttChannel(pc: RTCPeerConnection): RTCDataChannel | null {
+export function openRttChannel(pc: RTCPeerConnection, _echo?: false): RTCDataChannel | null {
 	try {
 		const ch = pc.createDataChannel('iced-rtt', {
 			negotiated: true, id: RTT_CHANNEL_ID, ordered: false, maxRetransmits: 0

@@ -3825,6 +3825,8 @@ export class HostFileSender {
 
 			const unackedFiles: { fileId: number; frames: number; size: number }[] = [];
 			let lastFileSize = 0;
+			// A large mixed folder can also need a control rekey in the same ACK burst.
+			const budget = MAX_UNACKED_FRAMES - Number(this.dedicatedControlLane);
 			let unackedFrames = 0;
 			for (const [index, item] of files.entries()) {
 				if (this.cancelled) break;
@@ -3841,12 +3843,12 @@ export class HostFileSender {
 				// A resumed file with a tiny tail can still take minutes to close.
 				const frames = 1 + Math.max(1, Math.ceil(item.size / chunkPayloadBytes));
 				// Fit two files in the ACK window without tying the folder to one slow SCTP association.
-				const orderedLimit = Math.min((Math.floor(MAX_UNACKED_FRAMES / 2) - 1) * chunkPayloadBytes,
+				const orderedLimit = Math.min((Math.floor(budget / 2) - 1) * chunkPayloadBytes,
 					(cachedConn.rttMs ?? 0) > SHORT_DIRECT_RTT_MS ? SMALL_FILE_BYTES : 1024 * 1024);
 				orderedRun = this.dedicatedControlLane && item.size <= orderedLimit &&
 					(orderedRun || files[index + 1]?.size <= orderedLimit);
 				// A bulk lane could overtake the last FileComplete on L0.
-				while (unackedFiles.length && (unackedFrames + frames > MAX_UNACKED_FRAMES ||
+				while (unackedFiles.length && (unackedFrames + frames > budget ||
 					(this.dedicatedControlLane && !orderedRun))) {
 					const oldest = unackedFiles.shift()!;
 					await this.waitForFileCompleteAck(dc, oldest.fileId, watermarks.high, watermarks.low, oldest.size);
@@ -4752,6 +4754,9 @@ export class ReceiverFileSaver {
 		this.controlSendQueue = job.catch(() => {});
 		return job;
 	}
+
+	// The room page still passes this callback to openRttEcho, which only uses the receipt channel.
+	sendRelayReceipt(_totals: Record<string, number>): void {}
 
 	private async sendControlFeedback(
 		primaryDc: RTCDataChannel,

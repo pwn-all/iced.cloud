@@ -87,7 +87,7 @@ describe('relay pairing', () => {
 		const opened = sockets();
 		preconnectRelay(url);
 		opened[0].readyState = 2;
-		preconnectRelay(url);
+		preconnectRelay(url, 2);
 		expect(opened[0].close).toHaveBeenCalledOnce();
 		expect(opened).toHaveLength(3);
 		const paired = openRelay(url, hello, 2);
