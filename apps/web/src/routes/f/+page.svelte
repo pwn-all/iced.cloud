@@ -1846,14 +1846,15 @@
 			// Only the ordered primary channel can pipeline files without an ACK between them.
 			const useDedicatedControlPlane = totalBytes >= ADAPTIVE_STRIPE_MIN_BYTES &&
 				hostData.files.some((f) => f.size > 64 * 1024);
-			const openingEarly = new Set<number>();
+			const openingLanes = new Set<number>();
+			const openWebRtcLane = (id: number) => {
+				if (openingLanes.has(id) || hostLanePcs.get(peerId)?.has(id)) return;
+				openingLanes.add(id);
+				void startHostParallelLane(peerId, id, includeTcpTurn, attemptId)
+					.finally(() => openingLanes.delete(id));
+			};
 			const prewarm = (count: number) => {
-				for (let lid = 1; lid <= count; lid++) {
-					if (openingEarly.has(lid) || hostLanePcs.get(peerId)?.has(lid)) continue;
-					openingEarly.add(lid);
-					void startHostParallelLane(peerId, lid, includeTcpTurn, attemptId)
-						.finally(() => openingEarly.delete(lid));
-				}
+				for (let lid = 1; lid <= count; lid++) openWebRtcLane(lid);
 			};
 			let checkedIcePair = false;
 			const warmSelectedRelay = async () => {
@@ -1999,7 +2000,7 @@
 							const action = controller.step(snap, nowTick);
 							updatePeer(peerId, { scalerDiag: controller.getDiagSummary(nowTick) });
 							if (action.type === 'scale_up') {
-								void startHostParallelLane(peerId, action.laneId, includeTcpTurn, attemptId);
+								openWebRtcLane(action.laneId);
 							} else if (action.type === 'scale_down') {
 								gracefullyScaleDownHostLane(peerId, action.laneId);
 							} else if (
@@ -2009,7 +2010,7 @@
 								(hostLanePcs.get(peerId)?.size ?? 0) === 0
 							) {
 								// All bulk lanes closed while L0 is still open -> immediately recover L1
-								void startHostParallelLane(peerId, 1, includeTcpTurn, attemptId);
+								openWebRtcLane(1);
 							}
 						}, LANE_SCALE_TICK_MS);
 						hostLaneScaleTimers.set(peerId, scaleTmr);
@@ -2020,9 +2021,14 @@
 				// Both clients come from the same deployment, so offer relay lanes
 				// with the manifest instead of a round trip later. A receiver that
 				// does not answer them, or a failed pairing, falls back to WebRTC.
+				const pairing = new Set<number>();
+				const openRelayLane = (id: number) => {
+					pairing.add(id);
+					return startHostRelayLane(peerId, id, attemptId).finally(() => pairing.delete(id));
+				};
 				const startRelayLanes = async () => {
 					const ids = Array.from({ length: RELAY_LANES }, (_, i) => i + 1);
-					await Promise.all(ids.map((id) => startHostRelayLane(peerId, id, attemptId).then((up) => {
+					await Promise.all(ids.map((id) => openRelayLane(id).then((up) => {
 						if (up) relayCarriesBulk = true;
 					})));
 					if (!relayCarriesBulk) startWebRtcLanes?.();
@@ -2066,6 +2072,8 @@
 							onRequestLaneReplacement: (laneId) => {
 								if (
 									laneId <= 0 || hostControlState(pc) !== 'ready' ||
+									openingLanes.has(laneId) || pairing.has(laneId) ||
+									hostLaneDcs.get(peerId)?.get(laneId)?.readyState === 'connecting' ||
 									hostPcs.get(peerId) !== pc ||
 									hostActiveAttempt.get(peerId) !== attemptId
 								) {
@@ -2079,13 +2087,16 @@
 								}
 								lastLaneReplacedAt.set(laneId, nowRep);
 								const wasRelay = hostRelayLanes.get(peerId)?.has(laneId) || relayCarriesBulk;
+								// Detaching the last lane can request its replacement synchronously.
+								openingLanes.add(laneId);
 								closeSingleHostLane(peerId, laneId);
+								openingLanes.delete(laneId);
 								if (wasRelay && relayUsable()) {
-									void startHostRelayLane(peerId, laneId, attemptId).then((ok) => {
-										if (!ok) void startHostParallelLane(peerId, laneId, includeTcpTurn, attemptId);
+									void openRelayLane(laneId).then((ok) => {
+										if (!ok) openWebRtcLane(laneId);
 									});
 								} else {
-									void startHostParallelLane(peerId, laneId, includeTcpTurn, attemptId);
+									openWebRtcLane(laneId);
 								}
 								return true;
 							}

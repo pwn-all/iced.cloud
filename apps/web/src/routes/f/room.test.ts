@@ -10,6 +10,7 @@ import {
 	FRAME_FILE_CHUNK,
 	FRAME_FILE_COMPLETE,
 	FRAME_MANIFEST,
+	HostFileSender,
 	ReceiverFileSaver,
 	setPendingHostRoom,
 	type PendingHostRoomHandoff
@@ -1021,6 +1022,51 @@ describe('receiver during a transfer', () => {
 		await dc.receive(encodeFrame(FRAME_FILE_CHUNK, new Uint8Array(4), 9, 0));
 		expect(atForm()).toBe(true);
 		expect(alertText()).toContain('Unknown file_id 9');
+	});
+});
+
+describe('host bulk lanes', () => {
+	async function relayTransfer() {
+		const ws = await openHost({
+			files: [{ ...HOST.files[0], size: 64 * 1024 * 1024 }],
+			iceServers: [{ urls: 'turns:turn.example?transport=tcp', username: 'u', credential: 'c' }]
+		});
+		await authenticate(ws);
+		await click('Send files');
+		lastRoom().connectionState = 'failed';
+		lastRoom().onconnectionstatechange!();
+		await settle();
+		const dc = lastRoom().main;
+		dc.open();
+		await settle();
+		const relays = FakeSocket.all.filter((socket) => socket.url.endsWith('/relay'));
+		expect(relays).toHaveLength(2);
+		for (const relay of relays) {
+			relay.open();
+			await relay.receive({ paired: true });
+		}
+		return { ws, dc, relays };
+	}
+
+	it('lets L1 finish pairing and then gives its WebRTC fallback time to open', async () => {
+		const send = vi.spyOn(HostFileSender.prototype, 'sendFiles');
+		const { ws, dc, relays } = await relayTransfer();
+		const replace = send.mock.calls[0][5]!.onRequestLaneReplacement!;
+		relays[1].close();
+		relays[0].close();
+		await settle();
+		const pairing = lastSocket();
+		await vi.advanceTimersByTimeAsync(3_000);
+		replace(1, 'all_bulk_lanes_lost');
+		await settle();
+		expect(lastSocket()).toBe(pairing);
+		await vi.advanceTimersByTimeAsync(5_000);
+		expect(ws.last('rtc_offer')).toMatchObject({ attempt_id: 2, lane_id: 1 });
+		const offer = ws.last('rtc_offer');
+		replace(1, 'all_bulk_lanes_lost');
+		await settle();
+		expect(ws.last('rtc_offer')).toBe(offer);
+		expect(dc.readyState).toBe('open');
 	});
 });
 
