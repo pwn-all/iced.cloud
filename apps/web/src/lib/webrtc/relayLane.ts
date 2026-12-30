@@ -342,6 +342,7 @@ export class RelayLanes {
 			let channel: RelayChannel | undefined;
 			try {
 				await pause(started + REDIAL_MS[Math.min(tries, REDIAL_MS.length - 1)] - performance.now(), signal);
+				signal.throwIfAborted();
 				started = performance.now();
 				// The first packet of a new connection is sent again after one, three and seven seconds.
 				// Short attempts find a network that is back sooner, every third one leaves a slow one time.
@@ -349,9 +350,10 @@ export class RelayLanes {
 				channel = await openRelay(this.url, this.options.hello(ticket, n), id, connectMs, signal);
 				n = channel.n + 1;
 				const session = await this.session.deriveLane(id, channel.n);
-				if (this.closed || channel.readyState !== 'open') {
+				if (signal.aborted || channel.readyState !== 'open') {
 					channel.close();
 					void session.free();
+					if (signal.aborted) tries = 0;
 					continue;
 				}
 				const up = channel;

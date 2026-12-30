@@ -255,6 +255,29 @@ describe('relay pairing', () => {
 		expect(opened).toHaveLength(6);
 	});
 
+	it('does not open a socket after closing during backoff', async () => {
+		const { lanes, opened } = await dial();
+		opened[0].close();
+		await vi.advanceTimersByTimeAsync(1);
+		lanes.close();
+		await vi.advanceTimersByTimeAsync(10000);
+		expect(opened).toHaveLength(1);
+	});
+
+	it('discards a pair superseded during key derivation and dials again at once', async () => {
+		const { lanes, opened, deriveLane, free, onLane } = await dial();
+		deriveLane.mockImplementationOnce(async () => {
+			lanes.redial();
+			return { free };
+		});
+		opened[0].open();
+		await opened[0].reply({ paired: true, n: 1 });
+		expect(onLane).not.toHaveBeenCalled();
+		expect(free).toHaveBeenCalledOnce();
+		expect(opened[1].open().n).toBe(2);
+		lanes.close();
+	});
+
 	it('frees keys derived after the socket closed', async () => {
 		const { lanes, opened, deriveLane, free, onLane } = await dial();
 		let finish!: () => void;
