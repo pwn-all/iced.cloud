@@ -85,18 +85,8 @@
 		ADAPTIVE_STRIPE_MIN_BYTES,
 		LOSSY_DIRECT_RTT_MS
 	} from '@lib/webrtc/adaptiveLanes';
-	import {
-		RELAY_LANES,
-		newRelayTicket,
-		openRelay,
-		preconnectRelay,
-		relayControlTicket,
-		relayStartBytes,
-		relaySuitsRoute,
-		relayUrl,
-		type RelayChannel,
-		type RelayOffer
-	} from '@lib/webrtc/relayLane';
+	import { preconnectRelay, RelayLanes, relayStartBytes, relaySuitsRoute, relayUrl } from '@lib/webrtc/relayLane';
+	import { StreamReceiver, StreamSender } from '@lib/webrtc/relayStream';
 	import {
 		unthrottledClearInterval,
 		unthrottledClearTimeout,
@@ -116,21 +106,18 @@
 	// (eliminates 20+ seconds of sequential 4-PC teardown delays & NAT-mapping resets).
 	// TLS/TCP TURN (5349) is only tried as an explicit fallback if UDP fails completely.
 	const SIMULTANEOUS_ICE_TIMEOUT_MS = 12_000;
-	/** After the offer. A distant receiver needs about a second to pair. */
-	const RELAY_CONTROL_GRACE_MS = 2_000;
-	/** Neighbours have connected this long after the answer. */
+	/** After the offer. A distant receiver needs about a second to pair at the relay. */
+	const RELAY_GRACE_MS = 2_000;
+	/** So long after the answer a relay that is ready takes over from an ICE that found nothing:
+	 * a small transfer, one up to 64 MiB, and a larger one, which would stay on the server to its end. */
 	const NEARBY_ICE_MS = 350;
-	/** The engine sends files up to this size over the control lane in a row: two fit in its window. */
-	const DOCUMENT_BYTES = 8_000_000;
-	/** Below this, the bulk lanes of the relay join too late and then hold up the end of the transfer. */
-	const RELAY_BULK_MIN_BYTES = 24 * 1024 * 1024;
-	/** Before the server ends an unused pair after five minutes, so that a click never meets a dying one. */
-	const EARLY_RELAY_MAX_AGE_MS = 240_000;
-	const RELAY_KEEPALIVE_MS = 25_000;
-	/** TCP can take a quarter of an hour to notice a dead network. The host sends something every 25 s. */
-	const RELAY_SILENCE_MS = 60_000;
-	/** Ask the host for a sign after this long. */
-	const RELAY_QUIET_MS = 5_000;
+	const ICE_DEADLINE_MS = 1_200;
+	const LARGE_ICE_DEADLINE_MS = 4_500;
+	const LARGE_BYTES = 64 * 1024 * 1024;
+	/** Nothing from the host for so long beyond the time it announced: the connections are dead. */
+	const RELAY_SILENCE_MS = 4_000;
+	/** For so long both pages dial the relay again after an outage. */
+	const RELAY_GIVE_UP_MS = 600_000;
 	const DTLS_HANDSHAKE_GRACE_MS = 6_000;
 	const TURN_TLS_FALLBACK_TIMEOUT_MS = 10_000;
 	const LANE_SCALE_TICK_MS = 500;
@@ -200,12 +187,13 @@
 	const hostLanePendingIce = new Map<string, Map<number, RTCIceCandidateInit[]>>();
 	const hostLaneIncarnations = new Map<string, Map<number, number>>();
 	const hostLaneControllers = new Map<string, AdaptiveLaneController>();
-	// Bulk lanes over the server's WebSocket relay (relayLane.ts).
-	const hostRelayLanes = new Map<string, Map<number, RelayChannel>>();
-	// Attempts that run over the relay. Their WebRTC connection only told the route, and it may
-	// fail without ending the transfer.
-	const relayControlled = new WeakSet<RTCPeerConnection>();
-	const controlState = (pc: RTCPeerConnection) => relayControlled.has(pc) ? 'ready' : hostControlState(pc);
+	/** A receiver's lanes at the relay, and the stream that runs over them if the relay is chosen. */
+	interface HostRelay {
+		lanes: RelayLanes;
+		stream: StreamSender;
+		running: boolean;
+	}
+	const hostRelays = new Map<string, HostRelay>();
 	const hostLaneScaleTimers = new Map<string, UnthrottledTimerHandle>();
 	const hostLaneDrainTimers = new Map<string, Map<number, ReturnType<typeof setTimeout>>>();
 	const hostIceDiags = new Map<string, IceDiagSummary>();
@@ -279,32 +267,13 @@
 	let receiverPc: RTCPeerConnection | null = null;
 	let receiverRttEcho: RttEcho | null = null;
 	let receiverPrimaryDc: RTCDataChannel | null = null;
-	let receiverRelayControl: RelayChannel | null = null;
-	const isRelayControl = (dc: RTCDataChannel) => (dc as unknown) === receiverRelayControl;
-	/** Opened while the host decides. Its handshakes cost a distant receiver three round trips. */
-	let receiverEarlyRelay: Promise<RelayChannel> | null = null;
-	const openReceiverRelay = async (engine: AsyncCryptoEngine, sessionIdHex: string, attempt: number, timeoutMs?: number) =>
-		openRelay(relayUrl(signalingUrl()), { role: 'peer', ticket: await relayControlTicket(engine, sessionIdHex, attempt) }, 0, timeoutMs);
-	const dropEarlyRelay = () => {
-		void receiverEarlyRelay?.then((channel) => channel.close(), () => {});
-		receiverEarlyRelay = null;
-	};
-	/** The host's side of the same channels, one per receiver: opened early or by its running attempt. */
-	const hostRelayControl = new Map<string, Promise<RelayChannel | null>>();
-	const openHostRelay = async (session: AsyncTransferSession, attempt: number, early = false) => {
-		const { roomId, hostToken } = hostData!;
-		const ticket = await relayControlTicket(await ensureCrypto(), session.sessionIdHex, attempt);
-		// The receiver needs up to five round trips until it stands at the relay, too.
-		return openRelay(relayUrl(signalingUrl()), { role: 'host', room_id: roomId, host_token: hostToken, ticket, early }, 0,
-			early ? 13_000 : undefined);
-	};
+	let receiverRelay: { lanes: RelayLanes; stream: StreamReceiver } | null = null;
 	let receiverActiveAttempt: number | null = null;
 	const receiverPendingIceByAttempt = new Map<number, RTCIceCandidateInit[]>();
 	// Receiver secondary parallel PQ lanes (laneId >= 1)
 	const receiverLanePcs = new Map<number, RTCPeerConnection>();
 	const receiverLaneSessions = new Map<number, AsyncTransferSession>();
 	const receiverLanePendingIce = new Map<number, { incarnation: number; candidate: RTCIceCandidateInit }[]>();
-	const receiverRelayLanes = new Map<number, RelayChannel>();
 	const receiverLaneIncarnations = new Map<number, number>();
 	let activeReceiverSaver: ReceiverFileSaver | null = null;
 	let receiverSession: AsyncTransferSession | null = null;
@@ -691,6 +660,11 @@
 			}, 5_000);
 		}
 		if (mode === 'receiver') attemptReceiverReconnect();
+		if (navigator.onLine === false) return;
+		// Lanes that are down dial at once, and those that have gone silent start anew.
+		for (const relay of [...hostRelays.values(), receiverRelay]) {
+			if (relay && (!relay.stream.laneCount || (relay.stream.started && relay.stream.silence() > 1_000))) relay.lanes.redial();
+		}
 	}
 
 	function pruneExpiredResumeTickets() {
@@ -743,11 +717,6 @@
 			drains?.delete(laneId);
 		}
 		hostSenders.get(peerId)?.detachLane(laneId);
-		const relay = hostRelayLanes.get(peerId)?.get(laneId);
-		if (relay) {
-			hostRelayLanes.get(peerId)?.delete(laneId);
-			relay.close();
-		}
 		const dcs = hostLaneDcs.get(peerId);
 		const dc = dcs?.get(laneId);
 		if (dc) {
@@ -809,11 +778,6 @@
 
 	function closeHostLanes(peerId: string) {
 		clearHostLaneScaler(peerId);
-		const relays = hostRelayLanes.get(peerId);
-		if (relays) {
-			hostRelayLanes.delete(peerId);
-			for (const relay of relays.values()) relay.close();
-		}
 		const dcs = hostLaneDcs.get(peerId);
 		if (dcs) {
 			for (const dc of dcs.values()) {
@@ -875,9 +839,17 @@
 		hostPendingIce.delete(peerId);
 	}
 
+	function closeHostRelay(peerId: string, cancel = false) {
+		const relay = hostRelays.get(peerId);
+		if (!relay) return;
+		hostRelays.delete(peerId);
+		relay.lanes.close();
+		if (cancel) relay.stream.cancel();
+		else relay.stream.close();
+	}
+
 	function cleanupPeer(peerId: string) {
-		void hostRelayControl.get(peerId)?.then((channel) => channel?.close());
-		hostRelayControl.delete(peerId);
+		closeHostRelay(peerId, true);
 		pendingHostAuth.delete(peerId);
 		clearPeerTimer(confirmTimers, peerId);
 		hostSenders.get(peerId)?.cancel();
@@ -903,9 +875,6 @@
 	}
 
 	function closeReceiverLanes() {
-		const relays = Array.from(receiverRelayLanes.values());
-		receiverRelayLanes.clear();
-		for (const relay of relays) relay.close();
 		for (const pc of receiverLanePcs.values()) {
 			pc.onicecandidate = null;
 			pc.ondatachannel = null;
@@ -920,7 +889,15 @@
 		receiverLanePendingIce.clear();
 	}
 
+	function closeReceiverRelay() {
+		receiverRelay?.lanes.close();
+		receiverRelay?.stream.close();
+		receiverRelay = null;
+	}
+
+	/** With an attempt to preserve, the lanes at the relay stay, too: the host has yet to choose. */
 	function closeReceiverPc(preserveAttemptId?: number, preserveSaver = false) {
+		if (preserveAttemptId === undefined) closeReceiverRelay();
 		// A late error of the closed connection must not touch the next attempt.
 		receiverSessionGen += 1;
 		receiverProofSent = false;
@@ -938,9 +915,6 @@
 			}
 			receiverPrimaryDc = null;
 		}
-		receiverRelayControl?.close();
-		receiverRelayControl = null;
-		dropEarlyRelay();
 		if (activeReceiverSaver && !preserveSaver) {
 			void activeReceiverSaver.abort();
 			activeReceiverSaver = null;
@@ -1099,14 +1073,8 @@
 		ws.onclose = () => {
 			if (hostWs !== ws) return;
 			clearHostPingTimer();
-			// After a network change the prepared relay sockets are dead, too, but nobody would notice.
-			for (const [pid, early] of hostRelayControl) {
-				if (hostActiveAttempt.has(pid)) continue;
-				hostRelayControl.delete(pid);
-				// The receiver keeps its end of the pair. The next number makes it open a new one.
-				hostAttemptSeq.set(pid, 1);
-				void early.then((channel) => channel?.close());
-			}
+			// After a network change the prepared lanes are dead, too, but nobody would notice.
+			for (const relay of hostRelays.values()) if (!relay.running) relay.lanes.redial();
 			scheduleHostReconnect();
 		};
 	}
@@ -1145,8 +1113,8 @@
 
 	function hostTransferRunning(peerId: string): boolean {
 		const state = peers.find((p) => p.peerId === peerId)?.telemetry?.state;
-		return state !== 'completed' && state !== 'cancelled' &&
-			(hostDcs.get(peerId)?.readyState === 'open' || !!hostSenders.get(peerId)?.controlQueue?.pending());
+		return state !== 'completed' && state !== 'cancelled' && (!!hostRelays.get(peerId)?.running ||
+			hostDcs.get(peerId)?.readyState === 'open' || !!hostSenders.get(peerId)?.controlQueue?.pending());
 	}
 
 	async function handleHostServerSignal(msg: Record<string, unknown>) {
@@ -1284,13 +1252,7 @@
 					// Fresh PQ parent session -> reset monotonic lane incarnation counter safely
 					hostLaneIncarnations.delete(fromPeer);
 					updatePeer(fromPeer, { stage: 'awaiting_host_approval', sasCode: session.sasCode });
-					if (hostData.hostedRelay === true) {
-						const early = openHostRelay(session, 1, true).catch(() => null);
-						hostRelayControl.set(fromPeer, early);
-						void early.then((channel) => channel && setTimeout(() => {
-							if (hostRelayControl.get(fromPeer) === early) channel.close();
-						}, EARLY_RELAY_MAX_AGE_MS));
-					}
+					if (hostData.hostedRelay === true) void openHostRelay(fromPeer, session);
 					pendingHostAuth.add(fromPeer);
 					sendHostAuthOutcome(fromPeer);
 					void renewHostIce();
@@ -1567,68 +1529,78 @@
 		updatePeer(peerId, { stage: 'approved' });
 	}
 
-	// One bulk lane over the WebSocket relay. The ticket travels to the
-	// receiver inside the encrypted control lane, the lane key comes from the
-	// same derivation as a WebRTC lane, and the relay only forwards sealed
-	// frames.
-	async function startHostRelayLane(peerId: string, laneId: number, primaryAttemptId: number): Promise<boolean> {
-		if (!hostData || hostActiveAttempt.get(peerId) !== primaryAttemptId) return false;
-		const room = hostData;
-		const primarySession = hostSessions.get(peerId);
-		const sender = hostSenders.get(peerId);
-		const primary = hostPcs.get(peerId);
-		if (!primarySession || !sender || !primary || controlState(primary) !== 'ready' ||
-			sender.wasTransportLost() || sender.bulkDeliveryComplete()) return false;
-		let incMap = hostLaneIncarnations.get(peerId);
-		if (!incMap) {
-			incMap = new Map();
-			hostLaneIncarnations.set(peerId, incMap);
-		}
-		const incarnation = (incMap.get(laneId) ?? 0) + 1;
-		incMap.set(laneId, incarnation);
-		const current = () => hostActiveAttempt.get(peerId) === primaryAttemptId &&
-			hostSenders.get(peerId) === sender && hostSessions.get(peerId) === primarySession &&
-			hostLaneIncarnations.get(peerId)?.get(laneId) === incarnation && hostPcs.get(peerId) === primary &&
-			!sender.wasTransportLost() && !sender.bulkDeliveryComplete();
-		// A WebRTC lane prewarmed on the same ID would share its session map
-		// entry and, when it closes, take the relay lane down with it.
-		if (hostLanePcs.get(peerId)?.has(laneId) || hostRelayLanes.get(peerId)?.has(laneId)) {
-			closeSingleHostLane(peerId, laneId);
-		}
-		const ticket = newRelayTicket();
-		let channel: RelayChannel | null = null;
+	/** Both pages dial the relay while the host compares the code. The click then finds warm lanes. */
+	async function openHostRelay(peerId: string, session: AsyncTransferSession) {
+		const crypto = await ensureCrypto();
+		if (!hostData || hostSessions.get(peerId) !== session) return;
+		const relay: HostRelay = {
+			running: false,
+			stream: new StreamSender(hostData.files, (telemetry) => {
+				if (hostRelays.get(peerId) !== relay) return;
+				if (relay.stream.heard) confirmApproval(peerId);
+				updatePeer(peerId, { telemetry });
+			}),
+			lanes: new RelayLanes(relayUrl(signalingUrl()), session, {
+				ticket: (name) => crypto.computeResumeProof(name, session.sessionIdHex),
+				// The invitation, and with it the ID of the room, can change at any time.
+				hello: (ticket, n) => ({
+					role: 'host', room_id: hostData!.roomId, host_token: hostData!.hostToken, ticket, early: !relay.running, n
+				}),
+				onLane: (lane) => relay.stream.attach(lane)
+			})
+		};
+		hostRelays.set(peerId, relay);
+	}
+
+	/** Everything goes over the relay now. Lost lanes come back by themselves until one side gives up. */
+	async function sendOverRelay(peerId: string, relay: HostRelay) {
+		relay.running = true;
+		closeHostPc(peerId);
+		const resume = hostPeerResumeExpected.get(peerId);
+		hostPeerResumeExpected.delete(peerId);
+		hostPeerResumeUnknown.delete(peerId);
+		pruneExpiredResumeTickets();
+		const ticket: HostResumeTicket = {
+			ticket: generateResumeTicket(), peerId, paused: resume?.paused ?? false, expiresAt: Infinity
+		};
+		hostResumeTickets.set(ticket.ticket, ticket);
+		if (ticket.paused) relay.stream.pause();
+		updatePeer(peerId, {
+			connStage: 'turn', connectedStage: 'turn', failedStages: failedStagesForWinner('turn'),
+			stageDeadlineMs: null, connError: null, mayReturn: false
+		});
+		let downSince = 0;
+		const watch = unthrottledSetInterval(() => {
+			if (relay.stream.laneCount) {
+				if (downSince) updatePeer(peerId, { connError: null });
+				downSince = 0;
+				return;
+			}
+			const now = performance.now();
+			downSince ||= now;
+			if (now - downSince > RELAY_GIVE_UP_MS) closeHostRelay(peerId);
+			else if (now - downSince > 3_000) {
+				updatePeer(peerId, { connError: 'Connection lost. The transfer goes on as soon as both devices are online again.' });
+			}
+		}, 1_000);
+		let problem: string | null = null;
+		let done = false;
 		try {
-			if (!(await sender.sendRelayOffer({ lane: laneId, incarnation, ticket }))) return false;
-			channel = await openRelay(relayUrl(signalingUrl()),
-				{ role: 'host', room_id: room.roomId, host_token: room.hostToken, ticket }, laneId);
-			if (!current()) {
-				channel.close();
-				return false;
-			}
-			const laneSession = await primarySession.deriveLane(laneId, incarnation);
-			if (!current() || channel.readyState !== 'open') {
-				channel.close();
-				await laneSession.free();
-				return false;
-			}
-			if (!hostRelayLanes.has(peerId)) hostRelayLanes.set(peerId, new Map());
-			if (!hostLaneSessions.has(peerId)) hostLaneSessions.set(peerId, new Map());
-			hostRelayLanes.get(peerId)!.set(laneId, channel);
-			hostLaneSessions.get(peerId)!.set(laneId, laneSession);
-			const ch = channel;
-			ch.addEventListener('close', () => {
-				if (hostRelayLanes.get(peerId)?.get(laneId) !== ch) return;
-				closeSingleHostLane(peerId, laneId);
-			});
-			if (!sender.attachLane(laneId, primary, ch as unknown as RTCDataChannel, laneSession, true)) {
-				closeSingleHostLane(peerId, laneId);
-				return false;
-			}
-			return true;
-		} catch {
-			channel?.close();
-			return false;
+			relay.stream.setTicket(ticket.ticket, hostData!.roomId);
+			done = await relay.stream.start(!resume) === 'completed';
+			if (!done) problem = hostRelays.get(peerId) === relay ? 'The receiver cancelled the transfer.'
+				: 'The receiver did not come back in time.';
+		} catch (err) {
+			problem = err instanceof Error ? err.message : 'The transfer was interrupted.';
 		}
+		unthrottledClearInterval(watch);
+		relay.lanes.close();
+		// Otherwise the receiver has come back on a new connection, or this side has cancelled.
+		if (hostResumeTickets.get(ticket.ticket) !== ticket || ticket.peerId !== peerId) return;
+		revokeHostTicketsForPeer(peerId);
+		if (hostRelays.get(peerId) === relay) hostRelays.delete(peerId);
+		const { telemetry } = peers.find((p) => p.peerId === peerId) ?? {};
+		updatePeer(peerId, { connError: problem, ...(!done && telemetry && { telemetry: { ...telemetry, state: 'cancelled' as const } }) });
 	}
 
 	async function startHostParallelLane(
@@ -1642,7 +1614,7 @@
 		const primarySession = hostSessions.get(peerId);
 		const sender = hostSenders.get(peerId);
 		const primary = hostPcs.get(peerId);
-		if (!primarySession || !sender || !primary || controlState(primary) !== 'ready' ||
+		if (!primarySession || !sender || !primary || hostControlState(primary) !== 'ready' ||
 			sender.wasTransportLost() || sender.bulkDeliveryComplete()) return;
 
 		// P0 cryptographic safety: strictly monotonic, non-reusable incarnation per (parentSession, laneId)
@@ -1657,12 +1629,12 @@
 		const current = () => hostActiveAttempt.get(peerId) === primaryAttemptId &&
 			hostSenders.get(peerId) === sender && hostSessions.get(peerId) === primarySession &&
 			hostLaneIncarnations.get(peerId)?.get(laneId) === incarnation && hostPcs.get(peerId) === primary &&
-			!relayControlled.has(primary) && !sender.wasTransportLost() && !sender.bulkDeliveryComplete();
+			!sender.wasTransportLost() && !sender.bulkDeliveryComplete();
 		try {
 			await renewHostIce();
 			if (!current()) return;
 			const laneSession = await primarySession.deriveLane(laneId, incarnation);
-			if (!current() || controlState(primary) !== 'ready') {
+			if (!current() || hostControlState(primary) !== 'ready') {
 				await laneSession.free();
 				return;
 			}
@@ -1772,6 +1744,11 @@
 	/** `session` is the one the user approved. A retry must not pick up another one. */
 	async function startHostConnection(peerId: string, includeTcpTurn: boolean, session: AsyncTransferSession) {
 		if (!hostData || hostSessions.get(peerId) !== session) return;
+		const relay = includeTcpTurn ? undefined : hostRelays.get(peerId);
+		// A repeated approval does not touch a transfer that runs over the relay already.
+		if (relay?.running) return;
+		const totalBytes = hostData.files.reduce((acc, f) => acc + f.size, 0);
+		if (relay?.stream.laneCount && totalBytes <= relayStartBytes(relay.lanes.rttMs)) return sendOverRelay(peerId, relay);
 
 		// The attempt before a repeated approval may already be sending.
 		hostSenders.get(peerId)?.markTransportLost();
@@ -1821,37 +1798,36 @@
 
 		let opened = false;
 		let escalated = false;
-		let useRelayControl: ((waitMs?: number) => Promise<boolean>) | null = null;
 		let offeredAt = performance.now();
-		let pairedRelay: RelayChannel | null = null;
-		const relayPaired = () => pairedRelay?.readyState === 'open';
 		let awaitingRelay = false;
-		let farApart = false;
-		let udpBlocked = false;
-		let offered = false;
+		const relayReady = () => !!relay?.stream.laneCount;
+		/** Leave ICE for the relay if that is ready within `waitMs`. */
+		const takeRelay = async (waitMs = 0) => {
+			if (relay && !relayReady() && waitMs > 0) {
+				await Promise.race([relay.lanes.ready, new Promise<void>((r) => unthrottledSetTimeout(r, waitMs))]);
+			}
+			if (!relay || !relayReady() || opened || escalated || hostPcs.get(peerId) !== pc) return opened;
+			opened = true;
+			void sendOverRelay(peerId, relay);
+			return true;
+		};
 		/** Whether giving up on UDP leads anywhere. */
-		const canLeaveUdp = () => canFallbackTcpTurn || relayPaired();
+		const canLeaveUdp = () => canFallbackTcpTurn || relayReady();
 
 		const escalateOrFail = () => {
-			if (opened || escalated || hostActiveAttempt.get(peerId) !== attemptId) return;
-			const graceMs = RELAY_CONTROL_GRACE_MS + offeredAt - performance.now();
 			// ICE and the connection report the same failure one after the other.
-			if (awaitingRelay) return;
-			// Without an offer the receiver does not listen there yet.
-			if (offered && useRelayControl && (relayPaired() || graceMs > 0)) {
+			if (opened || escalated || awaitingRelay || hostActiveAttempt.get(peerId) !== attemptId) return;
+			const graceMs = RELAY_GRACE_MS + offeredAt - performance.now();
+			if (relay && (relayReady() || graceMs > 0)) {
 				// The relay needs no TURN.
-				udpBlocked = true;
-				const relay = useRelayControl;
-				useRelayControl = null;
 				awaitingRelay = true;
-				void relay(graceMs).then((up) => {
+				void takeRelay(graceMs).then(() => {
 					awaitingRelay = false;
-					if (!up) escalateOrFail();
+					escalateOrFail();
 				});
 				return;
 			}
 			escalated = true;
-			pairedRelay?.close();
 			clearHostStageTimer(peerId);
 
 			if (canFallbackTcpTurn) {
@@ -1881,17 +1857,22 @@
 			hostPcs.set(peerId, pc);
 			hostPendingIce.set(peerId, []);
 			// Count from the answer so signaling delays do not eat into the LAN check.
-			if (canFallbackTcpTurn || (hostData.hostedRelay === true && !includeTcpTurn)) {
+			if (canFallbackTcpTurn || relay) {
 				pc.addEventListener('signalingstatechange', () => {
 					if (hostPcs.get(peerId) !== pc || opened || escalated ||
 						pc.signalingState !== 'stable' || pc.remoteDescription?.type !== 'answer') return;
+					const deadline = totalBytes < ADAPTIVE_STRIPE_MIN_BYTES ? NEARBY_ICE_MS
+						: totalBytes <= LARGE_BYTES ? ICE_DEADLINE_MS : LARGE_ICE_DEADLINE_MS;
+					if (relay) unthrottledSetTimeout(() => void relay.lanes.ready.then(() => {
+						if (pc.iceConnectionState !== 'connected' && pc.iceConnectionState !== 'completed') void takeRelay();
+					}), Math.max(deadline, performance.now() - offeredAt));
 					clearEmptyRemoteTimer(peerId);
 					const check = (early: boolean) => {
 						if (hostPcs.get(peerId) !== pc) return;
 						emptyRemoteTimers.delete(peerId);
 						if (opened || escalated) return;
 						// Neighbours connect well before the first check, even without an outside address.
-						const noPath = relayPaired() ? missingUdpPath(pc, diag)
+						const noPath = relayReady() ? missingUdpPath(pc, diag)
 							: canLeaveUdp() && canShortenIceGrace(pc, diag) && noRemoteIcePath(pc, diag);
 						if (early && !noPath) {
 							emptyRemoteTimers.set(peerId, setTimeout(() => check(false),
@@ -1899,7 +1880,7 @@
 							return;
 						}
 						// Keep checking the current route if we cannot send a new offer.
-						if (canLeaveUdp() && (relayPaired() || hostWs?.readyState === WebSocket.OPEN) &&
+						if (canLeaveUdp() && (relayReady() || hostWs?.readyState === WebSocket.OPEN) &&
 							(early || missingUdpPath(pc, diag))) escalateOrFail();
 					};
 					// Any receiver signals its host candidates right behind the
@@ -2003,7 +1984,6 @@
 				}
 			};
 			const sender = new HostFileSender();
-			const totalBytes = hostData.files.reduce((acc, f) => acc + f.size, 0);
 			// Only the ordered primary channel can pipeline files without an ACK between them.
 			const useDedicatedControlPlane = totalBytes >= ADAPTIVE_STRIPE_MIN_BYTES &&
 				hostData.files.some((f) => f.size > 64 * 1024);
@@ -2012,9 +1992,7 @@
 			const openWebRtcLane = (id: number) => {
 				if (openingLanes.has(id) || hostLanePcs.get(peerId)?.has(id) || !canOffer()) return;
 				openingLanes.add(id);
-				const noUdp = pc.iceConnectionState === 'failed' ||
-					(udpBlocked && pc.iceConnectionState !== 'connected' && pc.iceConnectionState !== 'completed');
-				void startHostParallelLane(peerId, id, includeTcpTurn || noUdp, attemptId)
+				void startHostParallelLane(peerId, id, includeTcpTurn || pc.iceConnectionState === 'failed', attemptId)
 					.finally(() => openingLanes.delete(id));
 			};
 			const prewarm = (count: number) => {
@@ -2027,7 +2005,7 @@
 				checkedIcePair = true;
 				const path = await detectConnectionDetails(pc);
 				if (opened || escalated || hostPcs.get(peerId) !== pc || hostActiveAttempt.get(peerId) !== attemptId ||
-					controlState(pc) !== 'ready' || path.transportDetail !== 'TURN TCP/TLS' || relayAllowed) return;
+					hostControlState(pc) !== 'ready' || path.transportDetail !== 'TURN TCP/TLS' || relay) return;
 				// Overlap the connection setup already budgeted for this route
 				// with the L0 handshake. Data still waits for manifest_ready.
 				prewarm(computeAdaptiveLaneLimits({
@@ -2050,7 +2028,7 @@
 			};
 			pc.oniceconnectionstatechange = () => {
 				if (hostPcs.get(peerId) !== pc) return;
-				if (controlState(pc) === 'lost') {
+				if (hostControlState(pc) === 'lost') {
 					handleFailure();
 				} else if (
 					!opened &&
@@ -2069,7 +2047,7 @@
 						return route;
 					})();
 					void firstChecks.then((route) => {
-						if (relaySuitsRoute(route)) void useRelayControl?.();
+						if (relaySuitsRoute(route)) void relay?.lanes.ready.then(() => takeRelay());
 					});
 					// P1 fix: ICE already succeeded! Never kill it mid-DTLS/SCTP — give a dedicated 6s DTLS grace window
 					clearHostStageTimer(peerId);
@@ -2078,7 +2056,7 @@
 				}
 			};
 			pc.onconnectionstatechange = () => {
-				if (controlState(pc) === 'lost') handleFailure();
+				if (hostControlState(pc) === 'lost') handleFailure();
 			};
 
 			dc = pc.createDataChannel('iced-pq-transfer', { ordered: true });
@@ -2126,54 +2104,11 @@
 			};
 			bindControl();
 
-			// A host that chose its own TURN or direct-only never sends data through iced.cloud;
-			// the server enforces the same consent.
-			const relayAllowed = hostData.hostedRelay === true && !includeTcpTurn;
 			const small = totalBytes < ADAPTIVE_STRIPE_MIN_BYTES;
-			/** On the relay the control lane alone carries them, in a row. */
-			const documentsOnly = hostData.files.length > 1 && hostData.files.every((f) => f.size <= DOCUMENT_BYTES);
-			const bulkLanes = !documentsOnly && totalBytes >= RELAY_BULK_MIN_BYTES ? RELAY_LANES : 0;
-			let relayAlive: ReturnType<typeof unthrottledSetInterval> | null = null;
-			let relayControl: Promise<RelayChannel | null> = Promise.resolve(null);
-			if (relayAllowed) {
-				// The route is known only after ICE. Overlap the handshakes with it: the control
-				// channel first, then the bulk lanes. Unused sockets close by themselves.
-				const early = attemptId === 1 ? hostRelayControl.get(peerId) : undefined;
-				preconnectRelay(relayUrl(signalingUrl()), (early ? 0 : 1) + bulkLanes);
-				const wanted = () => !escalated && hostPcs.get(peerId) === pc;
-				const open = () => wanted() ? openHostRelay(session, attemptId) : Promise.reject(new Error('The attempt has ended.'));
-				relayControl = (early?.then((channel) => channel?.readyState === 'open' ? channel : open()) ?? open())
-					.then((channel) => {
-						if (!wanted()) {
-							channel.close();
-							return null;
-						}
-						pairedRelay = channel;
-						farApart = totalBytes <= relayStartBytes(channel.rttMs);
-						if (farApart && offered) void useRelayControl?.();
-						return channel;
-					}, () => null);
-				hostRelayControl.set(peerId, relayControl);
-				useRelayControl = async (waitMs) => {
-					const channel = await (waitMs === undefined ? relayControl
-						: Promise.race([relayControl, new Promise<null>((r) => setTimeout(() => r(null), Math.max(0, waitMs)))]));
-					if (!channel || channel.readyState !== 'open' || opened || escalated ||
-						hostPcs.get(peerId) !== pc || hostActiveAttempt.get(peerId) !== attemptId) return opened;
-					dc.onopen = dc.onmessage = dc.onclose = dc.onerror = null;
-					dc = channel as unknown as RTCDataChannel;
-					hostDcs.set(peerId, dc);
-					relayControlled.add(pc);
-					for (const id of [...hostLanePcs.get(peerId)?.keys() ?? []]) closeSingleHostLane(peerId, id);
-					sender.useRelayRoute();
-					bindControl();
-					relayAlive = unthrottledSetInterval(() => {
-						if (dc.readyState === 'open') void sender.keepControlAlive().catch(() => {});
-						else if (relayAlive !== null) unthrottledClearInterval(relayAlive);
-					}, RELAY_KEEPALIVE_MS);
-					void beginTransfer();
-					return true;
-				};
-			}
+			// Two browsers whose distances from the server differ have no short route to wait for.
+			void relay?.lanes.ready.then(() => {
+				if (totalBytes <= relayStartBytes(relay.lanes.rttMs)) void takeRelay();
+			});
 
 			// One late answer, from a phone that wakes its radio, must not send a large transfer
 			// between neighbours through the server. ICE sends its first three checks within
@@ -2190,12 +2125,11 @@
 				opened = true;
 				clearEmptyRemoteTimer(peerId);
 				clearHostStageTimer(peerId);
-				const viaRelay = relayControlled.has(pc);
-				if (!viaRelay) void relayControl.then((channel) => channel?.close());
+				if (relay) closeHostRelay(peerId);
 
 				const details = await readRoute();
 				if (hostPcs.get(peerId) !== pc || hostActiveAttempt.get(peerId) !== attemptId) return;
-				const winnerStage = viaRelay ? 'turn' : mapConnTypeToStage(details.connectionType, includeTcpTurn ? 'turn' : 'p2p');
+				const winnerStage = mapConnTypeToStage(details.connectionType, includeTcpTurn ? 'turn' : 'p2p');
 				updatePeer(peerId, {
 					connStage: winnerStage,
 					failedStages: failedStagesForWinner(winnerStage),
@@ -2205,7 +2139,7 @@
 				});
 
 				const lastLaneReplacedAt = new Map<number, number>();
-				if (useDedicatedControlPlane && !viaRelay) {
+				if (useDedicatedControlPlane) {
 					const controller = new AdaptiveLaneController({
 						connectionType: details.connectionType,
 						isIos: iosPair,
@@ -2221,7 +2155,7 @@
 						const scaleTmr = unthrottledSetInterval(() => {
 							if (hostPcs.get(peerId) !== pc || hostActiveAttempt.get(peerId) !== attemptId ||
 								hostLaneControllers.get(peerId) !== controller) return;
-							if (sender.bulkDeliveryComplete() || controlState(pc) !== 'ready') return;
+							if (sender.bulkDeliveryComplete() || hostControlState(pc) !== 'ready') return;
 							const nowTick = performance.now();
 							const snap = sender.getScalingSnapshot();
 							snap.openingLaneIds = Array.from(hostLaneDcs.get(peerId) ?? [])
@@ -2246,21 +2180,6 @@
 						hostLaneScaleTimers.set(peerId, scaleTmr);
 					}
 				}
-				const pairing = new Set<number>();
-				const askTimers = new Map<number, ReturnType<typeof setTimeout>>();
-				/** The control lane carries the data meanwhile. Keep asking until the server has a place. */
-				const askForRelayLane = (id: number, retryMs = 3_000) => {
-					pairing.add(id);
-					void startHostRelayLane(peerId, id, attemptId).finally(() => pairing.delete(id)).then((up) => {
-						clearTimeout(askTimers.get(id));
-						if (up) return;
-						askTimers.set(id, setTimeout(() => {
-							if (hostSenders.get(peerId) === sender && !sender.bulkDeliveryComplete() && !pairing.has(id) &&
-								!hostRelayLanes.get(peerId)?.has(id)) askForRelayLane(id, Math.min(30_000, 2 * retryMs));
-						}, retryMs));
-					});
-				};
-
 				const resume = hostPeerResumeExpected.get(peerId);
 				hostPeerResumeExpected.delete(peerId);
 				const rejectResume = hostPeerResumeUnknown.delete(peerId);
@@ -2277,10 +2196,6 @@
 				updatePeer(peerId, { mayReturn: false });
 				try {
 					const crypto = await ensureCrypto();
-					// sendFiles binds the control lane before its first await.
-					if (viaRelay) queueMicrotask(() => {
-						for (let id = 1; id <= bulkLanes; id++) askForRelayLane(id);
-					});
 					await sender.sendFiles(
 						pc,
 						dc,
@@ -2297,10 +2212,9 @@
 							createSha256: () => crypto.createSha256(),
 							dedicatedControlLane: useDedicatedControlPlane,
 							rttChannel: rttDc,
-							onRequestLaneReplacement: function replace(laneId, reason): boolean {
+							onRequestLaneReplacement: (laneId): boolean => {
 								if (
-									laneId <= 0 || controlState(pc) !== 'ready' ||
-									openingLanes.has(laneId) || pairing.has(laneId) ||
+									laneId <= 0 || hostControlState(pc) !== 'ready' || openingLanes.has(laneId) ||
 									hostLaneDcs.get(peerId)?.get(laneId)?.readyState === 'connecting' ||
 									hostPcs.get(peerId) !== pc ||
 									hostActiveAttempt.get(peerId) !== attemptId
@@ -2310,26 +2224,15 @@
 								const nowRep = performance.now();
 								const prevRep = lastLaneReplacedAt.get(laneId) ?? -Infinity;
 								const cooldown = prevRep + 8_000 - nowRep;
-								if (sender.getActiveBulkLaneCount() > 0 && cooldown > 0) {
-									// A closed lane won't be checked again for stalls.
-									if (reason === 'relay_closed') setTimeout(() => {
-										if (lastLaneReplacedAt.get(laneId) === prevRep && hostSenders.get(peerId) === sender &&
-											!sender.bulkDeliveryComplete()) replace(laneId, reason);
-									}, cooldown);
-									return false;
-								}
+								if (sender.getActiveBulkLaneCount() > 0 && cooldown > 0) return false;
 								// A slow lane is better than none while a new one cannot be offered.
-								if (!viaRelay && !canOffer()) return false;
+								if (!canOffer()) return false;
 								lastLaneReplacedAt.set(laneId, nowRep);
 								// Detaching the last lane can request its replacement synchronously.
 								openingLanes.add(laneId);
 								closeSingleHostLane(peerId, laneId);
 								openingLanes.delete(laneId);
-								if (viaRelay) {
-									askForRelayLane(laneId);
-								} else {
-									openWebRtcLane(laneId);
-								}
+								openWebRtcLane(laneId);
 								return true;
 							}
 						}
@@ -2337,8 +2240,6 @@
 					// Only revoke tickets on clean completion or explicit user cancel — NEVER on transport loss!
 					if (!sender.wasTransportLost()) {
 						revokeHostTicketsForPeer(peerId);
-						// The place on the relay is free again, once the receiver knows that it is done.
-						if (viaRelay) setTimeout(() => dc.close(), 2_000);
 					}
 				} catch (err) {
 					if (hostDcs.get(peerId) === dc) {
@@ -2349,7 +2250,6 @@
 						await loseControlPath();
 					}
 				} finally {
-					if (relayAlive !== null) unthrottledClearInterval(relayAlive);
 					ticketEntry.expiresAt = Date.now() + RESUME_TICKET_TTL_MS;
 					showWhetherPeerMayReturn(peerId);
 					setTimeout(pruneExpiredResumeTickets, RESUME_TICKET_TTL_MS);
@@ -2362,28 +2262,18 @@
 			};
 
 			dc.onopen = () => {
-				if (small || !relayAllowed) return void beginTransfer();
+				if (small || !relay) return void beginTransfer();
 				// A long route is worth a moment of waiting until the relay is ready.
 				void (firstChecks ?? readRoute()).then(async (route) => {
-					if (relaySuitsRoute(route)) await useRelayControl?.(offeredAt + RELAY_CONTROL_GRACE_MS - performance.now());
+					if (relaySuitsRoute(route)) await takeRelay(offeredAt + RELAY_GRACE_MS - performance.now());
 					if (!opened) void beginTransfer();
 				});
 			};
-			// A small transfer need not wait until ICE knows how far away the peer is or that
-			// UDP is blocked. A large one does, because the route decides where its bulk data goes.
-			if (small) pc.addEventListener('signalingstatechange', () => {
-				if (pc.signalingState !== 'stable') return;
-				setTimeout(() => {
-					if (!opened && pc.iceConnectionState !== 'connected' && pc.iceConnectionState !== 'completed') void useRelayControl?.();
-				}, Math.max(NEARBY_ICE_MS, performance.now() - offeredAt));
-			});
-
 			const offer = await pc.createOffer();
 			await pc.setLocalDescription(offer);
 			if (hostPcs.get(peerId) !== pc || hostActiveAttempt.get(peerId) !== attemptId) return;
 
 			offeredAt = performance.now();
-			offered = hostWs.readyState === WebSocket.OPEN;
 			hostWs.send(
 				JSON.stringify({
 					type: 'rtc_offer',
@@ -2395,10 +2285,8 @@
 				})
 			);
 
-			if (farApart && offered) void useRelayControl?.();
-
 			// L0 must be offered first. The manifest still gates all file data.
-			if (useDedicatedControlPlane && !farApart) {
+			if (useDedicatedControlPlane) {
 				prewarm(earlyBulkLaneCount(totalBytes, hostPeerResumeExpected.has(peerId), includeTcpTurn, androidPair));
 			}
 
@@ -2414,9 +2302,10 @@
 		for (const entry of hostResumeTickets.values()) {
 			if (entry.peerId === peerId) entry.paused = paused;
 		}
-		const sender = hostSenders.get(peerId);
-		if (paused) sender?.pause();
-		else sender?.resume();
+		for (const sender of [hostSenders.get(peerId), hostRelays.get(peerId)?.stream]) {
+			if (paused) sender?.pause();
+			else sender?.resume();
+		}
 	}
 
 	function rejectPeer(peerId: string) {
@@ -2467,6 +2356,7 @@
 			window.history.replaceState(null, '', appPath(`/f#${res.new_room_id}`));
 			for (const { ticket, peerId } of hostResumeTickets.values()) {
 				void hostSenders.get(peerId)?.sendResumeTicket(ticket, roomId).catch(() => {});
+				hostRelays.get(peerId)?.stream.setTicket(ticket, roomId);
 			}
 			// Nobody who guessed at the old link knows the new one.
 			hostPakeBudget.unlock();
@@ -2596,13 +2486,12 @@
 		// The connection may have failed while processing the frame that led here.
 		if (!receiverPc) return;
 		if (receiverPrimaryDc?.readyState !== 'open' ||
-			(!isRelayControl(receiverPrimaryDc) &&
-				(receiverPc.connectionState === 'failed' || receiverPc.connectionState === 'closed'))) {
+			receiverPc.connectionState === 'failed' || receiverPc.connectionState === 'closed') {
 			handleReceiverChannelClosed(receiverPc);
 		}
 	}
 
-	async function triggerReceiverReconnect(failedPc: RTCPeerConnection, delayMs: number) {
+	async function triggerReceiverReconnect(failedPc: RTCPeerConnection | null, delayMs: number) {
 		// P0 single-entry synchronous guard BEFORE any await (prevents concurrent pc/dc error races!)
 		if (receiverSuspending()) return;
 		if (receiverRoomEnded && receiverPc === failedPc && receiverStage === 'transferring') {
@@ -2951,12 +2840,7 @@
 										payload: finishRes.clientConfirmJson
 									})
 								);
-								if (receiverRelayAllowed) {
-									dropEarlyRelay();
-									// The server keeps an unpaired socket for twelve seconds.
-									receiverEarlyRelay = openReceiverRelay(crypto, receiverSession.sessionIdHex, 1, 13_000);
-									receiverEarlyRelay.catch(() => {});
-								}
+								if (receiverRelayAllowed) openReceiverRelay(crypto, receiverSession);
 							} catch {
 								await releaseHandshake();
 								if (!current()) return;
@@ -2984,6 +2868,8 @@
 								if (!receiverDirHandle) warmOpfsSupport();
 							}
 						} else if (msg.type === 'peer_approved') {
+							// The first files can be faster than this notice.
+							if (receiverRelay?.stream.started) return;
 							if (!isReconnect) {
 								receiverStage = 'connected';
 							}
@@ -2994,7 +2880,7 @@
 							expectReceiverProgress(60_000, 'The host did not start the transfer in time. Please try again.');
 						} else if (msg.type === 'peer_rejected') {
 							if (receiverStage === 'completed') return;
-							if (receiverStage === 'transferring') {
+							if (receiverStage === 'transferring' && !receiverRelay) {
 								// A host that cancels closes the channel, too. Some servers also
 								// send this when only their record of this receiver ran out.
 								receiverRejectedUntil = performance.now() + 5_000;
@@ -3164,136 +3050,146 @@
 		}
 	}
 
-	// Join a bulk lane over the server's WebSocket relay (relayLane.ts).
-	async function handleReceiverRelayLane(offer: RelayOffer, crypto: AsyncCryptoEngine) {
-		if (!receiverSession || !activeReceiverSaver || !receiverPc) return;
-		const myGen = receiverSessionGen;
-		const mySaver = activeReceiverSaver;
-		const myPrimarySession = receiverSession;
-		const myPrimaryPc = receiverPc;
-		const laneId = offer.lane;
-		// Only the newest offer for a lane may install itself; the session
-		// rejects an incarnation it has already derived.
-		if ((receiverLaneIncarnations.get(laneId) ?? 0) >= offer.incarnation) return;
-		receiverLaneIncarnations.set(laneId, offer.incarnation);
-		const stillWanted = () => myGen === receiverSessionGen && activeReceiverSaver === mySaver &&
-			receiverLaneIncarnations.get(laneId) === offer.incarnation;
-		let channel: RelayChannel;
-		try {
-			channel = await openRelay(relayUrl(signalingUrl()), { role: 'peer', ticket: offer.ticket }, laneId);
-		} catch {
-			return;
-		}
-		if (!stillWanted()) {
-			channel.close();
-			return;
-		}
-		let laneSession: AsyncTransferSession;
-		try {
-			laneSession = await myPrimarySession.deriveLane(laneId, offer.incarnation);
-		} catch {
-			channel.close();
-			return;
-		}
-		if (!stillWanted() || channel.readyState !== 'open') {
-			channel.close();
-			await laneSession.free();
-			return;
-		}
-		const existingPc = receiverLanePcs.get(laneId);
-		if (existingPc) {
-			receiverLanePcs.delete(laneId);
-			existingPc.onicecandidate = null;
-			existingPc.ondatachannel = null;
-			existingPc.onconnectionstatechange = null;
-			existingPc.close();
-		}
-		// Detach the previous relay channel first so its close handler leaves
-		// the session below to this function.
-		const previous = receiverRelayLanes.get(laneId);
-		if (previous) {
-			receiverRelayLanes.delete(laneId);
-			previous.close();
-		}
-		const existingSess = receiverLaneSessions.get(laneId);
-		if (existingSess) {
-			receiverLaneSessions.delete(laneId);
-			await mySaver.waitForLaneDecryptIdle(laneId);
-			await existingSess.free();
-		}
-		if (!stillWanted() || channel.readyState !== 'open') {
-			channel.close();
-			await laneSession.free();
-			if ((existingPc || previous) && myGen === receiverSessionGen) {
-				mySaver.setActiveLaneCount(1 + receiverLanePcs.size + receiverRelayLanes.size);
-			}
-			return;
-		}
-		receiverRelayLanes.set(laneId, channel);
-		receiverLaneSessions.set(laneId, laneSession);
-		const laneCount = () => 1 + receiverLanePcs.size + receiverRelayLanes.size;
-		const isCurrent = () => myGen === receiverSessionGen && receiverRelayLanes.get(laneId) === channel;
-		const onClosed = () => {
-			if (receiverRelayLanes.get(laneId) !== channel) return;
-			receiverRelayLanes.delete(laneId);
-			if (myGen === receiverSessionGen) mySaver.setActiveLaneCount(laneCount());
-			void mySaver.waitForLaneDecryptIdle(laneId).then(() => {
-				// A replacement or closeReceiverLanes may have freed it meanwhile.
-				if (receiverLaneSessions.get(laneId) !== laneSession) return;
-				receiverLaneSessions.delete(laneId);
-				void laneSession.free();
-			});
-		};
-		channel.addEventListener('close', onClosed);
-		const abortLaneReceiver = (err: unknown) => {
-			if (myGen !== receiverSessionGen || receiverStage === 'completed') return;
-			endReceiverAttempt(err instanceof Error
-				? err.message
-				: 'Decryption or authentication tag verification failed on relay lane — transfer aborted.');
-		};
-		const dispatchLaneMsg = createOrderedDcMessageQueue(
-			(bytes) => {
-				if (!isCurrent() || !receiverPrimaryDc) return;
-				void mySaver
-					.enqueueEncryptedFrame(
-						myPrimaryPc,
-						receiverPrimaryDc,
-						laneSession,
-						myPrimarySession,
-						bytes,
-						(json) => crypto.validateManifestJson(json),
-						(m) => {
-							if (myGen !== receiverSessionGen) return;
-							receiverManifest = m;
-							receiverStage = 'transferring';
-						},
-						(t) => {
-							if (myGen !== receiverSessionGen) return;
-							receiverTelemetry = t;
-							if (t.state === 'completed') {
-								clearReceiverReconnectTimers();
-								receiverResumeTicket = null;
-								receiverResumeCheckpoint = null;
-								closeReceiverLanes();
-								receiverStage = 'completed';
-							}
-						},
-						laneId
-					)
-					.catch(abortLaneReceiver);
+	/** Collects the files, whichever route the host chooses. After an interruption the old one goes on. */
+	function receiverSaver(crypto: AsyncCryptoEngine): ReceiverFileSaver {
+		if (activeReceiverSaver) return activeReceiverSaver;
+		const saver = new ReceiverFileSaver(receiverDirHandle, {
+			createSha256: () => crypto.createSha256(),
+			onResumeTicket: keepResumeTicket,
+			onRenamed: (original, saved) => {
+				receiverRenamed = [...receiverRenamed, { original, saved }];
 			},
-			{ onError: abortLaneReceiver }
-		);
-		receiverRttEcho?.resetLane(laneId);
-		channel.onmessage = (msgEv) => {
-			if (!isCurrent() || !receiverPrimaryDc) return;
-			if (msgEv.data instanceof ArrayBuffer) receiverRttEcho?.noteLaneBytes(laneId, msgEv.data.byteLength);
-			dispatchLaneMsg(msgEv.data);
+			onResumeState: (accepted) => {
+				// The answer of a connection that is being left.
+				if (receiverSuspending() || activeReceiverSaver !== saver) return;
+				clearReceiverReconnectTimers();
+				receiverResumeCheckpoint = null;
+				if (accepted) {
+					noticeMsg = RESUMED;
+					receiveFiles();
+				} else {
+					// A new transfer on this connection. Nothing is left to resume.
+					receiverStage = 'connected';
+					noticeMsg = 'Checkpoint could not be verified — restarting cleanly from 0%.';
+					expectReceiverProgress(60_000, FILE_LIST_LATE);
+				}
+			}
+		});
+		return (activeReceiverSaver = saver);
+	}
+
+	const RESUMED = 'Reconnected with fresh post-quantum keys — resumed from exact checkpoint.';
+	const FILE_LIST_LATE = 'The host did not send its file list in time. Please try again.';
+	const INTERRUPTED = 'Connection interrupted. Reconnecting — received data is kept.';
+
+	function keepResumeTicket(ticket: string, currentRoomId: string | null) {
+		receiverResumeTicket = ticket;
+		if (!currentRoomId || currentRoomId === roomId) return;
+		// The host changed the invitation. Only the new ID leads back to the room.
+		roomId = currentRoomId;
+		window.history.replaceState(null, '', appPath(`/f#${roomId}`));
+	}
+
+	function transferCompleted() {
+		clearReceiverReconnectTimers();
+		receiverResumeTicket = null;
+		receiverResumeCheckpoint = null;
+		receiverStage = 'completed';
+	}
+
+	/** Both pages dial the relay while the host compares the code. If it chooses the relay, its first
+	 * files arrive here before any other notice. */
+	function openReceiverRelay(crypto: AsyncCryptoEngine, session: AsyncTransferSession) {
+		const saver = receiverSaver(crypto);
+		const current = () => receiverRelay === relay;
+		const stream = new StreamReceiver(saver, {
+			validateManifestJson: (json) => crypto.validateManifestJson(json),
+			onStart: () => {
+				closeReceiverPc(receiverActiveAttempt ?? 0, true);
+				receiverConnectedStage = receiverConnStage = 'turn';
+				receiverFailedStages = failedStagesForWinner('turn');
+				receiverStageDeadlineMs = null;
+				if (saver.streamPosition) {
+					noticeMsg = RESUMED;
+					receiveFiles();
+				} else {
+					clearReceiverReconnectTimers();
+					receiverStage = 'connected';
+					expectReceiverProgress(60_000, FILE_LIST_LATE);
+				}
+			},
+			onTicket: keepResumeTicket,
+			onManifest: (m) => {
+				if (!current()) return;
+				receiverManifest = m;
+				receiverTelemetry = null;
+				receiverRenamed = [];
+				receiveFiles();
+			},
+			onProgress: (t) => {
+				if (!current()) return;
+				receiverTelemetry = t;
+				if (t.state === 'completed') transferCompleted();
+			},
+			onCancelled: () => {
+				if (!current()) return;
+				const running = receiverStage === 'transferring';
+				endRejectedReceiver();
+				if (running) errorMsg = 'The host cancelled the transfer.';
+			},
+			onError: (err) => {
+				if (current()) endReceiverAttempt(err.message);
+			}
+		});
+		const relay = {
+			stream,
+			lanes: new RelayLanes(relayUrl(signalingUrl()), session, {
+				ticket: (name) => crypto.computeResumeProof(name, session.sessionIdHex),
+				hello: (ticket, n) => ({ role: 'peer', ticket, n }),
+				onLane: (lane) => stream.attach(lane)
+			})
 		};
-		mySaver.setActiveLaneCount(laneCount());
-		if (receiverPrimaryDc) void mySaver.enableRelayLimits(receiverPrimaryDc, myPrimarySession).catch(() => {});
-		// It may have closed after the last check, before the listener existed.
-		if (channel.readyState !== 'open') onClosed();
+		receiverRelay = relay;
+
+		let patience = RELAY_SILENCE_MS;
+		let downSince = 0;
+		let doneSince = 0;
+		const watch = unthrottledSetInterval(() => {
+			if (!current()) return unthrottledClearInterval(watch);
+			const now = performance.now();
+			if (receiverStage === 'completed') {
+				// If the last confirmation got lost, the host is told on the next connection.
+				doneSince ||= now;
+				if (stream.finished || now - doneSince > 30_000) closeReceiverRelay();
+				return;
+			}
+			if (!stream.started) return;
+			if (stream.laneCount) {
+				downSince = 0;
+				if (stream.silence() < 1_000) {
+					patience = RELAY_SILENCE_MS;
+					if (noticeMsg === INTERRUPTED) noticeMsg = '';
+				} else if (stream.silence() > patience) {
+					// A slow line may need longer than that for one message.
+					patience = Math.min(60_000, 2 * patience);
+					relay.lanes.redial();
+				}
+				return;
+			}
+			downSince ||= now;
+			if (receiverRoomEnded) {
+				closeReceiverPc();
+				mode = 'closed';
+				errorMsg = receiverRoomEnded;
+			} else if (now - downSince > RELAY_GIVE_UP_MS) {
+				endReceiverAttempt('The connection did not come back within ten minutes. Please restart the transfer.');
+			} else if (relay.lanes.alone >= 2 && receiverResumeTicket && !receiverUnavailable()) {
+				// The server answers, but the host is not there: its page may have been reloaded.
+				void triggerReceiverReconnect(receiverPc, 0);
+			} else if (now - downSince > 1_500) {
+				noticeMsg = INTERRUPTED;
+			}
+		}, 1_000);
 	}
 
 	async function handleReceiverParallelLaneOffer(
@@ -3308,11 +3204,8 @@
 		crypto: AsyncCryptoEngine
 	) {
 		if (!receiverSession || !activeReceiverSaver || !receiverPc) return;
-		// Relay and WebRTC offers for a lane share one incarnation sequence.
 		if ((receiverLaneIncarnations.get(laneId) ?? 0) >= laneIncarnation) return;
 		receiverLaneIncarnations.set(laneId, laneIncarnation);
-		// A lane offer before the control lane opens announces a large transfer.
-		if (receiverRelayAllowed && !receiverPrimaryDc) preconnectRelay(relayUrl(signalingUrl()));
 		const myGen = receiverSessionGen;
 		const mySaver = activeReceiverSaver;
 		const myPrimarySession = receiverSession;
@@ -3331,12 +3224,6 @@
 				existingPc.ondatachannel = null;
 				existingPc.onconnectionstatechange = null;
 				existingPc.close();
-			}
-			// Its late frames would reach the session that is freed below.
-			const previousRelay = receiverRelayLanes.get(laneId);
-			if (previousRelay) {
-				receiverRelayLanes.delete(laneId);
-				previousRelay.close();
 			}
 			const existingSess = receiverLaneSessions.get(laneId);
 			if (existingSess) {
@@ -3392,7 +3279,7 @@
 					// ignore
 				}
 				if (myGen === receiverSessionGen) {
-					mySaver.setActiveLaneCount(1 + receiverLanePcs.size + receiverRelayLanes.size);
+					mySaver.setActiveLaneCount(1 + receiverLanePcs.size);
 				}
 				void mySaver.waitForLaneDecryptIdle(laneId).then(() => {
 					if (receiverLaneSessions.get(laneId) === laneSession) {
@@ -3428,7 +3315,7 @@
 				receiverRttEcho?.resetLane(laneId);
 				laneDc.onopen = () => {
 					if (myGen !== receiverSessionGen) return;
-					mySaver.setActiveLaneCount(1 + receiverLanePcs.size + receiverRelayLanes.size);
+					mySaver.setActiveLaneCount(1 + receiverLanePcs.size);
 				};
 				laneDc.onclose = () => {
 					cleanupReceiverLane();
@@ -3534,10 +3421,10 @@
 		const stageTimeoutMs = includeTcpTurn
 			? TURN_TLS_FALLBACK_TIMEOUT_MS
 			: SIMULTANEOUS_ICE_TIMEOUT_MS;
+		// The host has chosen the relay before this notice came.
+		if (receiverRelay?.stream.started) return;
 		const isResumingTransfer = Boolean(activeReceiverSaver?.isSuspended());
-		const early = attemptId === 1 ? receiverEarlyRelay : null;
-		if (early) receiverEarlyRelay = null;
-		closeReceiverPc(attemptId, isResumingTransfer);
+		closeReceiverPc(attemptId, isResumingTransfer || !!receiverRelay);
 		receiverLaneIncarnations.clear();
 		receiverActiveAttempt = attemptId;
 		if (!isResumingTransfer) {
@@ -3568,43 +3455,7 @@
 			diag.lastErrorCode = typeof errEv.errorCode === 'number' ? errEv.errorCode : diag.lastErrorCode;
 			receiverIceDiag = { ...diag };
 		});
-		const fileListLate = 'The host did not send its file list in time. Please try again.';
-		const saver: ReceiverFileSaver =
-			isResumingTransfer && activeReceiverSaver
-				? activeReceiverSaver
-				: new ReceiverFileSaver(receiverDirHandle, {
-						createSha256: () => crypto.createSha256(),
-						onResumeTicket: (ticket, currentRoomId) => {
-							receiverResumeTicket = ticket;
-							if (!currentRoomId || currentRoomId === roomId) return;
-							// The host changed the invitation. Only the new ID leads back to the room.
-							roomId = currentRoomId;
-							window.history.replaceState(null, '', appPath(`/f#${roomId}`));
-						},
-						onRelayOffer: (offer) => {
-							void handleReceiverRelayLane(offer, crypto);
-						},
-						onRenamed: (original, saved) => {
-							receiverRenamed = [...receiverRenamed, { original, saved }];
-						},
-						onResumeState: (accepted) => {
-							// The answer of a connection that is being left.
-							if (receiverSuspending() || activeReceiverSaver !== saver) return;
-							clearReceiverReconnectTimers();
-							receiverResumeCheckpoint = null;
-							if (accepted) {
-								noticeMsg =
-									'Reconnected with fresh post-quantum keys — resumed from exact checkpoint.';
-								receiveFiles();
-							} else {
-								// A new transfer on this connection. Nothing is left to resume.
-								receiverStage = 'connected';
-								noticeMsg = 'Checkpoint could not be verified — restarting cleanly from 0%.';
-								expectReceiverProgress(60_000, fileListLate);
-							}
-						}
-					});
-		activeReceiverSaver = saver;
+		const saver = receiverSaver(crypto);
 
 		const isFinalAttempt =
 			includeTcpTurn || !receiverTurnAvailable || !hasTcpOrTlsTurnServer(allIceServers);
@@ -3616,7 +3467,7 @@
 				? 'Unable to connect via LAN, Direct P2P, or STUN/TURN relay.'
 				: 'Direct (LAN) and Direct P2P could not traverse NAT/firewall. Ask Host to enable STUN/TURN fallback.';
 			// The host turns to the relay for the same reason. Its first frame is on the way.
-			if (receiverRelayControl?.readyState === 'open') expectReceiverProgress(RELAY_CONTROL_GRACE_MS, reason);
+			if (receiverRelay?.stream.laneCount) expectReceiverProgress(RELAY_GRACE_MS, reason);
 			else if (isResumingTransfer) void retryReceiverReconnect();
 			else endReceiverAttempt(reason);
 		};
@@ -3664,7 +3515,6 @@
 			// Not every lost connection closes its channel. Without a channel yet, the
 			// host may still offer another route.
 			if (pc.connectionState !== 'failed' && pc.connectionState !== 'closed') return;
-			if (receiverPrimaryDc && isRelayControl(receiverPrimaryDc)) return;
 			if (receiverPrimaryDc) handleReceiverChannelClosed(pc);
 			else failFinalAttempt();
 		};
@@ -3687,7 +3537,7 @@
 				if (receiverPc !== pc || receiverPrimaryDc !== dc) return;
 				clearReceiverStallTimer();
 				if (saver.isSuspended()) pauseReconnectWindow();
-				else expectReceiverProgress(60_000, fileListLate);
+				else expectReceiverProgress(60_000, FILE_LIST_LATE);
 				const details = await detectConnectionDetails(pc);
 				if (receiverPc !== pc || receiverPrimaryDc !== dc || receiverActiveAttempt !== attemptId) return;
 				const winnerStage = mapConnTypeToStage(
@@ -3702,6 +3552,8 @@
 			const deliver = bindPrimary(dc);
 			dc.onmessage = (msgEv) => {
 				dc.onmessage = deliver;
+				// The host has chosen the direct route by speaking here.
+				closeReceiverRelay();
 				nameCheckpoint(dc);
 				deliver(msgEv);
 			};
@@ -3729,7 +3581,7 @@
 				(bytes) => {
 					if (!receiverSession || receiverPc !== pc) return;
 					// A long file list takes many frames, so only the silence between them counts.
-					if (receiverProgressTimer) expectReceiverProgress(60_000, fileListLate);
+					if (receiverProgressTimer) expectReceiverProgress(60_000, FILE_LIST_LATE);
 					if (!receiverConnectedStage) {
 						clearReceiverStallTimer();
 						void detectConnectionDetails(pc).then((d) => {
@@ -3777,86 +3629,6 @@
 				dispatchPrimaryMsg(msgEv.data);
 			};
 		};
-
-		if (!includeTcpTurn && receiverRelayAllowed && receiverSession) {
-			const { sessionIdHex } = receiverSession;
-			let reopened = false;
-			const open = () => receiverPc === pc ? openReceiverRelay(crypto, sessionIdHex, attemptId)
-				: Promise.reject(new Error('The attempt has ended.'));
-			// It may have ended while the host took its time. Frames in it are the start of the transfer.
-			const stand = (channel: Promise<RelayChannel>): Promise<void> => channel
-				.then((relay) => {
-					if (receiverPc !== pc) return relay.close();
-					receiverRelayControl = relay;
-					const dc = relay as unknown as RTCDataChannel;
-					const deliver = bindPrimary(dc);
-					let heardAt = 0;
-					let longestGap = 0;
-					let asked = false;
-					dc.onmessage = (msgEv) => {
-						const now = performance.now();
-						if (heardAt) longestGap = Math.max(now - heardAt, 0.9 * longestGap);
-						heardAt = now;
-						asked = false;
-						// The host chooses the control lane by sending its first frame there.
-						if (receiverPc === pc && receiverPrimaryDc !== dc) {
-							acceptedPrimaryDc = true;
-							receiverPrimaryDc = dc;
-							saver.useRelayRoute();
-							clearReceiverStallTimer();
-							receiverConnectedStage = receiverConnStage = 'turn';
-							receiverStageDeadlineMs = null;
-							const check = () => {
-								if (receiverPc !== pc || receiverPrimaryDc !== dc || receiverStage === 'completed') {
-									unthrottledClearInterval(watch);
-									watch = null;
-								}
-								if (!watch) return;
-								// On a very slow link the frames themselves come seconds apart.
-								const quiet = Math.min(RELAY_SILENCE_MS, Math.max(RELAY_QUIET_MS, 3 * longestGap));
-								const silent = () => performance.now() - heardAt;
-								if ((receiverStage !== 'transferring' && receiverStage !== 'reconnecting') || silent() < quiet) return;
-								const leave = (delayMs?: number) => {
-									unthrottledClearInterval(watch);
-									watch = null;
-									if (receiverStage === 'reconnecting') void retryReceiverReconnect(delayMs);
-									else handleReceiverChannelClosed(pc, delayMs);
-								};
-								if (silent() >= RELAY_SILENCE_MS) return leave();
-								if (!asked) {
-									asked = true;
-									return saver.askForSign();
-								}
-								// After an outage TCP tries again only after up to twice its length. If the server
-								// answers on a new connection, the transfer goes on there. A hidden phone could not join.
-								if (receiverUnavailable()) return;
-								const next = preopenSignaling(signalingUrl());
-								if (next.readyState === WebSocket.OPEN) leave(0);
-								else next.addEventListener('open', check, { once: true });
-							};
-							let watch: UnthrottledTimerHandle | null = unthrottledSetInterval(check, 1_500);
-							if (saver.isSuspended()) pauseReconnectWindow();
-							else expectReceiverProgress(60_000, fileListLate);
-							nameCheckpoint(dc);
-						}
-						deliver(msgEv);
-					};
-					const closed = dc.onclose;
-					dc.onclose = (ev) => {
-						closed?.call(dc, ev);
-						// It ended unused at the moment of the click. The host stands at the relay with a new one.
-						if (reopened || receiverPc !== pc || receiverPrimaryDc) return;
-						reopened = true;
-						void stand(open());
-					};
-					// It may have closed while its frames waited here.
-					if (relay.readyState !== 'open') dc.onclose(new Event('close'));
-				})
-				.catch(() => {
-					// The other routes do not need it.
-				});
-			void stand(early?.then((channel) => channel.readyState === 'open' || channel.hasFrames ? channel : open(), open) ?? open());
-		}
 
 		await pc.setRemoteDescription({ type: 'offer', sdp });
 		const queued = receiverPendingIceByAttempt.get(attemptId) ?? [];

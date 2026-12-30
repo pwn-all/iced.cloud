@@ -4481,6 +4481,8 @@ export class ReceiverFileSaver {
 	private entryById = new Map<number, FileManifestEntry>();
 	private manifestFragments: Uint8Array[] = [];
 	private manifestAccumBytes = 0;
+	private streamList: Uint8Array | null = null;
+	private streamLengthBytes = 0;
 	private expectedManifestChunkIndex = 0;
 	private dirHandle: FileSystemDirectoryHandle | null = null;
 	private opfsRoot: FileSystemDirectoryHandle | null = null;
@@ -4757,13 +4759,15 @@ export class ReceiverFileSaver {
 		return true;
 	}
 
-	private async resetForFreshTransfer(): Promise<void> {
+	async resetForFreshTransfer(): Promise<void> {
 		await this.abortActiveWriter();
 		this.manifest = null;
 		this.entryById.clear();
 		this.folderNames.clear();
 		this.manifestFragments = [];
 		this.manifestAccumBytes = 0;
+		this.streamList = null;
+		this.streamLengthBytes = 0;
 		this.expectedManifestChunkIndex = 0;
 		this.currentFileId = 0;
 		this.currentFileBytes = 0;
@@ -5147,6 +5151,141 @@ export class ReceiverFileSaver {
 		});
 	}
 
+	private async acceptManifest(
+		full: Uint8Array, validateManifestJson: (json: string) => Promise<void>, pc?: RTCPeerConnection
+	): Promise<FileManifest> {
+		const json = new TextDecoder().decode(full);
+		await validateManifestJson(json);
+		this.manifest = JSON.parse(json) as FileManifest;
+		this.entryById.clear();
+		let largestFileBytes = 0;
+		for (const e of this.manifest.entries) {
+			this.entryById.set(e.file_id, e);
+			largestFileBytes = Math.max(largestFileBytes, e.size);
+		}
+		const now = performance.now();
+		this.startedAt = now;
+		this.speedSamples = [{ t: now, bytes: 0 }];
+		this.lastProgressAt = 0;
+		if (pc) this.maybeRefreshConnType(pc, now + STATS_POLL_INTERVAL_MS);
+
+		if (!this.dirHandle) {
+			const hasOpfs = await this.ensureOpfsSupport();
+			if (hasOpfs) {
+				// Exported files expire independently. A folder needn't fit all at once.
+				await this.checkOpfsSpace(largestFileBytes);
+			} else {
+				const isMobile = isMobileDevice();
+				const limit = isMobile ? FALLBACK_MAX_BYTES_MOBILE : FALLBACK_MAX_BYTES_DESKTOP;
+				if (this.manifest.total_bytes > limit) {
+					throw new Error(
+						`Transfer size (${Math.round(this.manifest.total_bytes / 1048576)} MiB) exceeds safe in-memory fallback limit (${Math.round(limit / 1048576)} MiB) for browsers without streaming disk write.`
+					);
+				}
+			}
+		}
+		return this.manifest;
+	}
+
+	private async beginFile(entry: FileManifestEntry): Promise<void> {
+		await this.openSink(entry);
+		if (this.aborted) {
+			// abort() ran while the file was being created and could not see it.
+			await this.abortActiveWriter();
+			return;
+		}
+		this.currentFileId = entry.file_id;
+		this.currentFileBytes = 0;
+		this.expectedChunkIndex = 0;
+		this.reorderMap.clear();
+		this.reorderBytes = 0;
+	}
+
+	private async finishFile(entry: FileManifestEntry): Promise<number> {
+		const finalizeStart = performance.now();
+		await this.closeSink(entry);
+		const finalizeMs = Math.round(performance.now() - finalizeStart);
+		this.currentFileId = 0;
+		this.currentFileBytes = 0;
+		this.expectedChunkIndex = 0;
+		this.pendingFileCompleteId = 0;
+		this.completedFileIds.add(entry.file_id);
+		this.bulkReceiptPending = false;
+
+		return finalizeMs;
+	}
+
+	get streamPosition(): number {
+		return this.manifest ? 4 + this.manifestAccumBytes + this.transferredBytes : 0;
+	}
+
+	get streamSuspending(): boolean { return this.suspending; }
+	get streamManifest(): FileManifest | null { return this.manifest; }
+	get streamSaved(): number { return this.completedFileIds.size; }
+	get streamBytes(): number { return this.transferredBytes; }
+
+	acceptStream(
+		bytes: Uint8Array, validateManifestJson: (json: string) => Promise<void>,
+		onManifest: (m: FileManifest) => void, onSaved?: () => void
+	): Promise<void> {
+		this.sinkQueue = this.consumeStream(bytes, validateManifestJson, onManifest, onSaved).catch(async (err) => {
+			await this.abort();
+			throw this.opfsRoot && isQuotaExceeded(err) ? opfsQuotaError(err) : err;
+		});
+		return this.sinkQueue;
+	}
+
+	private async consumeStream(
+		bytes: Uint8Array, validateManifestJson: (json: string) => Promise<void>,
+		onManifest: (m: FileManifest) => void, onSaved?: () => void
+	): Promise<void> {
+		let offset = 0;
+		if (this.suspended) {
+			const entry = this.entryById.get(this.currentFileId);
+			if (entry) await this.checkOpfsSpace(entry.size - this.currentFileBytes);
+			this.suspended = false;
+		}
+		if (!this.manifest) {
+			while (this.streamLengthBytes < 4) {
+				if (offset === bytes.length) return;
+				this.manifestAccumBytes = this.manifestAccumBytes * 256 + bytes[offset++];
+				this.streamLengthBytes++;
+			}
+			const length = this.manifestAccumBytes;
+			if (!length || length > MAX_MANIFEST_BYTES) throw new Error('Invalid manifest length.');
+			const list = this.streamList ??= new Uint8Array(length);
+			const used = this.streamLengthBytes - 4;
+			const count = Math.min(length - used, bytes.length - offset);
+			list.set(bytes.subarray(offset, offset + count), used);
+			offset += count;
+			this.streamLengthBytes += count;
+			if (used + count < length) return;
+			this.streamList = null;
+			const manifest = await this.acceptManifest(list, validateManifestJson);
+			if (!this.aborted) onManifest(manifest);
+		}
+		const { entries, total_bytes } = this.manifest!;
+		if (bytes.length - offset > total_bytes - this.transferredBytes) {
+			throw new Error('Stream exceeded declared manifest size.');
+		}
+		while (!this.aborted && this.streamSaved < entries.length) {
+			const entry = entries[this.streamSaved];
+			if (!this.currentFileId) {
+				if (entry.size && offset === bytes.length) return;
+				await this.beginFile(entry);
+				if (this.aborted) return;
+			}
+			const count = Math.min(entry.size - this.currentFileBytes, bytes.length - offset);
+			if (count) {
+				await this.writeContiguousChunk(entry, count === bytes.length ? bytes : bytes.subarray(offset, offset + count));
+				offset += count;
+			}
+			if (this.currentFileBytes < entry.size || this.aborted) return;
+			await this.finishFile(entry);
+			if (!this.aborted) onSaved?.();
+		}
+	}
+
 	private async writeContiguousChunk(entry: FileManifestEntry, chunk: Uint8Array): Promise<void> {
 		if (!this.manifest) return;
 		if (this.currentFileBytes + chunk.byteLength > entry.size) {
@@ -5187,15 +5326,7 @@ export class ReceiverFileSaver {
 		onProgress: (t: TransferTelemetry) => void
 	): Promise<void> {
 		if (!this.manifest) return;
-		const finalizeStart = performance.now();
-		await this.closeSink(entry);
-		const finalizeMs = Math.round(performance.now() - finalizeStart);
-		this.currentFileId = 0;
-		this.currentFileBytes = 0;
-		this.expectedChunkIndex = 0;
-		this.pendingFileCompleteId = 0;
-		this.completedFileIds.add(entry.file_id);
-		this.bulkReceiptPending = false;
+		const finalizeMs = await this.finishFile(entry);
 
 		const completedAll =
 			this.completedFileIds.size === this.manifest.entries.length &&
@@ -5358,36 +5489,7 @@ export class ReceiverFileSaver {
 			}
 			this.manifestFragments = [];
 
-			const json = new TextDecoder().decode(full);
-			await validateManifestJson(json);
-			this.manifest = JSON.parse(json) as FileManifest;
-			this.entryById.clear();
-			let largestFileBytes = 0;
-			for (const e of this.manifest.entries) {
-				this.entryById.set(e.file_id, e);
-				largestFileBytes = Math.max(largestFileBytes, e.size);
-			}
-			const now = performance.now();
-			this.startedAt = now;
-			this.speedSamples = [{ t: now, bytes: 0 }];
-			this.lastProgressAt = 0;
-			this.maybeRefreshConnType(pc, now + STATS_POLL_INTERVAL_MS);
-
-			if (!this.dirHandle) {
-				const hasOpfs = await this.ensureOpfsSupport();
-				if (hasOpfs) {
-					// Exported files expire independently. A folder needn't fit all at once.
-					await this.checkOpfsSpace(largestFileBytes);
-				} else {
-					const isMobile = isMobileDevice();
-					const limit = isMobile ? FALLBACK_MAX_BYTES_MOBILE : FALLBACK_MAX_BYTES_DESKTOP;
-					if (this.manifest.total_bytes > limit) {
-						throw new Error(
-							`Transfer size (${Math.round(this.manifest.total_bytes / 1048576)} MiB) exceeds safe in-memory fallback limit (${Math.round(limit / 1048576)} MiB) for browsers without streaming disk write.`
-						);
-					}
-				}
-			}
+			const manifest = await this.acceptManifest(full, validateManifestJson, pc);
 
 			// Authenticated readiness barrier: unlocks secondary parallel lanes + negotiates byte budgets
 			await this.sendPrimaryControlJson(primaryDc, primarySession, {
@@ -5397,7 +5499,7 @@ export class ReceiverFileSaver {
 				max_reorder_bytes: this.maxReorderBytes,
 				initial_credit_bytes: this.initialCreditBytes
 			});
-			if (!this.aborted) onManifest(this.manifest);
+			if (!this.aborted) onManifest(manifest);
 			return;
 		}
 
@@ -5419,17 +5521,8 @@ export class ReceiverFileSaver {
 				if (this.currentFileId !== 0 || this.currentWriter) {
 					throw new Error('Interleaved file transfer without completion frame rejected.');
 				}
-				await this.openSink(entry);
-				if (this.aborted) {
-					// abort() ran while the file was being created and could not see it.
-					await this.abortActiveWriter();
-					return;
-				}
-				this.currentFileId = entry.file_id;
-				this.currentFileBytes = 0;
-				this.expectedChunkIndex = 0;
-				this.reorderMap.clear();
-				this.reorderBytes = 0;
+				await this.beginFile(entry);
+				if (this.aborted) return;
 			}
 
 			// Idempotently drop duplicate retried chunks already written contiguously

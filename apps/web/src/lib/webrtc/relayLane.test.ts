@@ -61,7 +61,7 @@ describe('RelayChannel', () => {
 
 describe('relay pairing', () => {
 	const url = 'wss://relay.example/api/v1/relay';
-	const hello = { role: 'peer', ticket: 'ab'.repeat(32) } as const;
+	const hello = { role: 'peer', ticket: 'ab'.repeat(32), n: 1 } as const;
 
 	function sockets() {
 		const opened: Socket[] = [];
@@ -123,7 +123,7 @@ describe('relay pairing', () => {
 			expect(socket.close).toHaveBeenCalledOnce();
 		}
 		const timeout = openRelay(url, hello, 1);
-		vi.advanceTimersByTime(8000);
+		vi.advanceTimersByTime(13_000);
 		await expect(timeout).rejects.toThrow('timed out');
 		expect(opened.at(-1)!.close).toHaveBeenCalledOnce();
 	});

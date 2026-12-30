@@ -174,7 +174,7 @@ async fn relay_refusal(mut socket: tokio::net::TcpStream, reason: &str) {
 }
 
 #[tokio::test]
-async fn relay_checks_host_consent_hello_size_and_both_sides_of_a_duplicate_ticket() {
+async fn relay_checks_host_consent_hello_size_and_the_older_one_of_two_equal_tickets() {
     let _serial = relay::PAIR_TESTS.lock().await;
     let (app, state, _) = test_app();
     let addr = serve(app).await;
@@ -191,27 +191,30 @@ async fn relay_checks_host_consent_hello_size_and_both_sides_of_a_duplicate_tick
         .await
         .unwrap();
     let ticket = "4b".repeat(32);
-    let host = |token: &str| json!({"role":"host","room_id":room.room_id,"host_token":token,"ticket":ticket});
+    let host = |token: &str| json!({"role":"host","room_id":room.room_id,"host_token":token,"ticket":ticket,"early":false,"n":1});
     for (hello, reason) in [
         (host("invalid"), "unauthorized"),
         (host(&room.host_token), "relay_not_allowed"),
         (
-            json!({"role":"peer","ticket":ticket,"extra":1}),
+            json!({"role":"peer","ticket":ticket,"n":1,"extra":1}),
             "bad_hello",
         ),
         (
-            json!({"role":"peer","ticket":"x".repeat(1024)}),
+            json!({"role":"peer","ticket":"x".repeat(1024),"n":1}),
             "hello_required",
         ),
-        (json!({"role":"peer","ticket":"x".repeat(64)}), "bad_ticket"),
+        (
+            json!({"role":"peer","ticket":"x".repeat(64),"n":1}),
+            "bad_ticket",
+        ),
     ] {
         relay_refusal(open_relay(addr, hello).await, reason).await;
     }
-    let peer = json!({"role":"peer","ticket":ticket});
+    let peer = json!({"role":"peer","ticket":ticket,"n":1});
     let first = open_relay(addr, peer.clone()).await;
-    let second = open_relay(addr, peer).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let _second = open_relay(addr, peer).await;
     relay_refusal(first, "ticket_conflict").await;
-    relay_refusal(second, "ticket_conflict").await;
 }
 
 #[tokio::test]

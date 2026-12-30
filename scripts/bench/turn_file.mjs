@@ -93,7 +93,7 @@ async function instrument(page, receiver) {
 		}, 20);
 		const save = HTMLAnchorElement.prototype.click;
 		HTMLAnchorElement.prototype.click = function () { if (this.download) mark('saved'); return save.call(this); };
-		const chunks = new Set();
+		const chunks = new Map();
 		window.measuredBytes = 0;
 		window.duplicateBytes = 0;
 		// Use a monotonic clock for gaps. Bins include idle periods, and each
@@ -141,6 +141,8 @@ async function instrument(page, receiver) {
 				window.maxWire = Math.max(window.maxWire ?? 0, data.byteLength);
 				const index = header.getBigUint64(16);
 				const payloadBytes = data.byteLength - 42;
+				// Over the relay the index is an offset in one stream: the file list, then the file.
+				window.streamed ||= header.getUint32(4) === 0;
 				if (chunks.has(index)) {
 					window.duplicateBytes += payloadBytes;
 					return;
@@ -162,11 +164,11 @@ async function instrument(page, receiver) {
 				window.firstData ??= now;
 				window.lastData = now;
 				window.measuredBytes += payloadBytes;
-				chunks.add(index);
+				chunks.set(index, window.streamed ? BigInt(payloadBytes) : 1n);
 				const stall = held.get(index);
 				if (stall) arrivals[stall.key].recoveredMs = Math.round(arrival - stall.at);
 				if (index === frontier) {
-					while (chunks.has(frontier)) frontier++;
+					while (chunks.has(frontier)) frontier += chunks.get(frontier);
 					arrivals.maxFrontierGapMs = Math.max(arrivals.maxFrontierGapMs,
 						Math.round(arrival - (lastAdvance ?? firstArrival)));
 					lastAdvance = arrival;
@@ -375,18 +377,19 @@ try {
 	const file = await download.path();
 	const done = Date.now();
 	clearInterval(ticker);
-	const [{ hostPairs, dataSeals, hostMarks, routes }, { maxWire, first, last, peerPairs, measuredBytes, duplicateBytes, arrivals, peerMarks }] = await Promise.all([
+	const [{ hostPairs, dataSeals, hostMarks, routes }, { maxWire, first, last, peerPairs, streamed, measuredBytes, duplicateBytes, arrivals, peerMarks }] = await Promise.all([
 		host.evaluate(() => ({ hostPairs: window.pairChecks, dataSeals: window.dataSeals, hostMarks: window.marks, routes: window.routes })),
 		peer.evaluate(() => ({
 			maxWire: window.maxWire, first: window.firstData, last: window.lastData, peerPairs: window.pairChecks,
-			measuredBytes: window.measuredBytes, duplicateBytes: window.duplicateBytes, arrivals: window.arrivals, peerMarks: window.marks
+			streamed: window.streamed, measuredBytes: window.measuredBytes, duplicateBytes: window.duplicateBytes, arrivals: window.arrivals, peerMarks: window.marks
 		}))
 	]);
 	const routeMatched = !!remote || [hostPairs, peerPairs].every((pairs) => pairs.length > 0 && pairs.every(Boolean));
 	const got = await received(file);
 	const verified = got.size === bytes && got.hash === expected;
 	const bulk = last - first;
-	const ok = verified && routeMatched && bulk > 0 && measuredBytes === bytes &&
+	// The stream over the relay carries the file list as well.
+	const ok = verified && routeMatched && bulk > 0 && (streamed ? measuredBytes > bytes : measuredBytes === bytes) &&
 		(!holdMs || arrivals.hold?.recoveredMs !== undefined) &&
 		(!secondHoldMs || arrivals.secondHold?.recoveredMs !== undefined);
 	console.log(JSON.stringify({

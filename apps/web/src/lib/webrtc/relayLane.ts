@@ -12,8 +12,12 @@
 // RelayChannel exposes the subset of RTCDataChannel the transfer engine and
 // the receiver use, so a relay lane plugs into the same scheduling.
 
+import type { AsyncTransferSession } from '@lib/crypto/cryptoWorkerClient';
 import { LOSSY_DIRECT_RTT_MS } from './adaptiveLanes';
-import { unthrottledClearInterval, unthrottledSetInterval } from './unthrottledTimer';
+import type { StreamLane } from './relayStream';
+import {
+	unthrottledClearInterval, unthrottledClearTimeout, unthrottledSetInterval, unthrottledSetTimeout
+} from './unthrottledTimer';
 
 /** Whether bulk data does better over the relay than over WebRTC on the route of the control lane. */
 export function relaySuitsRoute(route: { transportDetail: string | null; rttMs: number | null }): boolean {
@@ -25,19 +29,17 @@ const FAR_GAP_MS = 25;
 /**
  * Up to this size a transfer starts over the relay with the click, without waiting for ICE. `rttMs`
  * are the distances of the two browsers from the server: the direct route is at least as long as
- * their difference. Two people who are both far away may be neighbours, but the first round trips
- * of a direct connection cost them as much as a detour of a small transfer. A larger one waits for
- * ICE: the start matters less, and a colleague behind a VPN only looks distant.
+ * their difference. A larger transfer waits for ICE: the start matters less, and a colleague behind
+ * a VPN only looks distant.
  */
 export function relayStartBytes([host, peer]: readonly [number, number]): number {
-	if (Math.abs(host - peer) > FAR_GAP_MS) return 64 * 1024 * 1024;
-	return Math.min(host, peer) > LOSSY_DIRECT_RTT_MS ? 16 * 1024 * 1024 : 0;
+	return Math.abs(host - peer) > FAR_GAP_MS ? 64 * 1024 * 1024 : 0;
 }
 
 /** Bulk lanes a host opens over the relay. */
 export const RELAY_LANES = 2;
-/** Give up on the relay and use WebRTC lanes after this long. */
-export const RELAY_PAIR_TIMEOUT_MS = 8_000;
+/** The server ends a socket that waits longer than twelve seconds for the other side. */
+export const RELAY_PAIR_TIMEOUT_MS = 13_000;
 const LOW_POLL_MS = 4;
 // The server closes a socket that sends no hello within 10 s.
 const PRECONNECT_MAX_AGE_MS = 8_000;
@@ -49,7 +51,7 @@ const preconnected: Array<{ url: string; ws: WebSocket; at: number }> = [];
  * WebSocket handshakes take several round trips, while the encrypted control
  * lane that carries the ticket is still being set up.
  */
-export function preconnectRelay(url: string, count = RELAY_LANES): void {
+export function preconnectRelay(url: string, count = 1): void {
 	dropStale();
 	const have = preconnected.filter((p) => p.url === url).length;
 	for (let i = have; i < count; i++) {
@@ -98,8 +100,9 @@ function takePreconnected(url: string): WebSocket | null {
 
 export type RelayHello =
 	/** `early`: the pair waits for a click and must leave room for running transfers. */
-	| { role: 'host'; room_id: string; host_token: string; ticket: string; early?: boolean }
-	| { role: 'peer'; ticket: string };
+	| { role: 'host'; room_id: string; host_token: string; ticket: string; early: boolean; n: number }
+	/** `n`: the next number from which this side can derive keys. Both use the larger one. */
+	| { role: 'peer'; ticket: string; n: number };
 
 export interface RelayOffer {
 	lane: number;
@@ -138,8 +141,8 @@ export class RelayChannel extends EventTarget {
 	private lowTimer: ReturnType<typeof unthrottledSetInterval> | null = null;
 	private closedFired = false;
 
-	/** `rttMs`: distances of both browsers from the server. Zero if they share an address. */
-	constructor(private readonly ws: WebSocket, laneId: number, readonly rttMs: readonly [number, number] = [0, 0]) {
+	/** `n`: for the keys of this connection. `rttMs`: distances of both browsers from the server. Zero if they share an address. */
+	constructor(private readonly ws: WebSocket, laneId: number, readonly n = 1, readonly rttMs: readonly [number, number] = [0, 0]) {
 		super();
 		this.label = `iced-relay-lane-${laneId}`;
 		ws.binaryType = 'arraybuffer';
@@ -153,17 +156,18 @@ export class RelayChannel extends EventTarget {
 			}
 			this.deliver(ev.data);
 		});
-		const closed = () => {
-			if (this.closedFired) return;
-			this.closedFired = true;
-			this.stopLowTimer();
-			const ev = new Event('close');
-			this.onclose?.(ev);
-			this.dispatchEvent(ev);
-		};
-		ws.addEventListener('close', closed);
-		ws.addEventListener('error', closed);
+		ws.addEventListener('close', this.closed);
+		ws.addEventListener('error', this.closed);
 	}
+
+	private readonly closed = () => {
+		if (this.closedFired) return;
+		this.closedFired = true;
+		this.stopLowTimer();
+		const ev = new Event('close');
+		this.onclose?.(ev);
+		this.dispatchEvent(ev);
+	};
 
 	get onmessage(): ((ev: MessageEvent) => void) | null {
 		return this.handler;
@@ -209,12 +213,13 @@ export class RelayChannel extends EventTarget {
 	}
 
 	close(): void {
-		this.stopLowTimer();
 		try {
 			this.ws.close();
 		} catch {
 			// already closed
 		}
+		// Without a network the browser waits for the other side's farewell before it says so itself.
+		this.closed();
 	}
 
 	// WebSocket has no bufferedamountlow event. Poll while above the mark.
@@ -236,19 +241,9 @@ export class RelayChannel extends EventTarget {
 	}
 }
 
-/**
- * Both sides derive this ticket from the session they share, so a control channel over
- * the relay needs no other channel to announce it. The hash binds it to one attempt.
- */
-export function relayControlTicket(
-	engine: { computeResumeProof(ticket: string, sessionIdHex: string): Promise<string> }, sessionIdHex: string, attempt: number
-): Promise<string> {
-	return engine.computeResumeProof(`relay-control:${attempt}`, sessionIdHex);
-}
-
 /** Connect, authenticate and wait until the server pairs the other side. */
-export function openRelay(url: string, hello: RelayHello, laneId: number,
-	timeoutMs = RELAY_PAIR_TIMEOUT_MS): Promise<RelayChannel> {
+export function openRelay(url: string, hello: RelayHello, laneId: number, connectMs = RELAY_PAIR_TIMEOUT_MS,
+	signal?: AbortSignal): Promise<RelayChannel> {
 	return new Promise((resolve, reject) => {
 		let ws: WebSocket;
 		try {
@@ -259,10 +254,11 @@ export function openRelay(url: string, hello: RelayHello, laneId: number,
 		}
 		ws.binaryType = 'arraybuffer';
 		let done = false;
-		const finish = (err: Error | null, rttMs?: [number, number]) => {
+		const finish = (err: Error | null, n?: number, rttMs?: [number, number]) => {
 			if (done) return;
 			done = true;
-			clearTimeout(timer);
+			unthrottledClearTimeout(timer);
+			signal?.removeEventListener('abort', aborted);
 			ws.removeEventListener('message', onMessage);
 			if (err) {
 				try {
@@ -272,24 +268,141 @@ export function openRelay(url: string, hello: RelayHello, laneId: number,
 				}
 				reject(err);
 			} else {
-				resolve(new RelayChannel(ws, laneId, rttMs));
+				resolve(new RelayChannel(ws, laneId, n, rttMs));
 			}
 		};
+		const aborted = () => finish(new Error('Relay connection given up.'));
 		const onMessage = (ev: MessageEvent) => {
 			if (typeof ev.data !== 'string') return finish(new Error('Relay sent data before pairing.'));
-			let msg: { paired?: boolean; rtt_ms?: [number, number]; error?: string } = {};
+			let msg: { paired?: boolean; n?: number; rtt_ms?: [number, number]; error?: string } = {};
 			try {
 				msg = JSON.parse(ev.data);
 			} catch {
 				// fall through
 			}
-			finish(msg.paired === true ? null : new Error(`Relay refused: ${msg.error ?? 'unknown'}`), msg.rtt_ms);
+			finish(msg.paired === true ? null : new Error(`Relay refused: ${msg.error ?? 'unknown'}`), msg.n, msg.rtt_ms);
 		};
-		const timer = setTimeout(() => finish(new Error('Relay pairing timed out.')), timeoutMs);
-		if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(hello));
-		else ws.addEventListener('open', () => ws.send(JSON.stringify(hello)));
+		const late = () => finish(new Error('Relay pairing timed out.'));
+		let timer = unthrottledSetTimeout(late, connectMs);
+		const opened = () => {
+			ws.send(JSON.stringify(hello));
+			unthrottledClearTimeout(timer);
+			timer = unthrottledSetTimeout(late, RELAY_PAIR_TIMEOUT_MS);
+		};
+		if (ws.readyState === WebSocket.OPEN) opened();
+		else ws.addEventListener('open', opened);
 		ws.addEventListener('message', onMessage);
 		ws.addEventListener('close', () => finish(new Error('Relay closed before pairing.')));
 		ws.addEventListener('error', () => finish(new Error('Relay connection failed.')));
+		signal?.addEventListener('abort', aborted);
+		if (signal?.aborted) aborted();
+	});
+}
+
+/** A browser opens sockets to one server one after the other, three round trips each. */
+const STREAM_LANES = 3;
+/** From the start of one attempt to the next, for a server that refuses at once. */
+const REDIAL_MS = [0, 300, 1_000, 3_000, 5_000];
+
+/**
+ * Keeps the lanes of one session up, from the PIN check to the end of the transfer. Both pages dial
+ * by themselves with tickets from the keys they share, so nothing has to be announced, and they
+ * dial again after every loss: while the host compares the code, after an outage, a restart of the
+ * server or a change of network.
+ */
+export class RelayLanes {
+	/** Distances of both browsers from the server. */
+	rttMs: readonly [number, number] = [0, 0];
+	/** The first lane is up. */
+	readonly ready: Promise<void>;
+	/** How often in a row the server had nobody to pair the first lane with, for twelve seconds each. */
+	alone = 0;
+	private paired!: () => void;
+	private readonly channels = new Set<RelayChannel>();
+	private closed = false;
+	private dial = new AbortController();
+
+	constructor(private readonly url: string, private readonly session: AsyncTransferSession,
+		private readonly options: {
+			ticket: (name: string) => Promise<string>;
+			hello: (ticket: string, n: number) => RelayHello;
+			onLane: (lane: StreamLane) => void;
+		}) {
+		this.ready = new Promise((resolve) => (this.paired = resolve));
+		// The first lane of everybody comes before the second one of anybody.
+		void this.keep(1).catch(() => {});
+	}
+
+	private async keep(id: number): Promise<void> {
+		const ticket = await this.options.ticket(`relay-lane:${id}`);
+		let n = 1;
+		let tries = 0;
+		let started = 0;
+		let first = id === 1;
+		while (!this.closed) {
+			const { signal } = this.dial;
+			let channel: RelayChannel | undefined;
+			try {
+				await pause(started + REDIAL_MS[Math.min(tries, REDIAL_MS.length - 1)] - performance.now(), signal);
+				started = performance.now();
+				// The first packet of a new connection is sent again after one, three and seven seconds.
+				// Short attempts find a network that is back sooner, every third one leaves a slow one time.
+				const connectMs = tries++ % 3 ? 3_000 : 10_000;
+				channel = await openRelay(this.url, this.options.hello(ticket, n), id, connectMs, signal);
+				n = channel.n + 1;
+				const session = await this.session.deriveLane(id, channel.n);
+				if (this.closed || channel.readyState !== 'open') {
+					channel.close();
+					void session.free();
+					continue;
+				}
+				const up = channel;
+				const gone = new Promise<void>((resolve) => up.addEventListener('close', () => resolve(), { once: true }));
+				this.channels.add(up);
+				if (first) {
+					first = false;
+					this.rttMs = up.rttMs;
+					for (let next = 2; next <= STREAM_LANES; next++) void this.keep(next).catch(() => {});
+				}
+				if (id === 1) this.alone = 0;
+				this.options.onLane({ id, channel: up, session });
+				this.paired();
+				await gone;
+				this.channels.delete(up);
+				tries = 1;
+				started = performance.now();
+			} catch (err) {
+				channel?.close();
+				if (id === 1) this.alone = /pair_timeout/.test(String(err)) ? this.alone + 1 : 0;
+			}
+			if (signal.aborted) tries = 0;
+		}
+	}
+
+	/** The network has changed, or nothing has arrived for too long: every connection is dead. */
+	redial(): void {
+		this.dial.abort();
+		this.dial = new AbortController();
+		for (const channel of this.channels) channel.close();
+	}
+
+	/** Dial no more. Open lanes belong to the stream, which may still have something to say. */
+	close(): void {
+		this.closed = true;
+		this.dial.abort();
+	}
+}
+
+/** Ends early when `signal` is aborted. */
+function pause(ms: number, signal: AbortSignal): Promise<void> {
+	if (ms <= 0 || signal.aborted) return Promise.resolve();
+	return new Promise((resolve) => {
+		const done = () => {
+			unthrottledClearTimeout(timer);
+			signal.removeEventListener('abort', done);
+			resolve();
+		};
+		const timer = unthrottledSetTimeout(done, ms);
+		signal.addEventListener('abort', done);
 	});
 }

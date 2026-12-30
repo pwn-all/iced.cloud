@@ -1,0 +1,750 @@
+// @vitest-environment node
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { AsyncTransferSession } from '@lib/crypto/cryptoWorkerClient';
+import {
+	encodeManifest, FLAG_FINAL_CHUNK, FRAME_CONTROL, FRAME_FILE_CHUNK, FRAME_MANIFEST, MAX_MANIFEST_BYTES,
+	type SelectedFileItem
+} from './protocolFrames';
+import { ReceiverFileSaver } from './transferEngine';
+import { StreamSender, StreamReceiver, type StreamLane } from './relayStream';
+
+function selection(...parts: Uint8Array<ArrayBuffer>[]): SelectedFileItem[] {
+	return parts.map((bytes, i) => {
+		const file = new File([bytes], `file-${i}`);
+		return { fileId: i + 1, relativePath: file.name, size: file.size, file, mimeType: '' };
+	});
+}
+
+function disk() {
+	const files = new Map<string, Blob>();
+	const close = vi.fn(async () => {});
+	const abort = vi.fn(async () => {});
+	const saver = new ReceiverFileSaver({
+		async getFileHandle(name: string, { create }: { create: boolean }) {
+			if (!create) throw new DOMException('', 'NotFoundError');
+			const chunks: BlobPart[] = [];
+			return {
+				getFile: async () => new Blob(),
+				createWritable: async () => ({
+					write: async (bytes: BlobPart) => { chunks.push(bytes); },
+					close: async () => {
+						await close();
+						files.set(name, new Blob(chunks));
+					},
+					abort
+				})
+			};
+		},
+		removeEntry: async () => {}
+	} as unknown as FileSystemDirectoryHandle);
+	return { files, saver, close, abort };
+}
+
+function prefix(files: SelectedFileItem[]) {
+	const list = encodeManifest(files);
+	const bytes = new Uint8Array(4 + list.length);
+	new DataView(bytes.buffer).setUint32(0, list.length);
+	bytes.set(list, 4);
+	return bytes;
+}
+
+const validate = async () => {};
+const noop = () => {};
+
+describe('stream saver', () => {
+	it('accepts a split length and list, closes empty files and resumes a partial file', async () => {
+		const { saver, files } = disk();
+		const header = prefix(selection(new Uint8Array(), new Uint8Array(2), new Uint8Array()));
+		const manifest = vi.fn();
+		for (const b of header) await saver.acceptStream(Uint8Array.of(b), validate, manifest);
+		expect(manifest).toHaveBeenCalledOnce();
+		expect(files.size).toBe(1);
+		await saver.acceptStream(Uint8Array.of(7), validate, manifest);
+		expect(saver.streamPosition).toBe(header.length + 1);
+		expect(await saver.suspendForReconnect()).toMatchObject({ byteOffset: 1, completedFileIds: [1] });
+		expect(saver.isSuspended()).toBe(true);
+		await saver.acceptStream(Uint8Array.of(8), validate, manifest);
+		expect(saver.isSuspended()).toBe(false);
+		expect(files.size).toBe(3);
+		expect(await files.get('file-1')!.bytes()).toEqual(Uint8Array.of(7, 8));
+		expect(await saver.suspendForReconnect()).toBeNull();
+	});
+
+	it('continues a WebRTC checkpoint with the same open writer', async () => {
+		const { saver, files } = disk();
+		const list = encodeManifest(selection(new Uint8Array(3)));
+		const receive = direct(saver);
+		await receive(FRAME_MANIFEST, list);
+		await receive(FRAME_FILE_CHUNK, Uint8Array.of(1, 2));
+		await saver.suspendForReconnect();
+		expect(saver.streamPosition).toBe(4 + list.length + 2);
+		await saver.acceptStream(Uint8Array.of(3), validate, noop);
+		expect(await files.get('file-0')!.bytes()).toEqual(Uint8Array.of(1, 2, 3));
+	});
+
+	it.each([0, MAX_MANIFEST_BYTES + 1])('rejects list length %i before saving', async (length) => {
+		const header = new Uint8Array(4);
+		new DataView(header.buffer).setUint32(0, length);
+		await expect(disk().saver.acceptStream(header, validate, noop)).rejects.toThrow(/manifest/i);
+	});
+});
+
+const MiB = 1024 * 1024;
+const encoder = new TextEncoder();
+const decoder = new TextDecoder();
+
+function session() {
+	let tx = 0, rx = 0;
+	const sealFrame = async (type: number, file: number, offset: bigint, flags: number, bytes: Uint8Array) => {
+		const wire = new Uint8Array(18 + bytes.length);
+		const view = new DataView(wire.buffer);
+		wire[0] = type;
+		wire[1] = flags;
+		view.setUint32(2, file);
+		view.setUint32(6, tx++);
+		view.setFloat64(10, Number(offset));
+		wire.set(bytes, 18);
+		return wire;
+	};
+	return {
+		sealFrame,
+		async sealFrameBatch(items) {
+			return Promise.all(items.map((i) => sealFrame(i.frameType, i.fileId, i.chunkIndex, i.flags, i.plaintext)));
+		},
+		async openFrame(wire, options) {
+			const view = new DataView(wire.buffer);
+			const seq = view.getUint32(6);
+			if (seq !== rx++ || !options?.transferOwnership) throw new Error('Bad sequence or ownership');
+			const header = {
+				frame_type: wire[0], flags: wire[1], file_id: view.getUint32(2), chunk_index: view.getFloat64(10), seq
+			};
+			return { header, plaintext: wire.subarray(18) };
+		},
+		free: vi.fn(async () => {})
+	} satisfies Partial<AsyncTransferSession> as unknown as AsyncTransferSession;
+}
+
+class Socket extends EventTarget {
+	onmessage: ((ev: { data: ArrayBufferLike }) => void) | null = null;
+	onclose: (() => void) | null = null;
+	closed = false;
+	bufferedAmount = 0;
+	bufferedAmountLowThreshold = 0;
+	sent: Uint8Array[] = [];
+	send(wire: Uint8Array) { this.sent.push(wire); }
+	close() {
+		if (this.closed) return;
+		this.closed = true;
+		this.onclose?.();
+	}
+	lane(id: number): StreamLane {
+		return { id, channel: this as unknown as StreamLane['channel'], session: session() };
+	}
+	controls() {
+		return this.sent.filter((w) => w[0] === FRAME_CONTROL).map((w) => JSON.parse(decoder.decode(w.subarray(18))));
+	}
+}
+
+function receive(storage = disk()) {
+	const options = {
+		validateManifestJson: validate, onManifest: vi.fn(), onStart: vi.fn(), onTicket: vi.fn(),
+		onProgress: vi.fn(), onCancelled: vi.fn(), onError: vi.fn()
+	};
+	const receiver = new StreamReceiver(storage.saver, options);
+	const socket = new Socket();
+	const host = session();
+	receiver.attach(socket.lane(1));
+	const push = async (pos: number, bytes: Uint8Array, type = FRAME_FILE_CHUNK) => {
+		const frame = await host.sealFrame(type, 0, BigInt(pos), 0, bytes);
+		socket.onmessage?.({ data: frame.buffer });
+		await vi.advanceTimersByTimeAsync(0);
+	};
+	return { ...storage, ...options, receiver, socket, push };
+}
+
+beforeEach(() => { vi.useFakeTimers(); });
+afterEach(() => { vi.useRealTimers(); });
+
+describe('stream receiver', () => {
+	it('stays quiet until data, reports held ranges on a new lane and drops exact repeats', async () => {
+		const { socket, receiver, push, onStart, onProgress, files } = receive();
+		await push(0, encoder.encode('{"type":"keepalive","next":2000}'), FRAME_CONTROL);
+		await vi.advanceTimersByTimeAsync(500);
+		expect(receiver.silence()).toBe(-1500);
+		expect(socket.sent).toHaveLength(0);
+		const header = prefix(selection(new Uint8Array(3)));
+		await push(header.length, Uint8Array.of(1, 2));
+		expect(socket.controls()).toEqual([{ type: 'ack', at: 0, rx: 1, saved: 0, win: 16 * MiB }]);
+		await push(header.length, Uint8Array.of(1, 2));
+		await push(header.length + 2, Uint8Array.of(3));
+		await vi.advanceTimersByTimeAsync(25);
+		expect(socket.controls().at(-1)).toMatchObject({ rx: 3 });
+		const other = new Socket();
+		receiver.attach(other.lane(2));
+		await push(0, header);
+		expect(other.controls()[0].have).toEqual([[header.length, header.length + 3]]);
+		expect(onStart).toHaveBeenCalledOnce();
+		expect(await files.get('file-0')!.bytes()).toEqual(Uint8Array.of(1, 2, 3));
+		expect(onProgress.mock.lastCall![0]).toMatchObject({ state: 'completed', activeLanes: 2 });
+		for (const lane of [socket, other]) expect(lane.controls().at(-1)).toMatchObject({ saved: 1 });
+		receiver.close();
+		expect(receiver.laneCount).toBe(0);
+	});
+
+	it.each([
+		[[16 * MiB, 1]], [[20, 10], [19, 2]], [[20, 10], [20, 8]], [[1, 1], [0, 2]],
+		[[0, 0]], [[0, 65_473]], [[0, 4]]
+	])('ends on invalid data %j', async (...frames) => {
+		const { push, onError, socket } = receive();
+		for (const [pos, size] of frames) await push(pos, new Uint8Array(size));
+		expect(onError).toHaveBeenCalledOnce();
+		expect(socket.closed).toBe(true);
+	});
+
+	it('authenticates the last queued frame before freeing a closed session', async () => {
+		const { onError, receiver } = receive();
+		const socket = new Socket();
+		const lane = socket.lane(1);
+		receiver.attach(lane);
+		const bad = new Uint8Array(18);
+		bad[9] = 4;
+		socket.onmessage!({ data: bad.buffer });
+		socket.close();
+		expect(lane.session.free).not.toHaveBeenCalled();
+		await vi.advanceTimersByTimeAsync(0);
+		expect(onError.mock.calls[0][0].message).toContain('Bad sequence');
+		expect(lane.session.free).toHaveBeenCalledOnce();
+	});
+});
+
+function connect(from: Socket, to: Socket, delay: number, rate: number) {
+	let ready = 0;
+	from.send = (wire) => {
+		from.sent.push(wire);
+		const now = performance.now();
+		ready = Math.max(now, ready) + wire.length / rate;
+		from.bufferedAmount += wire.length;
+		setTimeout(() => {
+			from.bufferedAmount -= wire.length;
+			if (from.bufferedAmount <= from.bufferedAmountLowThreshold) from.dispatchEvent(new Event('bufferedamountlow'));
+		}, ready - now);
+		setTimeout(() => {
+			if (!to.closed) to.onmessage?.({ data: wire.buffer });
+		}, ready - now + delay);
+	};
+}
+
+function pair(files: SelectedFileItem[], storage = disk()) {
+	const rx = receive(storage);
+	rx.socket.close();
+	const progress = vi.fn();
+	const sender = new StreamSender(files, progress);
+	const lanes: { host: Socket; peer: Socket }[] = [];
+	function attach(id: number, delay = 40, rate = 20000) {
+		const host = new Socket(), peer = new Socket();
+		lanes.push({ host, peer });
+		connect(host, peer, delay, rate);
+		connect(peer, host, delay, rate);
+		rx.receiver.attach(peer.lane(id));
+		sender.attach(host.lane(id));
+		return { host, peer };
+	}
+	return { ...rx, sender, progress, attach, lanes };
+}
+
+function random(seed: number) {
+	return () => {
+		seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+		return seed / 2 ** 32;
+	};
+}
+
+function sent(socket: Socket) {
+	return socket.sent.filter((w) => w[0] === FRAME_FILE_CHUNK);
+}
+function payload(socket: Socket) {
+	return sent(socket).reduce((sum, w) => sum + w.length - 18, 0);
+}
+
+describe('stream sender', () => {
+	it.each([1, 2, 3])('writes the original bytes with %i lanes and a fragmented list', async (count) => {
+		const rand = random(count);
+		const parts = [new Uint8Array(), Uint8Array.of(7), new Uint8Array(2 * MiB + 3),
+			...Array.from({ length: 205 }, () => new Uint8Array(Math.floor(rand() * 200)))];
+		for (const part of parts) for (let i = 0; i < part.length; i++) part[i] = rand() * 256;
+		const items = selection(...parts);
+		const p = pair(items);
+		for (let i = 1; i <= count; i++) p.attach(i, 10 + Math.floor(rand() * 70), 10000 + rand() * 5000);
+		const result = p.sender.start(true);
+		await vi.advanceTimersByTimeAsync(3000);
+		expect(p.onError).not.toHaveBeenCalled();
+		expect(p.files.size).toBe(items.length);
+		expect(await result).toBe('completed');
+		expect(p.sender.heard).toBe(true);
+		expect(p.progress.mock.lastCall![0]).toMatchObject({
+			state: 'completed', filesCompleted: items.length, progressPercent: 100,
+			connectionType: 'Secure Relay', transportDetail: 'WebSocket', rttMs: expect.any(Number)
+		});
+		for (const [i, part] of parts.entries()) {
+			expect(Buffer.compare(await p.files.get(items[i].relativePath)!.bytes(), part)).toBe(0);
+		}
+	});
+
+	it('spreads 200 KB before any answer', async () => {
+		const p = pair(selection(new Uint8Array(200000)));
+		for (let i = 1; i <= 3; i++) p.attach(i);
+		const result = p.sender.start(true);
+		await vi.advanceTimersByTimeAsync(35);
+		expect(p.sender.heard).toBe(false);
+		for (const { host } of p.lanes) {
+			expect(payload(host)).toBeGreaterThan(48000);
+			expect(sent(host).every((w) => w.length <= 16320 + 18)).toBe(true);
+		}
+		await vi.advanceTimersByTimeAsync(300);
+		expect(await result).toBe('completed');
+	});
+
+	it('limits a late connection to 64 KiB, pauses with a long heartbeat and resumes', async () => {
+		const p = pair(selection(new Uint8Array(4 * MiB)));
+		const result = p.sender.start(true);
+		const { host } = p.attach(1);
+		await vi.advanceTimersByTimeAsync(35);
+		const first = payload(host);
+		expect(first).toBeGreaterThan(0);
+		expect(first).toBeLessThanOrEqual(65536);
+		p.sender.pause();
+		await vi.advanceTimersByTimeAsync(20500);
+		expect(host.controls().at(-1)).toEqual({ type: 'keepalive', next: 20000 });
+		expect(payload(host)).toBe(first);
+		expect(p.receiver.silence()).toBeLessThan(0);
+		p.sender.resume();
+		await vi.advanceTimersByTimeAsync(3000);
+		expect(p.files.size).toBe(1);
+		expect(await result).toBe('completed');
+	});
+
+	it.each([0, 3, 5])('starts from a checkpoint with %i bytes saved', async (n) => {
+		const items = selection(Uint8Array.of(1, 2, 3), Uint8Array.of(4, 5, 6));
+		const storage = disk();
+		const list = prefix(items);
+		await storage.saver.acceptStream(list, validate, noop);
+		await storage.saver.acceptStream(Uint8Array.of(1, 2, 3, 4, 5).subarray(0, n), validate, noop);
+		await storage.saver.suspendForReconnect();
+		const p = pair(items, storage);
+		const { host } = p.attach(1);
+		await vi.advanceTimersByTimeAsync(100);
+		const result = p.sender.start(false);
+		await vi.advanceTimersByTimeAsync(300);
+		expect(payload(host)).toBe(6 - n);
+		expect(await result).toBe('completed');
+		expect(await p.files.get('file-1')!.bytes()).toEqual(Uint8Array.of(4, 5, 6));
+	});
+
+	it('starts fresh despite a suspended writer and an early checkpoint', async () => {
+		const storage = disk();
+		const items = selection(Uint8Array.of(4, 5, 6));
+		await storage.saver.acceptStream(prefix(items), validate, noop);
+		await storage.saver.acceptStream(Uint8Array.of(1), validate, noop);
+		await storage.saver.suspendForReconnect();
+		const p = pair(items, storage);
+		p.attach(1);
+		const result = p.sender.start(true);
+		await vi.advanceTimersByTimeAsync(300);
+		expect(storage.abort).toHaveBeenCalledOnce();
+		expect(await result).toBe('completed');
+		expect(await p.files.get('file-0')!.bytes()).toEqual(Uint8Array.of(4, 5, 6));
+	});
+
+	it.each(['sender', 'receiver'] as const)('cancels from the %s on every lane', async (side) => {
+		const p = pair(selection(new Uint8Array(MiB)));
+		p.attach(1);
+		p.attach(2);
+		const result = p.sender.start(true);
+		p[side].cancel();
+		await vi.advanceTimersByTimeAsync(200);
+		expect(await result).toBe('cancelled');
+		for (const { host, peer } of p.lanes) {
+			const socket = side === 'sender' ? host : peer;
+			expect(socket.controls()).toContainEqual({ type: 'cancel' });
+			expect(socket.closed).toBe(true);
+		}
+		expect(p.onCancelled).toHaveBeenCalledTimes(side === 'sender' ? 1 : 0);
+	});
+
+	it('rejects on a read error and tells the receiver', async () => {
+		const items = selection(new Uint8Array(MiB));
+		vi.spyOn(items[0].file, 'slice').mockImplementation(() => { throw new Error('gone'); });
+		const p = pair(items);
+		p.attach(1);
+		await expect(p.sender.start(true)).rejects.toThrow('gone');
+		await vi.advanceTimersByTimeAsync(100);
+		expect(p.onCancelled).toHaveBeenCalledOnce();
+	});
+
+	it('ends on a failed disk close without claiming success', async () => {
+		const p = pair(selection(Uint8Array.of(1)));
+		p.close.mockRejectedValueOnce(new Error('disk'));
+		p.attach(1);
+		const result = p.sender.start(true);
+		await vi.advanceTimersByTimeAsync(200);
+		expect(p.onError).toHaveBeenCalledWith(new Error('disk'));
+		expect(p.files.size).toBe(0);
+		p.sender.close();
+		expect(await result).toBe('cancelled');
+	});
+});
+
+function disconnect(lane: { host: Socket; peer: Socket }) {
+	lane.host.close();
+	lane.peer.close();
+}
+
+function offset(w: Uint8Array) { return new DataView(w.buffer).getFloat64(10); }
+
+describe('relay recovery', () => {
+	it('recovers random losses, including a complete outage, with the original frame bounds', async () => {
+		const rand = random(75);
+		const bytes = new Uint8Array(12 * MiB);
+		for (let i = 0; i < bytes.length; i += 133) bytes[i] = rand() * 256;
+		const p = pair(selection(bytes));
+		const active = [1, 2, 3].map((id) => p.attach(id, 50 * id));
+		const result = p.sender.start(true);
+		for (let i = 0; i < 6; i++) {
+			await vi.advanceTimersByTimeAsync(30 + Math.floor(rand() * 60));
+			const n = Math.floor(rand() * 3);
+			disconnect(active[n]);
+			active[n] = p.attach(n + 1);
+		}
+		active.forEach(disconnect);
+		expect(p.sender.laneCount).toBe(0);
+		await vi.advanceTimersByTimeAsync(200);
+		p.attach(1);
+		p.attach(2);
+		await vi.advanceTimersByTimeAsync(4000);
+		expect(p.onError).not.toHaveBeenCalled();
+		expect(p.files.size).toBe(1);
+		expect(await result).toBe('completed');
+		expect(Buffer.compare(await p.files.get('file-0')!.bytes(), bytes)).toBe(0);
+		const bounds = new Map<number, number>();
+		for (const { host } of p.lanes) for (const w of sent(host)) {
+			expect(bounds.get(offset(w)) ?? w.length).toBe(w.length);
+			bounds.set(offset(w), w.length);
+		}
+	});
+
+	it('rescues a swallowed tail on the other lanes within 700 ms and one round trip', async () => {
+		const items = selection(new Uint8Array(3 * MiB - 4096));
+		const p = pair(items);
+		const slow = p.attach(1);
+		p.attach(2);
+		p.attach(3);
+		slow.host.send = (w) => { slow.host.sent.push(w); };
+		const result = p.sender.start(true);
+		await vi.advanceTimersByTimeAsync(780);
+		expect(payload(slow.host)).toBeGreaterThan(900000);
+		expect(p.files.size).toBe(1);
+		expect(await result).toBe('completed');
+		const total = p.lanes.reduce((sum, { host }) => sum + payload(host), 0);
+		expect(total - items[0].size - prefix(items).length).toBeLessThanOrEqual(2 * MiB);
+	});
+
+	it('repeats the missing head of a full window and retires a silent socket', async () => {
+		const p = pair(selection(new Uint8Array(20 * MiB)));
+		const slow = p.attach(1, 20, 100000);
+		slow.host.send = (w) => { slow.host.sent.push(w); };
+		const fast = p.attach(2, 20, 100000);
+		const result = p.sender.start(true);
+		await vi.advanceTimersByTimeAsync(699);
+		expect(sent(fast.host).filter((w) => offset(w) === 0)).toHaveLength(0);
+		await vi.advanceTimersByTimeAsync(51);
+		expect(sent(fast.host).filter((w) => offset(w) === 0)).toHaveLength(1);
+		await vi.advanceTimersByTimeAsync(5500);
+		expect(slow.host.closed).toBe(true);
+		expect(p.files.size).toBe(1);
+		expect(await result).toBe('completed');
+	});
+
+	it('never exceeds the disk window, keeps idle lanes alive and waits 30 s for close', async () => {
+		const items = selection(Uint8Array.of(1), new Uint8Array(18 * MiB));
+		const p = pair(items);
+		p.close.mockImplementationOnce(() => new Promise((resolve) => setTimeout(resolve, 30000)));
+		const { host, peer } = p.attach(1);
+		const result = p.sender.start(true);
+		await vi.advanceTimersByTimeAsync(29800);
+		expect(payload(host)).toBeGreaterThan(15 * MiB);
+		expect(payload(host)).toBeLessThanOrEqual(16 * MiB + prefix(items).length + 1);
+		expect(peer.controls().at(-1).saved).toBe(0);
+		expect(host.controls().at(-1)).toEqual({ type: 'keepalive', next: 2000 });
+		expect(p.receiver.silence()).toBeLessThan(0);
+		await vi.advanceTimersByTimeAsync(3000);
+		expect(p.files.size).toBe(2);
+		expect(await result).toBe('completed');
+	});
+});
+
+function direct(saver: ReceiverFileSaver) {
+	return async function(frame_type: number, plaintext: Uint8Array) {
+		const session = {
+			openFrame: async () => ({
+				header: { frame_type, file_id: 1, chunk_index: 0, flags: FLAG_FINAL_CHUNK }, plaintext
+			}),
+			getTxControlSeq: () => 0n, sealFrame: async () => new Uint8Array()
+		} as unknown as AsyncTransferSession;
+		await saver.enqueueEncryptedFrame(
+			{ getStats: async () => new Map() } as unknown as RTCPeerConnection,
+			{ readyState: 'open', send: noop } as unknown as RTCDataChannel,
+			session, session, Uint8Array.of(1), validate, noop, noop
+		);
+	}
+}
+
+describe('checkpoint races', () => {
+	it.each([0, 16320, 200000])('restarts on a faster second lane with an old checkpoint at %i', async (pos) => {
+		const storage = disk();
+		const data = new Uint8Array(512000).fill(42);
+		const items = selection(data);
+		const header = prefix(items);
+		await storage.saver.acceptStream(header, validate, noop);
+		if (pos) await storage.saver.acceptStream(new Uint8Array(pos - header.length), validate, noop);
+		await storage.saver.suspendForReconnect();
+		const p = pair(items, storage);
+		p.attach(1, 150);
+		p.attach(2, 10);
+		const result = p.sender.start(true);
+		await vi.advanceTimersByTimeAsync(1500);
+		expect(p.onError).not.toHaveBeenCalled();
+		expect(p.files.size).toBe(1);
+		expect(await result).toBe('completed');
+		expect(Buffer.compare(await p.files.get('file-0')!.bytes(), data)).toBe(0);
+	});
+
+	it('closes the last WebRTC writer even if only FileComplete was lost', async () => {
+		const storage = disk();
+		const items = selection(Uint8Array.of(7), new Uint8Array());
+		const receive = direct(storage.saver);
+		await receive(FRAME_MANIFEST, encodeManifest(items));
+		await receive(FRAME_FILE_CHUNK, Uint8Array.of(7));
+		await storage.saver.suspendForReconnect();
+		const p = pair(items, storage);
+		p.attach(1);
+		const result = p.sender.start(false);
+		await vi.advanceTimersByTimeAsync(500);
+		expect(p.files.size).toBe(2);
+		expect(await result).toBe('completed');
+		expect(await p.files.get('file-0')!.bytes()).toEqual(Uint8Array.of(7));
+	});
+
+	it('finishes from a completed checkpoint which arrived before start', async () => {
+		const storage = disk();
+		const items = selection(new Uint8Array());
+		await storage.saver.acceptStream(prefix(items), validate, noop);
+		const p = pair(items, storage);
+		p.attach(1);
+		await vi.advanceTimersByTimeAsync(100);
+		const result = p.sender.start(false);
+		await vi.advanceTimersByTimeAsync(100);
+		expect(p.progress.mock.lastCall![0].state).toBe('completed');
+		expect(await result).toBe('completed');
+	});
+});
+
+describe('stream boundaries', () => {
+	it('does not save frames waiting behind the write being suspended', async () => {
+		const p = receive();
+		const gate = Promise.withResolvers<void>();
+		p.close.mockImplementationOnce(() => gate.promise);
+		const list = prefix(selection(Uint8Array.of(1), Uint8Array.of(2)));
+		await p.push(0, list);
+		await p.push(list.length, Uint8Array.of(1));
+		await p.push(list.length + 1, Uint8Array.of(2));
+		const saved = p.saver.suspendForReconnect();
+		gate.resolve();
+		expect(await saved).toMatchObject({ transferredBytes: 1 });
+		await vi.advanceTimersByTimeAsync(0);
+		expect(p.files.size).toBe(1);
+		expect(p.saver.isSuspended()).toBe(true);
+	});
+
+	it('rejects a separate frame beyond the manifest, even if it arrived before the list', async () => {
+		const p = receive();
+		const list = prefix(selection(new Uint8Array()));
+		await p.push(list.length + 1, Uint8Array.of(8));
+		await p.push(0, list);
+		expect(p.onError).toHaveBeenCalledOnce();
+		expect(p.files.size).toBe(0);
+		expect(p.socket.controls().at(-1)).toEqual({ type: 'cancel' });
+	});
+
+	it('rejects another data frame past a completed stream', async () => {
+		const p = receive();
+		const list = prefix(selection(new Uint8Array()));
+		await p.push(0, list);
+		await p.push(list.length, Uint8Array.of(1));
+		expect(p.onError).toHaveBeenCalledOnce();
+	});
+
+	it('announces the longer deadline when pausing, before the next heartbeat is owed', async () => {
+		const p = pair(selection(new Uint8Array(1)));
+		p.close.mockImplementationOnce(() => new Promise((resolve) => setTimeout(resolve, 30000)));
+		p.attach(1);
+		const result = p.sender.start(true);
+		await vi.advanceTimersByTimeAsync(2500);
+		p.sender.pause();
+		await vi.advanceTimersByTimeAsync(5000);
+		expect(p.receiver.silence()).toBeLessThan(0);
+		p.sender.cancel();
+		expect(await result).toBe('cancelled');
+	});
+
+	it('bounds the number of short out-of-order frames as well as their total bytes', async () => {
+		const p = receive();
+		for (let i = 0; i < 4097; i++) await p.push(i + 1, Uint8Array.of(1));
+		expect(p.onError).toHaveBeenCalledOnce();
+	});
+});
+
+describe('ordered lane lifetime', () => {
+	it('seals concurrently but sends in sequence, even if the second batch finishes first', async () => {
+		const p = pair(selection(new Uint8Array(200000)));
+		const socket = new Socket();
+		const lane = socket.lane(1);
+		const seal = lane.session.sealFrameBatch;
+		const first = Promise.withResolvers<void>();
+		let calls = 0;
+		lane.session.sealFrameBatch = async (items) => {
+			const frames = await seal(items);
+			if (++calls === 1) await first.promise;
+			return frames;
+		};
+		p.sender.attach(lane);
+		const result = p.sender.start(true);
+		await vi.advanceTimersByTimeAsync(1);
+		expect(calls).toBeGreaterThan(1);
+		expect(socket.sent).toHaveLength(0);
+		first.resolve();
+		await vi.advanceTimersByTimeAsync(2000);
+		socket.sent.forEach((w, i) => expect(new DataView(w.buffer).getUint32(6)).toBe(i));
+		expect(socket.controls()).toContainEqual({ type: 'keepalive', next: 2000 });
+		p.sender.close();
+		expect(await result).toBe('cancelled');
+	});
+
+	it('keeps the session until a slow batch settles even if a later seal fails', async () => {
+		const sender = new StreamSender(selection(new Uint8Array(200000)), noop);
+		const socket = new Socket(), lane = socket.lane(1);
+		const first = Promise.withResolvers<Uint8Array[]>();
+		lane.session.sealFrameBatch = vi.fn().mockReturnValueOnce(first.promise).mockRejectedValue(new Error('seal'));
+		sender.attach(lane);
+		const result = sender.start(true);
+		await vi.advanceTimersByTimeAsync(10);
+		expect(socket.closed).toBe(true);
+		expect(lane.session.free).not.toHaveBeenCalled();
+		first.resolve([]);
+		await vi.advanceTimersByTimeAsync(10);
+		expect(lane.session.free).toHaveBeenCalledOnce();
+		sender.close();
+		expect(await result).toBe('cancelled');
+	});
+
+	it('discards an early checkpoint from a larger, abandoned transfer', async () => {
+		const storage = disk();
+		await storage.saver.acceptStream(prefix(selection(new Uint8Array(MiB))), validate, noop);
+		await storage.saver.acceptStream(new Uint8Array(80000), validate, noop);
+		await storage.saver.suspendForReconnect();
+		const p = pair(selection(Uint8Array.of(9)), storage);
+		p.attach(1);
+		await vi.advanceTimersByTimeAsync(100);
+		const result = p.sender.start(true);
+		await vi.advanceTimersByTimeAsync(300);
+		expect(await result).toBe('completed');
+		expect(await p.files.get('file-0')!.bytes()).toEqual(Uint8Array.of(9));
+	});
+
+	it('accepts a final ack on a replacement after every earlier ack was lost', async () => {
+		const p = pair(selection(new Uint8Array(100000)));
+		const first = p.attach(1);
+		first.peer.send = noop;
+		const result = p.sender.start(true);
+		await vi.advanceTimersByTimeAsync(150);
+		disconnect(first);
+		const next = p.attach(1);
+		next.host.send = noop;
+		await vi.advanceTimersByTimeAsync(150);
+		expect(p.progress.mock.lastCall![0].state).toBe('completed');
+		expect(await result).toBe('completed');
+	});
+});
+
+it('accepts a later save on a replacement with no more bytes to send', async () => {
+	const p = pair(selection(new Uint8Array(100000)));
+	p.close.mockImplementationOnce(() => new Promise((resolve) => setTimeout(resolve, 500)));
+	const first = p.attach(1);
+	const result = p.sender.start(true);
+	await vi.advanceTimersByTimeAsync(250);
+	disconnect(first);
+	const other = p.attach(1);
+	await vi.advanceTimersByTimeAsync(1000);
+	expect(payload(other.host)).toBe(0);
+	expect(other.peer.controls().at(-1)).toMatchObject({ rx: 0, saved: 1 });
+	expect(p.progress.mock.lastCall![0].state).toBe('completed');
+	expect(await result).toBe('completed');
+});
+
+it('limits sequential reads and strips the view from each batch item once sealed', async () => {
+	const items = selection(new Uint8Array(8 * MiB));
+	const read = vi.spyOn(items[0].file, 'slice');
+	const sender = new StreamSender(items, noop);
+	const host = new Socket(), lane = host.lane(1);
+	const seal = vi.spyOn(lane.session, 'sealFrameBatch');
+	sender.attach(lane);
+	const result = sender.start(true);
+	await vi.advanceTimersByTimeAsync(100);
+	const bytes = payload(host);
+	expect(bytes).toBeLessThanOrEqual(MiB);
+	expect(read.mock.calls.at(-1)![1]).toBeLessThanOrEqual(bytes + 4 * MiB);
+	for (const [batch] of seal.mock.calls) {
+		for (const frame of batch) expect(frame.plaintext.buffer.byteLength).toBe(0);
+	}
+	sender.cancel();
+	expect(await result).toBe('cancelled');
+});
+
+it('keeps the long deadline while a paused checkpoint gets a new connection', async () => {
+	const storage = disk();
+	const items = selection(new Uint8Array(100000));
+	await storage.saver.acceptStream(prefix(items), validate, noop);
+	await storage.saver.suspendForReconnect();
+	const p = pair(items, storage);
+	const old = p.attach(1);
+	const result = p.sender.start(false);
+	p.sender.pause();
+	await vi.advanceTimersByTimeAsync(5000);
+	expect(p.receiver.silence()).toBeLessThan(0);
+	disconnect(old);
+	const other = p.attach(1);
+	await vi.advanceTimersByTimeAsync(5000);
+	expect(payload(other.host)).toBe(0);
+	expect(p.receiver.silence()).toBeLessThan(0);
+	p.sender.resume();
+	await vi.advanceTimersByTimeAsync(1000);
+	expect(storage.files.size).toBe(1);
+	expect(await result).toBe('completed');
+});
+
+it('accepts a final save as the very first answer on an unused lane', async () => {
+	const p = pair(selection(new Uint8Array(100000)));
+	p.close.mockImplementationOnce(() => new Promise((resolve) => setTimeout(resolve, 500)));
+	const first = p.attach(1);
+	const peer = new Socket(), host = new Socket();
+	connect(host, peer, 40, 20000);
+	connect(peer, host, 40, 20000);
+	p.receiver.attach(peer.lane(2));
+	const result = p.sender.start(true);
+	await vi.advanceTimersByTimeAsync(250);
+	p.sender.attach(host.lane(2));
+	disconnect(first);
+	await vi.advanceTimersByTimeAsync(500);
+	expect(peer.controls()[0]).toMatchObject({ rx: 0, saved: 1 });
+	expect(p.progress.mock.lastCall![0].state).toBe('completed');
+	expect(await result).toBe('completed');
+});

@@ -33,7 +33,7 @@ use iced_rooms::RoomService;
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::sync::{oneshot, watch, Notify};
@@ -56,8 +56,8 @@ const RELAY_UNUSED_TIMEOUT: Duration = Duration::from_secs(300);
 /// then, not in steps of 10, 20, 40... packets with a round trip each. BBR keeps the window.
 const WARM_UP_MIN_RTT: Duration = Duration::from_millis(30);
 const WARM_UP_MSG_BYTES: usize = 16 * 1024;
-/// Messages in the last step. 1 + 2 + 4 + 8 + 16 of them are half a megabyte.
-const WARM_UP_LAST_STEP: u32 = 16;
+/// Messages in the last step. 1 + 2 + 4 + 8 of them are a quarter of a megabyte, on each lane.
+const WARM_UP_LAST_STEP: u32 = 8;
 const RELAY_MAX_PAIRS_PER_ROOM: usize = iced_signaling::MAX_PEERS_PER_ROOM * 4;
 /// Per IPv4 address or IPv6 /64; an IPv6 /48 gets `IPV6_SITE_SHARES` times as much.
 const RELAY_MAX_SOCKETS_PER_PREFIX: usize = 2 * RELAY_MAX_PAIRS_PER_ROOM;
@@ -78,11 +78,14 @@ enum RelayHello {
         host_token: String,
         ticket: String,
         /// The pair waits for a click of the host.
-        #[serde(default)]
         early: bool,
+        n: u32,
     },
     Peer {
         ticket: String,
+        /// The next number from which this side can derive keys for the lane. Both sides use the
+        /// larger one: a key never serves two connections.
+        n: u32,
     },
 }
 
@@ -110,6 +113,7 @@ struct Client {
     socket: WebSocket,
     prefix: IpAddr,
     rtt: Duration,
+    n: u32,
 }
 
 /// A paired client travels with its own socket count and the pair slot.
@@ -128,8 +132,12 @@ struct Pending {
 struct Registry {
     next_id: u64,
     pending: HashMap<[u8; 32], Pending>,
-    pairs: usize,
+    /// Pairs that carry files, and pairs that wait for a click. Those need a quarter as much.
+    running: usize,
+    waiting: usize,
     pairs_per_room: HashMap<String, RoomPairs>,
+    /// Dropping the sender ends the pair that was made with this ticket.
+    by_ticket: HashMap<[u8; 32], (u64, watch::Sender<()>)>,
 }
 
 static REGISTRY: LazyLock<Mutex<Registry>> = LazyLock::new(|| Mutex::new(Registry::default()));
@@ -167,13 +175,34 @@ fn parse_ticket(hex_ticket: &str) -> Option<[u8; 32]> {
 /// Holds one pair slot until dropped, on every path including a handoff
 /// that the waiting side never receives.
 struct PairGuard {
+    id: u64,
+    key: [u8; 32],
     room: RelayRoom,
     closed: watch::Receiver<()>,
+    /// One side has dialled again.
+    replaced: watch::Receiver<()>,
+    running: AtomicBool,
 }
 
 impl PairGuard {
+    /// The first files turn a waiting pair into a running one, if there is room.
+    fn run(&self, max_pairs: usize) -> bool {
+        let mut reg = registry();
+        if self.running.load(Ordering::Relaxed) {
+            return true;
+        }
+        if reg.running >= max_pairs {
+            return false;
+        }
+        reg.running += 1;
+        reg.waiting -= 1;
+        self.running.store(true, Ordering::Relaxed);
+        true
+    }
+
     /// Completes when the room expires, when its host closes it, or when the first data took too long.
-    async fn ended(&mut self, last: &AtomicU64) -> &'static str {
+    async fn ended(&self, last: &AtomicU64) -> &'static str {
+        let (mut closed, mut replaced) = (self.closed.clone(), self.replaced.clone());
         let unused = async {
             tokio::time::sleep(RELAY_UNUSED_TIMEOUT).await;
             if last.load(Ordering::Relaxed) != 0 {
@@ -181,8 +210,9 @@ impl PairGuard {
             }
         };
         tokio::select! {
-            _ = self.closed.changed() => "room_ended",
+            _ = closed.changed() => "room_ended",
             _ = tokio::time::sleep_until(self.room.expires.into()) => "room_ended",
+            _ = replaced.changed() => "replaced",
             _ = unused => "unused",
         }
     }
@@ -191,7 +221,14 @@ impl PairGuard {
 impl Drop for PairGuard {
     fn drop(&mut self) {
         let mut reg = registry();
-        reg.pairs = reg.pairs.saturating_sub(1);
+        if *self.running.get_mut() {
+            reg.running -= 1;
+        } else {
+            reg.waiting -= 1;
+        }
+        if reg.by_ticket.get(&self.key).is_some_and(|p| p.0 == self.id) {
+            reg.by_ticket.remove(&self.key);
+        }
         if let Some(pairs) = reg.pairs_per_room.get_mut(&self.room.uid) {
             pairs.count = pairs.count.saturating_sub(1);
             if pairs.count == 0 {
@@ -311,12 +348,13 @@ async fn handle_relay_socket(
     let Ok(hello) = serde_json::from_str::<RelayHello>(&hello) else {
         return reject(&state.metrics, socket, "bad_hello").await;
     };
-    let (side, ticket, room) = match hello {
+    let (side, ticket, n, room) = match hello {
         RelayHello::Host {
             room_id,
             host_token,
             ticket,
             early,
+            n,
         } => match state.rooms.verify_host(&room_id, &host_token).await {
             // Only rooms that accepted the hosted relays may carry data here.
             Ok(room) if room.explicit_relay_consent => {
@@ -328,12 +366,12 @@ async fn handle_relay_socket(
                     expires: Instant::now() + left,
                     early,
                 };
-                (Side::Host, ticket, Some(room))
+                (Side::Host, ticket, n, Some(room))
             }
             Ok(_) => return reject(&state.metrics, socket, "relay_not_allowed").await,
             Err(e) => return reject(&state.metrics, socket, host_refusal(e.code)).await,
         },
-        RelayHello::Peer { ticket } => (Side::Peer, ticket, None),
+        RelayHello::Peer { ticket, n } => (Side::Peer, ticket, n, None),
     };
     let Some(key) = parse_ticket(&ticket) else {
         return reject(&state.metrics, socket, "bad_ticket").await;
@@ -348,6 +386,7 @@ async fn handle_relay_socket(
                 socket,
                 prefix,
                 rtt,
+                n,
             };
             if let Err(Ok((client, socket_guard, pair_guard))) =
                 tx.send(Ok((client, socket_guard, pair_guard)))
@@ -382,7 +421,7 @@ async fn handle_relay_socket(
             rx.close();
             let outcome = outcome.or_else(|| rx.try_recv().ok());
             match outcome {
-                Some(Ok((other, other_guard, mut pair_guard))) if alive => {
+                Some(Ok((other, other_guard, pair_guard))) if alive => {
                     // The room may have closed after its host was verified, but before
                     // `close_room` could find this pair
                     if room_is_finished(&state.rooms, &pair_guard.room.uid).await {
@@ -391,20 +430,18 @@ async fn handle_relay_socket(
                             reject(&state.metrics, other.socket, "unauthorized")
                         );
                     } else {
-                        let paired = paired_message((prefix, rtt), (other.prefix, other.rtt));
-                        let (host, peer, peer_rtt) = match side {
-                            Side::Host => (socket, other.socket, other.rtt),
-                            Side::Peer => (other.socket, socket, rtt),
+                        let this = Client {
+                            socket,
+                            prefix,
+                            rtt,
+                            n,
                         };
-                        pipe(
-                            host,
-                            peer,
-                            peer_rtt,
-                            paired,
-                            &mut pair_guard,
-                            &state.metrics,
-                        )
-                        .await;
+                        let (host, peer) = match side {
+                            Side::Host => (this, other),
+                            Side::Peer => (other, this),
+                        };
+                        let max_pairs = state.config.relay_max_pairs;
+                        pipe(host, peer, &pair_guard, max_pairs, &state.metrics).await;
                     }
                     drop(pair_guard);
                     drop(other_guard);
@@ -446,24 +483,33 @@ fn join(
     let now = Instant::now();
     reg.pending
         .retain(|_, p| now.duration_since(p.since) < RELAY_PAIR_TIMEOUT && !p.tx.is_closed());
-    if let Some(other) = reg.pending.remove(&key) {
+    // Who dials again has lost the old connection. The other side learns that now, too.
+    reg.by_ticket.remove(&key);
+    let mut other = reg.pending.remove(&key);
+    if let Some(old) = other.take_if(|p| p.side == side) {
+        let _ = old.tx.send(Err("ticket_conflict"));
+    }
+    if let Some(other) = other {
         let refuse = |tx: oneshot::Sender<Handoff>, reason| {
             let _ = tx.send(Err(reason));
             Join::Reject(reason)
         };
-        if other.side == side {
-            return refuse(other.tx, "ticket_conflict");
-        }
         let Some(room) = room.or(other.room) else {
             return refuse(other.tx, "ticket_conflict");
         };
         let in_room = reg.pairs_per_room.get(&room.uid).map_or(0, |p| p.count);
         // People who compare a code leave half of the relay to running transfers.
-        let free = if room.early { max_pairs / 2 } else { max_pairs };
-        if reg.pairs >= free || in_room >= RELAY_MAX_PAIRS_PER_ROOM {
+        let free = if room.early { 2 } else { 4 } * max_pairs;
+        if 4 * reg.running + reg.waiting >= free || in_room >= RELAY_MAX_PAIRS_PER_ROOM {
             return refuse(other.tx, "relay_busy");
         }
-        reg.pairs += 1;
+        if room.early {
+            reg.waiting += 1;
+        } else {
+            reg.running += 1;
+        }
+        let (replace, replaced) = watch::channel(());
+        reg.by_ticket.insert(key, (other.id, replace));
         let pairs = reg
             .pairs_per_room
             .entry(room.uid.clone())
@@ -473,7 +519,15 @@ fn join(
             });
         pairs.count += 1;
         let closed = pairs.closed.subscribe();
-        return Join::Handoff(other.tx, PairGuard { room, closed });
+        let guard = PairGuard {
+            id: other.id,
+            key,
+            running: AtomicBool::new(!room.early),
+            room,
+            closed,
+            replaced,
+        };
+        return Join::Handoff(other.tx, guard);
     }
     let from_prefix = reg.pending.values().filter(|p| p.prefix == prefix).count();
     let site = ipv6_site(prefix);
@@ -511,30 +565,48 @@ fn join(
     Join::Wait(id, rx)
 }
 
-/// Tells both browsers how far each of them is from here, so that they can guess the length of the
-/// direct route. Neighbours behind one address differ only by chance.
-fn paired_message(a: (IpAddr, Duration), b: (IpAddr, Duration)) -> String {
-    if a.0 == b.0 {
-        return r#"{"paired":true}"#.into();
+/// Tells both browsers the number for their keys and how far each of them is from here, the host
+/// first, so that they can guess the length of the direct route. Neighbours behind one address
+/// differ only by chance.
+fn paired_message(n: u32, host: (IpAddr, Duration), peer: (IpAddr, Duration)) -> String {
+    if host.0 == peer.0 {
+        return format!(r#"{{"paired":true,"n":{n}}}"#);
     }
-    let (a, b) = (a.1.as_millis(), b.1.as_millis());
-    format!(r#"{{"paired":true,"rtt_ms":[{a},{b}]}}"#)
+    let (host, peer) = (host.1.as_millis(), peer.1.as_millis());
+    format!(r#"{{"paired":true,"n":{n},"rtt_ms":[{host},{peer}]}}"#)
+}
+
+/// What both directions of a pair share.
+struct Flow<'a> {
+    started: Instant,
+    /// Milliseconds after `started` of the last binary message, zero before the first.
+    last: AtomicU64,
+    metrics: &'a AppMetrics,
+    /// The receiver has read everything sent before a ping.
+    peer_pong: Notify,
+    /// Asked before the first binary message: whether the relay has room for it.
+    run: &'a (dyn Fn() -> bool + Sync),
 }
 
 /// Forward binary messages both ways until either side closes, the pair goes
 /// idle, the room ends, or a side sends anything else. A slow reader
 /// backs up into the sender's TCP window.
 async fn pipe(
-    host: WebSocket,
-    peer: WebSocket,
-    peer_rtt: Duration,
-    paired: String,
-    pair: &mut PairGuard,
+    host: Client,
+    peer: Client,
+    pair: &PairGuard,
+    max_pairs: usize,
     metrics: &AppMetrics,
 ) {
     let mut open = metrics.open_relay_pair();
-    let (mut host_tx, host_rx) = host.split();
-    let (mut peer_tx, peer_rx) = peer.split();
+    let paired = paired_message(
+        host.n.max(peer.n),
+        (host.prefix, host.rtt),
+        (peer.prefix, peer.rtt),
+    );
+    let warm_up = (pair.room.early && peer.rtt >= WARM_UP_MIN_RTT).then_some(peer.rtt);
+    let (mut host_tx, host_rx) = host.socket.split();
+    let (mut peer_tx, peer_rx) = peer.socket.split();
     let paired = Message::Text(paired.into());
     let sent = tokio::time::timeout(
         RELAY_CONTROL_DEADLINE,
@@ -549,15 +621,17 @@ async fn pipe(
         };
         return;
     }
-    // Bulk data usually flows one way. Idle means neither direction moved.
-    let started = Instant::now();
-    let last = AtomicU64::new(0);
-    let peer_pong = Notify::new();
-    let warm_up = (pair.room.early && peer_rtt >= WARM_UP_MIN_RTT).then_some(peer_rtt);
+    let flow = Flow {
+        started: Instant::now(),
+        last: AtomicU64::new(0),
+        metrics,
+        peer_pong: Notify::new(),
+        run: &|| pair.run(max_pairs),
+    };
     open.cause = tokio::select! {
-        cause = forward(host_rx, peer_tx, started, &last, metrics, &peer_pong, warm_up) => cause,
-        cause = forward(peer_rx, host_tx, started, &last, metrics, &peer_pong, None) => cause,
-        cause = pair.ended(&last) => cause,
+        cause = forward(host_rx, peer_tx, &flow, warm_up) => cause,
+        cause = forward(peer_rx, host_tx, &flow, None) => cause,
+        cause = pair.ended(&flow.last) => cause,
     };
 }
 
@@ -566,12 +640,17 @@ async fn pipe(
 async fn forward(
     mut rx: impl Stream<Item = Result<Message, axum::Error>> + Unpin,
     mut tx: impl Sink<Message> + Unpin,
-    started: Instant,
-    last: &AtomicU64,
-    metrics: &AppMetrics,
-    peer_pong: &Notify,
+    flow: &Flow<'_>,
     warm_up: Option<Duration>,
 ) -> &'static str {
+    let Flow {
+        started,
+        last,
+        metrics,
+        peer_pong,
+        run,
+    } = flow;
+    let started = *started;
     let mut ping_interval =
         tokio::time::interval_at((started + RELAY_PING_INTERVAL).into(), RELAY_PING_INTERVAL);
     ping_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -623,7 +702,11 @@ async fn forward(
             }
             msg = rx.next() => match msg {
                 Some(Ok(msg @ Message::Binary(_))) => {
-                    last.store(started.elapsed().as_millis().max(1) as u64, Ordering::Relaxed);
+                    // Bulk data usually flows one way. Idle means neither direction moved.
+                    let now = started.elapsed().as_millis().max(1) as u64;
+                    if last.swap(now, Ordering::Relaxed) == 0 && !run() {
+                        break "busy";
+                    }
                     msg
                 }
                 Some(Ok(Message::Pong(_))) if warm_up.is_none() => {
@@ -687,32 +770,33 @@ mod tests {
         IpAddr::V4(Ipv4Addr::new(192, 0, 2, last))
     }
 
+    fn flow(started: Instant, last: u64) -> Flow<'static> {
+        static METRICS: LazyLock<AppMetrics> = LazyLock::new(AppMetrics::new);
+        Flow {
+            started,
+            last: AtomicU64::new(last),
+            metrics: &METRICS,
+            peer_pong: Notify::new(),
+            run: &|| true,
+        }
+    }
+
     #[tokio::test]
     async fn a_failed_relay_write_ends_the_pair_without_another_write() {
+        let unused = flow(Instant::now(), 0);
         let rx = futures_util::stream::iter([Ok(Message::Binary(Default::default()))]);
         let tx = futures_util::sink::unfold((), |(), msg| async move {
             assert!(matches!(msg, Message::Binary(_)));
             Err::<(), _>(())
         });
         tokio::pin!(tx);
-        assert_eq!(
-            forward(
-                rx,
-                tx,
-                Instant::now(),
-                &AtomicU64::new(0),
-                &AppMetrics::new(),
-                &Notify::new(),
-                None
-            )
-            .await,
-            "write_error"
-        );
+        assert_eq!(forward(rx, tx, &unused, None).await, "write_error");
     }
 
     #[tokio::test]
     async fn a_slow_reader_gets_the_same_grace_during_a_ping() {
         let started = Instant::now() - RELAY_PING_INTERVAL;
+        let unused = flow(started, 0);
         let (done, rx) = oneshot::channel();
         let tx = futures_util::sink::unfold(Some(done), |done, msg| async move {
             if let Message::Ping(_) = msg {
@@ -727,19 +811,7 @@ mod tests {
             Ok(Message::Close(None))
         });
         tokio::pin!(rx);
-        assert_eq!(
-            forward(
-                rx,
-                tx,
-                started,
-                &AtomicU64::new(0),
-                &AppMetrics::new(),
-                &Notify::new(),
-                None
-            )
-            .await,
-            "closed"
-        );
+        assert_eq!(forward(rx, tx, &unused, None).await, "closed");
     }
 
     #[test]
@@ -756,12 +828,12 @@ mod tests {
     fn only_different_addresses_report_their_distances() {
         let ms = Duration::from_millis;
         assert_eq!(
-            paired_message((v4(1), ms(119)), (v4(2), ms(205))),
-            r#"{"paired":true,"rtt_ms":[119,205]}"#
+            paired_message(3, (v4(1), ms(119)), (v4(2), ms(205))),
+            r#"{"paired":true,"n":3,"rtt_ms":[119,205]}"#
         );
         assert_eq!(
-            paired_message((v4(1), ms(300)), (v4(1), ms(4))),
-            r#"{"paired":true}"#
+            paired_message(1, (v4(1), ms(300)), (v4(1), ms(4))),
+            r#"{"paired":true,"n":1}"#
         );
     }
 
@@ -769,20 +841,12 @@ mod tests {
     async fn a_pair_waits_longer_for_its_first_data() {
         let started = Instant::now() - RELAY_IDLE_TIMEOUT - Duration::from_secs(1);
         let idle = async |last| {
-            let last = AtomicU64::new(last);
+            let flow = flow(started, last);
             let mut sent = Vec::new();
             let rx = futures_util::stream::pending();
             tokio::time::timeout(
                 Duration::from_millis(50),
-                forward(
-                    rx,
-                    &mut sent,
-                    started,
-                    &last,
-                    &AppMetrics::new(),
-                    &Notify::new(),
-                    None,
-                ),
+                forward(rx, &mut sent, &flow, None),
             )
             .await
         };
@@ -791,34 +855,84 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn waiting_pairs_take_at_most_half_of_the_relay() {
+    async fn waiting_pairs_need_a_quarter_and_leave_half_of_the_relay() {
         let _serial = PAIR_TESTS.lock().await;
-        let taken = registry().pairs;
-        let pair = |n, early, max_pairs| {
+        let max_pairs = 2;
+        let pair = |n, early| {
             let _wait = super::join(key(n), Side::Peer, v4(n), None, max_pairs);
             let room = RelayRoom {
                 early,
                 ..room("half")
             };
-            super::join(key(n), Side::Host, v4(n + 1), Some(room), max_pairs)
+            match super::join(key(n), Side::Host, v4(n + 1), Some(room), max_pairs) {
+                Join::Handoff(_, guard) => Some(guard),
+                _ => None,
+            }
         };
-        let max_pairs = 2 * (taken + 1);
-        let Join::Handoff(_, _first) = pair(130, true, max_pairs) else {
-            panic!("half is free");
+        let mut waiting: Vec<_> = (130..134).map(|n| pair(n, true).unwrap()).collect();
+        assert!(pair(134, true).is_none(), "four times a quarter is half");
+        let running = pair(134, false).unwrap();
+        // The first files need a full place
+        assert!(waiting[0].run(max_pairs));
+        assert!(waiting[0].run(max_pairs), "only once");
+        assert!(!waiting[1].run(max_pairs));
+        assert!(pair(135, false).is_none());
+        waiting.remove(0);
+        assert!(waiting[0].run(max_pairs));
+        drop((waiting, running));
+        let left = registry();
+        assert_eq!((left.running, left.waiting), (0, 0));
+    }
+
+    #[tokio::test]
+    async fn a_relay_without_room_ends_a_pair_at_its_first_files() {
+        let files = || futures_util::stream::iter([Ok(Message::Binary(Default::default()))]);
+        let full = Flow {
+            run: &|| false,
+            ..flow(Instant::now(), 0)
         };
-        assert!(matches!(
-            pair(132, true, max_pairs),
-            Join::Reject("relay_busy")
-        ));
-        assert!(matches!(pair(134, false, max_pairs), Join::Handoff(..)));
+        let mut sent = Vec::new();
+        assert_eq!(forward(files(), &mut sent, &full, None).await, "busy");
+        assert!(matches!(sent.as_slice(), [Message::Close(_)]));
+    }
+
+    #[tokio::test]
+    async fn who_dials_again_replaces_its_old_connection() {
+        let _serial = PAIR_TESTS.lock().await;
+        // While it still waits
+        let Join::Wait(_, mut old) = join(key(140), Side::Peer, v4(140), None) else {
+            panic!("first arrival waits");
+        };
+        let Join::Wait(_, _newer) = join(key(140), Side::Peer, v4(140), None) else {
+            panic!("the newer one waits instead");
+        };
+        assert!(matches!(old.try_recv(), Ok(Err("ticket_conflict"))));
+        // And in a pair, where the other side has to dial again as well
+        let _wait = join(key(141), Side::Peer, v4(140), None);
+        let host = || join(key(141), Side::Host, v4(141), Some(room("again")));
+        let Join::Handoff(_, pair) = host() else {
+            panic!("second side pairs");
+        };
+        let Join::Wait(_, _again) = host() else {
+            panic!("its new connection waits");
+        };
+        let used = AtomicU64::new(1);
+        let ended = tokio::time::timeout(Duration::from_secs(1), pair.ended(&used)).await;
+        assert_eq!(ended, Ok("replaced"));
+        let Join::Handoff(_, next) = join(key(141), Side::Peer, v4(140), None) else {
+            panic!("both are there again");
+        };
+        // The end of the old pair does not end the new one
+        drop(pair);
+        let ended = tokio::time::timeout(Duration::from_millis(50), next.ended(&used)).await;
+        assert!(ended.is_err());
     }
 
     #[tokio::test(start_paused = true)]
     async fn a_pair_that_nobody_uses_ends_and_a_used_one_does_not() {
         let _serial = PAIR_TESTS.lock().await;
         let _wait = join(key(120), Side::Peer, v4(120), None);
-        let Join::Handoff(_, mut pair) =
-            join(key(120), Side::Host, v4(121), Some(room("nobody uses")))
+        let Join::Handoff(_, pair) = join(key(120), Side::Host, v4(121), Some(room("nobody uses")))
         else {
             panic!("second side pairs");
         };
@@ -835,26 +949,18 @@ mod tests {
     #[tokio::test]
     async fn relay_pings_and_pongs_do_not_count_as_data() {
         let started = Instant::now() - RELAY_PING_INTERVAL;
-        let last = AtomicU64::new(0);
+        let flow = flow(started, 0);
         let rx = futures_util::stream::iter([Ok(Message::Pong(Default::default()))])
             .chain(futures_util::stream::pending());
         let mut sent = Vec::new();
         let result = tokio::time::timeout(
             Duration::from_millis(50),
-            forward(
-                rx,
-                &mut sent,
-                started,
-                &last,
-                &AppMetrics::new(),
-                &Notify::new(),
-                None,
-            ),
+            forward(rx, &mut sent, &flow, None),
         )
         .await;
         assert!(result.is_err());
         assert!(matches!(sent.as_slice(), [Message::Ping(_)]));
-        assert_eq!(last.load(Ordering::Relaxed), 0);
+        assert_eq!(flow.last.load(Ordering::Relaxed), 0);
     }
 
     /// How many messages each step brings a receiver whose pongs take `pong_after`.
@@ -863,7 +969,7 @@ mod tests {
         pong_after: Duration,
         host: impl Stream<Item = Result<Message, axum::Error>> + Unpin,
     ) -> Vec<usize> {
-        let pong = Notify::new();
+        let flow = flow(Instant::now(), 0);
         let steps = Mutex::new(vec![0]);
         let used = std::cell::Cell::new(false);
         let tx = futures_util::sink::unfold((), |(), msg| {
@@ -877,7 +983,7 @@ mod tests {
                 Message::Binary(_) => used.set(true),
                 _ => steps.lock().unwrap().push(0),
             }
-            let pong = &pong;
+            let pong = &flow.peer_pong;
             async move {
                 if ping {
                     tokio::time::sleep(pong_after).await;
@@ -887,10 +993,9 @@ mod tests {
             }
         });
         tokio::pin!(tx);
-        let (last, metrics) = (AtomicU64::new(0), AppMetrics::new());
         let _ = tokio::time::timeout(
             Duration::from_millis(200),
-            forward(host, tx, Instant::now(), &last, &metrics, &pong, Some(rtt)),
+            forward(host, tx, &flow, Some(rtt)),
         )
         .await;
         let steps = steps.lock().unwrap();
@@ -901,13 +1006,13 @@ mod tests {
     async fn a_waiting_receiver_gets_a_wide_window_in_steps() {
         let (ms, idle) = (Duration::from_millis, futures_util::stream::pending);
         let steps = warm_up_steps(ms(1000), ms(0), idle()).await;
-        assert_eq!(steps, [1, 2, 4, 8, 16, 0]);
+        assert_eq!(steps, [1, 2, 4, 8, 0]);
         // A slow line gets no more than it can take
         let steps = warm_up_steps(ms(1), ms(20), idle()).await;
         assert_eq!(steps, [1, 0]);
         let files = futures_util::stream::iter([Ok(Message::Binary(Default::default()))]);
         let steps = warm_up_steps(ms(1000), ms(0), files.chain(idle())).await;
-        assert!(steps.iter().sum::<usize>() < 31);
+        assert!(steps.iter().sum::<usize>() < 15);
     }
 
     #[test]
@@ -992,23 +1097,6 @@ mod tests {
     }
 
     #[test]
-    fn rejects_the_same_side_twice() {
-        let _serial = PAIR_TESTS.blocking_lock();
-        let Join::Wait(_, _rx) = join(key(2), Side::Peer, v4(2), None) else {
-            panic!("first arrival waits");
-        };
-        assert!(matches!(
-            join(key(2), Side::Peer, v4(2), None),
-            Join::Reject("ticket_conflict")
-        ));
-        // Both peers are gone, so a host now waits alone.
-        assert!(matches!(
-            join(key(2), Side::Host, v4(2), Some(room("r"))),
-            Join::Wait(..)
-        ));
-    }
-
-    #[test]
     fn bounds_pending_sockets_per_prefix() {
         let _serial = PAIR_TESTS.blocking_lock();
         let ip = v4(3);
@@ -1087,8 +1175,7 @@ mod tests {
         let Join::Wait(_, _rx) = join(key(14), Side::Peer, v4(6), None) else {
             panic!("first arrival waits");
         };
-        let Join::Handoff(_, mut pair) = join(key(14), Side::Host, v4(6), Some(room("expired")))
-        else {
+        let Join::Handoff(_, pair) = join(key(14), Side::Host, v4(6), Some(room("expired"))) else {
             panic!("second arrival pairs");
         };
         bus.trigger_reconnect_resync();
@@ -1106,7 +1193,7 @@ mod tests {
             let Join::Wait(_, _rx) = join(key(n), first, v4(6), of(first)) else {
                 panic!("first arrival waits");
             };
-            let Join::Handoff(_, mut pair) = join(key(n), second, v4(6), of(second)) else {
+            let Join::Handoff(_, pair) = join(key(n), second, v4(6), of(second)) else {
                 panic!("second arrival pairs");
             };
             tokio::time::timeout(Duration::from_secs(2), pair.ended(&AtomicU64::new(1)))
@@ -1118,7 +1205,7 @@ mod tests {
         let Join::Wait(_, _rx) = join(key(12), Side::Peer, v4(6), None) else {
             panic!("first arrival waits");
         };
-        let Join::Handoff(_, mut pair) = join(key(12), Side::Host, v4(6), of("closing")) else {
+        let Join::Handoff(_, pair) = join(key(12), Side::Host, v4(6), of("closing")) else {
             panic!("second arrival pairs");
         };
         let Join::Wait(_, waiting) = join(key(13), Side::Host, v4(6), of("closing")) else {

@@ -99,6 +99,8 @@ impl AppMetrics {
                     "room_ended",
                     "unused",
                     "idle",
+                    "replaced",
+                    "busy",
                     "unexpected_frame",
                     "read_error",
                     "write_error",

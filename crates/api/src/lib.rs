@@ -1173,7 +1173,7 @@ mod tests {
         let addr = serve(app).await;
         let join = |hello| open_relay(addr, hello);
         let metrics = || state.metrics.render_prometheus(&Default::default(), 0);
-        let mut bad = join(serde_json::json!({"role":"peer","ticket":"private"})).await;
+        let mut bad = join(serde_json::json!({"role":"peer","ticket":"private","n":1})).await;
         bad.read_u8().await.unwrap();
         let room = state
             .rooms
@@ -1190,11 +1190,12 @@ mod tests {
         let ticket = "ab".repeat(32);
         let mut host = join(serde_json::json!({
             "role":"host", "room_id":room.room_id, "host_token":room.host_token, "ticket":ticket,
+            "early":false, "n":1,
         }))
         .await;
-        let mut peer = join(serde_json::json!({"role":"peer", "ticket":ticket})).await;
+        let mut peer = join(serde_json::json!({"role":"peer", "ticket":ticket, "n":1})).await;
         for socket in [&mut host, &mut peer] {
-            socket.read_exact(&mut [0; 17]).await.unwrap();
+            socket.read_exact(&mut [0; 23]).await.unwrap();
         }
         assert!(metrics().contains("iced_relay_open_pairs 1\n"));
         host.write_all(&[0x82, 0x83, 0, 0, 0, 0, 1, 2, 3])
@@ -1240,6 +1241,7 @@ mod tests {
             let uid = state.rooms.resolve_room_uid(&room.room_id).await.unwrap();
             let host = join(serde_json::json!({
                 "role": "host", "room_id": room.room_id, "host_token": room.host_token, "ticket": ticket,
+                "early": false, "n": 1,
             }))
             .await;
             rooms.push((iced_rooms::room_state_key(&uid), ticket, host));
@@ -1248,16 +1250,17 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(200)).await;
         let (closed_key, ticket, _host) = rooms.pop().unwrap();
         state.ephemeral.del(&closed_key).await.unwrap();
-        let mut late = join(serde_json::json!({ "role": "peer", "ticket": ticket })).await;
+        let mut late = join(serde_json::json!({ "role": "peer", "ticket": ticket, "n": 2 })).await;
         let mut answer = [0u8; 24];
         late.read_exact(&mut answer).await.unwrap();
         assert_eq!(&answer[2..], br#"{"error":"unauthorized"#);
 
         let (open_key, ticket, _host) = rooms.pop().unwrap();
-        let mut paired = join(serde_json::json!({ "role": "peer", "ticket": ticket })).await;
-        let mut answer = [0u8; 17];
+        let mut paired =
+            join(serde_json::json!({ "role": "peer", "ticket": ticket, "n": 2 })).await;
+        let mut answer = [0u8; 23];
         paired.read_exact(&mut answer).await.unwrap();
-        assert_eq!(&answer[2..], br#"{"paired":true}"#);
+        assert_eq!(&answer[2..], br#"{"paired":true,"n":2}"#);
         relay::end_pairs_of_finished_rooms(&state.rooms).await;
         assert!(
             tokio::time::timeout(Duration::from_millis(200), paired.read_u8())
