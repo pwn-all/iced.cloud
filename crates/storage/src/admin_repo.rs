@@ -1394,3 +1394,141 @@ impl AdminRepository for MemoryAdminRepository {
         Ok(version)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn old_settings_keep_their_lifetimes_and_production_requires_proof_of_work() {
+        let legacy: DynamicPowSettings = serde_json::from_value(serde_json::json!({
+            "create_link_pow_enabled":true,"create_link_pow_difficulty":16,
+            "abuse_report_pow_enabled":true,"abuse_report_pow_difficulty":18,
+            "resolve_link_pow_difficulty":22
+        }))
+        .unwrap();
+        assert_eq!(legacy.anonymous_link_lifetime_days, 1);
+        assert_eq!(legacy.registered_link_lifetime_days, 31);
+        assert_eq!(DynamicPowSettings::production_default(24), legacy);
+        assert_eq!(
+            DynamicPowSettings::production_default(0).resolve_link_pow_difficulty,
+            8
+        );
+        let mut settings = legacy;
+        settings.validate().unwrap();
+        settings.abuse_report_pow_difficulty = 23;
+        assert!(settings.validate().unwrap_err().contains("difficulty"));
+        settings.abuse_report_pow_difficulty = 8;
+        settings.registered_link_lifetime_days = 3651;
+        assert!(settings.validate().unwrap_err().contains("lifetime"));
+        settings.registered_link_lifetime_days = 3650;
+        settings.validate().unwrap();
+    }
+
+    #[tokio::test]
+    async fn stale_broadcast_cannot_replace_the_latest_saved_settings() {
+        let repo = MemoryAdminRepository::new();
+        assert!(repo.get_pow_settings().await.unwrap().is_none());
+        let old = DynamicPowSettings::production_default(16);
+        let new = DynamicPowSettings::production_default(20);
+        repo.save_pow_settings(old).await.unwrap();
+        let initial = repo.get_pow_settings_versioned().await.unwrap().unwrap();
+        let live = RuntimePowSettings::new_versioned(initial.settings, initial.version);
+        let version = repo.save_pow_settings_versioned(new).await.unwrap();
+        assert!(version > initial.version);
+        assert_eq!(repo.get_pow_settings().await.unwrap(), Some(new));
+        assert!(live.update_if_newer(new, version));
+        assert!(!live.update_if_newer(old, version));
+        assert!(!live.update_if_newer(old, initial.version));
+        let current = live.versioned_snapshot();
+        assert_eq!(current.settings, new);
+        assert_eq!(current.version, version);
+    }
+
+    #[tokio::test]
+    async fn search_matches_one_report_but_counts_whole_groups_before_pagination() {
+        let repo = MemoryAdminRepository::new();
+        let now = Utc::now();
+        let record = |resource: &str, status: &str, category: &str, text: &str| AbuseReportRecord {
+            id: Uuid::new_v4(),
+            resource_type: "room".into(),
+            resource_id: resource.into(),
+            category: category.into(),
+            details: text.into(),
+            status: status.into(),
+            moderator_notes: String::new(),
+            created_at: now,
+            updated_at: now,
+            link_status: None,
+            link_reputation_verdict: None,
+        };
+        let open = record("AbCd123", "open", "spam", "phoney address");
+        let id = open.id;
+        repo.seed_report(open).await;
+        repo.seed_report(record("AbCd123", "dismissed", "other", "wrong PIN"))
+            .await;
+        repo.seed_report(record("AbCd124", "actioned", "spam", "wrong pin"))
+            .await;
+        repo.seed_report(record("AbCd125", "reviewing", "spam", "other"))
+            .await;
+        repo.seed_report(record("AbCd126", "dismissed", "other", "closed"))
+            .await;
+        let mut filter = AbuseReportFilter {
+            search_query: Some("Pin".into()),
+            category: Some("spam".into()),
+            limit: 1,
+            ..Default::default()
+        };
+        let page = repo.list_abuse_groups(&filter).await.unwrap();
+        assert_eq!(page.total, 1);
+        assert_eq!(page.groups[0].resource_id, "AbCd124");
+        assert_eq!(page.counts.total_raw_reports, 5);
+        assert_eq!(page.counts.total, 4);
+        assert_eq!(
+            (
+                page.counts.actioned,
+                page.counts.reviewing,
+                page.counts.open,
+                page.counts.dismissed
+            ),
+            (1, 1, 1, 1)
+        );
+        filter.category = None;
+        filter.resource_id = Some("AbCd123".into());
+        let page = repo.list_abuse_groups(&filter).await.unwrap();
+        assert_eq!(page.groups[0].group_status, "open");
+        assert_eq!(page.groups[0].total_reports, 2);
+        assert_eq!(page.groups[0].unique_reporters, 1);
+        assert_eq!(
+            repo.get_abuse_report(id).await.unwrap().unwrap().details,
+            "phoney address"
+        );
+        assert_eq!(
+            repo.delete_resource_reports("room", "AbCd123")
+                .await
+                .unwrap(),
+            2
+        );
+        assert!(repo.get_abuse_report(id).await.unwrap().is_none());
+        assert_eq!(
+            repo.list_abuse_groups(&filter).await.unwrap().counts.total,
+            3
+        );
+    }
+
+    #[test]
+    fn admin_config_diagnostics_hide_the_password_and_url_material() {
+        let cfg = AdminPanelConfig {
+            url_hash_digest: vec![11; 32],
+            password_salt: vec![22; 32],
+            password_hash: vec![33; 32],
+            pbkdf2_iterations: 310000,
+            created_at: Utc::now(),
+        };
+        let log = format!("{cfg:?}");
+        assert!(log.contains("310000"));
+        for field in [cfg.url_hash_digest, cfg.password_hash, cfg.password_salt] {
+            assert!(!log.contains(&format!("{field:?}")));
+        }
+    }
+}
