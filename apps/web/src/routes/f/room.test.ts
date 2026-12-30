@@ -1149,8 +1149,8 @@ describe('sending over the relay', () => {
 		await expectReleased();
 	});
 
-	it('shows a sustained outage, clears it on recovery and ends after ten minutes offline', async () => {
-		const { lanes } = await sendingStream();
+	it('clears an outage on recovery and gives an answering receiver ten minutes to return', async () => {
+		const { ws, lanes } = await sendingStream();
 		for (const l of lanes) l.close();
 		await vi.advanceTimersByTimeAsync(2999);
 		expect(text()).not.toContain('Connection lost');
@@ -1159,6 +1159,8 @@ describe('sending over the relay', () => {
 		const back = await pair(lanes.find((l) => !l.readyState)!);
 		expect(text()).not.toContain('Connection lost');
 		expect(back.data[0].at).toBe(0);
+		await overRelay(back, { type: 'ack', at: back.data[0].bytes.length, win: 4096, rx: 1, saved: 0 });
+		await ws.receive({ type: 'peer_disconnected', peer_id: 'p1' });
 		back.close();
 		await vi.advanceTimersByTimeAsync(599000);
 		expect(button('Pause')).toBeDefined();
