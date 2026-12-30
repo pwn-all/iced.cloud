@@ -283,15 +283,15 @@ describe('receiver ICE', () => {
 		expect(ws.last('rtc_answer')).toMatchObject({ lane_id: 1, lane_incarnation: 2 });
 	});
 
-	it('keeps queued ICE for a later offer through a failed lane and accepts untagged ICE for the current one', async () => {
+	it('keeps queued ICE for a later offer through a failed lane', async () => {
 		const { ws } = await receiving();
 		await ws.receive(ice(1, 1, 2), offer(1));
 		const first = lastRoom();
 		expect(first.candidates).toEqual([]);
 		first.connectionState = 'failed';
 		first.onconnectionstatechange!();
-		await ws.receive(offer(1, 2), { ...ice(2, 1), lane_incarnation: undefined });
-		expect(lastRoom().candidates).toEqual([candidate(1), candidate(2)]);
+		await ws.receive(offer(1, 2));
+		expect(lastRoom().candidates).toEqual([candidate(1)]);
 	});
 
 	it('buffers only the first 256 candidates for the selected attempt and accepts live ICE after the offer', async () => {

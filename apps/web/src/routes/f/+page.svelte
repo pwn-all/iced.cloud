@@ -1359,18 +1359,12 @@
 			}
 			case 'rtc_answer': {
 				const fromPeer = String(msg.from_peer_id);
-				const expectedAttempt = hostActiveAttempt.get(fromPeer);
-				if (typeof msg.attempt_id === 'number' && expectedAttempt !== undefined && msg.attempt_id !== expectedAttempt) {
+				if (msg.attempt_id !== hostActiveAttempt.get(fromPeer)) {
 					break;
 				}
-				const laneId = typeof msg.lane_id === 'number' ? msg.lane_id : 0;
+				const laneId = msg.lane_id as number;
 				if (laneId > 0) {
-					const expectedInc = hostLaneIncarnations.get(fromPeer)?.get(laneId);
-					if (
-						typeof msg.lane_incarnation === 'number' &&
-						expectedInc !== undefined &&
-						msg.lane_incarnation !== expectedInc
-					) {
+					if (msg.lane_incarnation !== hostLaneIncarnations.get(fromPeer)?.get(laneId)) {
 						break;
 					}
 					const lanePc = hostLanePcs.get(fromPeer)?.get(laneId);
@@ -1410,18 +1404,12 @@
 			}
 			case 'rtc_ice_candidate': {
 				const fromPeer = String(msg.from_peer_id);
-				const expectedAttempt = hostActiveAttempt.get(fromPeer);
-				if (typeof msg.attempt_id === 'number' && expectedAttempt !== undefined && msg.attempt_id !== expectedAttempt) {
+				if (msg.attempt_id !== hostActiveAttempt.get(fromPeer)) {
 					break;
 				}
-				const laneId = typeof msg.lane_id === 'number' ? msg.lane_id : 0;
+				const laneId = msg.lane_id as number;
 				if (laneId > 0) {
-					const expectedInc = hostLaneIncarnations.get(fromPeer)?.get(laneId);
-					if (
-						typeof msg.lane_incarnation === 'number' &&
-						expectedInc !== undefined &&
-						msg.lane_incarnation !== expectedInc
-					) {
+					if (msg.lane_incarnation !== hostLaneIncarnations.get(fromPeer)?.get(laneId)) {
 						break;
 					}
 					const lanePc = hostLanePcs.get(fromPeer)?.get(laneId);
@@ -3020,16 +3008,9 @@
 							}
 							endRejectedReceiver();
 						} else if (msg.type === 'rtc_offer') {
-							const laneId = typeof msg.lane_id === 'number' ? msg.lane_id : 0;
-							const laneIncarnation =
-								typeof msg.lane_incarnation === 'number' && msg.lane_incarnation >= 1
-									? msg.lane_incarnation
-									: 1;
-							const includeTcpTurn = msg.stage === 'turn_tls' || msg.stage === 'turn';
-							const attemptId =
-								typeof msg.attempt_id === 'number'
-									? msg.attempt_id
-									: (receiverActiveAttempt ?? 0) + 1;
+							const laneId = msg.lane_id;
+							const includeTcpTurn = msg.stage === 'turn_tls';
+							const attemptId = msg.attempt_id;
 							if (includeTcpTurn) receiverTurnAvailable = true;
 							if (laneId > 0 && receiverActiveAttempt !== null && attemptId !== receiverActiveAttempt) {
 								return;
@@ -3039,7 +3020,7 @@
 							if (laneId > 0) {
 								await handleReceiverParallelLaneOffer(
 									laneId,
-									laneIncarnation,
+									msg.lane_incarnation,
 									includeTcpTurn,
 									attemptId,
 									String(msg.sdp),
@@ -3061,19 +3042,15 @@
 							}
 						} else if (msg.type === 'rtc_ice_candidate' && msg.candidate) {
 							const cand = msg.candidate as RTCIceCandidateInit;
-							const laneId = typeof msg.lane_id === 'number' ? msg.lane_id : 0;
-							const attemptId =
-								typeof msg.attempt_id === 'number'
-									? msg.attempt_id
-									: (receiverActiveAttempt ?? 0);
+							const laneId = msg.lane_id;
+							const attemptId = msg.attempt_id;
 							if (laneId > 0) {
 								if (receiverActiveAttempt !== null && attemptId !== receiverActiveAttempt) {
 									return;
 								}
 								// A replacement can gather ICE before its offer reaches us.
 								const current = receiverLaneIncarnations.get(laneId) ?? 0;
-								const incarnation = typeof msg.lane_incarnation === 'number'
-									? msg.lane_incarnation : current || 1;
+								const incarnation = msg.lane_incarnation;
 								const lanePc = receiverLanePcs.get(laneId);
 								if (incarnation === current && lanePc?.remoteDescription) {
 									await lanePc.addIceCandidate(cand).catch(() => {});

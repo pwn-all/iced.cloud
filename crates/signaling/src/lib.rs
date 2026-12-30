@@ -52,6 +52,13 @@ pub enum PeerAuthStage {
     Rejected,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OfferStage {
+    Auto,
+    TurnTls,
+}
+
 /// Messages sent from client -> signaling server.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -99,35 +106,28 @@ pub enum ClientSignal {
     RtcOffer {
         to_peer_id: String,
         sdp: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        stage: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        attempt_id: Option<u32>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        lane_id: Option<u16>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stage: OfferStage,
+        attempt_id: u32,
+        lane_id: u16,
+        #[serde(skip_serializing_if = "Option::is_none")]
         lane_incarnation: Option<u32>,
     },
     /// WebRTC SDP Answer (STRICTLY gated on `PeerAuthStage::Approved`)
     RtcAnswer {
         to_peer_id: String,
         sdp: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        attempt_id: Option<u32>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        lane_id: Option<u16>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        attempt_id: u32,
+        lane_id: u16,
+        #[serde(skip_serializing_if = "Option::is_none")]
         lane_incarnation: Option<u32>,
     },
     /// WebRTC ICE Candidate (STRICTLY gated on `PeerAuthStage::Approved`)
     RtcIceCandidate {
         to_peer_id: String,
         candidate: serde_json::Value,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        attempt_id: Option<u32>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        lane_id: Option<u16>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        attempt_id: u32,
+        lane_id: u16,
+        #[serde(skip_serializing_if = "Option::is_none")]
         lane_incarnation: Option<u32>,
     },
     Ping,
@@ -182,33 +182,26 @@ pub enum ServerSignal {
     RtcOffer {
         from_peer_id: String,
         sdp: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        stage: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        attempt_id: Option<u32>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        lane_id: Option<u16>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stage: OfferStage,
+        attempt_id: u32,
+        lane_id: u16,
+        #[serde(skip_serializing_if = "Option::is_none")]
         lane_incarnation: Option<u32>,
     },
     RtcAnswer {
         from_peer_id: String,
         sdp: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        attempt_id: Option<u32>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        lane_id: Option<u16>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        attempt_id: u32,
+        lane_id: u16,
+        #[serde(skip_serializing_if = "Option::is_none")]
         lane_incarnation: Option<u32>,
     },
     RtcIceCandidate {
         from_peer_id: String,
         candidate: serde_json::Value,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        attempt_id: Option<u32>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        lane_id: Option<u16>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        attempt_id: u32,
+        lane_id: u16,
+        #[serde(skip_serializing_if = "Option::is_none")]
         lane_incarnation: Option<u32>,
     },
     RoomFrozen {
@@ -385,6 +378,16 @@ pub struct SignalingMetricsSnapshot {
     pub room_closures: u64,
     pub bus_resyncs: u64,
     pub bus_reconnects: u64,
+}
+
+fn validate_lane(lane_id: u16, incarnation: Option<u32>) -> Result<(), ApiError> {
+    if lane_id > MAX_PARALLEL_LANE_ID || (lane_id != 0 && !matches!(incarnation, Some(1..))) {
+        return Err(ApiError::new(
+            ErrorCode::BadRequest,
+            "Invalid lane or incarnation.",
+        ));
+    }
+    Ok(())
 }
 
 fn is_critical_signal(sig: &ServerSignal) -> bool {
@@ -1336,11 +1339,9 @@ impl SignalingHub {
     fn retry_host_checks(signal: &ClientSignal) -> HostCheckRetry {
         // The host sends these once. After dispatch a failed write may already have reached the peer.
         match signal {
-            ClientSignal::RtcOffer {
-                lane_id: None | Some(0),
-                ..
+            ClientSignal::RtcOffer { lane_id: 0, .. } | ClientSignal::CryptoServerHello { .. } => {
+                HostCheckRetry::Bounded
             }
-            | ClientSignal::CryptoServerHello { .. } => HostCheckRetry::Bounded,
             ClientSignal::HostRejectPeer { .. } => HostCheckRetry::AfterFirstRead,
             _ => HostCheckRetry::Never,
         }
@@ -1949,22 +1950,7 @@ impl SignalingHub {
         {
             let (lease, peer) =
                 Self::verify_host_generation(retry, host_generation, read, |_| async {
-                    if let Some(ref s) = stage {
-                        if !matches!(s.as_str(), "lan" | "p2p" | "turn" | "auto" | "turn_tls") {
-                            return Err(ApiError::new(
-                                ErrorCode::BadRequest,
-                                "Invalid connection stage.",
-                            ));
-                        }
-                    }
-                    if let Some(lid) = lane_id {
-                        if lid > MAX_PARALLEL_LANE_ID {
-                            return Err(ApiError::new(
-                                ErrorCode::BadRequest,
-                                "Invalid parallel lane identifier.",
-                            ));
-                        }
-                    }
+                    validate_lane(lane_id, lane_incarnation)?;
                     self.verify_approved_peer(room_uid, &to_peer_id).await
                 })
                 .await?;
@@ -2165,35 +2151,6 @@ impl SignalingHub {
                 self.remove_local_peer(room_uid, &peer_id).await;
                 Ok(())
             }
-            ClientSignal::RtcAnswer {
-                to_peer_id,
-                sdp,
-                attempt_id,
-                lane_id,
-                lane_incarnation,
-            } => {
-                if let Some(lid) = lane_id {
-                    if lid > MAX_PARALLEL_LANE_ID {
-                        return Err(ApiError::new(
-                            ErrorCode::BadRequest,
-                            "Invalid parallel lane identifier.",
-                        ));
-                    }
-                }
-                let peer = self.verify_approved_peer(room_uid, &to_peer_id).await?;
-                self.route_to_peer(
-                    room_uid,
-                    &peer,
-                    ServerSignal::RtcAnswer {
-                        from_peer_id: lease.host_peer_id,
-                        sdp,
-                        attempt_id,
-                        lane_id,
-                        lane_incarnation,
-                    },
-                )
-                .await
-            }
             ClientSignal::RtcIceCandidate {
                 to_peer_id,
                 candidate,
@@ -2201,14 +2158,7 @@ impl SignalingHub {
                 lane_id,
                 lane_incarnation,
             } => {
-                if let Some(lid) = lane_id {
-                    if lid > MAX_PARALLEL_LANE_ID {
-                        return Err(ApiError::new(
-                            ErrorCode::BadRequest,
-                            "Invalid parallel lane identifier.",
-                        ));
-                    }
-                }
+                validate_lane(lane_id, lane_incarnation)?;
                 let peer = self.verify_approved_peer(room_uid, &to_peer_id).await?;
                 self.route_to_peer(
                     room_uid,
@@ -2240,14 +2190,25 @@ impl SignalingHub {
         // Verify authoritative room state is still active on every peer signal (R7).
         let _room = self.room_service.load_active_room_by_uid(room_uid).await?;
         // A late candidate or secondary answer must not tear down the primary channel.
-        let optional = matches!(
-            signal,
-            ClientSignal::RtcIceCandidate { .. }
-                | ClientSignal::RtcAnswer {
-                    lane_id: Some(1..=MAX_PARALLEL_LANE_ID),
-                    ..
-                }
-        );
+        let optional = match &signal {
+            ClientSignal::RtcIceCandidate {
+                lane_id,
+                lane_incarnation,
+                ..
+            } => {
+                validate_lane(*lane_id, *lane_incarnation)?;
+                true
+            }
+            ClientSignal::RtcAnswer {
+                lane_id,
+                lane_incarnation,
+                ..
+            } => {
+                validate_lane(*lane_id, *lane_incarnation)?;
+                *lane_id != 0
+            }
+            _ => false,
+        };
         let Some(host_lease) = self.room_service.get_host_lease(room_uid).await? else {
             if optional {
                 return self.verify_peer_is_approved(room_uid, peer_id).await;
@@ -2354,37 +2315,6 @@ impl SignalingHub {
                 Ok(())
             }
             // STRICT SECURITY GATE: SDP and ICE candidates are FORBIDDEN before Host approval!
-            ClientSignal::RtcOffer {
-                sdp,
-                stage,
-                attempt_id,
-                lane_id,
-                lane_incarnation,
-                ..
-            } => {
-                if let Some(lid) = lane_id {
-                    if lid > MAX_PARALLEL_LANE_ID {
-                        return Err(ApiError::new(
-                            ErrorCode::BadRequest,
-                            "Invalid parallel lane identifier.",
-                        ));
-                    }
-                }
-                self.verify_peer_is_approved(room_uid, peer_id).await?;
-                self.route_to_host(
-                    room_uid,
-                    &host_lease,
-                    ServerSignal::RtcOffer {
-                        from_peer_id: peer_id.to_string(),
-                        sdp,
-                        stage,
-                        attempt_id,
-                        lane_id,
-                        lane_incarnation,
-                    },
-                )
-                .await
-            }
             ClientSignal::RtcAnswer {
                 sdp,
                 attempt_id,
@@ -2392,14 +2322,6 @@ impl SignalingHub {
                 lane_incarnation,
                 ..
             } => {
-                if let Some(lid) = lane_id {
-                    if lid > MAX_PARALLEL_LANE_ID {
-                        return Err(ApiError::new(
-                            ErrorCode::BadRequest,
-                            "Invalid parallel lane identifier.",
-                        ));
-                    }
-                }
                 self.verify_peer_is_approved(room_uid, peer_id).await?;
                 self.route_to_host(
                     room_uid,
@@ -2421,14 +2343,6 @@ impl SignalingHub {
                 lane_incarnation,
                 ..
             } => {
-                if let Some(lid) = lane_id {
-                    if lid > MAX_PARALLEL_LANE_ID {
-                        return Err(ApiError::new(
-                            ErrorCode::BadRequest,
-                            "Invalid parallel lane identifier.",
-                        ));
-                    }
-                }
                 self.verify_peer_is_approved(room_uid, peer_id).await?;
                 self.route_to_host(
                     room_uid,
@@ -2859,17 +2773,16 @@ mod tests {
             ServerSignal::PeerJoined { .. }
         ));
 
-        // Attempt to send SDP offer BEFORE auth & host approval -> FORBIDDEN!
+        // Attempt to send SDP answer BEFORE auth & host approval -> FORBIDDEN!
         let err = hub
             .handle_peer_signal(
                 &room_uid,
                 &peer_id,
-                ClientSignal::RtcOffer {
+                ClientSignal::RtcAnswer {
                     to_peer_id: room.host_peer_id.clone(),
                     sdp: "v=0...".into(),
-                    stage: Some("lan".into()),
-                    attempt_id: Some(1),
-                    lane_id: None,
+                    attempt_id: 1,
+                    lane_id: 0,
                     lane_incarnation: None,
                 },
             )
@@ -2911,8 +2824,8 @@ mod tests {
                 ClientSignal::RtcIceCandidate {
                     to_peer_id: room.host_peer_id.clone(),
                     candidate: serde_json::json!({"candidate": "host"}),
-                    attempt_id: Some(1),
-                    lane_id: None,
+                    attempt_id: 1,
+                    lane_id: 0,
                     lane_incarnation: None,
                 },
             )
@@ -2939,12 +2852,11 @@ mod tests {
             .handle_peer_signal(
                 &room_uid,
                 &peer_id,
-                ClientSignal::RtcOffer {
+                ClientSignal::RtcAnswer {
                     to_peer_id: room.host_peer_id.clone(),
                     sdp: "v=0...".into(),
-                    stage: Some("lan".into()),
-                    attempt_id: Some(1),
-                    lane_id: None,
+                    attempt_id: 1,
+                    lane_id: 0,
                     lane_incarnation: None,
                 },
             )
@@ -2974,8 +2886,8 @@ mod tests {
                 ClientSignal::RtcIceCandidate {
                     to_peer_id: room.host_peer_id.clone(),
                     candidate: serde_json::json!({"candidate": "srflx"}),
-                    attempt_id: Some(2),
-                    lane_id: None,
+                    attempt_id: 2,
+                    lane_id: 0,
                     lane_incarnation: None,
                 },
             )
@@ -3150,28 +3062,27 @@ mod tests {
         assert!(matches!(p1_approved, ServerSignal::PeerApproved { .. }));
         let _ = host_rx.recv().await; // Host echo of PeerApproved
 
-        // Cross-replica WebRTC SDP Offer (Peer 1 on API B -> Host on API A)
+        // Cross-replica WebRTC SDP Answer (Peer 1 on API B -> Host on API A)
         hub_b
             .handle_peer_signal(
                 &room_uid,
                 &reg_p1.peer_id,
-                ClientSignal::RtcOffer {
+                ClientSignal::RtcAnswer {
                     to_peer_id: room.host_peer_id.clone(),
                     sdp: "v=0-cross-replica".into(),
-                    stage: Some("lan".into()),
-                    attempt_id: Some(1),
-                    lane_id: None,
+                    attempt_id: 1,
+                    lane_id: 0,
                     lane_incarnation: None,
                 },
             )
             .await
             .unwrap();
-        let offer = tokio::time::timeout(Duration::from_secs(2), host_rx.recv())
+        let answer = tokio::time::timeout(Duration::from_secs(2), host_rx.recv())
             .await
             .unwrap()
             .unwrap();
         assert!(
-            matches!(offer, ServerSignal::RtcOffer { ref sdp, .. } if sdp == "v=0-cross-replica")
+            matches!(answer, ServerSignal::RtcAnswer { ref sdp, .. } if sdp == "v=0-cross-replica")
         );
 
         // 4. Unapproved Peer 2 joins on API B, then API C rotates invitation!
@@ -3740,8 +3651,8 @@ mod tests {
         ClientSignal::RtcIceCandidate {
             to_peer_id: peer_id.into(),
             candidate: serde_json::json!({"candidate": "host"}),
-            attempt_id: Some(1),
-            lane_id: None,
+            attempt_id: 1,
+            lane_id: 0,
             lane_incarnation: None,
         }
     }
@@ -3764,8 +3675,8 @@ mod tests {
         let ice = ServerSignal::RtcIceCandidate {
             from_peer_id: id,
             candidate: serde_json::json!({}),
-            attempt_id: None,
-            lane_id: None,
+            attempt_id: 1,
+            lane_id: 0,
             lane_incarnation: None,
         };
         peer.route_to_host(&room.uid, &lease, ice.clone())
@@ -4030,15 +3941,8 @@ mod tests {
         let cluster = TwoReplicas::start().await;
         let room = cluster.host_room().await;
         let lease = cluster.rooms.get_host_lease(&room.uid).await.unwrap();
-        for lane_id in [None, Some(0), Some(1)] {
-            let offer = ClientSignal::RtcOffer {
-                to_peer_id: "peer".into(),
-                sdp: "v=0".into(),
-                stage: None,
-                attempt_id: None,
-                lane_id,
-                lane_incarnation: None,
-            };
+        for lane_id in [0, 1] {
+            let [offer, ..] = lane_signals("peer", lane_id);
             let mut reads = [
                 Err(ApiError::new(ErrorCode::ServiceUnavailable, "timeout")),
                 Ok(lease.clone()),
@@ -4051,7 +3955,7 @@ mod tests {
                 |_| async { Ok(()) },
             )
             .await;
-            if lane_id == Some(1) {
+            if lane_id == 1 {
                 assert_eq!(result.unwrap_err().code, ErrorCode::ServiceUnavailable);
             } else {
                 assert_eq!(Some(result.unwrap().0), lease);
@@ -4621,16 +4525,15 @@ mod tests {
         }
     }
 
-    fn lane_signals(to: &str, lane: u16) -> [ClientSignal; 3] {
+    fn lane_signals(to: &str, lane_id: u16) -> [ClientSignal; 3] {
         let to_peer_id = to.to_owned();
-        let attempt_id = Some(21);
-        let lane_id = Some(lane);
-        let lane_incarnation = Some(4);
+        let attempt_id = 21;
+        let lane_incarnation = (lane_id != 0).then_some(4);
         [
             ClientSignal::RtcOffer {
                 to_peer_id: to_peer_id.clone(),
                 sdp: "offer".into(),
-                stage: Some("turn_tls".into()),
+                stage: OfferStage::TurnTls,
                 attempt_id,
                 lane_id,
                 lane_incarnation,
@@ -4650,6 +4553,28 @@ mod tests {
                 lane_incarnation,
             },
         ]
+    }
+
+    #[test]
+    fn rtc_signals_require_explicit_attempt_and_lane() {
+        for signal in lane_signals("peer", 0) {
+            for field in ["attempt_id", "lane_id"] {
+                let mut wire = serde_json::to_value(&signal).unwrap();
+                wire.as_object_mut().unwrap().remove(field);
+                assert!(serde_json::from_value::<ClientSignal>(wire).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn rtc_offer_requires_a_current_stage() {
+        let mut wire = serde_json::to_value(&lane_signals("peer", 0)[0]).unwrap();
+        for stage in ["lan", "turn", "p2p", "unknown"] {
+            wire["stage"] = stage.into();
+            assert!(serde_json::from_value::<ClientSignal>(wire.clone()).is_err());
+        }
+        wire.as_object_mut().unwrap().remove("stage");
+        assert!(serde_json::from_value::<ClientSignal>(wire).is_err());
     }
 
     #[tokio::test]
@@ -4680,14 +4605,6 @@ mod tests {
             {
             }
         }
-        let mut invalid_stage = lane_signals(&peer, 1)[0].clone();
-        if let ClientSignal::RtcOffer { stage, .. } = &mut invalid_stage {
-            *stage = Some("unknown".into());
-        }
-        assert_eq!(
-            c.host_sends(&room, invalid_stage).await.unwrap_err().code,
-            ErrorCode::BadRequest
-        );
         assert_eq!(
             c.host_sends(&room, candidate("absent"))
                 .await
@@ -4710,10 +4627,27 @@ mod tests {
                         .await
                 }
             };
-            for signal in lane_signals(to, 9) {
-                assert_eq!(send(signal).await.unwrap_err().code, ErrorCode::BadRequest);
-            }
-            for signal in lane_signals(to, 8) {
+            let [offer, answer, ice] = lane_signals(to, 8);
+            let (sdp, forbidden, kind) = if from_host {
+                (offer, answer, "rtc_offer")
+            } else {
+                (answer, offer, "rtc_answer")
+            };
+            assert_eq!(
+                send(forbidden).await.unwrap_err().code,
+                ErrorCode::Forbidden
+            );
+            for signal in [sdp, ice] {
+                for (field, value) in [
+                    ("lane_id", 9.into()),
+                    ("lane_incarnation", 0.into()),
+                    ("lane_incarnation", serde_json::Value::Null),
+                ] {
+                    let mut wire = serde_json::to_value(&signal).unwrap();
+                    wire[field] = value;
+                    let invalid = serde_json::from_value(wire).unwrap();
+                    assert_eq!(send(invalid).await.unwrap_err().code, ErrorCode::BadRequest);
+                }
                 send(signal).await.unwrap();
             }
             let queue = if from_host {
@@ -4721,7 +4655,7 @@ mod tests {
             } else {
                 &mut room.host_rx
             };
-            for kind in ["rtc_offer", "rtc_answer", "rtc_ice_candidate"] {
+            for kind in [kind, "rtc_ice_candidate"] {
                 let wire = serde_json::to_value(next(queue).await).unwrap();
                 assert_eq!(wire["type"], kind);
                 assert_eq!(wire["from_peer_id"], from.as_str());

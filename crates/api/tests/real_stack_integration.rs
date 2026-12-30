@@ -605,30 +605,29 @@ async fn real_valkey_postgres_multi_replica_a_b_c_signaling_cas_rotation_pow_syn
         Some(2)
     );
 
-    // Peer 1 (API B) sends WebRTC Offer -> automatically routes to Host's NEW replica (API C)!
+    // Peer 1 (API B) sends WebRTC Answer -> automatically routes to Host's NEW replica (API C)!
     api_b
         .signaling
         .handle_peer_signal(
             &reg_p1.room_uid,
             &reg_p1.peer_id,
-            iced_signaling::ClientSignal::RtcOffer {
+            iced_signaling::ClientSignal::RtcAnswer {
                 to_peer_id: room.host_peer_id.clone(),
                 sdp: "v=0-routed-to-api-c".into(),
-                stage: Some("lan".into()),
-                attempt_id: Some(1),
-                lane_id: None,
+                attempt_id: 1,
+                lane_id: 0,
                 lane_incarnation: None,
             },
         )
         .await
         .unwrap();
-    let offer_on_c = tokio::time::timeout(std::time::Duration::from_secs(3), host_c_rx.recv())
+    let answer_on_c = tokio::time::timeout(std::time::Duration::from_secs(3), host_c_rx.recv())
         .await
         .unwrap()
         .unwrap();
     assert!(matches!(
-        offer_on_c,
-        iced_signaling::ServerSignal::RtcOffer { ref sdp, .. } if sdp == "v=0-routed-to-api-c"
+        answer_on_c,
+        iced_signaling::ServerSignal::RtcAnswer { ref sdp, .. } if sdp == "v=0-routed-to-api-c"
     ));
 
     // 5. Unapproved Peer 2 joins on API A, then API B rotates invitation ->

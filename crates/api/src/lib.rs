@@ -1045,7 +1045,7 @@ mod tests {
         send_text(
             &mut connecting,
             serde_json::json!({
-                "type": "rtc_answer", "to_peer_id": room.host_peer_id, "sdp": "answer", "lane_id": 0
+                "type": "rtc_answer", "to_peer_id": room.host_peer_id, "sdp": "answer", "attempt_id": 1, "lane_id": 0
             }),
         )
         .await;
@@ -1072,8 +1072,8 @@ mod tests {
         let ice = iced_signaling::ClientSignal::RtcIceCandidate {
             to_peer_id: room.host_peer_id.clone(),
             candidate: serde_json::json!({"candidate": "late"}),
-            attempt_id: Some(1),
-            lane_id: None,
+            attempt_id: 1,
+            lane_id: 0,
             lane_incarnation: None,
         };
         state
@@ -1085,9 +1085,9 @@ mod tests {
         let answer = |lane| iced_signaling::ClientSignal::RtcAnswer {
             to_peer_id: room.host_peer_id.clone(),
             sdp: "answer".into(),
-            attempt_id: Some(1),
-            lane_id: Some(lane),
-            lane_incarnation: None,
+            attempt_id: 1,
+            lane_id: lane,
+            lane_incarnation: (lane != 0).then_some(1),
         };
         let send = |lane| {
             state

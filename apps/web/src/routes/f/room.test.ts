@@ -134,7 +134,7 @@ describe('host approval', () => {
 		await authenticate(ws);
 		ws.confirmApprovals = false;
 		await click('Send files');
-		await ws.receive({ type: 'rtc_answer', from_peer_id: 'p1', sdp: 'v=0', attempt_id: 1 });
+		await ws.receive({ type: 'rtc_answer', from_peer_id: 'p1', sdp: 'v=0', attempt_id: 1, lane_id: 0 });
 		await vi.advanceTimersByTimeAsync(11_000);
 		expect(ws.types().filter((type) => type === 'host_approve_peer')).toHaveLength(1);
 	});
@@ -900,7 +900,7 @@ describe('control lane over the relay', () => {
 	it('moves a large transfer to the relay, but only once the route is known to be long', async () => {
 		const { ws, pc, relay } = await approved(0.2, 64 * 1024 * 1024);
 		await relay.receive({ paired: true });
-		await ws.receive({ type: 'rtc_answer', from_peer_id: 'p1', sdp: 'v=0' });
+		await ws.receive({ type: 'rtc_answer', from_peer_id: 'p1', sdp: 'v=0', attempt_id: 1, lane_id: 0 });
 		pc.dispatchEvent(new Event('signalingstatechange'));
 		await vi.advanceTimersByTimeAsync(1_000);
 		expect(relay.frames).toEqual([]);
@@ -1020,7 +1020,7 @@ describe('control lane over the relay', () => {
 		const { ws, relay } = await waitingReceiver(33, documents(100, 2 * 1024 * 1024));
 		await click('Send files');
 		const pc = lastRoom();
-		await ws.receive({ type: 'rtc_answer', from_peer_id: 'p1', sdp: 'v=0' });
+		await ws.receive({ type: 'rtc_answer', from_peer_id: 'p1', sdp: 'v=0', attempt_id: 1, lane_id: 0 });
 		pc.dispatchEvent(new Event('signalingstatechange'));
 		await vi.advanceTimersByTimeAsync(1_000);
 		expect(relay.frames).toEqual([]);
@@ -1071,7 +1071,7 @@ describe('control lane over the relay', () => {
 	it('does not wait for blocked UDP with a small file', async () => {
 		const { ws, pc, relay } = await approved(0.2);
 		await relay.receive({ paired: true });
-		await ws.receive({ type: 'rtc_answer', from_peer_id: 'p1', sdp: 'v=0' });
+		await ws.receive({ type: 'rtc_answer', from_peer_id: 'p1', sdp: 'v=0', attempt_id: 1, lane_id: 0 });
 		pc.dispatchEvent(new Event('signalingstatechange'));
 		await vi.advanceTimersByTimeAsync(349);
 		expect(relay.frames).toEqual([]);
@@ -1146,11 +1146,11 @@ describe('control lane over the relay', () => {
 		const pc = lastRoom(), relay = FakeSocket.relays[0];
 		relay.open();
 		await relay.receive({ paired: true });
-		await ws.receive({ type: 'rtc_answer', from_peer_id: 'p1', sdp: 'v=0' });
+		await ws.receive({ type: 'rtc_answer', from_peer_id: 'p1', sdp: 'v=0', attempt_id: 1, lane_id: 0 });
 		pc.iceConnectionState = 'checking';
 		pc.dispatchEvent(new Event('signalingstatechange'));
 		await ws.receive({
-			type: 'rtc_ice_candidate', from_peer_id: 'p1',
+			type: 'rtc_ice_candidate', from_peer_id: 'p1', attempt_id: 1, lane_id: 0,
 			candidate: { candidate: 'candidate:1 1 udp 1 receiver.local 5000 typ host' }
 		});
 		await vi.advanceTimersByTimeAsync(1_100);
@@ -1198,11 +1198,11 @@ describe('control lane over the relay', () => {
 		await click('Send files');
 		const pc = lastRoom();
 		relay.close();
-		await ws.receive({ type: 'rtc_answer', from_peer_id: 'p1', sdp: 'v=0' });
+		await ws.receive({ type: 'rtc_answer', from_peer_id: 'p1', sdp: 'v=0', attempt_id: 1, lane_id: 0 });
 		pc.iceConnectionState = 'checking';
 		pc.dispatchEvent(new Event('signalingstatechange'));
 		await ws.receive({
-			type: 'rtc_ice_candidate', from_peer_id: 'p1',
+			type: 'rtc_ice_candidate', from_peer_id: 'p1', attempt_id: 1, lane_id: 0,
 			candidate: { candidate: 'candidate:1 1 udp 1 receiver.local 5000 typ host' }
 		});
 		await vi.advanceTimersByTimeAsync(5_000);
@@ -1569,7 +1569,7 @@ describe('receiver resume', () => {
 
 	it('retries a failed final ICE attempt before the channel opens but lets DTLS finish', async () => {
 		await interrupted();
-		const offer = { type: 'rtc_offer', from_peer_id: HOST.hostPeerId, sdp: 'v=0', stage: 'auto', attempt_id: 1 };
+		const offer = { type: 'rtc_offer', from_peer_id: HOST.hostPeerId, sdp: 'v=0', stage: 'auto', attempt_id: 1, lane_id: 0 };
 		const ws = await handshake();
 		await ws.receive({ type: 'peer_approved', peer_id: 'me' }, offer);
 		lastRoom().connectionState = 'failed';
@@ -2503,7 +2503,7 @@ describe('connection deadline of the host', () => {
 		await authenticate(ws);
 		await click('Send files');
 		const pc = lastRoom();
-		await ws.receive({ type: 'rtc_answer', from_peer_id: 'p1', sdp: 'v=0' });
+		await ws.receive({ type: 'rtc_answer', from_peer_id: 'p1', sdp: 'v=0', attempt_id: 1, lane_id: 0 });
 		pc.dispatchEvent(new Event('signalingstatechange'));
 		await vi.advanceTimersByTimeAsync(4_200);
 		ws.close();
@@ -2525,11 +2525,11 @@ describe('connection deadline of the host', () => {
 			const candidate = 'candidate:1 1 udp 1 203.0.113.5 5000 typ ' + type;
 			pc.onicecandidate!({ candidate: { candidate, toJSON: () => ({ candidate }) } });
 		}
-		await ws.receive({ type: 'rtc_answer', from_peer_id: 'p1', sdp: 'v=0' });
+		await ws.receive({ type: 'rtc_answer', from_peer_id: 'p1', sdp: 'v=0', attempt_id: 1, lane_id: 0 });
 		pc.iceConnectionState = 'checking';
 		pc.dispatchEvent(new Event('signalingstatechange'));
 		await ws.receive({
-			type: 'rtc_ice_candidate', from_peer_id: 'p1',
+			type: 'rtc_ice_candidate', from_peer_id: 'p1', attempt_id: 1, lane_id: 0,
 			candidate: { candidate: 'candidate:1 1 udp 1 receiver.local 5000 typ host' }
 		});
 		await vi.advanceTimersByTimeAsync(4_499);

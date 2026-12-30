@@ -351,13 +351,8 @@ async fn handle_signaling_socket(
                             .await
                     }
                     WsRole::Peer { room_uid, peer_id } => {
-                        let answering = matches!(
-                            signal,
-                            ClientSignal::RtcAnswer {
-                                lane_id: None | Some(0),
-                                ..
-                            }
-                        );
+                        let answering =
+                            matches!(signal, ClientSignal::RtcAnswer { lane_id: 0, .. });
                         let result = state
                             .signaling
                             .handle_peer_signal(room_uid, peer_id, signal)

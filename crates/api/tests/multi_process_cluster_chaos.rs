@@ -361,7 +361,7 @@ async fn real_three_process_cluster_ws_sigkill_chaos_and_load_burst() {
     assert_eq!(joined["type"], "peer_joined");
     assert_eq!(joined["peer_id"], peer_id);
 
-    // Cross-process PAKE hello -> auth outcome -> approve -> WebRTC SDP Offer/Answer
+    // Cross-process PAKE hello -> auth outcome -> approve -> WebRTC SDP Answer/Answer
     peer_ws
         .send_json(&json!({
             "type": "crypto_client_hello",
@@ -395,17 +395,17 @@ async fn real_three_process_cluster_ws_sigkill_chaos_and_load_burst() {
     let p_approved = peer_ws.recv_json_timeout(t_ws).await;
     assert_eq!(p_approved["type"], "peer_approved");
 
-    // Cross-process SDP Offer (Process B -> Process A)
+    // Cross-process SDP Answer (Process B -> Process A)
     peer_ws
         .send_json(&json!({
-            "type": "rtc_offer",
+            "type": "rtc_answer", "attempt_id": 1, "lane_id": 0,
             "to_peer_id": host_peer_id,
             "sdp": "v=0-three-process-sdp"
         }))
         .await;
-    let offer = host_ws.recv_json_timeout(t_ws).await;
-    assert_eq!(offer["type"], "rtc_offer");
-    assert_eq!(offer["sdp"], "v=0-three-process-sdp");
+    let answer = host_ws.recv_json_timeout(t_ws).await;
+    assert_eq!(answer["type"], "rtc_answer");
+    assert_eq!(answer["sdp"], "v=0-three-process-sdp");
 
     // Rotate invitation via HTTP on Process C -> old room ID dead, approved Peer on Process B STILL routes to Process A!
     let rotated: Value = http
@@ -435,7 +435,7 @@ async fn real_three_process_cluster_ws_sigkill_chaos_and_load_burst() {
     // Approved Peer on Process B still sends ICE to Host on Process A after rotation!
     peer_ws
         .send_json(&json!({
-            "type": "rtc_ice_candidate",
+            "type": "rtc_ice_candidate", "attempt_id": 1, "lane_id": 0,
             "to_peer_id": host_peer_id,
             "candidate": {"candidate": "candidate:post-rotation"}
         }))
@@ -562,7 +562,7 @@ async fn real_three_process_cluster_ws_sigkill_chaos_and_load_burst() {
     // Surviving Peer 2 on Process B immediately sends ICE -> routed seamlessly to new Host on Process C!
     peer2_ws_b
         .send_json(&json!({
-            "type": "rtc_ice_candidate",
+            "type": "rtc_ice_candidate", "attempt_id": 1, "lane_id": 0,
             "to_peer_id": r2_host_pid,
             "candidate": {"candidate": "candidate:after-sigkill-failover"}
         }))
