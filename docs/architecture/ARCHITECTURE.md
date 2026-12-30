@@ -39,7 +39,7 @@ flowchart LR
     end
 
     subgraph Edge["Edge / Reverse Proxy"]
-        CADDY["Caddy (TLS 1.3, HSTS, CSP, Trusted Proxy)"]
+        CADDY["Caddy (TLS 1.3, HSTS, Trusted Proxy)"]
     end
 
     subgraph Backend["Rust Modular Monolith (Axum + Tokio)"]
@@ -92,7 +92,7 @@ iced-cloud/
 ├── migrations/               # SQLx PostgreSQL migrations
 ├── infrastructure/
 │   ├── docker/               # Hardened multi-stage non-root Dockerfiles
-│   ├── caddy/                # Production Caddyfile (TLS 1.3, CSP, header hardening)
+│   ├── caddy/                # Production Caddyfile (TLS 1.3, header hardening)
 │   └── monitoring/           # Privacy-preserving Prometheus/metrics config
 ├── tests/
 │   └── e2e/                  # Playwright browser E2E suite
@@ -133,7 +133,7 @@ iced-cloud/
 
 ## 5. Module Decomposition & Multi-Replica Scaling Strategy
 
-Although deployed as a modular Rust monolith (`iced-api`), every domain crate communicates via explicit Rust traits (`LinkRepository`, `EphemeralStore`, `ClusterBus`, `GeoIpProvider`, `IpIntelligenceProvider`, `ReputationProvider`) so multiple `iced-api` replicas scale horizontally behind any L7 load balancer **without sticky sessions**. Only the WebSocket relay needs a [fixed replica](../deployment/HIGH_AVAILABILITY.md#2-stateless-iced-api-replicas):
+Although deployed as a modular Rust monolith (`iced-api`), every domain crate communicates via explicit Rust traits (`LinkRepository`, `EphemeralStore`, `ClusterBus`, `GeoIpProvider`, `IpIntelligenceProvider`, `ReputationProvider`) so multiple `iced-api` replicas scale horizontally behind any L7 load balancer **without sticky sessions**. Only the WebSocket relay needs a [fixed replica](../deployment/HIGH_AVAILABILITY.md#2-routing-and-signaling):
 
 - **Stateless HTTP scaling:** Multiple `iced-api` replicas share PostgreSQL and Valkey.
 - **Distributed Multi-Replica Signaling (`crates/signaling`):**

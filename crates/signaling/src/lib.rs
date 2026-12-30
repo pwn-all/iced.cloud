@@ -1282,8 +1282,9 @@ impl SignalingHub {
                         &peer.peer_id,
                     )
                     .await
-                    .ok()
-                    .flatten()
+                    .map_err(|_| {
+                        ApiError::new(ErrorCode::ServiceUnavailable, "Room store unavailable.")
+                    })?
                     .is_some();
                 if !still_live {
                     if let Some(msg_id) = &msg_id {
@@ -1949,7 +1950,7 @@ impl SignalingHub {
                     authenticated: false,
                 } => {
                     // A retry after a lost removal reply finds no record to route the rejection by.
-                    if rejected && target.get().is_none() {
+                    if target.get().is_none() {
                         match self.load_live_peer(room_uid, peer_id).await {
                             Ok((_, peer)) => {
                                 let _ = target.set(peer);

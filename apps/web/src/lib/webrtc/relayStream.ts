@@ -13,6 +13,8 @@ const MAX_FRAMES = 4096;
 const WINDOW = 16 * MiB;
 const BATCH = MiB / 4;
 const LARGE = 65536 - FRAME_CRYPTO_OVERHEAD_BYTES;
+/** What the server's memory allows for each pair of sockets when a receiver is slower than its host. */
+const MAX_LANE = 6 * MiB;
 /** Fits the ten packets of a cold connection behind the ticket, and keeps a slow line answering. */
 const SMALL = 12 * 1024;
 /** Systems that keep the congestion window of an idle connection. */
@@ -467,7 +469,7 @@ class SendLane extends Lane {
 
 	room(now: number) {
 		while (this.samples.length && now - this.samples[0].time >= 1000) this.rate -= this.samples.shift()!.bytes;
-		return Math.min(this.base + 2 * this.rate - this.bytes,
+		return Math.min(this.base + 2 * this.rate - this.bytes, MAX_LANE - this.bytes,
 			MiB - this.link.channel.bufferedAmount - this.sealing);
 	}
 }

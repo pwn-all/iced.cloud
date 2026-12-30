@@ -484,7 +484,8 @@ fn join(
     let mut reg = registry();
     let now = Instant::now();
     reg.pending
-        .retain(|_, p| now.duration_since(p.since) < RELAY_PAIR_TIMEOUT && !p.tx.is_closed());
+        // The socket itself gives up first and says why.
+        .retain(|_, p| now.duration_since(p.since) < 2 * RELAY_PAIR_TIMEOUT && !p.tx.is_closed());
     // Who dials again has lost the old connection. The other side learns that now, too.
     reg.by_ticket.remove(&key);
     let mut other = reg.pending.remove(&key);
