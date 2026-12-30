@@ -5130,6 +5130,7 @@ export class ReceiverFileSaver {
 					? 0
 					: 1;
 		const connDetails = completedAll ? await detectConnectionDetails(pc) : this.cachedConn;
+		if (this.aborted) return;
 		this.cachedConn = connDetails;
 		onProgress({
 			state: completedAll ? 'completed' : 'transferring',
@@ -5201,10 +5202,13 @@ export class ReceiverFileSaver {
 				const now = performance.now();
 				this.speedSamples = [{ t: now, bytes: this.authenticatedBytes }];
 				this.lastProgressAt = 0;
-				this.onResumeState?.(true, await this.getResumeCheckpoint());
+				if (this.onResumeState) {
+					const checkpoint = await this.getResumeCheckpoint();
+					if (!this.aborted) this.onResumeState(true, checkpoint);
+				}
 			} else if (msg.type === 'resume_rejected') {
 				await this.resetForFreshTransfer();
-				this.onResumeState?.(false, null);
+				if (!this.aborted) this.onResumeState?.(false, null);
 			}
 			return;
 		}
@@ -5274,7 +5278,7 @@ export class ReceiverFileSaver {
 				max_reorder_bytes: this.maxReorderBytes,
 				initial_credit_bytes: this.initialCreditBytes
 			});
-			onManifest(this.manifest);
+			if (!this.aborted) onManifest(this.manifest);
 			return;
 		}
 
@@ -5420,6 +5424,7 @@ export class ReceiverFileSaver {
 					`sink=${sinkKind} · disk=${Math.round(this.diskBatchBytes / 1024)}K · flushMs=${this.lastDiskFlushMs}/${this.maxDiskFlushMs} · reorder=${this.reorderMap.size}(${Math.round(this.reorderBytes / 1024)}K/${Math.round(this.maxReorderBytes / 1024)}K)\n` +
 					`chunk: exp=${this.expectedChunkIndex} · maxRx=${this.maxReceivedChunkIdx} · dups=${this.duplicateChunkCount} · rxQ=${this.pendingDecryptCount} · auth=${(this.authenticatedBytes / 1048576).toFixed(2)}M · contig=${(this.transferredBytes / 1048576).toFixed(2)}M\n` +
 					`ctrl: credPend=${Math.round(this.creditAccumBytes / 1024)}K · credSent=${this.creditFramesSent} · lanes=${this.activeLaneCount} · ice=${pc.iceConnectionState} · timer=${timerMode} · vis=${vis}`;
+				if (this.aborted) return;
 				onProgress({
 					state: 'transferring',
 					transferredBytes: displayBytes,
@@ -5509,7 +5514,7 @@ export class ReceiverFileSaver {
 				await this.removePlaceholder();
 				await create(short);
 			}
-			if (saved !== entry.relative_path) this.onRenamed?.(entry.relative_path, saved);
+			if (!this.aborted && saved !== entry.relative_path) this.onRenamed?.(entry.relative_path, saved);
 		} else if (this.opfsRoot) {
 			// Earlier downloads may still be using quota until their object URLs expire.
 			if (this.completedFileIds.size > 0) await this.checkOpfsSpace(entry.size);

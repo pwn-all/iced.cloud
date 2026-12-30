@@ -1649,6 +1649,20 @@ describe('receiver resume', () => {
 		expect(text()).toContain('the host is checking');
 	});
 
+	it('keeps a cancelled transfer discarded when resume acceptance finishes late', async () => {
+		await interrupted();
+		const dc = await connectAfter(0);
+		let finishCheck!: () => void;
+		vi.spyOn(ReceiverFileSaver.prototype, 'getResumeCheckpoint').mockImplementationOnce(
+			() => new Promise((resolve) => { finishCheck = () => resolve(null); })
+		);
+		await dc.receive(accepted());
+		await click('Cancel & discard');
+		finishCheck();
+		await settle();
+		expect(atForm()).toBe(true);
+	});
+
 	it('lets the user cancel while the host checks', async () => {
 		await interrupted();
 		const dc = await connectAfter(0);

@@ -3430,7 +3430,7 @@
 			receiverIceDiag = { ...diag };
 		});
 		const fileListLate = 'The host did not send its file list in time. Please try again.';
-		const saver =
+		const saver: ReceiverFileSaver =
 			isResumingTransfer && activeReceiverSaver
 				? activeReceiverSaver
 				: new ReceiverFileSaver(receiverDirHandle, {
@@ -3450,7 +3450,7 @@
 						},
 						onResumeState: (accepted) => {
 							// The answer of a connection that is being left.
-							if (receiverSuspending) return;
+							if (receiverSuspending || activeReceiverSaver !== saver) return;
 							clearReceiverReconnectTimers();
 							receiverResumeCheckpoint = null;
 							if (accepted) {
@@ -3600,11 +3600,13 @@
 							bytes,
 							(json) => crypto.validateManifestJson(json),
 							(m) => {
+								if (activeReceiverSaver !== saver) return;
 								receiverManifest = m;
 								receiverRenamed = [];
 								receiveFiles();
 							},
 							(t) => {
+								if (activeReceiverSaver !== saver) return;
 								receiverTelemetry = t;
 								if (t.state === 'completed') {
 									clearReceiverReconnectTimers();
