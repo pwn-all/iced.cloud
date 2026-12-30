@@ -453,4 +453,98 @@ mod tests {
         intel.reload_if_changed();
         assert!(is_exit("198.51.100.22").await);
     }
+
+    // A one-node IPv4 MaxMind database. The low half has no record and
+    // the high half points past the 16-byte separator to the supplied map.
+    fn mmdb(record: &[u8]) -> Vec<u8> {
+        let mut bytes = vec![0, 0, 1, 0, 0, 17];
+        bytes.extend([0; 16]);
+        bytes.extend(record);
+        bytes.extend(b"\xab\xcd\xefMaxMind.com\xe8");
+        for (key, value) in [
+            ("binary_format_major_version", &b"\xa1\x02"[..]),
+            ("binary_format_minor_version", b"\xa0"),
+            ("build_epoch", b"\x01\x02\x01"),
+            ("database_type", b"\x44Test"),
+            ("description", b"\xe0"),
+            ("ip_version", b"\xa1\x04"),
+            ("node_count", b"\xc1\x01"),
+            ("record_size", b"\xa1\x18"),
+        ] {
+            bytes.push(0x40 + key.len() as u8);
+            bytes.extend(key.as_bytes());
+            bytes.extend(value);
+        }
+        bytes
+    }
+
+    #[tokio::test]
+    async fn country_lookup_distinguishes_unavailable_unlisted_and_known_addresses() {
+        let path = std::env::temp_dir().join(format!("iced-country-{}.mmdb", std::process::id()));
+        std::fs::write(&path, b"broken").unwrap();
+        let db = MaxMindGeoIpProvider::from_path(path.to_str());
+        let addr = "192.0.2.1".parse().unwrap();
+        assert!(!db.is_available());
+        assert!(matches!(
+            db.lookup_country(addr).await,
+            Err(GeoIpError::Unavailable(_))
+        ));
+        std::fs::write(&path, mmdb(b"\xe1\x47country\xe1\x48iso_code\x42DE")).unwrap();
+        db.reload_if_changed();
+        assert!(db.is_available());
+        assert_eq!(
+            db.lookup_country(addr).await.unwrap(),
+            CountryCode::parse("DE")
+        );
+        assert_eq!(
+            db.lookup_country("10.0.0.1".parse().unwrap())
+                .await
+                .unwrap(),
+            None
+        );
+        std::fs::write(&path, b"cut off").unwrap();
+        db.reload_if_changed();
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(
+            db.lookup_country(addr).await.unwrap(),
+            CountryCode::parse("DE")
+        );
+    }
+
+    #[tokio::test]
+    async fn anonymous_ip_flags_keep_hosting_distinct_and_tor_takes_priority() {
+        use IpClassification::*;
+        let path = std::env::temp_dir().join(format!("iced-anon-{}.mmdb", std::process::id()));
+        std::fs::write(&path, b"broken").unwrap();
+        let intel = CompositeIpIntelligence::from_paths(path.to_str(), None);
+        let addr = "192.0.2.1".parse().unwrap();
+        let missing = intel.classify(addr).await.unwrap();
+        assert_eq!(missing.classification, Unknown);
+        assert!(!missing.vpn_source_available && !missing.tor_source_available);
+
+        let mut record = vec![0xe0];
+        for (flag, expected) in [
+            ("is_hosting_provider", Hosting),
+            ("is_residential_proxy", ResidentialProxy),
+            ("is_public_proxy", PublicProxy),
+            ("is_anonymous_vpn", Vpn),
+            ("is_tor_exit_node", TorExit),
+        ] {
+            record[0] += 1;
+            record.push(0x40 + flag.len() as u8);
+            record.extend(flag.as_bytes());
+            record.extend([1, 7]); // true
+            std::fs::write(&path, mmdb(&record)).unwrap();
+            intel.reload_if_changed();
+            let report = intel.classify(addr).await.unwrap();
+            assert!(report.vpn_source_available && report.tor_source_available);
+            assert_eq!(report.classification, expected);
+            assert!(report.is_hosting);
+            assert_eq!(report.is_vpn, matches!(expected, Vpn | TorExit));
+            assert_eq!(report.is_tor_exit, expected == TorExit);
+        }
+        std::fs::remove_file(path).unwrap();
+        let other = intel.classify("10.0.0.1".parse().unwrap()).await.unwrap();
+        assert_eq!(other.classification, Clean);
+    }
 }
