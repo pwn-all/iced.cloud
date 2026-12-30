@@ -1051,6 +1051,19 @@ impl SignalingHub {
         }
     }
 
+    fn buffered_signal(&self, mut env: ClusterEnvelope) -> Result<(String, String), ApiError> {
+        let id = self.next_outbox_msg_id();
+        match &mut env {
+            ClusterEnvelope::ToHost { msg_id, .. } | ClusterEnvelope::ToPeer { msg_id, .. } => {
+                *msg_id = Some(id.clone());
+            }
+            _ => unreachable!("only unicast signals use the outbox"),
+        }
+        let payload = serde_json::to_string(&env)
+            .map_err(|_| ApiError::new(ErrorCode::InternalError, "Envelope encode failed."))?;
+        Ok((id, payload))
+    }
+
     async fn route_to_host(
         &self,
         room_uid: &str,
@@ -1072,12 +1085,11 @@ impl SignalingHub {
             host.enqueue(reserve_local(&host.tx).await?, signal);
             Ok(())
         } else {
-            let critical = is_critical_signal(&signal);
-            let msg_id = self.next_outbox_msg_id();
+            let msg_id = is_critical_signal(&signal).then(|| self.next_outbox_msg_id());
             let env = ClusterEnvelope::ToHost {
                 room_uid: room_uid.to_string(),
                 expected_generation: Some(lease.generation),
-                msg_id: Some(msg_id.clone()),
+                msg_id: msg_id.clone(),
                 signal,
             };
             let payload = serde_json::to_string(&env)
@@ -1088,14 +1100,14 @@ impl SignalingHub {
             // Critical signals (PAKE handshake, PeerJoined, SDP, approvals, closures) are written to
             // the target node's durable ACKed outbox BEFORE firing the Pub/Sub doorbell so even a
             // mid-flight Pub/Sub drop or subscriber crash never loses the frame!
-            if critical {
+            if let Some(msg_id) = &msg_id {
                 let enqueued = self
                     .room_service
                     .ephemeral()
                     .outbox_enqueue(
                         &data_key,
                         &pending_key,
-                        &msg_id,
+                        msg_id,
                         &payload,
                         NODE_MAILBOX_MAX_LEN,
                         NODE_MAILBOX_TTL_SECS,
@@ -1134,11 +1146,11 @@ impl SignalingHub {
                 .map(|cur| cur == *lease)
                 .unwrap_or(false);
             if !still_owner {
-                if critical {
+                if let Some(msg_id) = &msg_id {
                     let _ = self
                         .room_service
                         .ephemeral()
-                        .outbox_ack(&data_key, &pending_key, &msg_id)
+                        .outbox_ack(&data_key, &pending_key, msg_id)
                         .await;
                 }
                 self.undelivered_relays.fetch_add(1, Ordering::Relaxed);
@@ -1147,7 +1159,8 @@ impl SignalingHub {
                     "Target host replica is offline.",
                 ));
             }
-            if !critical {
+            if msg_id.is_none() {
+                let (msg_id, payload) = self.buffered_signal(env)?;
                 let enqueued = self
                     .room_service
                     .ephemeral()
@@ -1213,12 +1226,11 @@ impl SignalingHub {
             })?;
             deliver_local(&tx, signal).await
         } else {
-            let critical = is_critical_signal(&signal);
-            let msg_id = self.next_outbox_msg_id();
+            let msg_id = is_critical_signal(&signal).then(|| self.next_outbox_msg_id());
             let env = ClusterEnvelope::ToPeer {
                 room_uid: room_uid.to_string(),
                 peer_id: peer.peer_id.clone(),
-                msg_id: Some(msg_id.clone()),
+                msg_id: msg_id.clone(),
                 signal,
             };
             let payload = serde_json::to_string(&env)
@@ -1226,14 +1238,14 @@ impl SignalingHub {
             let data_key = node_outbox_data_key(&peer.node_id);
             let pending_key = node_outbox_pending_key(&peer.node_id);
 
-            if critical {
+            if let Some(msg_id) = &msg_id {
                 let enqueued = self
                     .room_service
                     .ephemeral()
                     .outbox_enqueue(
                         &data_key,
                         &pending_key,
-                        &msg_id,
+                        msg_id,
                         &payload,
                         NODE_MAILBOX_MAX_LEN,
                         NODE_MAILBOX_TTL_SECS,
@@ -1277,11 +1289,11 @@ impl SignalingHub {
                     .flatten()
                     .is_some();
                 if !still_live {
-                    if critical {
+                    if let Some(msg_id) = &msg_id {
                         let _ = self
                             .room_service
                             .ephemeral()
-                            .outbox_ack(&data_key, &pending_key, &msg_id)
+                            .outbox_ack(&data_key, &pending_key, msg_id)
                             .await;
                     }
                     self.undelivered_relays.fetch_add(1, Ordering::Relaxed);
@@ -1291,7 +1303,8 @@ impl SignalingHub {
                     ));
                 }
             }
-            if !critical {
+            if msg_id.is_none() {
+                let (msg_id, payload) = self.buffered_signal(env)?;
                 let enqueued = self
                     .room_service
                     .ephemeral()
@@ -3610,6 +3623,62 @@ mod tests {
             lane_id: None,
             lane_incarnation: None,
         }
+    }
+
+    #[tokio::test]
+    async fn only_buffered_ice_candidates_need_an_outbox_ack() {
+        let cluster = TwoReplicas::start().await;
+        let mut room = cluster.host_room().await;
+        let (id, mut rx) = cluster.join(&room, "198.51.100.10", 4).await;
+        let host = &cluster.host_hub;
+        let peer = &cluster.peer_hub;
+        next(&mut room.host_rx).await;
+        let lease = cluster
+            .rooms
+            .get_host_lease(&room.uid)
+            .await
+            .unwrap()
+            .unwrap();
+        let (_, mut record) = host.load_live_peer(&room.uid, &id).await.unwrap();
+        let ice = ServerSignal::RtcIceCandidate {
+            from_peer_id: id,
+            candidate: serde_json::json!({}),
+            attempt_id: None,
+            lane_id: None,
+            lane_incarnation: None,
+        };
+        peer.route_to_host(&room.uid, &lease, ice.clone())
+            .await
+            .unwrap();
+        host.route_to_peer(&room.uid, &record, ice.clone())
+            .await
+            .unwrap();
+        for queue in [&mut room.host_rx, &mut rx] {
+            assert!(matches!(
+                next(queue).await,
+                ServerSignal::RtcIceCandidate { .. }
+            ));
+        }
+        assert_eq!(host.dedup.seen.lock().unwrap().len(), 1); // PeerJoined
+        assert!(peer.dedup.seen.lock().unwrap().is_empty());
+
+        record.node_id = "offline".into();
+        host.route_to_peer(&room.uid, &record, ice).await.unwrap();
+        let buffered = cluster
+            .rooms
+            .ephemeral()
+            .outbox_claim_due(
+                &node_outbox_data_key("offline"),
+                &node_outbox_pending_key("offline"),
+                1,
+                1500,
+                true,
+            )
+            .await
+            .unwrap();
+        let (key, payload) = &buffered[0];
+        let env = serde_json::from_str::<ClusterEnvelope>(payload).unwrap();
+        assert!(matches!(env, ClusterEnvelope::ToPeer { msg_id: Some(id), .. } if &id == key));
     }
 
     #[tokio::test]
