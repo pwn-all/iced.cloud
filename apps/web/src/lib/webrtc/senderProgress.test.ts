@@ -226,6 +226,51 @@ describe('sender delivery watchdog', () => {
 		expect(sender['retryChunks'].map(r => r.chunkIndex)).toEqual([1]);
 	});
 
+	it('waits for a thin lane between frames and copies only the frontier while suspect', async () => {
+		const sender = new HostFileSender();
+		for (const id of [1, 2]) sender.attachLane(id, pc, channel() as unknown as RTCDataChannel, session);
+		const payload = 65_472;
+		sender['setPayloadBytes'](payload);
+		sender['directCcEnabled'] = true;
+		sender['directCc'].setPathRtt(20);
+		sender['currentCachedConn'].connectionType = 'Direct P2P';
+		const lane = sender['lanes'].get(1)!;
+		const progress = (frames: number, sibling: number) => feedback(sender, {
+			type: 'progress', current_file_id: 1, contiguous_chunk_index: frames,
+			reorder_bytes: payload, lane_auth_bytes: { 1: frames * payload, 2: sibling * payload }
+		});
+		await vi.advanceTimersByTimeAsync(3_000);
+		await progress(1, 1);
+		await vi.advanceTimersByTimeAsync(15_000);
+		for (let i = 1; i <= 12; i++) {
+			const key = '1:' + i;
+			sender['outstandingChunks'].set(key, { ...missingChunk(1), key, chunkIndex: i, isFinal: false });
+		}
+		const evaluate = (eof: boolean) => sender['evaluateLaneHealthAndRecovery'](performance.now(), 1, 0, eof);
+		for (let i = 1; i <= 5; i++) {
+			await vi.advanceTimersByTimeAsync(1_000);
+			await progress(i < 3 ? 1 : i === 3 ? 2 : 3, i + 1);
+			if (i === 3) {
+				await vi.advanceTimersByTimeAsync(10);
+				await progress(3, i + 1);
+			}
+			evaluate(false);
+			evaluate(true);
+			expect(lane.health).toBe('healthy');
+			expect(sender['retryChunks']).toHaveLength(0);
+		}
+		await vi.advanceTimersByTimeAsync(7_100);
+		await progress(3, 20);
+		evaluate(false);
+		expect(lane.health).toBe('suspect');
+		expect(sender['retryChunks'].map(r => r.chunkIndex)).toEqual([3, 4, 5, 6]);
+		await vi.advanceTimersByTimeAsync(9_000);
+		await progress(3, 30);
+		evaluate(true);
+		expect(lane.health).toBe('quarantined');
+		expect(sender['retryChunks']).toHaveLength(10);
+	});
+
 	it('keeps a slow pressure-blocked lane, then evacuates its missing chunk after delivery stops', async () => {
 		const sender = new HostFileSender();
 		const dc = channel();

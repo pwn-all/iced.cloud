@@ -299,6 +299,7 @@ interface ActiveLane {
 	probeAuthAt: number;
 	recentAuthSamples: Array<{ t: number; bytes: number }>;
 	recentAuthRateBps: number;
+	frameIntervalMs?: number;
 	cleanPeakRateBps: number;
 	rttMs: number | null;
 	minRttMs: number | null;
@@ -775,6 +776,7 @@ export class HostFileSender {
 					lane.initialAuthBytes = lane.lastAuthBytes;
 					lane.recentAuthSamples = [{ t: now, bytes: lane.lastAuthBytes }];
 					lane.recentAuthRateBps = 0;
+					lane.frameIntervalMs = undefined;
 					lane.cleanPeakRateBps = 0;
 					lane.probeAuthBytes = lane.lastAuthBytes;
 					lane.probeAuthAt = now;
@@ -1780,6 +1782,13 @@ export class HostFileSender {
 					const lane = this.lanes.get(lid);
 					if (!lane || lane.closed) continue;
 					if (rawBytes > lane.lastAuthBytes) {
+						// Sibling feedback can age a slow lane out of the 1.8 s rate window between frames.
+						const frames = (rawBytes - lane.lastAuthBytes) / this.negotiatedPayloadBytes;
+						if (frames >= 1) {
+							const since = Math.max(lane.lastAuthProgressAt, lane.pathStartedAt, this.progressBaselineAt);
+							// A burst after a loss can put two acknowledgments almost together.
+							lane.frameIntervalMs = Math.max((now - since) / frames, 0.75 * this.laneFrameMs(lane));
+						}
 						lane.lastAuthBytes = rawBytes;
 						lane.lastAuthProgressAt = now;
 						lane.frontierProbe = undefined;
@@ -1932,6 +1941,15 @@ export class HostFileSender {
 		}
 	}
 
+	private laneFrameMs(lane: ActiveLane): number {
+		// A retry on the last lane can cost two intervals before four more to quarantine.
+		// Leave time for the 4 s switch to L0 and delivery before the 45 s watchdog.
+		const rate = lane.recentAuthRateBps || lane.cleanPeakRateBps;
+		const interval = lane.frameIntervalMs ?? (rate > 0 && lane.lastAuthBytes - lane.initialAuthBytes >= this.negotiatedPayloadBytes
+			? 1000 * this.negotiatedPayloadBytes / rate : 0);
+		return Math.min(4_000, interval);
+	}
+
 	// An SCTP association in retransmission timeout backs off for seconds while
 	// its siblings deliver. A fresh association starts in slow start within a
 	// few RTTs, so replace a silent direct lane instead of waiting for it.
@@ -1947,7 +1965,7 @@ export class HostFileSender {
 			const oldest = oldestByLane.get(lane.laneId);
 			if (oldest === undefined) continue;
 			const since = Math.max(oldest, lane.lastAuthProgressAt, lane.pathStartedAt, this.progressBaselineAt);
-			if (lane.lastAuthBytes <= lane.initialAuthBytes || now - since < stallMs ||
+			if (lane.lastAuthBytes <= lane.initialAuthBytes || now - since < Math.max(stallMs, 4 * this.laneFrameMs(lane)) ||
 				!this.hasDeliveringSibling(lane, now - stallMs)) continue;
 			lane.health = 'quarantined';
 			lane.quarantinedAt = now;
@@ -1983,7 +2001,8 @@ export class HostFileSender {
 		for (const lane of this.lanes.values()) {
 			if (!this.isDirectCcLane(lane) || lane.closed || lane.draining || lane.health !== 'healthy' ||
 				lane.replacementRequested || lane.dc.readyState !== 'open') continue;
-			const crippled = (lane.backlogEwma ?? 0) >= 0.8 && best > 0 && lane.recentAuthRateBps < 0.5 * best &&
+			const crippled = 2 * this.laneFrameMs(lane) < holdMs &&
+				(lane.backlogEwma ?? 0) >= 0.8 && best > 0 && lane.recentAuthRateBps < 0.5 * best &&
 				now - lane.pathStartedAt > holdMs;
 			if (!crippled) {
 				lane.crippledSince = undefined;
@@ -2050,7 +2069,8 @@ export class HostFileSender {
 		for (const lane of this.lanes.values()) {
 			if (lane.laneId === 0 || lane.closed || lane.draining || lane.health !== 'healthy' ||
 				lane.replacementRequested || lane.dc.readyState !== 'open' || !this.laneUsesTcp(lane)) continue;
-			const crippled = lane.relayStartDone === true && lane.packetsDiscardedOnSend === 0 &&
+			const crippled = 2 * this.laneFrameMs(lane) < holdMs &&
+				lane.relayStartDone === true && lane.packetsDiscardedOnSend === 0 &&
 				(lane.backlogEwma ?? 0) >= 0.8 && lane.recentAuthRateBps < 0.5 * best &&
 				now - lane.pathStartedAt > holdMs;
 			if (!crippled) {
@@ -2085,7 +2105,7 @@ export class HostFileSender {
 		const head = this.outstandingChunks.get(`${fileId}:${this.receiverContiguousChunkIndex}`);
 		if (!head || head.attempts > 2 || this.retryKeys.has(head.key)) return;
 		const owner = this.lanes.get(head.lastLaneId);
-		if (!owner || owner.closed || !this.isDirectCcLane(owner)) return;
+		if (!owner || owner.closed || owner.health !== 'healthy' || !this.isDirectCcLane(owner)) return;
 		const base = this.directCc.baseRttMs();
 		if (!(base > 0)) return;
 		// Fast retransmit repairs a loss within about one RTT. Only a frame that
@@ -2093,7 +2113,7 @@ export class HostFileSender {
 		// since it was sent and siblings did, waits for an SCTP timeout.
 		const sent = head.lastSentAt;
 		const silent = now - Math.max(sent, owner.lastAuthProgressAt);
-		if (now - sent < Math.max(3 * base + 100, 400) || silent < Math.max(2 * base + 50, 250)) return;
+		if (now - sent < Math.max(3 * base + 100, 400) || silent < Math.max(2 * base + 50, 250, 2 * this.laneFrameMs(owner))) return;
 		if (owner.frontierProbe && now - owner.frontierProbe.started < 1_000) return;
 		if (!this.hasDeliveringSibling(owner, now - silent)) return;
 		owner.frontierProbe = { fileId, epoch: owner.pathEpoch, started: now };
@@ -2138,7 +2158,7 @@ export class HostFileSender {
 			lane.lastAuthProgressAt <= lane.pathStartedAt || lane.lastAuthBytes <= lane.initialAuthBytes) return;
 
 		const rtt = Math.max(controlRtt, lane.minRttMs ?? 0);
-		const wait = Math.max(900, 2.5 * rtt, 1.75 * (lane.ackP50Ms ?? rtt));
+		const wait = Math.max(900, 2.5 * rtt, 1.75 * (lane.ackP50Ms ?? rtt), 2 * this.laneFrameMs(lane));
 		if (now - Math.max(rec.lastSentAt, lane.lastAuthProgressAt) < wait) return;
 		if (!lane.frontierProbe && now - this.lastContiguousAt < wait) return;
 		if (!this.hasDeliveringSibling(lane, Math.max(now - wait, lane.lastAuthProgressAt,
@@ -2235,18 +2255,20 @@ export class HostFileSender {
 			// The data and feedback legs may use different routes. Give the slower
 			// baseline time to deliver even when the other PC is on a LAN.
 			const rtt = Math.max(controlRtt, lane.minRttMs ?? 0);
+			const frameMs = this.laneFrameMs(lane);
 			const suspectThresholdMs = Math.max(2_000, Math.min(5_000, rtt * 7));
 			const quarantineThresholdMs = Math.max(4_000, Math.min(8_000, rtt * 15));
 			const laneAgeMs = nowMs - lane.pathStartedAt;
 			const oldestTs = oldestByLane.get(lane.laneId);
 			const missingAgeMs = oldestTs !== undefined ? nowMs - oldestTs : 0;
-			const authIdleMs = nowMs - Math.max(this.progressBaselineAt, lane.lastAuthProgressAt);
+			const authIdleMs = nowMs - Math.max(this.progressBaselineAt, lane.lastAuthProgressAt,
+				oldestTs ?? lane.lastSentAt);
 			const delivering = lane.lastAuthBytes > lane.initialAuthBytes && nowMs - lane.lastAuthProgressAt <= 2_500;
 			const hasOtherDelivering = deliveringBulkLanes > (delivering ? 1 : 0);
 			const otherHealthyBulkCount =
 				this.getActiveBulkLaneCount() - (lane.health !== 'quarantined' ? 1 : 0);
-			const effectiveQuarantineMs =
-				otherHealthyBulkCount > 0 ? quarantineThresholdMs : soloDeadThresholdMs;
+			const effectiveQuarantineMs = Math.max(4 * frameMs,
+				otherHealthyBulkCount > 0 ? quarantineThresholdMs : soloDeadThresholdMs);
 
 			// Never judge or quarantine a freshly opened bulk lane during its startup grace window!
 			const pastStartupGrace = laneAgeMs >= quarantineThresholdMs;
@@ -2258,7 +2280,6 @@ export class HostFileSender {
 				pastStartupGrace &&
 				pressureBlocked &&
 				lane.lastSentAt >= lane.openedAt &&
-				nowMs - (oldestTs ?? lane.lastSentAt) >= effectiveQuarantineMs &&
 				authIdleMs >= effectiveQuarantineMs;
 
 			// A delayed TCP burst can arrive during the replacement grace period.
@@ -2289,7 +2310,7 @@ export class HostFileSender {
 					(pastStartupGrace &&
 						oldestTs !== undefined &&
 						missingAgeMs >= suspectThresholdMs &&
-						authIdleMs >= Math.max(1_500, rtt * 5) &&
+						authIdleMs >= Math.max(1_500, rtt * 5, 2 * frameMs) &&
 						(hasOtherDelivering || authIdleMs >= effectiveQuarantineMs))
 				) {
 					if (lane.health === 'healthy') {
@@ -2405,6 +2426,9 @@ export class HostFileSender {
 				if (rec.fileId !== currentFileId) continue;
 				if (this.retryKeys.has(rec.key)) continue;
 				const owner = this.lanes.get(rec.lastLaneId);
+				if (owner?.health === 'suspect' && rec.chunkIndex >= this.receiverContiguousChunkIndex + 4) continue;
+				if (owner && !owner.closed && owner.health === 'healthy' &&
+					nowMs - Math.max(owner.lastAuthProgressAt, rec.lastSentAt) < 2 * this.laneFrameMs(owner)) continue;
 				const ownerImpaired =
 					!owner ||
 					owner.closed ||
