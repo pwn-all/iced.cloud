@@ -743,7 +743,67 @@ async fn graceful_shutdown_drains_a_live_host_and_logs_enabled_providers_without
     let reply = host.recv_json_timeout(timeout).await;
     assert_eq!(reply["type"], "authenticated");
     assert_eq!(reply["peer_id"], room["host_peer_id"]);
+
+    // A waiting peer should release its slot on shutdown, while a host must
+    // retain its lease so that other replicas can accept late ICE messages.
+    use iced_storage::{EphemeralStore, ValkeyEphemeralStore};
+    let store = ValkeyEphemeralStore::connect(&valkey).await.unwrap();
+    let id = room["room_id"].as_str().unwrap();
+    let uid = store
+        .get(&iced_rooms::room_alias_key(id))
+        .await
+        .unwrap()
+        .unwrap();
+    let host_key = iced_rooms::room_host_lease_key(&uid);
+    let peers = iced_rooms::room_peers_zset_key(&uid);
+    let data = iced_rooms::room_peer_data_hash_key(&uid);
+    let admission: Value = http
+        .post(format!("{}/api/v1/rooms/admission", api.base_url()))
+        .header("Origin", api.base_url())
+        .header("X-Forwarded-For", "192.0.2.208")
+        .json(&json!({"room_id":id}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let mut peer = RawWsClient::connect_with_xff(api.port, Some("192.0.2.208")).await;
+    peer.send_json(
+        &json!({"type":"auth_peer","room_id":id,"admission_token":admission["admission_token"]}),
+    )
+    .await;
+    let peer_id = admission["peer_id"].as_str().unwrap();
+    assert_eq!(peer.recv_json_timeout(timeout).await["peer_id"], peer_id);
+    assert_eq!(host.recv_json_timeout(timeout).await["peer_id"], peer_id);
+    host.send_json(&json!({"type":"crypto_client_hello","payload":"wrong role"}))
+        .await;
+    assert_eq!(host.recv_json_timeout(timeout).await["code"], "FORBIDDEN");
+
+    // Heartbeats follow successful lease renewals on both connections.
+    tokio::time::timeout(Duration::from_secs(22), async {
+        for ws in [&mut host, &mut peer] {
+            assert_eq!(ws.stream.read_u16().await.unwrap(), 0x8900);
+            ws.send_pong(&[]).await;
+        }
+    })
+    .await
+    .expect("host and peer heartbeats");
+    let lease = store.get(&host_key).await.unwrap().unwrap();
+    assert!(store
+        .get_live_peer(&peers, &data, peer_id)
+        .await
+        .unwrap()
+        .is_some());
     let log = api.terminate().await;
+    assert_eq!(store.get(&host_key).await.unwrap(), Some(lease));
+    assert!(store
+        .get_live_peer(&peers, &data, peer_id)
+        .await
+        .unwrap()
+        .is_none());
     assert_eq!(host.stream.read(&mut [0]).await.unwrap(), 0);
     for provider in [
         "RDAP",
