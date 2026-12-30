@@ -1826,6 +1826,23 @@ describe('TURN login of the server', () => {
 		return ws;
 	}
 
+	it('uses the admission for every lane even when the device clock is 50 minutes ahead', async () => {
+		const fresh = login('fresh');
+		vi.setSystemTime(Date.now() + 50 * 60_000);
+		fetchMock.mockImplementation(async () => json({ ...ADMISSION, ice_servers: [stun, fresh] }));
+		await open();
+		await submitPin();
+		const ws = await handshake();
+		await vi.advanceTimersByTimeAsync(1_000);
+		await connect(ws);
+		await ws.receive({
+			type: 'rtc_offer', from_peer_id: HOST.hostPeerId, sdp: 'v=0', stage: 'auto',
+			attempt_id: 1, lane_id: 1, lane_incarnation: 1
+		});
+		expect(used()).toEqual(['fresh']);
+		expect(asked()).toHaveLength(1);
+	});
+
 	it('is renewed before a connection when it ended, beside the own servers of the user', async () => {
 		await hostAfter(2 * HOUR);
 		fetchMock.mockImplementation(async () => json({ ice_servers: [stun, login('new')] }));
@@ -1876,14 +1893,17 @@ describe('TURN login of the server', () => {
 		expect(main.connectionState).toBe('new');
 	});
 
-	it('is renewed for a receiver that waited long for the approval', async () => {
-		let credential = 'old';
-		fetchMock.mockImplementation(async () => json({ ...ADMISSION, ice_servers: [stun, login(credential)] }));
+	it('is renewed after a long approval wait even if a fast clock was corrected', async () => {
+		const now = Date.now();
+		let credential = login('old');
+		vi.setSystemTime(now + 50 * 60_000);
+		fetchMock.mockImplementation(async () => json({ ...ADMISSION, ice_servers: [stun, credential] }));
 		await open();
 		await submitPin();
 		const ws = await handshake();
-		await vi.advanceTimersByTimeAsync(2 * HOUR);
-		credential = 'new';
+		vi.setSystemTime(now);
+		await vi.advanceTimersByTimeAsync(65 * 60_000);
+		credential = login('new');
 		await connect(ws);
 		expect(used()).toEqual(['new']);
 		expect(asked()).toEqual(Array(2).fill(['/api/v1/rooms/admission', { room_id: HOST.roomId }]));

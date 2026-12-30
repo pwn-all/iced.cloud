@@ -225,15 +225,16 @@ export function isTurnIceServer(server: RTCIceServer): boolean {
 	return urls.some((u) => /^turns?:/i.test(u));
 }
 
-/**
- * Whether a TURN login has ended or ends soon. The user name of a temporary login starts
- * with the end as Unix time. The margin also covers a device clock that is a little wrong.
- */
-export function turnLoginEnds(servers: RTCIceServer[], marginMs = 10 * 60_000): boolean {
-	return servers.some((s) => {
-		const end = isTurnIceServer(s) && /^(\d+):/.exec(s.username ?? '');
-		return end && Number(end[1]) * 1000 < Date.now() + marginMs;
-	});
+export function iceReceiptTime() {
+	return { wall: Date.now(), monotonic: performance.now() };
+}
+
+// Rooms issue one-hour logins. Allow ten minutes for setup without comparing the two clocks.
+export function turnLoginEnds(servers: RTCIceServer[], receivedAt: ReturnType<typeof iceReceiptTime> | undefined): boolean {
+	// The wall clock can move back, and the monotonic clock can pause during sleep.
+	const age = receivedAt ? Math.max(Date.now() - receivedAt.wall, performance.now() - receivedAt.monotonic) : Infinity;
+	return age >= 50 * 60_000 &&
+		servers.some((s) => isTurnIceServer(s) && /^\d+:/.test(s.username ?? ''));
 }
 
 export function isUdpTurnUrl(url: string): boolean {

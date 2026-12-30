@@ -3,6 +3,7 @@
 // and ephemeral Host room handoff helpers.
 
 import type { AsyncSha256Handle } from '@lib/crypto/cryptoWorkerClient';
+import { iceReceiptTime } from './iceHelpers';
 
 export const FRAME_MANIFEST = 0x01;
 export const FRAME_CONTROL = 0x02;
@@ -640,6 +641,7 @@ export interface PendingHostRoomHandoff {
 	/** The host chose iced.cloud's relays. Only then may bulk data use the API's WebSocket relay. */
 	hostedRelay?: boolean;
 	iceServers: RTCIceServer[];
+	iceReceivedAt?: ReturnType<typeof iceReceiptTime>;
 	/** The part of `iceServers` that the user entered. The server cannot supply it again. */
 	customIce?: RTCIceServer[];
 	files: SelectedFileItem[];
@@ -672,6 +674,7 @@ function stripIceCredentials(servers: RTCIceServer[]): RTCIceServer[] {
 }
 
 export function setPendingHostRoom(data: PendingHostRoomHandoff): void {
+	data.iceReceivedAt ??= iceReceiptTime();
 	pendingHandoff = data;
 	if (typeof window !== 'undefined') {
 		(window as unknown as Record<string, unknown>)[HOST_HANDOFF_KEY] = data;

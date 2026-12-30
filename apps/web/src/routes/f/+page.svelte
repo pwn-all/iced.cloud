@@ -44,6 +44,7 @@
 		formatRouteBadge,
 		hasTcpOrTlsTurnServer,
 		hasTurnServer,
+		iceReceiptTime,
 		isTurnIceServer,
 		mapConnTypeToStage,
 		queryLocalNetworkPermissionState,
@@ -495,10 +496,10 @@
 		if (!hostData?.fallbackEnabled) return;
 		const ownUrls = new Set((hostData.customIce ?? []).map((s) => String(s.urls)));
 		const own = hostData.iceServers.filter((s) => ownUrls.has(String(s.urls)));
-		if (!turnLoginEnds(hostData.iceServers.filter((s) => !own.includes(s)))) return;
+		if (!turnLoginEnds(hostData.iceServers.filter((s) => !own.includes(s)), hostData.iceReceivedAt)) return;
 		hostIceRenewal ??= fetchHostIce(hostData).finally(() => (hostIceRenewal = null));
 		const fresh = await hostIceRenewal;
-		if (fresh && hostData) hostData = { ...hostData, iceServers: [...fresh, ...own] };
+		if (fresh && hostData) hostData = { ...hostData, iceServers: [...fresh, ...own], iceReceivedAt: iceReceiptTime() };
 	}
 
 	onDestroy(() => {
@@ -2602,6 +2603,7 @@
 				return;
 			}
 			const { crypto, adm } = prepared;
+			let iceReceivedAt = iceReceiptTime();
 			receiverPeerName = adm.peer_name;
 			receiverTurnAvailable = hasTurnServer(adm.ice_servers);
 
@@ -2615,10 +2617,13 @@
 			// Only an admission gives a receiver a TURN login, and the approval or a new lane can
 			// come after its end. The rest of the new admission stays unused and expires.
 			const iceServers = async () => {
-				if (turnLoginEnds(adm.ice_servers)) {
+				if (turnLoginEnds(adm.ice_servers, iceReceivedAt)) {
 					try {
 						const { ice_servers } = await requestAdmission(AbortSignal.timeout(5_000));
-						if (Array.isArray(ice_servers) && ice_servers.length > 0) adm.ice_servers = ice_servers;
+						if (Array.isArray(ice_servers) && ice_servers.length > 0) {
+							adm.ice_servers = ice_servers;
+							iceReceivedAt = iceReceiptTime();
+						}
 					} catch {
 						// The other routes may still work.
 					}
