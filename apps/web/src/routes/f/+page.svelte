@@ -2847,8 +2847,6 @@
 							msg.type === 'peer_auth_updated' &&
 							msg.stage === 'awaiting_host_approval'
 						) {
-							// The host answered. Its user may take any time to approve.
-							clearReceiverProgressTimer();
 							if (!isReconnect && receiverRelayAllowed && receiverSession) {
 								dropEarlyRelay();
 								// The server keeps an unpaired socket for twelve seconds.
@@ -2863,7 +2861,10 @@
 								if (!current()) return;
 								receiverProofSent = true;
 								ws.send(JSON.stringify({ type: 'crypto_resume_proof', proof }));
+								// A proof is routed only once. Allow time to compare codes after a host reload.
+								expectReceiverProgress(60_000, '');
 							} else {
+								clearReceiverProgressTimer();
 								receiverStage = 'awaiting_approval';
 							}
 						} else if (msg.type === 'peer_approved') {

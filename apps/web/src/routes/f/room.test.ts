@@ -1535,6 +1535,16 @@ describe('receiver resume', () => {
 		await finish(await connect(await handshake()));
 	});
 
+	it('gets a fresh admission when a resume proof goes unanswered on a healthy socket', async () => {
+		await interrupted();
+		const silent = await handshake();
+		expect(silent.last('crypto_resume_proof')).toBeDefined();
+		await vi.advanceTimersByTimeAsync(65_000);
+		expect(silent.readyState).toBe(FakeSocket.CLOSED);
+		expect(fetchMock).toHaveBeenCalledTimes(3);
+		await finish(await connect(await handshake()));
+	});
+
 	it('starts a new attempt when nobody answers', async () => {
 		await interrupted();
 		const silent = lastSocket();
@@ -1560,6 +1570,8 @@ describe('receiver resume', () => {
 	async function finish(dc: FakeChannel) {
 		expect(dc.log()).toEqual(['resume_request']);
 		await dc.receive(accepted(), chunkFrame(1, true), encodeFrame(FRAME_FILE_COMPLETE, new Uint8Array(), 1));
+		// The module's download burst limit spans tests with separate fake clocks.
+		await vi.advanceTimersByTimeAsync(1_100);
 		expect(alertText()).toBe('');
 		expect(dc.log()).toContain('transfer_complete_ack');
 	}
