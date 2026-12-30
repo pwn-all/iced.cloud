@@ -343,6 +343,34 @@ describe('sender delivery watchdog', () => {
 		expect(relay.highWater).toBe(1024 * 1024);
 	});
 
+	it.each(['direct', 'relay'])('keeps a working %s lane when optional recycling is declined', (route) => {
+		const sender = new HostFileSender();
+		const slow = channel();
+		sender.attachLane(1, pc, slow as unknown as RTCDataChannel, session);
+		sender.attachLane(2, pc, channel() as unknown as RTCDataChannel, session);
+		sender['directCcEnabled'] = route === 'direct';
+		sender['currentCachedConn'].connectionType = route === 'direct' ? 'Direct P2P' : 'Secure Relay';
+		sender['currentCachedConn'].localRelayProtocol = 'tcp';
+		sender['currentTotalBytes'] = 64 * 1024 * 1024;
+		const replace = vi.fn(() => false);
+		sender['onRequestLaneReplacement'] = replace;
+		const lane = sender['lanes'].get(1)!;
+		for (const l of sender['lanes'].values()) {
+			l.relayStartDone = true;
+			l.minRttMs = 20;
+			l.recentAuthRateBps = l === lane ? 100_000 : 500_000;
+		}
+		slow.bufferedAmount = lane.highWater;
+		sender['outstandingChunks'].set('1:0', missingChunk(1));
+		for (let now = 10000; now < 30000 && !replace.mock.calls.length; now += 250) {
+			if (route === 'direct') sender['recycleCrippledDirectLanes'](now, 20);
+			else sender['recycleCrippledRelayLanes'](now);
+		}
+		expect(replace).toHaveBeenCalledWith(1, route + '_recycle');
+		expect(lane.health).toBe('healthy');
+		expect(sender['retryChunks']).toHaveLength(0);
+	});
+
 	it('gives an idle direct lane a full stall interval from its oldest unarrived frame', async () => {
 		const sender = new HostFileSender();
 		for (const id of [1, 2]) sender.attachLane(id, pc, channel() as unknown as RTCDataChannel, session);

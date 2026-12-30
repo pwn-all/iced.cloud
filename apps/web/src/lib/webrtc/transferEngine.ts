@@ -2031,6 +2031,7 @@ export class HostFileSender {
 			// Worth it only if the transfer outlasts the new handshake and ramp.
 			if (now - lane.crippledSince < holdMs || now - this.lastRecycleAt < Math.max(1_000, 4 * base) ||
 				remaining / rate < (8 * base + 3_000) / 1000) continue;
+			if (!this.onRequestLaneReplacement?.(lane.laneId, 'direct_recycle')) continue;
 			lane.health = 'quarantined';
 			lane.quarantinedAt = now;
 			const evac: OutstandingChunkRecord[] = [];
@@ -2039,8 +2040,7 @@ export class HostFileSender {
 			}
 			evac.sort((a, b) => a.fileId - b.fileId || a.chunkIndex - b.chunkIndex);
 			for (const rec of evac) this.queueRetryChunk(rec);
-			const accepted = this.onRequestLaneReplacement?.(lane.laneId, 'direct_recycle');
-			if (accepted !== false) lane.replacementRequested = true;
+			lane.replacementRequested = true;
 			this.lastRecycleAt = now;
 			this.directRecycles++;
 			return;
@@ -2099,6 +2099,7 @@ export class HostFileSender {
 			lane.crippledSince ??= now;
 			if (now - lane.crippledSince < holdMs || now - this.lastRelayRecycleAt < Math.max(3_000, 8 * base) ||
 				remaining / rate < (2 * costMs) / 1000) continue;
+			if (!this.onRequestLaneReplacement?.(lane.laneId, 'relay_recycle')) continue;
 			lane.health = 'quarantined';
 			lane.quarantinedAt = now;
 			const evac: OutstandingChunkRecord[] = [];
@@ -2107,8 +2108,7 @@ export class HostFileSender {
 			}
 			evac.sort((a, b) => a.fileId - b.fileId || a.chunkIndex - b.chunkIndex);
 			for (const rec of evac) this.queueRetryChunk(rec);
-			const accepted = this.onRequestLaneReplacement?.(lane.laneId, 'relay_recycle');
-			if (accepted !== false) lane.replacementRequested = true;
+			lane.replacementRequested = true;
 			this.lastRelayRecycleAt = now;
 			this.relayRecycles++;
 			return;
