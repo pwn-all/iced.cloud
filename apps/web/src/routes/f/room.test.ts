@@ -604,6 +604,16 @@ describe('host connection to the server', () => {
 	const rows = () => [...document.querySelectorAll('.peer-row')].map((row) =>
 		`${row.querySelector('strong')!.textContent}: ${row.querySelector('.badge')!.textContent}`);
 
+	it('sends a rejection made offline when the waiting receiver reappears', async () => {
+		const ws = await openHost();
+		await authenticate(ws);
+		ws.close();
+		await click('Reject');
+		await reconnected('p1');
+		expect(alive().last('host_reject_peer')).toMatchObject({ peer_id: 'p1' });
+		expect(rows()).toEqual(['Name p1: rejected']);
+	});
+
 	it('drops the receivers that left while it was gone, and only those', async () => {
 		const ws = await openHost();
 		await ws.receive(joined('handshake'));

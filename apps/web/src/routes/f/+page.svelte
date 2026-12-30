@@ -1111,6 +1111,7 @@
 				if (existing) {
 					// The store can say approved before the receiver was notified.
 					if (existing.stage === 'approving') sendHostApproval(pid);
+					if (existing.stage === 'rejected') rejectPeer(pid);
 					updatePeer(pid, {
 						peerName: String(msg.peer_name),
 						browserFamily: String(msg.browser_family),
