@@ -215,6 +215,16 @@ export class RelayChannel extends EventTarget {
 	}
 }
 
+/**
+ * Both sides derive this ticket from the session they share, so a control channel over
+ * the relay needs no other channel to announce it. The hash binds it to one attempt.
+ */
+export function relayControlTicket(
+	engine: { computeResumeProof(ticket: string, sessionIdHex: string): Promise<string> }, sessionIdHex: string, attempt: number
+): Promise<string> {
+	return engine.computeResumeProof(`relay-control:${attempt}`, sessionIdHex);
+}
+
 /** Connect, authenticate and wait until the server pairs the other side. */
 export function openRelay(url: string, hello: RelayHello, laneId: number,
 	timeoutMs = RELAY_PAIR_TIMEOUT_MS): Promise<RelayChannel> {

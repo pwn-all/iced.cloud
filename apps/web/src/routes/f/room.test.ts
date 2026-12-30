@@ -40,8 +40,16 @@ class FakeSocket extends EventTarget {
 		super();
 		FakeSocket.all.push(this);
 	}
-	send(data: string) {
+	/** Names of the control messages and manifests sent through a relay socket. */
+	frames: string[] = [];
+	send(data: string | Uint8Array) {
 		if (this.readyState !== 1) throw new Error('Socket is not open.');
+		if (typeof data !== 'string') {
+			const { header, plaintext } = decodeFrame(data);
+			this.frames.push(header.frame_type === FRAME_MANIFEST ? 'manifest' : header.frame_type === FRAME_CONTROL
+				? JSON.parse(new TextDecoder().decode(plaintext)).type : 'data');
+			return;
+		}
 		const message = JSON.parse(data);
 		this.sent.push(message);
 		if (message.type === 'host_approve_peer' && !this.dead && this.confirmApprovals) {
@@ -662,7 +670,7 @@ describe('host connection to the server', () => {
 		expect(text()).toContain('Room expired.');
 		expect(text()).toContain('File Room');
 		await vi.advanceTimersByTimeAsync(5_000);
-		expect(FakeSocket.all.length).toBe(1);
+		expect(FakeSocket.all.filter((socket) => !socket.url.endsWith('/relay')).length).toBe(1);
 	});
 
 	it('does not look live any more when the room ended during a transfer', async () => {
@@ -1035,12 +1043,12 @@ describe('host bulk lanes', () => {
 		await click('Send files');
 		lastRoom().connectionState = 'failed';
 		lastRoom().onconnectionstatechange!();
-		await settle();
+		// The control channel over the relay never pairs here, so TURN is next.
+		await vi.advanceTimersByTimeAsync(1_000);
 		const dc = lastRoom().main;
 		dc.open();
 		await settle();
-		const relays = FakeSocket.all.filter((socket) => socket.url.endsWith('/relay'));
-		expect(relays).toHaveLength(2);
+		const relays = FakeSocket.all.filter((socket) => socket.url.endsWith('/relay')).slice(-2);
 		for (const relay of relays) {
 			relay.open();
 			await relay.receive({ paired: true });
@@ -1048,7 +1056,7 @@ describe('host bulk lanes', () => {
 		return { ws, dc, relays };
 	}
 
-	it.each([[64 * 1024 * 1024, 2], [1024, 0]])('opens the relay sockets of a %i byte transfer before the route is known', async (size, sockets) => {
+	it.each([[64 * 1024 * 1024, 3], [1024, 1]])('opens the relay sockets of a %i byte transfer before the route is known', async (size, sockets) => {
 		const ws = await openHost({ files: [{ ...HOST.files[0], size }] });
 		await authenticate(ws);
 		await click('Send files');
@@ -1110,6 +1118,104 @@ describe('host bulk lanes', () => {
 		await settle();
 		expect(ws.last('rtc_offer')).toBe(offer);
 		expect(dc.readyState).toBe('open');
+	});
+});
+
+describe('control lane over the relay', () => {
+	const relaySocket = () => FakeSocket.all.find((socket) => socket.url.endsWith('/relay'))!;
+	const route = (seconds: number) => async () => new Map<string, object>([
+		['t', { type: 'transport', selectedCandidatePairId: 'p' }],
+		['p', { id: 'p', type: 'candidate-pair', state: 'succeeded', currentRoundTripTime: seconds, localCandidateId: 'l', remoteCandidateId: 'r' }],
+		['l', { candidateType: 'srflx', protocol: 'udp' }], ['r', { candidateType: 'srflx' }]
+	]);
+
+	async function approved(seconds: number) {
+		const ws = await openHost({ iceServers: [{ urls: 'turns:turn.example?transport=tcp', username: 'u', credential: 'c' }] });
+		await authenticate(ws);
+		await click('Send files');
+		const pc = lastRoom();
+		Object.assign(pc, { getStats: route(seconds) });
+		relaySocket().open();
+		await settle();
+		return { ws, pc, relay: relaySocket() };
+	}
+	async function connected(pc: FakePeerConnection) {
+		// DTLS is still under way at this point.
+		Object.assign(pc, { iceConnectionState: 'connected', connectionState: 'connecting' });
+		pc.oniceconnectionstatechange!();
+		await settle();
+	}
+	async function lose(pc: FakePeerConnection) {
+		pc.connectionState = 'failed';
+		pc.onconnectionstatechange?.();
+		await settle();
+	}
+
+	it('starts as soon as the route turns out to be long, and outlives the WebRTC connection', async () => {
+		const { pc, relay } = await approved(0.2);
+		await relay.receive({ paired: true });
+		expect(relay.frames).toEqual([]);
+		await connected(pc);
+		expect(relay.frames).toEqual(['resume_ticket', 'manifest', 'data', 'data']);
+		pc.main.open();
+		await lose(pc);
+		expect(pc.main.frames).toEqual([]);
+		expect(relay.readyState).toBe(FakeSocket.OPEN);
+		expect(text()).toContain('WebSocket');
+		await vi.advanceTimersByTimeAsync(25_000);
+		expect(relay.frames.at(-1)).toBe('keepalive');
+	});
+
+	it('leaves a short route to WebRTC', async () => {
+		const { pc, relay } = await approved(0.02);
+		await relay.receive({ paired: true });
+		await connected(pc);
+		expect(relay.frames).toEqual([]);
+		pc.main.open();
+		await settle();
+		expect(pc.main.log()).toContain('manifest');
+		expect(relay.readyState).toBe(FakeSocket.CLOSED);
+	});
+
+	it('replaces the TURN attempt when there is no UDP route', async () => {
+		const { ws, pc, relay } = await approved(0.2);
+		await relay.receive({ paired: true });
+		await lose(pc);
+		expect(relay.frames).toContain('manifest');
+		expect(ws.sent.filter((m) => m.type === 'rtc_offer')).toHaveLength(1);
+	});
+
+	it('goes on to TURN when an older receiver does not pair', async () => {
+		const { ws, pc } = await approved(0.2);
+		await lose(pc);
+		await vi.advanceTimersByTimeAsync(1_000);
+		expect(ws.last('rtc_offer')).toMatchObject({ stage: 'turn_tls', attempt_id: 2 });
+	});
+
+	it('receives on the channel that the host chose', async () => {
+		fetchMock.mockImplementationOnce(async () => json({
+			room_id: HOST.roomId, admission_token: 'token', peer_id: 'me', peer_name: 'Me', host_peer_id: HOST.hostPeerId,
+			ice_servers: [{ urls: 'turn:turn.example', username: 'u', credential: 'c' }]
+		}));
+		await open();
+		await submitPin();
+		const dc = await connect(await handshake());
+		const relay = relaySocket();
+		relay.open();
+		expect(relay.sent[0]).toMatchObject({ role: 'peer', ticket: expect.stringContaining('relay-control:1') });
+		await relay.receive({ paired: true });
+		for (const frame of [control({ type: 'resume_ticket', ticket: TICKET }), manifestFrame(), chunkFrame(0)]) {
+			relay.dispatchEvent(new MessageEvent('message', { data: frame.slice().buffer }));
+		}
+		await settle();
+		expect(relay.frames).toContain('manifest_ready');
+		expect(dc.log()).not.toContain('manifest_ready');
+		dc.close();
+		await lose(lastRoom());
+		expect(text()).not.toContain('Connection interrupted');
+		relay.close();
+		await settle();
+		expect(text()).toContain('Connection interrupted');
 	});
 });
 

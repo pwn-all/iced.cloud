@@ -1381,6 +1381,16 @@ export class HostFileSender {
 	// only twice what it delivers per cycle. On a phone behind a tunnel the
 	// lowest ACK delay was 1.1-1.5 s, so no fixed time target fits.
 	private usedRelayWs = false;
+	/** The control lane runs over the WebSocket relay too. */
+	useRelayRoute(): void {
+		this.usedRelayWs = true;
+	}
+
+	/** The relay ends a pair that carried nothing for a minute, for example during a pause. */
+	keepControlAlive(): Promise<boolean> {
+		return this.sendControlJson({ type: 'keepalive' });
+	}
+
 	private relayWsWindow(lane: ActiveLane): number {
 		const scale = this.negotiatedPayloadBytes === DIRECT_PAYLOAD_BYTES ? DIRECT_FRAME_SCALE : 1;
 		if (lane.lastAuthBytes <= lane.initialAuthBytes || lane.recentAuthRateBps <= 0) return RELAY_WS_START_FRAMES / scale;
@@ -4428,6 +4438,11 @@ export class ReceiverFileSaver {
 	private onRelayOffer?: (offer: RelayOffer) => void;
 	private onRenamed?: (original: string, saved: string) => void;
 	private relayLimits = false;
+	private relayRoute = false;
+	useRelayRoute(): void {
+		this.relayRoute = true;
+	}
+
 
 	constructor(
 		dirHandle: FileSystemDirectoryHandle | null,
@@ -4557,7 +4572,7 @@ export class ReceiverFileSaver {
 			await this.flushDiskBatch();
 			const cp = await this.getResumeCheckpoint();
 			if (!cp) return null;
-			this.relayLimits = false;
+			this.relayLimits = this.relayRoute = false;
 			this.suspended = true;
 			return cp;
 		} catch (err) {
@@ -5077,7 +5092,7 @@ export class ReceiverFileSaver {
 			currentFileName: entry.relative_path,
 			filesCompleted: this.completedFileIds.size,
 			totalFiles: this.manifest.total_files,
-			...shownRoute(connDetails.connectionType, connDetails.transportDetail, this.relayLimits),
+			...shownRoute(connDetails.connectionType, connDetails.transportDetail, this.relayLimits || this.relayRoute),
 			rttMs: connDetails.rttMs,
 			activeLanes: this.activeLaneCount,
 			receiverBacklogBytes: 0,
@@ -5365,7 +5380,7 @@ export class ReceiverFileSaver {
 					currentFileName: entry.relative_path,
 					filesCompleted: this.completedFileIds.size,
 					totalFiles: this.manifest.total_files,
-					...shownRoute(this.cachedConn.connectionType, this.cachedConn.transportDetail, this.relayLimits),
+					...shownRoute(this.cachedConn.connectionType, this.cachedConn.transportDetail, this.relayLimits || this.relayRoute),
 					rttMs: this.cachedConn.rttMs,
 					activeLanes: this.activeLaneCount,
 					receiverBacklogBytes: this.diskBatchBytes + this.reorderBytes,
