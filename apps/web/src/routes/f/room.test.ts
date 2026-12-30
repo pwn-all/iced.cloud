@@ -1102,11 +1102,23 @@ describe('receiving over the relay', () => {
 		expect(lane.readyState).toBe(1);
 		await vi.advanceTimersByTimeAsync(1000);
 		expect(lane.readyState).toBe(3);
+		await vi.advanceTimersByTimeAsync(150);
 		const next = await pair(FakeSocket.relays[3]);
-		await vi.advanceTimersByTimeAsync(8000);
+		await vi.advanceTimersByTimeAsync(7850);
 		expect(next.readyState).toBe(1);
 		await vi.advanceTimersByTimeAsync(1000);
 		expect(next.readyState).toBe(3);
+	});
+
+	it('clears the outage notice when a replacement delivers the last frame', async () => {
+		const { lane } = await receivingStream();
+		lane.close();
+		await vi.advanceTimersByTimeAsync(3000);
+		expect(text()).toContain('Connection interrupted');
+		const back = await pair(FakeSocket.relays[3]);
+		await overRelay(back, rest);
+		expect(text()).toContain('Files 1/1');
+		expect(text()).not.toContain('Connection interrupted');
 	});
 
 	it('warns during an outage and ends after ten minutes without a lane', async () => {

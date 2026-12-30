@@ -3096,6 +3096,7 @@
 	function openReceiverRelay(crypto: AsyncCryptoEngine, session: AsyncTransferSession) {
 		const saver = receiverSaver(crypto);
 		const current = () => receiverRelay === relay;
+		let patience = RELAY_SILENCE_MS;
 		const stream = new StreamReceiver(saver, {
 			validateManifestJson: (json) => crypto.validateManifestJson(json),
 			onStart: () => {
@@ -3122,6 +3123,7 @@
 			},
 			onProgress: (t) => {
 				if (!current()) return;
+				patience = RELAY_SILENCE_MS;
 				receiverTelemetry = t;
 				if (t.state === 'completed') transferCompleted();
 			},
@@ -3140,12 +3142,14 @@
 			lanes: new RelayLanes(relayUrl(signalingUrl()), session, {
 				ticket: (name) => crypto.computeResumeProof(name, session.sessionIdHex),
 				hello: (ticket, n) => ({ role: 'peer', ticket, n }),
-				onLane: (lane) => stream.attach(lane)
+				onLane: (lane) => {
+					if (noticeMsg === INTERRUPTED) noticeMsg = '';
+					stream.attach(lane);
+				}
 			})
 		};
 		receiverRelay = relay;
 
-		let patience = RELAY_SILENCE_MS;
 		let downSince = 0;
 		let doneSince = 0;
 		const watch = unthrottledSetInterval(() => {
@@ -3160,10 +3164,7 @@
 			if (!stream.started) return;
 			if (stream.laneCount) {
 				downSince = 0;
-				if (stream.silence() < 1_000) {
-					patience = RELAY_SILENCE_MS;
-					if (noticeMsg === INTERRUPTED) noticeMsg = '';
-				} else if (stream.silence() > patience) {
+				if (stream.silence() > patience) {
 					// A slow line may need longer than that for one message.
 					patience = Math.min(60_000, 2 * patience);
 					relay.lanes.redial();
