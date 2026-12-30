@@ -4340,4 +4340,342 @@ mod tests {
             1
         );
     }
+
+    #[tokio::test]
+    async fn handshake_and_resume_are_forwarded_once_in_their_own_stages() {
+        let c = TwoReplicas::start().await;
+        let mut room = c.host_room().await;
+        let (peer, mut rx) = c.join_on(&c.host_hub, &room, "198.51.100.10", 8).await;
+        let send = |signal| c.host_hub.handle_peer_signal(&room.uid, &peer, signal);
+        let hello = ClientSignal::CryptoClientHello {
+            payload: "hello".into(),
+        };
+        let confirm = ClientSignal::CryptoClientConfirm {
+            payload: "confirm".into(),
+        };
+        let resume = |proof| ClientSignal::CryptoResumeProof { proof };
+        let proof = "aB".repeat(32);
+        let approve = ClientSignal::HostApprovePeer {
+            peer_id: peer.clone(),
+        };
+
+        assert_eq!(
+            send(confirm.clone()).await.unwrap_err().code,
+            ErrorCode::Forbidden
+        );
+        assert_eq!(
+            c.host_sends(&room, hello.clone()).await.unwrap_err().code,
+            ErrorCode::Forbidden
+        );
+        assert_eq!(
+            c.host_sends(&room, approve.clone()).await.unwrap_err().code,
+            ErrorCode::AuthenticationFailed
+        );
+        assert_eq!(
+            c.host_sends(&room, candidate(&peer))
+                .await
+                .unwrap_err()
+                .code,
+            ErrorCode::Forbidden
+        );
+        assert!(
+            matches!(next(&mut room.host_rx).await,ServerSignal::PeerJoined {peer_id,..} if peer_id==peer)
+        );
+        send(hello.clone()).await.unwrap();
+        assert_eq!(send(hello).await.unwrap_err().code, ErrorCode::Forbidden);
+        assert!(
+            matches!(next(&mut room.host_rx).await, ServerSignal::CryptoClientHello {from_peer_id,payload} if from_peer_id==peer && payload=="hello")
+        );
+        c.host_sends(&room, server_hello(&peer)).await.unwrap();
+        assert!(
+            matches!(next(&mut rx).await, ServerSignal::CryptoServerHello {payload,..} if payload=="server-hello")
+        );
+        send(confirm.clone()).await.unwrap();
+        assert_eq!(send(confirm).await.unwrap_err().code, ErrorCode::Forbidden);
+        assert!(
+            matches!(next(&mut room.host_rx).await, ServerSignal::CryptoClientConfirm {from_peer_id,payload} if from_peer_id==peer && payload=="confirm")
+        );
+        assert_eq!(
+            send(resume(proof.clone())).await.unwrap_err().code,
+            ErrorCode::Forbidden
+        );
+        c.host_sends(&room, auth_outcome(&peer, true))
+            .await
+            .unwrap();
+        assert!(matches!(
+            next(&mut room.host_rx).await,
+            ServerSignal::PeerAuthUpdated {
+                stage: PeerAuthStage::AwaitingHostApproval,
+                ..
+            }
+        ));
+        for bad in ["a".repeat(63), "a".repeat(65), "z".repeat(64)] {
+            assert_eq!(
+                send(resume(bad)).await.unwrap_err().code,
+                ErrorCode::BadRequest
+            );
+        }
+        send(resume(proof.clone())).await.unwrap();
+        assert_eq!(
+            send(resume(proof.clone())).await.unwrap_err().code,
+            ErrorCode::Forbidden
+        );
+        assert!(
+            matches!(next(&mut room.host_rx).await,ServerSignal::CryptoResumeProof {from_peer_id,proof:received} if from_peer_id==peer && received==proof)
+        );
+        assert!(room.host_rx.try_recv().is_err());
+        c.host_sends(&room, approve).await.unwrap();
+        for late in [server_hello(&peer), auth_outcome(&peer, true)] {
+            assert_eq!(
+                c.host_sends(&room, late).await.unwrap_err().code,
+                ErrorCode::Forbidden
+            );
+        }
+    }
+
+    fn lane_signals(to: &str, lane: u16) -> [ClientSignal; 3] {
+        let to_peer_id = to.to_owned();
+        let attempt_id = Some(21);
+        let lane_id = Some(lane);
+        let lane_incarnation = Some(4);
+        [
+            ClientSignal::RtcOffer {
+                to_peer_id: to_peer_id.clone(),
+                sdp: "offer".into(),
+                stage: Some("turn_tls".into()),
+                attempt_id,
+                lane_id,
+                lane_incarnation,
+            },
+            ClientSignal::RtcAnswer {
+                to_peer_id: to_peer_id.clone(),
+                sdp: "answer".into(),
+                attempt_id,
+                lane_id,
+                lane_incarnation,
+            },
+            ClientSignal::RtcIceCandidate {
+                to_peer_id,
+                candidate: serde_json::json!({"candidate":"relay"}),
+                attempt_id,
+                lane_id,
+                lane_incarnation,
+            },
+        ]
+    }
+
+    #[tokio::test]
+    async fn approved_lanes_preserve_sender_attempt_and_incarnation_in_both_directions() {
+        let c = TwoReplicas::start().await;
+        let mut room = c.host_room().await;
+        let host = c
+            .rooms
+            .get_host_lease(&room.uid)
+            .await
+            .unwrap()
+            .unwrap()
+            .host_peer_id;
+        let (peer, mut rx) = c.join_on(&c.host_hub, &room, "198.51.100.11", 8).await;
+        c.host_sends(&room, auth_outcome(&peer, true))
+            .await
+            .unwrap();
+        c.host_sends(
+            &room,
+            ClientSignal::HostApprovePeer {
+                peer_id: peer.clone(),
+            },
+        )
+        .await
+        .unwrap();
+        for queue in [&mut rx, &mut room.host_rx] {
+            while !matches!(next(queue).await, ServerSignal::PeerApproved {peer_id} if peer_id==peer)
+            {
+            }
+        }
+        let mut invalid_stage = lane_signals(&peer, 1)[0].clone();
+        if let ClientSignal::RtcOffer { stage, .. } = &mut invalid_stage {
+            *stage = Some("unknown".into());
+        }
+        assert_eq!(
+            c.host_sends(&room, invalid_stage).await.unwrap_err().code,
+            ErrorCode::BadRequest
+        );
+        assert_eq!(
+            c.host_sends(&room, candidate("absent"))
+                .await
+                .unwrap_err()
+                .code,
+            ErrorCode::BadRequest
+        );
+        for from_host in [true, false] {
+            let (to, from) = if from_host {
+                (&peer, &host)
+            } else {
+                (&host, &peer)
+            };
+            let send = |signal| async {
+                if from_host {
+                    c.host_sends(&room, signal).await
+                } else {
+                    c.host_hub
+                        .handle_peer_signal(&room.uid, &peer, signal)
+                        .await
+                }
+            };
+            for signal in lane_signals(to, 9) {
+                assert_eq!(send(signal).await.unwrap_err().code, ErrorCode::BadRequest);
+            }
+            for signal in lane_signals(to, 8) {
+                send(signal).await.unwrap();
+            }
+            let queue = if from_host {
+                &mut rx
+            } else {
+                &mut room.host_rx
+            };
+            for kind in ["rtc_offer", "rtc_answer", "rtc_ice_candidate"] {
+                let wire = serde_json::to_value(next(queue).await).unwrap();
+                assert_eq!(wire["type"], kind);
+                assert_eq!(wire["from_peer_id"], from.as_str());
+                assert_eq!(wire["attempt_id"], 21);
+                assert_eq!(wire["lane_id"], 8);
+                assert_eq!(wire["lane_incarnation"], 4);
+                match kind {
+                    "rtc_offer" => {
+                        assert_eq!(wire["stage"], "turn_tls");
+                        assert_eq!(wire["sdp"], "offer");
+                    }
+                    "rtc_answer" => assert_eq!(wire["sdp"], "answer"),
+                    _ => assert_eq!(wire["candidate"]["candidate"], "relay"),
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn the_third_failed_guess_freezes_new_admissions_and_notifies_only_authorized_sockets() {
+        let c = TwoReplicas::start().await;
+        let mut room = c.host_room().await;
+        let hub = &c.host_hub;
+        let (approved, mut active) = c.join_on(hub, &room, "198.51.100.10", 8).await;
+        let (waiting, mut pending) = c.join_on(hub, &room, "198.51.100.11", 8).await;
+        let (_, mut stranger) = c.join_on(hub, &room, "198.51.100.12", 8).await;
+        for peer in [&approved, &waiting] {
+            c.host_sends(&room, auth_outcome(peer, true)).await.unwrap();
+        }
+        c.host_sends(&room, ClientSignal::HostApprovePeer { peer_id: approved })
+            .await
+            .unwrap();
+        let ip = "198.51.100.18".parse().unwrap();
+        let admit = c
+            .rooms
+            .request_admission(&room.room_id, ip, "Firefox".into(), "Linux".into())
+            .await
+            .unwrap();
+        for i in 1..=3 {
+            let (id, mut rx) = c.join_on(hub, &room, &format!("198.51.100.2{i}"), 8).await;
+            hub.handle_peer_signal(
+                &room.uid,
+                &id,
+                ClientSignal::CryptoClientHello {
+                    payload: "hello".into(),
+                },
+            )
+            .await
+            .unwrap();
+            c.host_sends(&room, server_hello(&id)).await.unwrap();
+            assert!(matches!(
+                next(&mut rx).await,
+                ServerSignal::CryptoServerHello { .. }
+            ));
+            for _ in 0..2 {
+                c.host_sends(&room, auth_outcome(&id, false)).await.unwrap();
+            }
+            assert!(matches!(
+                next(&mut rx).await,
+                ServerSignal::Error {
+                    code: ErrorCode::AuthenticationFailed,
+                    ..
+                }
+            ));
+            assert_eq!(c.strikes(&room).await, i);
+            assert_eq!(hub.metrics_snapshot().await.room_freezes, u64::from(i == 3));
+        }
+        for queue in [&mut active, &mut pending, &mut room.host_rx] {
+            while !matches!(
+                next(queue).await,
+                ServerSignal::RoomFrozen {
+                    failed_attempts: 3,
+                    ..
+                }
+            ) {}
+        }
+        assert!(matches!(
+            stranger.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+        let (tx, _rx) = mpsc::channel(8);
+        let join = || hub.register_peer(&room.room_id, &admit.admission_token, ip, tx.clone());
+        assert!(matches!(join().await, Err(e) if e.code==ErrorCode::RoomFrozen));
+        c.rooms
+            .unlock_room(&room.room_id, &room.host_token)
+            .await
+            .unwrap();
+        assert_eq!(join().await.unwrap().peer_id, admit.peer_id);
+    }
+
+    #[tokio::test]
+    async fn full_room_and_client_mismatch_leave_the_admission_for_a_retry() {
+        let c = TwoReplicas::start().await;
+        let room = c.host_room().await;
+        let hub = &c.host_hub;
+        let mut peers = Vec::new();
+        for n in 1..=MAX_PEERS_PER_ROOM {
+            peers.push(c.join_on(hub, &room, &format!("192.0.2.{n}"), 4).await);
+        }
+        let ip = "198.51.100.90".parse().unwrap();
+        let admit = c
+            .rooms
+            .request_admission(&room.room_id, ip, "Firefox".into(), "Linux".into())
+            .await
+            .unwrap();
+        let (tx, _rx) = mpsc::channel(4);
+        let join = |ip| hub.register_peer(&room.room_id, &admit.admission_token, ip, tx.clone());
+        assert!(matches!(join(ip).await,Err(e) if e.code==ErrorCode::RateLimited));
+        let leaving = &peers[0].0;
+        assert!(hub.renew_peer_lease(&room.uid, leaving).await.unwrap());
+        hub.shutdown_peer(&room.uid, leaving, false).await;
+        assert!(!hub.renew_peer_lease(&room.uid, leaving).await.unwrap());
+        assert!(
+            matches!(join("198.51.100.91".parse().unwrap()).await,Err(e) if e.code==ErrorCode::AuthenticationFailed)
+        );
+        assert_eq!(join(ip).await.unwrap().peer_id, admit.peer_id);
+        hub.shutdown_peer(&room.uid, &admit.peer_id, false).await;
+        assert!(matches!(join(ip).await,Err(e) if e.code==ErrorCode::AuthenticationFailed));
+        assert_eq!(hub.metrics_snapshot().await.active_local_peers, 15);
+    }
+
+    #[tokio::test]
+    async fn a_closed_host_socket_rolls_back_a_failed_join() {
+        let c = TwoReplicas::start().await;
+        let room = c.host_room().await;
+        drop(room.host_rx);
+        let ip = "198.51.100.90".parse().unwrap();
+        let admit = c
+            .rooms
+            .request_admission(&room.room_id, ip, "Firefox".into(), "Linux".into())
+            .await
+            .unwrap();
+        let (tx, _rx) = mpsc::channel(4);
+        let hub = &c.host_hub;
+        let joined = hub
+            .register_peer(&room.room_id, &admit.admission_token, ip, tx)
+            .await;
+        assert!(matches!(joined,Err(e) if e.code==ErrorCode::RoomUnavailable));
+        assert!(!hub
+            .renew_peer_lease(&room.uid, &admit.peer_id)
+            .await
+            .unwrap());
+        assert_eq!(hub.metrics_snapshot().await.active_local_peers, 0);
+    }
 }
