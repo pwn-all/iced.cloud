@@ -2070,6 +2070,18 @@ describe('TURN login of the server', () => {
 		expect(asked()).toHaveLength(1);
 	});
 
+	it('renews TURN during approval and uses the old login if that request failed', async () => {
+		const ws = await hostAfter(HOUR);
+		ws.confirmApprovals = false;
+		fetchMock.mockRejectedValueOnce(new TypeError('Failed to fetch'));
+		await click('Send files');
+		expect(asked()).toHaveLength(1);
+		expect(FakePeerConnection.rooms).toHaveLength(0);
+		await ws.receive({ type: 'peer_approved', peer_id: 'p1' });
+		expect(asked()).toHaveLength(1);
+		expect(used()).toEqual(['old', 'mine']);
+	});
+
 	it('is renewed before a connection when it ended, beside the own servers of the user', async () => {
 		await hostAfter(2 * HOUR);
 		fetchMock.mockImplementation(async () => json({ ice_servers: [stun, login('new')] }));

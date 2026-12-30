@@ -195,6 +195,7 @@
 	const hostLaneScaleTimers = new Map<string, UnthrottledTimerHandle>();
 	const hostLaneDrainTimers = new Map<string, Map<number, ReturnType<typeof setTimeout>>>();
 	const hostIceDiags = new Map<string, IceDiagSummary>();
+	const approvalIce = new Map<string, Promise<void>>();
 	let hostIceRenewal: Promise<RTCIceServer[] | null> | null = null;
 	const hostStageTimers = new Map<string, ReturnType<typeof setTimeout>>();
 	const hostSenders = new Map<string, HostFileSender>();
@@ -510,14 +511,15 @@
 	 * The TURN login of the server ends long before the room does, and a TURN server refuses new
 	 * connections with it. Those that are open go on. Without an answer the old list stays.
 	 */
-	async function renewHostIce() {
+	function renewHostIce() {
 		if (!hostData?.fallbackEnabled) return;
 		const ownUrls = new Set((hostData.customIce ?? []).map((s) => String(s.urls)));
 		const own = hostData.iceServers.filter((s) => ownUrls.has(String(s.urls)));
 		if (!turnLoginEnds(hostData.iceServers.filter((s) => !own.includes(s)), hostData.iceReceivedAt)) return;
 		hostIceRenewal ??= fetchHostIce(hostData).finally(() => (hostIceRenewal = null));
-		const fresh = await hostIceRenewal;
-		if (fresh && hostData) hostData = { ...hostData, iceServers: [...fresh, ...own], iceReceivedAt: iceReceiptTime() };
+		return hostIceRenewal.then((fresh) => {
+			if (fresh && hostData) hostData = { ...hostData, iceServers: [...fresh, ...own], iceReceivedAt: iceReceiptTime() };
+		});
 	}
 
 	onDestroy(() => {
@@ -829,6 +831,7 @@
 	}
 
 	function cleanupPeer(peerId: string) {
+		approvalIce.delete(peerId);
 		hostSenders.get(peerId)?.cancel();
 		hostSenders.delete(peerId);
 		closeHostPc(peerId);
@@ -1465,8 +1468,13 @@
 	function sendHostApproval(peerId: string) {
 		clearHostStageTimer(peerId);
 		const ws = hostWs;
+		if (!approvalIce.has(peerId)) {
+			const renewal = renewHostIce();
+			if (renewal) approvalIce.set(peerId, renewal);
+		}
 		const request = JSON.stringify({ type: 'host_approve_peer', peer_id: peerId });
 		const failed = () => {
+			approvalIce.delete(peerId);
 			hostStageTimers.delete(peerId);
 			updatePeer(peerId, { stage: 'awaiting_host_approval' });
 			errorMsg = 'The server did not confirm approval. Please press Send again.';
@@ -1695,7 +1703,9 @@
 		const attemptId = (hostAttemptSeq.get(peerId) ?? 0) + 1;
 		hostAttemptSeq.set(peerId, attemptId);
 		hostActiveAttempt.set(peerId, attemptId);
-		await renewHostIce();
+		const renewal = approvalIce.get(peerId);
+		approvalIce.delete(peerId);
+		await (renewal ?? renewHostIce());
 		if (hostSessions.get(peerId) !== session || hostActiveAttempt.get(peerId) !== attemptId) return;
 		if (hostWs?.readyState !== WebSocket.OPEN) {
 			updatePeer(peerId, {
