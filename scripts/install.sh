@@ -350,11 +350,10 @@ detect_adaptive_resources() {
 
 detect_adaptive_resources
 
-# One surviving lane can carry the full 16 MiB credit window. Its TCP queues
-# count against container memory. Leave half for signaling and the processes,
-# and allow another 4 MiB per pair for the API's WebSocket buffers and frames.
-relay_pairs=$(( ${ICED_CADDY_MEM_LIMIT%M} / 2 / 16 ))
-api_pairs=$(( ${ICED_API_MEM_LIMIT%M} / 2 / 20 ))
+# A transfer queues at most its 16 MiB credit window, normally on three pairs, and
+# the queues count against container memory. Leave half for signaling and the processes.
+relay_pairs=$(( ${ICED_CADDY_MEM_LIMIT%M} / 2 / 6 ))
+api_pairs=$(( ${ICED_API_MEM_LIMIT%M} / 2 / 6 ))
 (( relay_pairs > api_pairs )) && relay_pairs=${api_pairs}
 (( relay_pairs > 512 )) && relay_pairs=512
 relay_marker=""
