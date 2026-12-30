@@ -171,3 +171,25 @@ async fn domain_rescan_updates_threats_preserves_known_age_and_expires_after_cut
         .unwrap();
     assert!(store.get_domain(&scan.host).await.unwrap().is_none());
 }
+
+#[tokio::test]
+async fn conflicting_country_policies_do_not_partially_apply_in_memory() {
+    use iced_common::LinkStatus;
+    use iced_storage::{LinkPolicyUpdate, LinkRepository, MemoryLinkRepository, StorageError};
+    let repo = MemoryLinkRepository::new();
+    let id = super::super::insert_link(&repo, Duration::hours(1)).await;
+    let edit = LinkPolicyUpdate {
+        status: Some(LinkStatus::Paused),
+        geo_allow_countries: Some(vec!["DE".into()]),
+        geo_block_countries: Some(vec!["US".into()]),
+        ..Default::default()
+    };
+    assert!(matches!(
+        repo.update_policies(&id, Utc::now(), edit).await,
+        Err(StorageError::Conflict(_))
+    ));
+    let link = repo.get_link(&id).await.unwrap().unwrap();
+    assert_eq!(link.status, LinkStatus::Active);
+    assert!(link.geo_allow_countries.is_empty());
+    assert!(link.geo_block_countries.is_empty());
+}

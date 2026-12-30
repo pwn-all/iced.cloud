@@ -913,14 +913,20 @@ async fn real_postgres_failing_cleanup_is_reported_although_the_leader_lock_work
 }
 
 /// Store a link with a made-up envelope that lives for a day, and return its ID.
-async fn insert_link(repo: &PgLinkRepository, expires_in: chrono::Duration) -> String {
-    let id = iced_common::generate_public_id();
-    let now = Utc::now();
+async fn insert_link(repo: &dyn LinkRepository, expires_in: chrono::Duration) -> String {
+    let record = link_record(expires_in);
+    let id = record.id.clone();
     repo.reserve_issued_id(&id, iced_common::ResourceType::Link)
         .await
         .unwrap();
-    repo.create_link(CreateLinkRecord {
-        id: id.clone(),
+    repo.create_link(record).await.unwrap();
+    id
+}
+
+fn link_record(expires_in: chrono::Duration) -> CreateLinkRecord {
+    let now = Utc::now();
+    CreateLinkRecord {
+        id: iced_common::generate_public_id(),
         owner_user_id: None,
         envelope: iced_security::EncryptedUrlEnvelope {
             destination_ciphertext: vec![1; 32],
@@ -943,10 +949,7 @@ async fn insert_link(repo: &PgLinkRepository, expires_in: chrono::Duration) -> S
         max_expires_at: now + chrono::Duration::days(1),
         max_opens: None,
         reputation_verdict: iced_common::ReputationVerdict::Safe,
-    })
-    .await
-    .unwrap();
-    id
+    }
 }
 
 #[tokio::test]
@@ -1132,7 +1135,7 @@ async fn real_postgres_analytics_deduplicate_labels_and_cap_their_number() {
         return;
     };
     let repo = Arc::new(PgLinkRepository::new(pool.clone()));
-    let id = insert_link(&repo, chrono::Duration::hours(1)).await;
+    let id = insert_link(repo.as_ref(), chrono::Duration::hours(1)).await;
     let open = |referrer: String, attribution: Vec<(String, String)>| {
         let repo = repo.clone();
         let event = AnalyticsEvent {
