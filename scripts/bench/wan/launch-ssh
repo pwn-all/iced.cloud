@@ -6,4 +6,6 @@ set -u
 to=$ICED_LAB_HOST_SSH; [ "$ICED_LAB_SIDE" = iced-recv ] && to=$ICED_LAB_RECV_SSH
 profile=
 for a in "$@"; do case $a in --user-data-dir=/tmp/playwright*) profile=${a#*=};; esac; done
-exec ssh -T -F "$ICED_LAB_SSH_CONFIG" "$to" "${ICED_LAB_PREFIX:-} ${ICED_LAB_REMOTE_CHROME@Q} ${*@Q} 3<&0 4>&1 </dev/null >/dev/null; rm -rf ${profile@Q}" <&3 >&4
+# ICED_LAB_FILTER: a command on the other server that thins out the pipe. Playwright subscribes to
+# WebSocket frames, and their copies would send every relayed file a second time.
+exec ssh -T -F "$ICED_LAB_SSH_CONFIG" "$to" "{ ${ICED_LAB_PREFIX:-} ${ICED_LAB_REMOTE_CHROME@Q} ${*@Q} 3<&0 4>&1 </dev/null >/dev/null; } | ${ICED_LAB_FILTER:-cat}; rm -rf ${profile@Q}" <&3 >&4

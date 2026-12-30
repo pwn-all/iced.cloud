@@ -1726,15 +1726,27 @@
 		let useRelayControl: ((waitMs?: number) => Promise<boolean>) | null = null;
 		let offeredAt = performance.now();
 		let relayPaired = false;
+		let awaitingRelay = false;
+		let offered = false;
+		const relayAllowed = relayUsable() && hostData.hostedRelay !== false;
+		/** Whether giving up on UDP leads anywhere. An old receiver never pairs. */
+		const canLeaveUdp = () => canFallbackTcpTurn || relayPaired;
 
 		const escalateOrFail = () => {
 			if (opened || escalated || hostActiveAttempt.get(peerId) !== attemptId) return;
 			const graceMs = RELAY_CONTROL_GRACE_MS + offeredAt - performance.now();
-			if (useRelayControl && (relayPaired || graceMs > 0)) {
+			// ICE and the connection report the same failure one after the other.
+			if (awaitingRelay) return;
+			// Without an offer the receiver does not listen there yet.
+			if (offered && useRelayControl && (relayPaired || graceMs > 0)) {
 				// No UDP route. The relay needs no TURN.
 				const relay = useRelayControl;
 				useRelayControl = null;
-				void relay(graceMs).then((up) => up || escalateOrFail());
+				awaitingRelay = true;
+				void relay(graceMs).then((up) => {
+					awaitingRelay = false;
+					if (!up) escalateOrFail();
+				});
 				return;
 			}
 			escalated = true;
@@ -1767,7 +1779,7 @@
 			hostPcs.set(peerId, pc);
 			hostPendingIce.set(peerId, []);
 			// Count from the answer so signaling delays do not eat into the LAN check.
-			if (canFallbackTcpTurn) {
+			if (canFallbackTcpTurn || (relayAllowed && !includeTcpTurn)) {
 				pc.addEventListener('signalingstatechange', () => {
 					if (hostPcs.get(peerId) !== pc || opened || escalated ||
 						pc.signalingState !== 'stable' || pc.remoteDescription?.type !== 'answer') return;
@@ -1776,13 +1788,14 @@
 						if (hostPcs.get(peerId) !== pc) return;
 						emptyRemoteTimers.delete(peerId);
 						if (opened || escalated) return;
-						if (early && (!canShortenIceGrace(pc, diag) || !noRemoteIcePath(pc, diag))) {
+						if (early && (!canLeaveUdp() || !canShortenIceGrace(pc, diag) || !noRemoteIcePath(pc, diag))) {
 							emptyRemoteTimers.set(peerId, setTimeout(() => check(false),
 								EMPTY_REMOTE_ICE_GRACE_MS - ANDROID_ICE_CHECK_MS));
 							return;
 						}
 						// Keep checking the current route if we cannot send a new offer.
-						if (hostWs?.readyState === WebSocket.OPEN && (early || missingUdpPath(pc, diag))) escalateOrFail();
+						if (canLeaveUdp() && (relayPaired || hostWs?.readyState === WebSocket.OPEN) &&
+							(early || missingUdpPath(pc, diag))) escalateOrFail();
 					};
 					// Any receiver signals its host candidates right behind the
 					// answer, so the early check applies to every platform.
@@ -1833,7 +1846,7 @@
 					!opened &&
 					!escalated &&
 					!earlyUdpFallbackArmed &&
-					canFallbackTcpTurn &&
+					canLeaveUdp() &&
 					diag.iceErrors >= 2 &&
 					diag.localSrflx === 0 &&
 					diag.localRelay === 0 &&
@@ -1866,7 +1879,7 @@
 				if (
 					!opened &&
 					!escalated &&
-					canFallbackTcpTurn &&
+					canLeaveUdp() &&
 					hostPcs.get(peerId) === pc &&
 					pc.iceGatheringState === 'complete' &&
 					diag.localSrflx === 0 &&
@@ -1993,7 +2006,6 @@
 			};
 			bindControl();
 
-			const relayAllowed = relayUsable() && hostData.hostedRelay !== false;
 			// Only a small transfer leaves a working direct route. A large one keeps its control lane
 			// there, where a restart of the server does not end it. The receiver of a resumed one
 			// speaks first, on the channel that opens, so that takes the relay only without UDP.
@@ -2250,6 +2262,7 @@
 			if (hostPcs.get(peerId) !== pc || hostActiveAttempt.get(peerId) !== attemptId) return;
 
 			offeredAt = performance.now();
+			offered = true;
 			hostWs.send(
 				JSON.stringify({
 					type: 'rtc_offer',

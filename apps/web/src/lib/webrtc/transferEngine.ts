@@ -179,7 +179,7 @@ const DIRECT_PACE_MAX_BURST_MS = 12;
 
 /** The route badge names the route of the file data. The control lane can stay on a direct one. */
 function shownRoute(connectionType: ConnectionTypeLabel, transportDetail: string | null, relayWs: boolean) {
-	return relayWs && connectionType !== 'Secure Relay'
+	return relayWs
 		? { connectionType: 'Secure Relay' as const, transportDetail: 'WebSocket' } : { connectionType, transportDetail };
 }
 
@@ -3321,7 +3321,6 @@ export class HostFileSender {
 		this.receiverConfirmedBytes = initialBytes;
 		this.receiverAuthenticatedBytes = initialBytes;
 		let queuedBytes = initialBytes;
-		let wireBytes = initialBytes;
 		let filesCompleted = resumePlan ? resumePlan.completedSet.size : 0;
 		const firstPendingFile = files.find((f) => !resumePlan?.completedSet.has(f.fileId)) ?? files[0];
 		let activeFileName = firstPendingFile?.relativePath ?? '';
@@ -3377,16 +3376,11 @@ export class HostFileSender {
 			const now = performance.now();
 			maybeRefreshConnType(now);
 			const buffered = this.totalBufferedBytes();
-			const drainedEstimate = Math.max(initialBytes, Math.min(totalBytes, queuedBytes - buffered));
-			if (drainedEstimate > wireBytes) {
-				wireBytes = drainedEstimate;
-			}
 			// Prefer true receiver AEAD-authenticated bytes across all lanes (eliminates multi-lane reorder sawtooth!)
 			const confirmedAuthBytes = Math.max(this.receiverAuthenticatedBytes, this.receiverConfirmedBytes);
 			const hasReceiverFeedback = confirmedAuthBytes > initialBytes;
-			const displayBytes = hasReceiverFeedback
-				? Math.min(totalBytes, confirmedAuthBytes)
-				: wireBytes;
+			// Bytes that only left this browser would show progress that then goes back.
+			const displayBytes = hasReceiverFeedback ? Math.min(totalBytes, confirmedAuthBytes) : initialBytes;
 			const windowMs =
 				typeof cachedConn.rttMs === 'number' && cachedConn.rttMs >= 250
 					? HIGH_RTT_SPEED_WINDOW_MS

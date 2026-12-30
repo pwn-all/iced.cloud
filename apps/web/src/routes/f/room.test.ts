@@ -1288,6 +1288,38 @@ describe('control lane over the relay', () => {
 		expect(again.frames).toContain('resume_accepted');
 	});
 
+	it('waits for the pairing once when ICE and the connection both report the failure', async () => {
+		const { ws, pc, relay } = await approved(0.2);
+		pc.iceConnectionState = 'failed';
+		pc.oniceconnectionstatechange!();
+		await lose(pc);
+		await vi.advanceTimersByTimeAsync(500);
+		expect(ws.sent.filter((m) => m.type === 'rtc_offer')).toHaveLength(1);
+		await relay.receive({ paired: true });
+		await settle();
+		expect(relay.frames).toContain('manifest');
+	});
+
+	it('leaves blocked UDP after 4.5 s with a large file, without any TURN server', async () => {
+		const ws = await openHost({ files: [{ ...HOST.files[0], size: 64 * 1024 * 1024 }] });
+		await authenticate(ws);
+		await click('Send files');
+		const pc = lastRoom(), relay = FakeSocket.relays[0];
+		relay.open();
+		await relay.receive({ paired: true });
+		await ws.receive({ type: 'rtc_answer', from_peer_id: 'p1', sdp: 'v=0' });
+		pc.iceConnectionState = 'checking';
+		pc.dispatchEvent(new Event('signalingstatechange'));
+		await ws.receive({
+			type: 'rtc_ice_candidate', from_peer_id: 'p1',
+			candidate: { candidate: 'candidate:1 1 udp 1 receiver.local 5000 typ host' }
+		});
+		await vi.advanceTimersByTimeAsync(4_400);
+		expect(relay.frames).toEqual([]);
+		await vi.advanceTimersByTimeAsync(200);
+		expect(relay.frames).toContain('manifest');
+	});
+
 	it('goes on to TURN when an older receiver does not pair', async () => {
 		const { ws, pc } = await approved(0.2);
 		await lose(pc);

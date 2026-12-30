@@ -55,6 +55,8 @@ async function received(file) {
 async function instrument(page, receiver) {
 	// The page shows people a short message. Keep the cause.
 	const side = receiver ? 'peer' : 'host';
+	page.on('crash', () => note(`${side} page crashed`));
+	page.context().browser().on('disconnected', () => note(`${side} browser disconnected`));
 	page.on('requestfailed', (r) => note(`${side} request failed: ${r.failure()?.errorText} ${r.url().slice(0, 90)}`));
 	page.on('console', (m) => { if (m.type() === 'error') note(`${side} console: ${m.text().slice(0, 200)}`); });
 	// Keep the real API and signaling. The local fixture serves assets via interception.
@@ -304,6 +306,7 @@ try {
 	const approved = Date.now();
 	note('approved ' + (approved - start) + ' ms');
 	const samples = [];
+	let stopped = false;
 	ticker = setInterval(async () => {
 		const diag = await host.evaluate(() => document.querySelector('pre.diag-pre')?.textContent).catch(() => '');
 		if (!diag) {
@@ -312,6 +315,11 @@ try {
 				note('no diag yet: ' + text.replace(/\s+/g, ' '));
 			}
 			return;
+		}
+		if (/state=(cancelled|failed)/.test(diag) && !stopped) {
+			stopped = true;
+			for (const [name, page] of [['host', host], ['peer', peer]]) note(`${name} after the stop: ` +
+				await page.evaluate(() => document.body.innerText.replace(/\s+/g, ' ').slice(0, 900)).catch((e) => 'unreadable: ' + e.message.split('\n')[0]));
 		}
 		const rows = diag.split('\n').filter((s) => /^(route:|blk=|lanes:|scaler:|rateKiB|bytes:|cc=|done:)/.test(s));
 		if (!rows.length && process.env.ICED_TRACE && (Date.now() - approved) % 5000 < 600) {
@@ -326,7 +334,13 @@ try {
 		if (rows.length && process.env.ICED_TRACE) console.error(JSON.stringify([Date.now() - approved, ...rows]));
 	}, isolated ? 500 : 1200);
 	const [download] = await Promise.all([
-		peer.waitForEvent('download', { timeout: 600000 }),
+		Promise.race([
+			peer.waitForEvent('download', { timeout: 600000 }),
+			// Do not sit out the time limit after the receiver has given up.
+			peer.locator('.alert-error').first().waitFor({ timeout: 600000 }).then(async () => {
+				throw new Error('Receiver: ' + await peer.locator('.alert-error').first().innerText());
+			})
+		]),
 		host.getByRole('button', { name: /Send files to/i }).click()
 	]);
 	const file = await download.path();
