@@ -52,3 +52,49 @@ describe('selected backend', () => {
 		expect(api.getApiBaseUrl()).toBe('http://localhost:8080');
 	});
 });
+
+it('sends JSON and CSRF credentials and exposes structured errors', async () => {
+	const { apiRequest } = await import('./api');
+	const error = { code: 'LIMIT', message: 'Too many requests', details: { retry: 30 } };
+	const fetch = vi.fn().mockResolvedValue(new Response(JSON.stringify({ error }), { status: 429 }));
+	vi.stubGlobal('fetch', fetch);
+	const signal = new AbortController().signal;
+	await expect(apiRequest('/links', { method: 'POST', csrfToken: 'token', body: { ttl: 30 }, signal }))
+		.rejects.toMatchObject({ name: 'ApiClientError', status: 429, ...error });
+	expect(fetch).toHaveBeenCalledWith('/links', {
+		method: 'POST', signal, credentials: 'include', body: '{"ttl":30}',
+		headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': 'token' }
+	});
+});
+
+it('reports proxy failures by status and accepts empty success responses', async () => {
+	const { apiRequest } = await import('./api');
+	vi.stubGlobal('fetch', vi.fn()
+		.mockResolvedValueOnce(new Response('<html>offline</html>', { status: 503 }))
+		.mockResolvedValueOnce(new Response(null, { status: 204 })));
+	await expect(apiRequest('/x')).rejects.toMatchObject({
+		code: 'INTERNAL_ERROR', message: 'Request failed (503)', status: 503
+	});
+	await expect(apiRequest('/x')).resolves.toBeNull();
+});
+
+it('discards invalid storage and saves only the origin until cleared', async () => {
+	localStorage.setItem(KEY, 'not a URL');
+	const api = await import('./api');
+	expect(api.getApiBaseUrl()).toBe('');
+	expect(api.normalizeApiBaseUrl('https://user:pass@example.org')).toBeNull();
+	api.setApiBaseUrl(' http://127.0.0.1:8080/path?q=1 ');
+	expect(localStorage.getItem(KEY)).toBe('http://127.0.0.1:8080');
+	expect(api.resolveSignalingWsUrl()).toBe('ws://127.0.0.1:8080/api/v1/signaling');
+	expect(api.resolveApiUrl('https://example.org/a')).toBe('https://example.org/a');
+	api.setApiBaseUrl(' ');
+	expect(localStorage.getItem(KEY)).toBeNull();
+	expect(api.resolveSignalingWsUrl()).toBe(`ws://${location.host}/api/v1/signaling`);
+});
+
+it('formats binary sizes, elapsed time and country codes at display boundaries', async () => {
+	const { formatBytes, formatDuration, countryFlagEmoji } = await import('./api');
+	expect([0, 1023, 1536, 2 ** 50].map(formatBytes)).toEqual(['0 B', '1023 B', '1.5 KiB', '1024.0 TiB']);
+	expect([-1, 59.9, 60, 3661].map(formatDuration)).toEqual(['0s', '59s', '1m 0s', '1h 1m']);
+	expect(['ca', 'CAN'].map(countryFlagEmoji)).toEqual(['🇨🇦', '🌐']);
+});

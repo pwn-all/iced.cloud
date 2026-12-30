@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { hasLeadingZeroBits, sha256Short, solvePowSync, type PowChallenge } from './pow.worker';
 
 describe('Fast RFC 6234 SHA-256 PoW solver', () => {
@@ -49,4 +49,29 @@ describe('Fast RFC 6234 SHA-256 PoW solver', () => {
 		};
 		expect(solvePowSync(challenge, 500).ok).toBe(true);
 	});
+});
+
+it('rejects oversized inputs without consuming the retry nonce', () => {
+	expect(() => sha256Short(new Uint8Array(241))).toThrow('Input exceeds fast PoW buffer');
+	const challenge = {
+		challenge_id: 'x'.repeat(201), operation: 'resolve_link', resource_id: 'abc', client_session: 's',
+		salt_hex: '01', difficulty_bits: 12, expires_at_unix: 123, signature_hex: '02'
+	};
+	expect(solvePowSync(challenge, 100, 37)).toEqual({ ok: false, error: 'POW_INVALID', nextNonce: 37 });
+});
+
+it('returns the next nonce on timeout and never rolls over at exhaustion', () => {
+	const challenge = {
+		challenge_id: 'c', operation: 'resolve_link', resource_id: 'abc', client_session: 's',
+		salt_hex: '01', difficulty_bits: 32, expires_at_unix: 123, signature_hex: '02'
+	};
+	const reply = vi.spyOn(self, 'postMessage').mockImplementation(() => {});
+	vi.spyOn(performance, 'now').mockReturnValueOnce(0).mockReturnValue(50);
+	try {
+		self.onmessage!(new MessageEvent('message', { data: { challenge, startNonce: 4095, maxMs: 10 } }));
+		expect(reply).toHaveBeenCalledWith({ ok: false, error: 'POW_TIMEOUT', nextNonce: 4096 });
+		expect(solvePowSync(challenge, 10, Number.MAX_SAFE_INTEGER)).toMatchObject({ ok: false, error: 'POW_EXHAUSTED' });
+	} finally {
+		vi.restoreAllMocks();
+	}
 });
