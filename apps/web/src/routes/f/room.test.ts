@@ -1349,9 +1349,11 @@ describe('control lane over the relay', () => {
 		expect(next.frames).toContain('manifest');
 	});
 
-	it('gives up the channel of a receiver that was turned away', async () => {
-		const { relay } = await waitingReceiver(86);
-		await click('Reject');
+	it.each([false, true])('gives up the channel of a receiver that left, sent to: %s', async (sent) => {
+		const { ws, relay } = await waitingReceiver(20);
+		if (sent) await click('Send files');
+		expect(relay.readyState).toBe(FakeSocket.OPEN);
+		await ws.receive({ type: 'peer_disconnected', peer_id: 'p1' });
 		expect(relay.readyState).toBe(FakeSocket.CLOSED);
 	});
 

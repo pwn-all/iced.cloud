@@ -277,8 +277,8 @@
 		void receiverEarlyRelay?.then((channel) => channel.close(), () => {});
 		receiverEarlyRelay = null;
 	};
-	/** The host's side of the same channels, one per waiting receiver. */
-	const hostEarlyRelay = new Map<string, Promise<RelayChannel>>();
+	/** The host's side of the same channels, one per receiver: opened early or by its running attempt. */
+	const hostRelayControl = new Map<string, Promise<RelayChannel | null>>();
 	const openHostRelay = async (session: AsyncTransferSession, attempt: number, timeoutMs?: number) => {
 		const { roomId, hostToken } = hostData!;
 		const ticket = await relayControlTicket(await ensureCrypto(), session.sessionIdHex, attempt);
@@ -850,8 +850,8 @@
 	}
 
 	function cleanupPeer(peerId: string) {
-		void hostEarlyRelay.get(peerId)?.then((channel) => channel.close(), () => {});
-		hostEarlyRelay.delete(peerId);
+		void hostRelayControl.get(peerId)?.then((channel) => channel?.close());
+		hostRelayControl.delete(peerId);
 		pendingHostAuth.delete(peerId);
 		approvalIce.delete(peerId);
 		hostSenders.get(peerId)?.cancel();
@@ -1249,11 +1249,11 @@
 					updatePeer(fromPeer, { stage: 'awaiting_host_approval', sasCode: session.sasCode });
 					if (hostData.hostedRelay !== false) {
 						// The receiver needs up to five round trips until it stands at the relay, too.
-						const early = openHostRelay(session, 1, 13_000);
-						hostEarlyRelay.set(fromPeer, early);
-						early.then((channel) => setTimeout(() => {
-							if (hostEarlyRelay.get(fromPeer) === early) channel.close();
-						}, EARLY_RELAY_MAX_AGE_MS), () => {});
+						const early = openHostRelay(session, 1, 13_000).catch(() => null);
+						hostRelayControl.set(fromPeer, early);
+						void early.then((channel) => channel && setTimeout(() => {
+							if (hostRelayControl.get(fromPeer) === early) channel.close();
+						}, EARLY_RELAY_MAX_AGE_MS));
 					}
 					pendingHostAuth.add(fromPeer);
 					sendHostAuthOutcome(fromPeer);
@@ -2109,11 +2109,10 @@
 			if (hostData.hostedRelay !== false && !includeTcpTurn) {
 				// The route is known only after ICE. Overlap the handshakes with it: the control
 				// channel first, then the bulk lanes. Unused sockets close by themselves.
-				const early = attemptId === 1 ? hostEarlyRelay.get(peerId) : undefined;
-				hostEarlyRelay.delete(peerId);
+				const early = attemptId === 1 ? hostRelayControl.get(peerId) : undefined;
 				preconnectRelay(relayUrl(signalingUrl()), (early ? 0 : 1) + (useDedicatedControlPlane && relayAllowed ? RELAY_LANES : 0));
 				const open = () => openHostRelay(session, attemptId);
-				relayControl = (early?.then((channel) => channel.readyState === 'open' ? channel : open(), open) ?? open())
+				relayControl = (early?.then((channel) => channel?.readyState === 'open' ? channel : open()) ?? open())
 					.then((channel) => {
 						relayPaired = true;
 						// Two people this far apart have no short route that would be worth waiting for.
@@ -2122,6 +2121,7 @@
 						if (farApart && offered) void useRelayControl?.();
 						return channel;
 					}, () => null);
+				hostRelayControl.set(peerId, relayControl);
 				useRelayControl = async (waitMs) => {
 					const channel = await (waitMs === undefined ? relayControl
 						: Promise.race([relayControl, new Promise<null>((r) => setTimeout(() => r(null), Math.max(0, waitMs)))]));

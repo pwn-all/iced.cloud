@@ -315,7 +315,10 @@ try {
 	await peer.goto(host.url());
 	// A click before hydration is lost.
 	await peer.waitForLoadState('networkidle');
-	await peer.getByPlaceholder('Enter PIN or password').fill(pin);
+	const field = peer.getByPlaceholder('Enter PIN or password');
+	// A person types, a script fills the field within a millisecond.
+	if (process.env.ICED_LAB_THINK > 0) await field.pressSequentially(pin, { delay: 300 });
+	else await field.fill(pin);
 	await peer.getByRole('button', { name: /Authenticate & Request Access/i }).click();
 	const badge = peer.getByText(/Session SAS:\s*[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}/);
 	const sas = (await badge.innerText()).replace(/^Session SAS:\s*/, '').trim();
