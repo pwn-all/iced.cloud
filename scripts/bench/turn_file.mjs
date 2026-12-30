@@ -79,6 +79,11 @@ async function instrument(page, receiver) {
 		window.marks = {};
 		const mark = (name) => { window.marks[name] ??= Date.now(); };
 		addEventListener('click', (e) => mark('click ' + e.target.closest?.('button')?.innerText.trim().slice(0, 13)), true);
+		// The steps before a transfer: the room exists, both people see the code to compare.
+		const steps = setInterval(() => {
+			if (location.pathname === '/f' && location.hash) mark('room');
+			if (document.body?.textContent.includes('SAS:')) { mark('sas'); clearInterval(steps); }
+		}, 20);
 		const save = HTMLAnchorElement.prototype.click;
 		HTMLAnchorElement.prototype.click = function () { if (this.download) mark('saved'); return save.call(this); };
 		const chunks = new Set();
@@ -303,6 +308,8 @@ try {
 	const badge = peer.getByText(/Session SAS:\s*[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}/);
 	const sas = (await badge.innerText()).replace(/^Session SAS:\s*/, '').trim();
 	await host.getByText(sas).waitFor();
+	// ICED_LAB_THINK: how long the host takes to compare the code before the click.
+	await host.waitForTimeout(Number(process.env.ICED_LAB_THINK || 0));
 	const approved = Date.now();
 	note('approved ' + (approved - start) + ' ms');
 	const samples = [];
