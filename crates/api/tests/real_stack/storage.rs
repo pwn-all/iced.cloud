@@ -2,8 +2,8 @@ use super::*;
 use chrono::{Duration, Utc};
 use iced_common::ReputationVerdict;
 use iced_storage::{
-    AtomicHostClaim, AtomicHostClaimOutcome, DomainReputationRecord, DomainReputationStore,
-    EphemeralError, EphemeralStore, FencedCasOutcome, MemoryEphemeralStore,
+    AnalyticsEvent, AtomicHostClaim, AtomicHostClaimOutcome, DomainReputationRecord,
+    DomainReputationStore, EphemeralError, EphemeralStore, FencedCasOutcome, MemoryEphemeralStore,
     PgDomainReputationStore,
 };
 use std::sync::Arc;
@@ -237,4 +237,139 @@ async fn a_link_cannot_replace_a_room_reservation() {
         Some(iced_common::ResourceType::Room)
     );
     assert!(repo.get_link(&id).await.unwrap().is_none());
+}
+
+fn successful_open(id: &str, timestamp: chrono::DateTime<Utc>) -> AnalyticsEvent {
+    AnalyticsEvent {
+        link_id: id.into(),
+        timestamp,
+        successful_open: true,
+        allowed_request: true,
+        blocked_request: false,
+        rejected_bot: false,
+        country: Some("DE".into()),
+        os: None,
+        browser_family: None,
+        device_category: None,
+        referrer_host: None,
+        is_direct: true,
+        attribution: vec![],
+    }
+}
+
+#[tokio::test]
+async fn expiry_wipes_only_finished_links_and_keeps_analytics_until_retention_ends() {
+    use iced_common::LinkStatus;
+    use iced_storage::{
+        AnalyticsGranularity, LinkPolicyUpdate, LinkRepository, MemoryLinkRepository, StorageError,
+    };
+    let repo = MemoryLinkRepository::new();
+    let id = super::super::insert_link(&repo, Duration::hours(1)).await;
+    let original = repo.get_link(&id).await.unwrap().unwrap();
+    repo.record_analytics(successful_open(&id, original.created_at))
+        .await
+        .unwrap();
+    for status in [
+        LinkStatus::Deleted,
+        LinkStatus::BlockedMalicious,
+        LinkStatus::Expired,
+    ] {
+        let edit = LinkPolicyUpdate {
+            status: Some(status),
+            ..Default::default()
+        };
+        assert!(matches!(
+            repo.update_policies(&id, Utc::now(), edit).await,
+            Err(StorageError::Conflict(_))
+        ));
+    }
+    assert_eq!(
+        repo.purge_expired(original.expires_at - Duration::seconds(1))
+            .await
+            .unwrap(),
+        (0, 0)
+    );
+    assert!(repo
+        .get_link(&id)
+        .await
+        .unwrap()
+        .unwrap()
+        .envelope
+        .is_some());
+    assert_eq!(
+        repo.purge_expired(original.expires_at).await.unwrap(),
+        (1, 0)
+    );
+    let wiped = repo.get_link(&id).await.unwrap().unwrap();
+    assert_eq!(wiped.status, LinkStatus::Expired);
+    assert!(wiped.envelope.is_none());
+    let retained = repo
+        .get_analytics(&id, AnalyticsGranularity::Hour)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(retained.total_successful_opens, 1);
+    assert_eq!(
+        repo.purge_expired(original.max_expires_at).await.unwrap(),
+        (0, 1)
+    );
+    assert!(repo.get_link(&id).await.unwrap().is_none());
+    assert!(repo
+        .get_analytics(&id, AnalyticsGranularity::Hour)
+        .await
+        .unwrap()
+        .is_none());
+}
+
+#[tokio::test]
+async fn postgres_stale_expiry_and_stale_admin_key_writes_are_harmless() {
+    use iced_storage::{LinkRepository, PgLinkRepository, StorageError};
+    let Some((_serial, pool, _)) = connect_real_stack().await else {
+        return;
+    };
+    let repo = PgLinkRepository::new(pool);
+    for verdict in [
+        ReputationVerdict::Unknown,
+        ReputationVerdict::Suspicious,
+        ReputationVerdict::Malicious,
+    ] {
+        let mut record = super::super::link_record(Duration::hours(1));
+        record.reputation_verdict = verdict;
+        let id = record.id.clone();
+        repo.reserve_issued_id(&id, iced_common::ResourceType::Link)
+            .await
+            .unwrap();
+        repo.create_link(record).await.unwrap();
+        let initial = repo.get_link(&id).await.unwrap().unwrap();
+        assert_eq!(initial.reputation_verdict, verdict);
+        let version = initial.admin_key_version;
+        assert_eq!(
+            repo.rotate_admin_verifier(&id, version, vec![4; 32])
+                .await
+                .unwrap(),
+            version + 1
+        );
+        assert!(matches!(
+            repo.rotate_admin_verifier(&id, version, vec![8; 32]).await,
+            Err(StorageError::Conflict(_))
+        ));
+        assert!(!repo
+            .expire_and_wipe_destination(&id, initial.expires_at - Duration::seconds(1))
+            .await
+            .unwrap());
+        let current = repo.get_link(&id).await.unwrap().unwrap();
+        assert_eq!(current.admin_verifier, vec![4; 32]);
+        assert!(current.envelope.is_some());
+        assert!(repo
+            .expire_and_wipe_destination(&id, initial.expires_at)
+            .await
+            .unwrap());
+        assert!(repo
+            .get_link(&id)
+            .await
+            .unwrap()
+            .unwrap()
+            .envelope
+            .is_none());
+    }
 }
