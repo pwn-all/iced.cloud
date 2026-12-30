@@ -574,6 +574,26 @@ describe('receiver limits', () => {
 		await done;
 	});
 
+	it('charges the early relay prefix against negotiated credit and keeps bulk behind manifest_ready', async () => {
+		const sender = new HostFileSender();
+		sender.useRelayRoute();
+		const dc = channel(), bulk = channel();
+		sender.attachLane(1, pc, bulk as unknown as RTCDataChannel, session, true);
+		const done = sender.sendFiles(pc, dc as unknown as RTCDataChannel, session, items([5 * 1024 * 1024]),
+			() => {}, { dedicatedControlLane: true });
+		const stopped = expect(done).rejects.toThrow(/cancelled/);
+		await vi.advanceTimersByTimeAsync(500);
+		const prefix = sent(dc, FRAME_FILE_CHUNK);
+		expect(prefix).toBeGreaterThan(0);
+		expect(prefix * CHUNK_PAYLOAD_BYTES).toBeLessThanOrEqual(1024 * 1024);
+		expect(sent(bulk, FRAME_FILE_CHUNK)).toBe(0);
+		await feedback(sender, { type: 'manifest_ready', initial_credit_bytes: 2 * 1024 * 1024 });
+		await vi.advanceTimersByTimeAsync(500);
+		expect(sent(bulk, FRAME_FILE_CHUNK)).toBe(Math.floor(2 * 1024 * 1024 / CHUNK_PAYLOAD_BYTES) - prefix);
+		sender.cancel();
+		await stopped;
+	});
+
 	it('sends no data of a large transfer until the receiver is ready, and gives up after 45 s', async () => {
 		const sender = new HostFileSender();
 		const dc = channel();

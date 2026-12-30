@@ -1496,12 +1496,8 @@ export class HostFileSender {
 			);
 			const delta = negotiatedCredit - this.negotiatedMaxCreditBytes;
 			this.negotiatedMaxCreditBytes = negotiatedCredit;
-			if (delta > 0) {
-				this.flowCreditBytes += delta;
-			} else if (delta < 0) {
-				// Respect conservative mobile receiver memory budgets immediately
-				this.flowCreditBytes = Math.min(this.flowCreditBytes, negotiatedCredit);
-			}
+			// The ordered channel may already have spent part of this window.
+			this.flowCreditBytes = Math.max(0, this.flowCreditBytes + delta);
 		}
 	}
 
@@ -3323,8 +3319,10 @@ export class HostFileSender {
 			// The ticket, resume rejection and manifest may still be queued when the first files arrive.
 			const firstBatch = Math.max(MAX_UNACKED_FRAMES, 1 + Math.ceil(SMALL_FILE_BYTES / chunkPayloadBytes));
 			const fitsQueue = Number(mIdx) + 2 + firstBatch <= MAX_QUEUED_RECEIVER_FRAMES;
-			if (this.dedicatedControlLane || totalBytes >= DIRECT_FRAME_MIN_BYTES ||
-				(totalBytes >= ADAPTIVE_STRIPE_MIN_BYTES && (!fitsQueue || files.some(f => f.size > SMALL_FILE_BYTES)))) {
+			const earlyRelay = this.controlOnRelay && this.dedicatedControlLane && fitsQueue &&
+				totalBytes < DIRECT_FRAME_MIN_BYTES && !options?.expectResumeRequest && !options?.rejectResume;
+			if (!earlyRelay && (this.dedicatedControlLane || totalBytes >= DIRECT_FRAME_MIN_BYTES ||
+				(totalBytes >= ADAPTIVE_STRIPE_MIN_BYTES && (!fitsQueue || files.some(f => f.size > SMALL_FILE_BYTES))))) {
 				await this.waitForManifestReady(dc);
 			}
 			if (this.cancelled) return;
@@ -3803,12 +3801,15 @@ export class HostFileSender {
 		let transferCompleted = false;
 		try {
 			const relayPeers: ActiveLane[] = [];
+			// Until readiness, 64 legacy frames fit both the manifest headroom and the minimum 1 MiB grant.
+			const availableCredit = () => this.dedicatedControlLane && !this.manifestReady
+				? 64 * chunkPayloadBytes - queuedBytes : this.flowCreditBytes;
 			const waitForSchedulerCapacity = async (
 				fileId: number,
 				chunkIdx: number,
 				payloadLen: number,
 				preferredLane: ActiveLane | null,
-				allowSecondary: boolean,
+				allowBulk: boolean,
 				enforceMultiLaneOrder: boolean
 			): Promise<ActiveLane> => {
 				const singleWireBytes = payloadLen + FRAME_WIRE_OVERHEAD_BYTES;
@@ -3865,8 +3866,9 @@ export class HostFileSender {
 						}
 					}
 
-					const hasCredit = this.flowCreditBytes >= payloadLen;
+					const hasCredit = availableCredit() >= payloadLen;
 					const withinReorder = !trackOrder || reorderLead < this.negotiatedMaxReorderChunks;
+					const allowSecondary = allowBulk && this.manifestReady;
 					const dedicatedCtrl = allowSecondary && this.isControlPlaneDedicated();
 					const leadRatioNow =
 						this.negotiatedMaxReorderChunks > 0
@@ -3884,7 +3886,7 @@ export class HostFileSender {
 						!this.deferFrontierOwner(preferredLane, nowMs) &&
 						preferredLane.dc.readyState === 'open' &&
 						!(preferredLane.laneId === 0 && dedicatedCtrl) &&
-						(preferredLane.laneId === 0 || (allowSecondary && this.manifestReady)) &&
+						(preferredLane.laneId === 0 || allowSecondary) &&
 						(preferredLane.laneId === 0 || nowMs >= preferredLane.nextSendAllowedAt) &&
 						(preferredLane.laneId === 0 ||
 							this.outstandingChunks.count(preferredLane.laneId) <
@@ -4209,7 +4211,7 @@ export class HostFileSender {
 										this.negotiatedMaxReorderChunks -
 											(chunkIndex - this.receiverContiguousChunkIndex)
 									);
-							const creditChunks = Math.max(1, Math.floor(this.flowCreditBytes / chunkPayloadBytes));
+							const creditChunks = Math.max(1, Math.floor(availableCredit() / chunkPayloadBytes));
 							const availChunks = Math.floor((pendingBuf.byteLength - pendingOffset) / chunkPayloadBytes);
 							// On Secure Relay (TURN TCP/TLS & TURN UDP) OR any cold bulk lane (before first confirmed delivery),
 							// emit 1 frame per send step; on warmed WAN Direct P2P (>=40ms RTT) cap at 2 frames.
@@ -4299,7 +4301,7 @@ export class HostFileSender {
 											chunkIndex,
 											Math.max(1, tail.byteLength),
 											currentBlockLane,
-											!orderedRun && this.manifestReady,
+											!orderedRun,
 											usedMultiLaneOnFile
 										);
 								const ok = await sendBatchOnLane(chosen, [
