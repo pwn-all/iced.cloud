@@ -1,0 +1,32 @@
+import { mount, tick, unmount } from 'svelte';
+import { expect, it, vi } from 'vitest';
+import SettingsModal from './SettingsModal.svelte';
+
+it('keeps content clicks inside the modal, handles dismissal and returns focus to the opener', async () => {
+	HTMLDialogElement.prototype.showModal ??= function () { this.open = true; };
+	HTMLDialogElement.prototype.close ??= function () { this.open = false; };
+	const opener = document.body.appendChild(document.createElement('button'));
+	opener.focus();
+	const onClose = vi.fn();
+	const app = mount(SettingsModal, { target: document.body, props: { open: true, title: 'Link options', onClose } });
+	await tick();
+	const dialog = document.querySelector('dialog')!;
+	expect(dialog.open).toBe(true);
+	expect(dialog.getAttribute('aria-label')).toBe('Link options');
+	dialog.querySelector('h3')!.click();
+	expect(onClose).not.toHaveBeenCalled();
+	dialog.click();
+	expect(onClose).toHaveBeenCalledTimes(1);
+	const escape = new Event('cancel', { cancelable: true });
+	dialog.dispatchEvent(escape);
+	expect(escape.defaultPrevented).toBe(true);
+	expect(onClose).toHaveBeenCalledTimes(2);
+	const close = dialog.querySelector<HTMLButtonElement>('[aria-label="Close settings"]')!;
+	close.focus();
+	expect(document.activeElement).toBe(close);
+	close.click();
+	expect(onClose).toHaveBeenCalledTimes(3);
+	await unmount(app);
+	expect(document.activeElement).toBe(opener);
+	opener.remove();
+});
