@@ -974,6 +974,14 @@ describe('receiving over the relay', () => {
 		return r;
 	}
 
+	it('tells the host when the receiver cancels', async () => {
+		const { lane } = await receivingStream();
+		await click('Cancel & discard');
+		expect(lane.controls.at(-1)).toEqual({ type: 'cancel' });
+		expect(atForm()).toBe(true);
+		await expectReleased();
+	});
+
 	it('accepts files before approval without an offer and ignores late signaling', async () => {
 		const { ws, lane } = await receivingStream();
 		expect(lane.controls.at(-1)).toMatchObject({ type: 'ack', at: 512 });

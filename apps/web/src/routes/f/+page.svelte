@@ -2457,6 +2457,7 @@
 
 	function cancelReceiverTransfer() {
 		receiverUserCancelled = true;
+		receiverRelay?.stream.cancel();
 		endReceiverAttempt('Transfer cancelled and partial data discarded.');
 	}
 
@@ -4189,6 +4190,11 @@
 					folder, because the original one was taken, too long or refused by the browser. "{receiverRenamed[0].original}" is
 					saved as "{receiverRenamed[0].saved}".
 				</p>
+			{/if}
+			{#if receiverStage === 'transferring' && receiverRelay}
+				<button type="button" class="btn btn-danger btn-sm" on:click={cancelReceiverTransfer}>
+					Cancel &amp; discard partial file
+				</button>
 			{/if}
 			{#if receiverStage === 'completed' && !receiverDirHandle}
 				<p class="muted" style="font-size:0.78rem">
