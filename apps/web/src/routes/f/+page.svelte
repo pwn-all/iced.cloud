@@ -656,7 +656,7 @@
 		}, ms);
 	}
 
-	function handleWakeOrOnline() {
+	function handleWakeOrOnline(ev: Event) {
 		if (hostReconnectTimer && hostData && navigator.onLine !== false) {
 			clearHostReconnectTimer();
 			void startHostSignaling(hostData);
@@ -671,10 +671,11 @@
 			}, 5_000);
 		}
 		if (mode === 'receiver') attemptReceiverReconnect();
-		if (navigator.onLine === false) return;
+		if (navigator.onLine === false || (ev.type === 'visibilitychange' && document.visibilityState === 'hidden')) return;
 		// Lanes that are down dial at once, and those that have gone silent start anew.
 		for (const relay of [...hostRelays.values(), receiverRelay]) {
-			if (relay && (!relay.stream.laneCount || (relay.stream.started && relay.stream.silence() > 1_000))) relay.lanes.redial();
+			if (relay && (relay.lanes.outageMs > (ev.type === 'online' ? 0 : 3_000) ||
+				(relay.stream.started && relay.stream.silence() > 1_000))) relay.lanes.redial();
 		}
 	}
 
@@ -871,8 +872,9 @@
 		else relay.stream.close();
 	}
 
-	function cleanupPeer(peerId: string) {
-		closeHostRelay(peerId, true);
+	/** `cancel`: the receiver must not keep what it has. Otherwise it may come back. */
+	function cleanupPeer(peerId: string, cancel = false) {
+		closeHostRelay(peerId, cancel);
 		pendingHostAuth.delete(peerId);
 		clearPeerTimer(confirmTimers, peerId);
 		hostSenders.get(peerId)?.cancel();
@@ -978,11 +980,12 @@
 		hostWs = null;
 		receiverWs?.close();
 		receiverWs = null;
+		if (receiverStage !== 'completed') receiverRelay?.stream.cancel();
 		closeReceiverPc();
 		for (const peerId of Array.from(
 			new Set([...hostPcs.keys(), ...hostSenders.keys(), ...hostSessions.keys(), ...hostHandshakes.keys()])
 		)) {
-			cleanupPeer(peerId);
+			cleanupPeer(peerId, true);
 		}
 		hostAttemptSeq.clear();
 		hostPakeBudget.unlock();
@@ -1483,6 +1486,10 @@
 			case 'peer_disconnected': {
 				const pid = String(msg.peer_id);
 				const peerRow = peers.find((p) => p.peerId === pid);
+				const relay = hostRelays.get(pid);
+				// ICE needs the connection that is gone, the relay does not.
+				if (relay?.stream.laneCount && !relay.stream.started && hostSessions.has(pid) && !hostTransferRunning(pid) &&
+					(peerRow?.stage === 'approving' || peerRow?.stage === 'approved')) void sendOverRelay(pid, relay);
 				if (hostTransferRunning(pid)) {
 					// Preserve active direct P2P transfer even if signaling WebSocket dropped
 					hostPeerUnreachable.add(pid);
@@ -1571,7 +1578,8 @@
 				ticket: (name) => crypto.computeResumeProof(name, session.sessionIdHex),
 				// The invitation, and with it the ID of the room, can change at any time.
 				hello: (ticket, n) => ({
-					role: 'host', room_id: hostData!.roomId, host_token: hostData!.hostToken, ticket, early: !relay.stream.started, n
+					role: 'host', room_id: hostData!.roomId, host_token: hostData!.hostToken, ticket, n,
+					early: peers.find((p) => p.peerId === peerId)?.stage === 'awaiting_host_approval'
 				}),
 				onLane: (lane) => {
 					if (relay.stream.started && !relay.stream.laneCount) updatePeer(peerId, { connError: null });
@@ -1600,7 +1608,9 @@
 		});
 		const watch = unthrottledSetInterval(() => {
 			const down = relay.lanes.outageMs;
-			if (down >= RELAY_GIVE_UP_MS) closeHostRelay(peerId);
+			// A receiver that left while its approval was on the way has nothing to come back for.
+			const gone = !relay.stream.heard && hostPeerUnreachable.has(peerId);
+			if (down >= (gone ? 3_000 : RELAY_GIVE_UP_MS)) closeHostRelay(peerId);
 			else if (down >= 3_000) {
 				updatePeer(peerId, { connError: 'Connection lost. The transfer goes on as soon as both devices are online again.' });
 			}
@@ -1730,7 +1740,7 @@
 			laneDc.onopen = () => {
 				clearTimeout(openingTimer);
 				if (hostLanePcs.get(peerId)?.get(laneId) !== lanePc) return;
-				sender.attachLane(laneId, lanePc, laneDc, laneSession);
+				if (!sender.attachLane(laneId, lanePc, laneDc, laneSession)) closeSingleHostLane(peerId, laneId);
 			};
 			laneDc.onclose = () => {
 				if (hostLanePcs.get(peerId)?.get(laneId) === lanePc) {
@@ -1851,10 +1861,10 @@
 			// ICE and the connection report the same failure one after the other.
 			if (opened || escalated || awaitingRelay || hostActiveAttempt.get(peerId) !== attemptId) return;
 			const graceMs = RELAY_GRACE_MS + offeredAt - performance.now();
-			if (relay && (relayReady() || graceMs > 0)) {
-				// The relay needs no TURN.
+			if (relay && (relayReady() || graceMs > 0 || hostWs?.readyState !== WebSocket.OPEN)) {
+				// The relay needs no TURN. Without a network of its own the host only has to wait.
 				awaitingRelay = true;
-				void takeRelay(graceMs).then(() => {
+				void takeRelay(Math.max(1_000, graceMs)).then(() => {
 					awaitingRelay = false;
 					escalateOrFail();
 				});
@@ -1890,16 +1900,18 @@
 			pc = new RTCPeerConnection(rtcCfg);
 			hostPcs.set(peerId, pc);
 			hostPendingIce.set(peerId, []);
+			const deadline = totalBytes < ADAPTIVE_STRIPE_MIN_BYTES ? NEARBY_ICE_MS
+				: totalBytes <= LARGE_BYTES ? ICE_DEADLINE_MS : LARGE_ICE_DEADLINE_MS;
+			/** The relay takes over in so many milliseconds, unless ICE has connected. */
+			const relayAfter = (ms: number) => relay && after(() => void relay.lanes.ready.then(() => {
+				if (pc.iceConnectionState !== 'connected' && pc.iceConnectionState !== 'completed') void takeRelay();
+			}), ms);
 			// Count from the answer so signaling delays do not eat into the LAN check.
 			if (canFallbackTcpTurn || relay) {
 				pc.addEventListener('signalingstatechange', () => {
 					if (hostPcs.get(peerId) !== pc || opened || escalated ||
 						pc.signalingState !== 'stable' || pc.remoteDescription?.type !== 'answer') return;
-					const deadline = totalBytes < ADAPTIVE_STRIPE_MIN_BYTES ? NEARBY_ICE_MS
-						: totalBytes <= LARGE_BYTES ? ICE_DEADLINE_MS : LARGE_ICE_DEADLINE_MS;
-					if (relay) after(() => void relay.lanes.ready.then(() => {
-						if (pc.iceConnectionState !== 'connected' && pc.iceConnectionState !== 'completed') void takeRelay();
-					}), Math.max(deadline, performance.now() - offeredAt));
+					relayAfter(Math.max(deadline, performance.now() - offeredAt));
 					clearEmptyRemoteTimer(peerId);
 					const check = (early: boolean) => {
 						if (hostPcs.get(peerId) !== pc) return;
@@ -2300,7 +2312,10 @@
 				if (small || !relay) return void beginTransfer();
 				// A long route is worth a moment of waiting until the relay is ready.
 				void (firstChecks ?? readRoute()).then(async (route) => {
+					if (route.rttMs === null || route.connectionType === 'Secure Relay') route = await readRoute();
 					if (relaySuitsRoute(route)) await takeRelay(offeredAt + RELAY_GRACE_MS - performance.now());
+					// TURN passes a server as well, and the lanes through this one are open and faster.
+					else if (route.connectionType === 'Secure Relay') await takeRelay();
 					if (!opened) void beginTransfer();
 				});
 			};
@@ -2325,6 +2340,8 @@
 				prewarm(earlyBulkLaneCount(totalBytes, hostPeerResumeExpected.has(peerId), includeTcpTurn, androidPair));
 			}
 
+			// The answer comes only once and can get lost.
+			after(() => { if (!pc.remoteDescription) relayAfter(0); }, deadline + RELAY_GRACE_MS);
 			updatePeer(peerId, { stageDeadlineMs: Date.now() + timeoutMs });
 			// A hidden tab would delay an ordinary timer until the receiver has given up.
 			hostStageTimers.set(peerId, unthrottledSetTimeout(escalateOrFail, timeoutMs));
@@ -2348,7 +2365,7 @@
 		if (hostWs?.readyState === WebSocket.OPEN) {
 			hostWs.send(JSON.stringify({ type: 'host_reject_peer', peer_id: peerId }));
 		}
-		cleanupPeer(peerId);
+		cleanupPeer(peerId, true);
 		updatePeer(peerId, { stage: 'rejected', mayReturn: false, telemetry: null, connError: null });
 	}
 
@@ -2581,6 +2598,8 @@
 		const saver = activeReceiverSaver;
 		if (!saver) return;
 		suspendingSaver = saver;
+		// A lane that comes back now would write behind the checkpoint.
+		closeReceiverRelay();
 		try {
 			// Suspend saver without aborting open disk/OPFS writer so exact byte offset + SHA-256 prefix survive sleep
 			const checkpoint = await saver.suspendForReconnect();
@@ -2699,7 +2718,9 @@
 		// Require choosing destination folder immediately on browsers supporting File System Access API
 		// so large files stream directly to disk and never hit in-memory RAM caps.
 		if (!isReconnect && supportsDirectoryPicker && !receiverDirHandle) {
-			const picked = await pickStreamingFolder();
+			// The prepared connections are only good for a few seconds.
+			const warm = setInterval(prepareToJoin, 1_000);
+			const picked = await pickStreamingFolder().finally(() => clearInterval(warm));
 			if (signal.aborted) return;
 			if (!picked || !receiverDirHandle) {
 				void wakeLock?.setActive(false);
@@ -2750,6 +2771,8 @@
 			clearReceiverPingTimer();
 			receiverWs?.close();
 			receiverWs = ws;
+			// A step of the last connection can wait for ever for a closed RTCPeerConnection.
+			receiverSignalQueue = Promise.resolve();
 			if (!isReconnect) expectReceiverProgress(30_000, 'The host did not answer. Please try again.');
 			let hs: AsyncReceiverHandshake | null = null;
 			let admitted = false;
@@ -2992,6 +3015,9 @@
 							const reason = String(msg.reason || 'Room closed by Host.');
 							if (receiverStage === 'completed') {
 								closeReceiverRelay();
+							} else if (receiverStage === 'transferring' && receiverRelay?.stream.complete) {
+								receiverRelay.lanes.close();
+								noticeMsg = `${reason} All files have arrived and are being saved.`;
 							} else if (receiverStage === 'transferring' && !receiverRelay) {
 								receiverRoomEnded = reason;
 								noticeMsg = `${reason} The running transfer continues over the peer connection.`;
@@ -3147,18 +3173,20 @@
 			},
 			onProgress: (t) => {
 				if (!current()) return;
-				patience = RELAY_SILENCE_MS;
+				if (t.currentSpeedBps > 128 * 1024) patience = RELAY_SILENCE_MS;
 				receiverTelemetry = t;
 				if (t.state === 'completed') {
 					transferCompleted();
 					unthrottledClearInterval(relay.watch);
 					// A replacement lane can still deliver a lost final confirmation.
-					relay.goodbye = unthrottledSetTimeout(closeReceiverRelay, 30_000);
+					relay.goodbye = unthrottledSetTimeout(closeReceiverRelay, stream.laneCount ? 30_000 : RELAY_GIVE_UP_MS);
 				}
 			},
 			onEnd: () => {
 				if (!current()) return;
 				if (receiverStage === 'completed') return closeReceiverRelay();
+				// The host has left, and what is here only needs saving.
+				if (stream.complete) return relay.lanes.close();
 				const running = receiverStage === 'transferring';
 				endRejectedReceiver();
 				if (running) errorMsg = 'The host cancelled the transfer.';
@@ -3190,6 +3218,7 @@
 				}
 				return;
 			}
+			if (stream.complete) return;
 			if (relay.lanes.outageMs >= RELAY_GIVE_UP_MS) {
 				endReceiverAttempt('The connection did not come back within ten minutes. Please restart the transfer.');
 			} else if (relay.lanes.alone >= 2 && receiverResumeTicket && !receiverUnavailable()) {
@@ -3888,6 +3917,7 @@
 									<button
 										type="button"
 										class="btn btn-primary btn-sm"
+										on:pointerenter={() => hostRelays.get(peer.peerId)?.stream.expectClick()}
 										on:click={() => approveAndSendToPeer(peer.peerId)}
 									>
 										Send files to {peer.peerName}

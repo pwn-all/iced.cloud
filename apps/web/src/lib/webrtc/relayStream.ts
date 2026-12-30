@@ -1,7 +1,7 @@
 import type { AsyncTransferSession, OpenedFrameHeader, SealBatchItem } from '@lib/crypto/cryptoWorkerClient';
 import { isValidPublicId } from '@lib/crypto/p2pCrypto';
 import {
-	FRAME_CONTROL, FRAME_FILE_CHUNK, FRAME_CRYPTO_OVERHEAD_BYTES, CHUNK_PAYLOAD_BYTES, encodeManifest,
+	FRAME_CONTROL, FRAME_FILE_CHUNK, FRAME_CRYPTO_OVERHEAD_BYTES, encodeManifest,
 	type FileManifest, type SelectedFileItem, type TransferTelemetry
 } from './protocolFrames';
 import type { RelayChannel } from './relayLane';
@@ -13,6 +13,10 @@ const MAX_FRAMES = 4096;
 const WINDOW = 16 * MiB;
 const BATCH = MiB / 4;
 const LARGE = 65536 - FRAME_CRYPTO_OVERHEAD_BYTES;
+/** Fits the ten packets of a cold connection behind the ticket, and keeps a slow line answering. */
+const SMALL = 12 * 1024;
+/** Systems that keep the congestion window of an idle connection. */
+const KEEPS_WINDOW = /Windows/;
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 
@@ -195,6 +199,14 @@ export class StreamReceiver extends Endpoint<ReceiveLane> {
 		this.options.onStart();
 	}
 
+	private get end() {
+		const m = !this.resetting && this.saver.streamManifest;
+		return m ? this.saver.streamPosition + m.total_bytes - this.saver.streamBytes : Infinity;
+	}
+
+	/** Everything has arrived, though the disk may still be busy. The host can leave. */
+	get complete() { return this.at === this.end; }
+
 	attach(link: StreamLane) {
 		const lane = new ReceiveLane(link);
 		this.connect(lane);
@@ -228,16 +240,16 @@ export class StreamReceiver extends Endpoint<ReceiveLane> {
 	}
 
 	protected frame(lane: ReceiveLane, header: OpenedFrameHeader, bytes: Uint8Array) {
-		this.last = performance.now();
+		// A late frame does not shorten a pause that another lane has announced.
+		this.last = Math.max(this.last, performance.now());
 		if (header.frame_type === FRAME_CONTROL) {
 			const msg = JSON.parse(decoder.decode(bytes));
 			if (msg.type === 'cancel') {
-				this.close();
-				if (!this.saver.streamManifest || this.saver.streamSaved !== this.saver.streamManifest.total_files) {
+				if (!this.complete) {
+					this.close();
 					void this.saver.abort();
 				}
-				this.options.onEnd();
-				return;
+				return this.options.onEnd();
 			}
 			if (msg.type === 'ticket' && typeof msg.ticket === 'string' && msg.ticket.length >= 32) {
 				if (!Number.isSafeInteger(msg.version) || msg.version <= this.ticketVersion) return;
@@ -248,9 +260,9 @@ export class StreamReceiver extends Endpoint<ReceiveLane> {
 			if (msg.type !== 'keepalive' || !Number.isInteger(msg.next) || msg.next < 0 || msg.next > 20000) {
 				throw new Error('Invalid relay keepalive.');
 			}
-			this.last += msg.next;
-			if (this.active) this.ack(lane);
-			else if (this.at && msg.next === 2000) {
+			this.last = performance.now() + msg.next;
+			if (this.active || this.at) this.ack(lane);
+			if (!this.active && this.at && msg.next === 2000) {
 				this.resuming = true;
 				const m = this.saver.streamManifest!;
 				if (this.saver.streamBytes === m.total_bytes) {
@@ -283,8 +295,7 @@ export class StreamReceiver extends Endpoint<ReceiveLane> {
 			}
 			this.begin(this.at ? this.saver.streamBytes : 0);
 		}
-		const m = !this.resetting && this.saver.streamManifest;
-		const limit = m ? this.saver.streamPosition + m.total_bytes - this.saver.streamBytes : Infinity;
+		const limit = this.end;
 		if (end > limit || end > this.win) throw new Error('Relay frame past stream end.');
 		if (end > this.at) {
 			const repeat = this.held.get(from);
@@ -437,6 +448,8 @@ class SendLane extends Lane {
 	reading = false;
 	answered = false;
 	last = performance.now();
+	/** Since when the receiver owes an answer: the first message without one, or the last answer before it. */
+	asked?: number;
 	private samples: { time: number; bytes: number }[] = [];
 	rate = 0;
 
@@ -479,7 +492,11 @@ export class StreamSender extends Endpoint<SendLane> {
 	private retry: Span[] = [];
 	private tailBytes = 0;
 	private usual = 0;
-	private longest = 0;
+	/** The longest that a lane has recently taken for an answer. */
+	private slowest = 0;
+	/** Per lane ID: how much longer than usual the next connection may take for its first answer. */
+	private patience = new Map<number, number>();
+	private warmed = -Infinity;
 	private resolve?: (result: Result) => void;
 	private reject?: (err: Error) => void;
 
@@ -489,6 +506,8 @@ export class StreamSender extends Endpoint<SendLane> {
 	}
 
 	get heard() { return this.answered; }
+	/** Milliseconds since an answer to a heartbeat is late. */
+	silence() { return super.silence() - (this.paused ? 20_000 : 2_000); }
 	get started() { return !!this.resolve; }
 
 	/** Again when the invitation, and with it the ID of the room, changes. */
@@ -505,13 +524,13 @@ export class StreamSender extends Endpoint<SendLane> {
 		if (this.resumed || (this.resolve && this.paused)) this.heartbeat(lane);
 		link.channel.bufferedAmountLowThreshold = MiB / 2;
 		link.channel.addEventListener('bufferedamountlow', this.pump);
-		if (!this.resolve && /Windows/.test(navigator.userAgent)) this.warmUp(lane);
+		if (KEEPS_WINDOW.test(navigator.userAgent)) this.warmUp(lane);
 		this.pump();
 	}
 
 	/**
-	 * Opens the window of the connection before the click, so that the first files leave in one flight.
-	 * Only Windows keeps it through a pause. For the way to the receiver the server does the same.
+	 * Opens the window of a distant connection before the click, so that the first files leave in one
+	 * flight. For the way to the receiver the server does the same.
 	 */
 	private warmUp({ link: { channel } }: SendLane) {
 		const rtt = channel.rttMs[0];
@@ -520,8 +539,8 @@ export class StreamSender extends Endpoint<SendLane> {
 		let asked = Infinity;
 		const step = () => {
 			const now = performance.now();
-			// A line that needs longer for a step is slow and has its window by now.
-			if (this.resolve || kb > 112 || now - asked > 3 * rtt) return;
+			// More would keep the files of a slow line waiting.
+			if (this.resolve || kb > 112 || now - asked > 2 * rtt) return;
 			asked = now;
 			channel.send('-'.repeat(kb * 1024));
 			kb *= 2;
@@ -530,13 +549,22 @@ export class StreamSender extends Endpoint<SendLane> {
 		step();
 	}
 
+	/** The pointer is on the button. Systems other than Windows forget the window within a second. */
+	expectClick() {
+		const now = performance.now();
+		if (KEEPS_WINDOW.test(navigator.userAgent) || now - this.warmed < 1000) return;
+		this.warmed = now;
+		for (const lane of this.lanes.values()) this.warmUp(lane);
+	}
+
 	start(fresh: boolean): Promise<Result> {
 		if (this.stopped) return Promise.resolve('cancelled');
 		return new Promise((resolve, reject) => {
 			this.resolve = resolve;
 			this.reject = reject;
 			this.timer = unthrottledSetInterval(() => this.tick(), 25);
-			for (const lane of this.lanes.values()) lane.last = performance.now();
+			this.last = performance.now();
+			for (const lane of this.lanes.values()) lane.last = this.last;
 			if (fresh) this.beginAt(0);
 			else if (this.early) this.resumeAt(this.early);
 			this.pump();
@@ -595,6 +623,12 @@ export class StreamSender extends Endpoint<SendLane> {
 		if (this.stopped || this.paused || this.waiting || !this.laneCount) return;
 		this.fill();
 		const now = performance.now();
+		let rate = 0;
+		for (const lane of this.lanes.values()) {
+			lane.room(now);
+			rate += lane.rate;
+		}
+		const size = () => this.next < BATCH || rate < 3 * LARGE ? SMALL : LARGE;
 		while (this.retry.length) {
 			const first = this.retry[0];
 			if (!this.needed(first)) {
@@ -609,8 +643,7 @@ export class StreamSender extends Endpoint<SendLane> {
 			const { data, from } = this.blocks[0];
 			if (!data) return;
 			const limit = from + data.length;
-			const size = this.next < BATCH ? CHUNK_PAYLOAD_BYTES : LARGE;
-			const first = Math.min(size, limit - this.next);
+			const first = Math.min(size(), limit - this.next);
 			if (this.next + first > this.win) return;
 			const lane = this.best(first, now);
 			if (!lane) return;
@@ -618,7 +651,7 @@ export class StreamSender extends Endpoint<SendLane> {
 			const edge = Math.min(this.win, start + (lane.rate ? Math.min(BATCH, lane.room(now)) : first));
 			const items: Span[] = [];
 			while (this.next < limit) {
-				const to = Math.min(limit, this.next + (this.next < BATCH ? CHUNK_PAYLOAD_BYTES : LARGE));
+				const to = Math.min(limit, this.next + size());
 				if (to > edge) break;
 				this.missing.add(this.next);
 				const span = new Span(this.next, to, now);
@@ -644,6 +677,7 @@ export class StreamSender extends Endpoint<SendLane> {
 		lane.bytes += bytes;
 		lane.sealing += bytes;
 		lane.last = now;
+		lane.asked ??= now;
 		lane.send(lane.link.session.sealFrameBatch(items).finally(() => {
 			// The receipt queue reuses the worker's batch items, without pinning read-ahead blocks.
 			for (const item of items) item.plaintext = empty;
@@ -750,11 +784,15 @@ export class StreamSender extends Endpoint<SendLane> {
 			const delay = now - frame.time;
 			this.rtt = Math.min(this.rtt ?? Infinity, delay);
 			this.usual = this.usual ? this.usual * 0.9 + delay * 0.1 : delay;
-			this.longest = Math.max(this.longest, delay);
 			bytes += frame.to - frame.from;
 			lane.rx++;
 		}
-		if (bytes) lane.confirmed(now, bytes);
+		if (bytes) {
+			lane.confirmed(now, bytes);
+			this.slowest = Math.max(now - lane.asked!, this.slowest * 0.9);
+			this.patience.delete(lane.link.id);
+		}
+		lane.asked = lane.pending.length ? now : undefined;
 		if (ack.have || this.missing.size > 512) {
 			for (const pos of this.missing) {
 				if (pos < this.at || ack.have?.some(([from, to]) => from <= pos && pos < to)) this.missing.delete(pos);
@@ -784,13 +822,18 @@ export class StreamSender extends Endpoint<SendLane> {
 	private heartbeat(lane: SendLane) {
 		lane.control({ type: 'keepalive', next: this.paused ? 20000 : 2000 });
 		lane.last = performance.now();
+		if (lane.answered) lane.asked ??= lane.last;
 	}
 
 	private tick() {
 		const now = performance.now();
 		const next = this.paused ? 20000 : 2000;
 		for (const lane of this.lanes.values()) {
-			if (lane.pending.length && now - lane.pending[0].time > Math.max(5000, 3 * this.longest)) {
+			const { id } = lane.link;
+			const patience = this.patience.get(id) ?? 1;
+			if (now - (lane.asked ?? now) > Math.max(5000, 3 * this.slowest) * patience) {
+				// A very slow line may need longer than that for one frame.
+				this.patience.set(id, Math.min(8, 2 * patience));
 				this.drop(lane);
 				continue;
 			}

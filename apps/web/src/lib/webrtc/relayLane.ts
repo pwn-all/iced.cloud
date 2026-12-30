@@ -32,8 +32,8 @@ export function relayStartBytes([host, peer]: readonly [number, number]): number
 	return Math.abs(host - peer) > FAR_GAP_MS ? 64 * 1024 * 1024 : 0;
 }
 
-/** The server ends a socket that waits longer than twelve seconds for the other side. */
-const RELAY_PAIR_TIMEOUT_MS = 13_000;
+/** The server ends a socket that waits longer than twelve seconds for the other side. Leave its answer time to arrive. */
+const RELAY_PAIR_TIMEOUT_MS = 15_000;
 const LOW_POLL_MS = 4;
 // The server closes a socket that sends no hello within 10 s.
 const PRECONNECT_MAX_AGE_MS = 8_000;

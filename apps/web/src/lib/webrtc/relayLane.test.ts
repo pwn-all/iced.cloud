@@ -120,7 +120,7 @@ describe('relay pairing', () => {
 			expect(socket.close).toHaveBeenCalledOnce();
 		}
 		const timeout = openRelay(url, hello);
-		vi.advanceTimersByTime(13_000);
+		vi.advanceTimersByTime(15_000);
 		await expect(timeout).rejects.toThrow('timed out');
 		expect(opened.at(-1)!.close).toHaveBeenCalledOnce();
 	});
@@ -138,7 +138,7 @@ describe('relay pairing', () => {
 		const result = openRelay(url, hello, 3000);
 		vi.advanceTimersByTime(2999);
 		expect(opened[0].open()).toEqual(hello);
-		vi.advanceTimersByTime(12999);
+		vi.advanceTimersByTime(14_999);
 		expect(opened[0].close).not.toHaveBeenCalled();
 		vi.advanceTimersByTime(1);
 		await expect(result).rejects.toThrow('timed out');

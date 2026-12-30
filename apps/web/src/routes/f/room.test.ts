@@ -2406,6 +2406,7 @@ describe('resume ticket of the host', () => {
 describe('connection deadline of the host', () => {
 	it('says so when no other route can be tried because the server is unreachable', async () => {
 		const ws = await openHost({
+			hostedRelay: false,
 			iceServers: [{ urls: 'turns:turn.example?transport=tcp', username: 'u', credential: 'c' }]
 		});
 		await authenticate(ws);

@@ -169,6 +169,47 @@ afterEach(() => {
 });
 
 describe('stream receiver', () => {
+	it('goes on saving what is here after the host has left', async () => {
+		const p = receive();
+		let saved = () => {};
+		p.close.mockImplementationOnce(() => new Promise<void>((resolve) => (saved = resolve)));
+		const head = prefix(selection(Uint8Array.of(1, 2), Uint8Array.of(3)));
+		await p.push(0, head);
+		await p.push(head.length, Uint8Array.of(1, 2));
+		expect(p.receiver.complete).toBe(false);
+		await p.push(head.length + 2, Uint8Array.of(3));
+		expect(p.receiver.complete).toBe(true);
+		await p.push(0, encoder.encode('{"type":"cancel"}'), FRAME_CONTROL);
+		expect(p.onEnd).toHaveBeenCalledOnce();
+		expect(p.abort).not.toHaveBeenCalled();
+		saved();
+		await vi.advanceTimersByTimeAsync(0);
+		expect(p.files.size).toBe(2);
+		expect(p.onProgress.mock.lastCall![0]).toMatchObject({ state: 'completed', filesCompleted: 2 });
+	});
+
+	it('drops an incomplete transfer when the host cancels', async () => {
+		const p = receive();
+		const head = prefix(selection(Uint8Array.of(1, 2)));
+		await p.push(0, head);
+		await p.push(head.length, Uint8Array.of(1));
+		await p.push(0, encoder.encode('{"type":"cancel"}'), FRAME_CONTROL);
+		expect(p.onEnd).toHaveBeenCalledOnce();
+		expect(p.abort).toHaveBeenCalledOnce();
+	});
+
+	it('does not forget an announced pause when another lane delivers its last frame', async () => {
+		const p = receive();
+		await p.push(0, prefix(selection(new Uint8Array(9))));
+		await p.push(0, encoder.encode('{"type":"keepalive","next":20000}'), FRAME_CONTROL);
+		await p.push(prefix(selection(new Uint8Array(9))).length, new Uint8Array(4));
+		await vi.advanceTimersByTimeAsync(15_000);
+		expect(p.receiver.silence()).toBeLessThan(0);
+		await p.push(0, encoder.encode('{"type":"keepalive","next":2000}'), FRAME_CONTROL);
+		await vi.advanceTimersByTimeAsync(3_000);
+		expect(p.receiver.silence()).toBeGreaterThan(0);
+	});
+
 	it('announces the chosen route on the ticket even when data waits for Resume', async () => {
 		const p = receive();
 		await p.push(0, encoder.encode(JSON.stringify({ type: 'ticket', version: 1, ticket: 'a'.repeat(43) })), FRAME_CONTROL);
@@ -327,7 +368,7 @@ describe('stream sender', () => {
 
 	describe('before the click', () => {
 		/** Sizes of the texts in KB. The server answers each after `answer` ms, the click comes at `click`. */
-		async function filler(userAgent: string, rtt: number, answer: number, click = Infinity) {
+		async function filler(userAgent: string, rtt: number, answer: number, click = Infinity, pointer: number[] = []) {
 			vi.stubGlobal('navigator', { userAgent });
 			const sender = new StreamSender(selection(new Uint8Array(1)), noop);
 			const socket = Object.assign(new Socket(), { rttMs: [rtt, 0], ontext: () => {} });
@@ -339,6 +380,7 @@ describe('stream sender', () => {
 			};
 			sender.attach(socket.lane(1));
 			for (let ms = 0; ms < 2000; ms += 10) {
+				if (pointer.includes(ms)) sender.expectClick();
 				if (ms === click) void sender.start(true);
 				await vi.advanceTimersByTimeAsync(10);
 			}
@@ -352,10 +394,17 @@ describe('stream sender', () => {
 		});
 
 		it('stops on a slow line, with the click, and where it would not help', async () => {
-			expect(await filler(windows, 90, 280)).toEqual([14]);
+			expect(await filler(windows, 90, 190)).toEqual([14]);
 			expect(await filler(windows, 90, 100, 150)).toEqual([14, 28]);
 			expect(await filler(windows, 20, 25)).toEqual([]);
-			expect(await filler('Mozilla/5.0 (X11; Linux x86_64)', 90, 120)).toEqual([]);
+		});
+
+		it('waits for the pointer where the system forgets the window', async () => {
+			const mac = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)';
+			expect(await filler(mac, 90, 120)).toEqual([]);
+			expect(await filler(mac, 90, 120, Infinity, [100, 200])).toEqual([14, 28, 56, 112]);
+			expect(await filler(mac, 90, 170, Infinity, [0, 1200])).toEqual([14, 28, 56, 112, 14, 28, 56, 112]);
+			expect(await filler(windows, 90, 120, Infinity, [1200])).toEqual([14, 28, 56, 112]);
 		});
 	});
 
@@ -471,6 +520,77 @@ function disconnect(lane: { host: Socket; peer: Socket }) {
 function offset(w: Uint8Array) { return new DataView(w.buffer).getFloat64(10); }
 
 describe('relay recovery', () => {
+	it('keeps its lanes on a line of 9 KB/s', async () => {
+		const p = pair(selection(new Uint8Array(600_000)));
+		for (let i = 1; i <= 3; i++) p.attach(i, 100, 3);
+		const result = p.sender.start(true);
+		await vi.advanceTimersByTimeAsync(55_000);
+		expect(p.lanes.every(({ host }) => !host.closed)).toBe(true);
+		expect(p.progress.mock.lastCall![0].transferredBytes).toBeGreaterThan(400_000);
+		await vi.advanceTimersByTimeAsync(25_000);
+		expect(await result).toBe('completed');
+	});
+
+	it('notices a dead lane soon although its first megabyte took long', async () => {
+		const p = pair(selection(new Uint8Array(16 * MiB)));
+		for (let i = 1; i <= 3; i++) p.attach(i, 50, 60);
+		void p.sender.start(true);
+		await vi.advanceTimersByTimeAsync(25_000);
+		const [{ host, peer }, other] = p.lanes;
+		peer.send = () => {};
+		await vi.advanceTimersByTimeAsync(10_000);
+		expect(host.closed).toBe(true);
+		expect(other.host.closed).toBe(false);
+		p.sender.close();
+	});
+
+	it('does not send a photo twice on an ordinary line', async () => {
+		const p = pair(selection(new Uint8Array(3 * MiB)));
+		for (let i = 1; i <= 3; i++) p.attach(i, 40, 300);
+		const result = p.sender.start(true);
+		await vi.advanceTimersByTimeAsync(6_000);
+		expect(await result).toBe('completed');
+		expect(p.lanes.reduce((sum, { host }) => sum + payload(host), 0)).toBeLessThan(3.5 * MiB);
+	});
+
+	it('notices a dead connection when only a heartbeat waits for its answer', async () => {
+		const p = pair(selection(new Uint8Array(1000)));
+		let saved = () => {};
+		p.close.mockImplementationOnce(() => new Promise<void>((resolve) => (saved = resolve)));
+		const { host } = p.attach(1);
+		const result = p.sender.start(true);
+		await vi.advanceTimersByTimeAsync(10_000);
+		expect(p.receiver.complete).toBe(true);
+		expect(host.closed).toBe(false);
+		host.send = () => {};
+		await vi.advanceTimersByTimeAsync(8_000);
+		expect(host.closed).toBe(true);
+		p.attach(1);
+		saved();
+		await vi.advanceTimersByTimeAsync(200);
+		expect(await result).toBe('completed');
+	});
+
+	it('gives the next connection of a silent lane more time until one answers', async () => {
+		const p = pair(selection(new Uint8Array(100_000)));
+		const result = p.sender.start(true);
+		async function lifetime() {
+			const { host } = p.attach(1);
+			host.send = () => {};
+			await vi.advanceTimersByTimeAsync(0);
+			for (let s = 1; ; s++) {
+				await vi.advanceTimersByTimeAsync(1_000);
+				if (host.closed) return s;
+			}
+		}
+		expect(await lifetime()).toBe(6);
+		expect(await lifetime()).toBe(11);
+		expect(await lifetime()).toBe(21);
+		p.attach(1);
+		await vi.advanceTimersByTimeAsync(500);
+		expect(await result).toBe('completed');
+	});
+
 	it('recovers random losses, including a complete outage, with the original frame bounds', async () => {
 		const rand = random(75);
 		const bytes = new Uint8Array(12 * MiB);

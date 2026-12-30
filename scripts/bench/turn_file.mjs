@@ -334,6 +334,9 @@ try {
 	await host.getByText(sas).waitFor();
 	// ICED_LAB_THINK: how long the host takes to compare the code before the click.
 	await host.waitForTimeout(Number(process.env.ICED_LAB_THINK || 0));
+	// ICED_LAB_HOVER: how long before the click the pointer reaches the button.
+	const send = host.getByRole('button', { name: /Send files to/i });
+	const hover = Number(process.env.ICED_LAB_HOVER || 0);
 	const approved = Date.now();
 	note('approved ' + (approved - start) + ' ms');
 	const samples = [];
@@ -366,13 +369,17 @@ try {
 	}, isolated ? 500 : 1200);
 	const [download] = await Promise.all([
 		Promise.race([
-			peer.waitForEvent('download', { timeout: 600000 }),
+			// ICED_LAB_LIMIT: give up so many milliseconds after the click and say what both pages show.
+			peer.waitForEvent('download', { timeout: Number(process.env.ICED_LAB_LIMIT || 600_000) }),
 			// Do not sit out the time limit after the receiver has given up.
 			peer.locator('.alert-error').first().waitFor({ timeout: 600000 }).then(async () => {
 				throw new Error('Receiver: ' + await peer.locator('.alert-error').first().innerText());
 			})
 		]),
-		host.getByRole('button', { name: /Send files to/i }).click()
+		hover ? send.evaluate((button, ms) => {
+			button.dispatchEvent(new PointerEvent('pointerenter'));
+			setTimeout(() => button.click(), ms);
+		}, hover) : send.click()
 	]);
 	const file = await download.path();
 	const done = Date.now();
@@ -402,7 +409,7 @@ try {
 } catch (error) {
 	// Say what both people would see.
 	for (const context of [browser, second].flatMap((b) => b?.contexts() ?? [])) for (const page of context.pages())
-		note('at failure: ' + await page.evaluate(() => document.body.innerText.replace(/\s+/g, ' ').slice(0, 700)).catch(() => 'page gone'));
+		note('at failure: ' + await page.evaluate(() => document.body.innerText.replace(/\s+/g, ' ').slice(0, 2500)).catch(() => 'page gone'));
 	throw error;
 } finally {
 	clearInterval(ticker);
