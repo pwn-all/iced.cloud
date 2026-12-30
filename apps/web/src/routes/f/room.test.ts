@@ -923,6 +923,16 @@ describe('host choosing the relay', () => {
 		expect(lanes[1].sent[0]).toMatchObject({ ticket: lane.sent[0].ticket, early: false });
 	});
 
+	it('starts the stream if the receiver loses signaling during ICE', async () => {
+		const { ws, pc, lane } = await offer();
+		await ws.receive({ type: 'peer_disconnected', peer_id: 'p1' });
+		expect(pc.connectionState).toBe('closed');
+		expect(lane.data[0]?.at).toBe(0);
+		expect(lane.controls).not.toContainEqual({ type: 'cancel' });
+		expect(text()).toContain('Name p1');
+		expect(button('Pause')).toBeDefined();
+	});
+
 	it('takes a distant lane that pairs after the click', async () => {
 		const { lane, pc } = await offer(1024, 0);
 		await pair(lane);
