@@ -28,8 +28,6 @@
   <a href="CONTRIBUTING.md">Contributing</a>
   <br />
   <a href="docs/architecture/BENCHMARKS.md"><strong>Benchmarks</strong></a> ·
-  <a href="docs/architecture/BENCHMARKS.md#500-mib-file-transfers">500&nbsp;MiB&nbsp;transfers</a> ·
-  <a href="docs/architecture/TRANSFERS.md">Compare&nbsp;services</a> ·
   <a href="docs/architecture/CAPACITY.md">Load&nbsp;tests</a>
 </p>
 
@@ -64,13 +62,27 @@ For a standalone client, open [GitHub Pages](https://pwn-all.github.io/iced.clou
 
 ## Transfer performance
 
-[![500 MiB on the updated test build between two German hosts, timed from approval. Median throughput was 13.10 MiB/s direct, 13.79 via German TURN and 4.86 via US TURN.](docs/architecture/charts/routes.svg)](docs/architecture/BENCHMARKS.md)
+30 December 2026, iced.cloud 1.3.3. Seconds from selecting a file to the saved download, median.
 
-All **20 transfers of 500 MiB** passed SHA-256 in a separate high-latency test with two concurrent pairs. The [test report](docs/architecture/BENCHMARKS.md) also covers six unsuccessful attempts in the German route study.
+**100 MiB**
 
-Between servers in Germany, the US, India and Brazil, in all twelve directions and through a server in Germany, from the click on Send to the saved file: 200 KB in **0.15 to 0.64 s** (1.0 to 3.3 s in version 1.2.0), 10 MB in **0.5 to 2.4 s** (3.3 to 16 s) and 64 MB in **1.5 to 4.6 s** (19 to more than 72 s). Twenty photos (87 MiB) from India to Brazil took **5.6 s** (15.5 s). After an outage of 8 to 30 s, data flowed again within 1 to 3 s. [Rate control and relay study](docs/architecture/P2P-RATE.md)
+| Route | iced.cloud | FilePizza | Send | Wormhole |
+| --- | ---: | ---: | ---: | ---: |
+| Germany → Brazil | **9.3** | over 230 | 70.8 | 36.7 |
+| Brazil → Germany | **7.6** | over 230 | 60.9 | 56.9 |
+| Germany → Germany | **3.6** | 6.9 | 57.6 | 32.8 |
 
-[Direct P2P comparison](docs/architecture/P2P.md) · [Sharing services](docs/architecture/TRANSFERS.md) · [Signaling capacity](docs/architecture/CAPACITY.md) · [Feature comparison](docs/COMPARISON.md)
+**200 KiB**
+
+| Route | iced.cloud | FilePizza | Send | Wormhole |
+| --- | ---: | ---: | ---: | ---: |
+| Germany → Brazil | **4.5** | 6.1 | 6.0 | 10.6 |
+| Brazil → Germany | **3.0** | 6.6 | 3.1 | 9.7 |
+| US → India | **3.3** | 7.9 | 4.7 | 10.5 |
+| India → US | **3.0** | 5.9 | 4.0 | 8.6 |
+| Germany → Germany | **0.6** | 2.2 | 1.4 | 8.6 |
+
+[All measurements and the method](docs/architecture/BENCHMARKS.md) · [Signaling capacity](docs/architecture/CAPACITY.md) · [Feature comparison](docs/COMPARISON.md)
 
 ## Reference
 

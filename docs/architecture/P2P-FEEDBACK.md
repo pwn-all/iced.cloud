@@ -4,7 +4,7 @@
 
 [December comparison and Android relay experiments](#medium-files-on-a-tcp-relay-and-comparison-with-other-clients)
 
-15 December 2026 · [Follow-up observations](p2p-direct.csv) · [First series](p2p-feedback.csv) · [Earlier public-site tests](P2P.md)
+15 December 2026 · [Follow-up observations](p2p-direct.csv) · [First series](p2p-feedback.csv)
 
 ## Follow-up with updated startup and SIMD support
 

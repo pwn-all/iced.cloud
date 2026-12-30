@@ -154,6 +154,10 @@ An optional fourth argument sets a target aggregate payload rate in Mbit/s. For 
 
 `direct_matrix.sh HTTPS_ORIGIN BUILDS_DIR SAMPLES_DIR RESULTS_DIR KEY...` runs one direct transfer per key between the `iced-host` and `iced-recv` namespaces over a shaped veth pair. Set `ICED_NETEM_DIR` to the directory with the `launch` wrapper described above, which starts the browsers in these namespaces. A run whose bytes did not cross the shaped link fails. The default routes of both namespaces point to the pair during the runs and are restored afterwards. A key `E61-64-70-100-0-50-1` selects `BUILDS_DIR/E61`, `SAMPLES_DIR/64.bin`, 70 ms RTT, 100 Mbit/s each way, no random loss, a 50 ms bottleneck queue and trial 1. netem counts packets in its delay line against `limit`, so the script sizes the limit for the delay line plus the queue. A fixed `limit 1000` leaves no queue at all from about 200 ms RTT at 100 Mbit/s. The script samples the sender queue every 100 ms into `.q`, saves UDP buffer error counters for both namespaces in `.udp`, streams sender diagnostics to `.err` (`ICED_TRACE`) and keeps the usual JSON result. Summarize with `python3 -I direct_summary.py RESULTS_DIR/*.json`. See [P2P-RATE.md](../../docs/architecture/P2P-RATE.md) for results and the shared direct controller.
 
+## Other services
+
+`compare_services.mjs HOST RECV FILE ROUNDS SERVICE...` sends one file through iced.cloud, FilePizza, Send or Wormhole between two servers and prints one CSV line per transfer. The comment at its top says what the servers need. [Results](../../docs/architecture/BENCHMARKS.md)
+
 ## Comparing verified downloads
 
 Run `python3 scripts/bench/comparison_summary.py` from the repository root to recalculate the [December comparison](../../docs/architecture/P2P-FEEDBACK.md#medium-files-on-a-tcp-relay-and-comparison-with-other-clients). Pass a CSV path to use another file with the same columns. The summary keeps attempts and successes separate by phase, profile, build and size. Join the numeric sender samples by the `run` field. Times use milliseconds unless otherwise labeled.

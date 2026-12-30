@@ -1,6 +1,6 @@
 # Signaling capacity and failover
 
-These are historical load tests from before the 15 December 2026 transfer study. The figures describe individual setups. WebSocket connections, file transfer throughput and TURN capacity measure different workloads. See the [load generator](../../scripts/bench/README.md) and [browser measurements](BENCHMARKS.md).
+The figures describe individual setups. WebSocket connections, file transfer throughput and TURN capacity measure different workloads. See the [load generator](../../scripts/bench/README.md) and [browser measurements](BENCHMARKS.md).
 
 ## Three-replica cluster and failover
 

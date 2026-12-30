@@ -1,55 +1,78 @@
-# Performance measurements
+# Benchmarks
 
-[Direct P2P comparison](P2P.md) · [Browser comparison](TRANSFERS.md) · [500 MiB transfers](#500-mib-file-transfers) · [Crypto and memory](#crypto-and-memory) · [Earlier capacity tests](CAPACITY.md)
+**30 December 2026** · iced.cloud 1.3.3 · Chromium 160
 
-The [cross-service study](TRANSFERS.md) times file selection through download. The tests below start at sender approval and measure the transport. Keep these clocks separate.
+[Compared with other services](#compared-with-other-services) · [Between continents](#between-continents) · [Crypto](#crypto) · [Memory](#memory) · [Method](#method) · [Signaling capacity](CAPACITY.md)
 
-These 500 MiB tests predate the 16 December release. For rate control on direct paths, the WebSocket relay and the before/after runs against iced.cloud, see [P2P-RATE](P2P-RATE.md).
+## Compared with other services
 
-## 500 MiB file transfers
+Seconds from selecting the file to the saved download. [All runs](services.csv)
 
-On 15 December 2026 we ran the updated WebRTC client on three Linux servers in Germany. The closest pair reached **30.05 MiB/s** over a full file. For the same B → C payload, median throughput was **13.79 MiB/s through Germany** and **4.86 MiB/s through the US**. These are small samples with different relay configurations. They cannot isolate the effect of distance or predict a particular phone’s speed.
+**200 KiB**, median of five
 
-| Path | Verified files | RTT during transfer (ms) | Median time (s) | Median rate (MiB/s) | Range (MiB/s) | Highest displayed peak (MiB/s) |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| A → B, direct UDP | 3 | 1 | 17.68 | 28.28 | 20.15–30.05 | 65.7 |
-| B → C, direct UDP | 2 | 6–12 | 38.28 | 13.10 | 12.41–13.79 | 21.6 |
-| B → C, German TURN TCP | 3 | 6–10 | 36.27 | 13.79 | 13.61–14.19 | 21.3 |
-| B → C, US TURN TCP/TLS | 2 | 183–192 | 103.25 | 4.86 | 4.59–5.12 | 7.4 |
-| C → A, direct UDP | 1 | 7 | 36.86 | 13.56 | — | 19.4 |
-| A → C, direct UDP | 1 | 10 | 40.95 | 12.21 | — | 18.9 |
+| Route | iced.cloud | FilePizza | Send | Wormhole |
+| --- | ---: | ---: | ---: | ---: |
+| Germany → Brazil | **4.5** | 6.1 | 6.0 | 10.6 |
+| Brazil → Germany | **3.0** | 6.6 | 3.1 | 9.7 |
+| US → India | **3.3** | 7.9 | 4.7 | 10.5 |
+| India → US | **3.0** | 5.9 | 4.0 | 8.6 |
+| Germany → Germany | **0.6** | 2.2 | 1.4 | 8.6 |
 
-![Median file rates for the three routes between B and C](charts/routes.svg)
+**100 MiB**, median of three
 
-**Method.** A and B each had eight vCPUs, C had two. Playwright loaded the test build in Chromium 160 and used live iced.cloud rooms and signaling. The receiver used an iPhone user agent and viewport with OPFS storage. Physical iPhones and Safari were outside this series. Each sender reused its own random 500 MiB file. Direct runs used automatic ICE. Relay runs restricted both browsers to a temporary TCP relay on A without TLS or to the hosted US TCP/TLS options. We added no artificial delay.
+| Route | iced.cloud | FilePizza | Send | Wormhole |
+| --- | ---: | ---: | ---: | ---: |
+| Germany → Brazil | **9.3** | over 230 | 70.8 | 36.7 |
+| Brazil → Germany | **7.6** | over 230 | 60.9 | 56.9 |
+| Germany → Germany | **3.6** | 6.9 | 57.6 | 32.8 |
 
-The timer ran from sender approval to sender completion, polled every 0.5 s, including connection setup. We divided 500 MiB by each elapsed time and took the median of the individual rates. The peak is a short-lived UI reading. RTT shows the range of nonzero per-run medians. After timing, the receiver checked all 524,288,000 bytes by length and SHA-256.
+## Between continents
 
-**[All 18 attempts](transfers-500MiB.csv).** Twelve files passed. Two browsers failed to launch until fonts were installed. One room creation timed out. Two transfers exhausted the receiver’s private storage quota. Subsequent runs on C used a fresh persistent profile. One C → A transfer disconnected at 62% and passed on retry. The cause is unresolved. Only verified runs contribute to the speed table.
+Seconds from the click on Send to the saved file, median of three. [All runs](routes.csv)
 
-### Concurrent high-latency soak
+| Route | 200 KiB | 10 MiB | 64 MiB |
+| --- | ---: | ---: | ---: |
+| Germany → US | 0.14 | 0.50 | 1.66 |
+| Germany → India | 0.20 | 0.82 | 3.00 |
+| Germany → Brazil | 0.20 | 1.09 | 2.93 |
+| US → Germany | 0.16 | 0.70 | 1.52 |
+| US → India | 0.24 | 0.95 | 3.14 |
+| US → Brazil | 0.26 | 1.18 | 3.11 |
+| India → Germany | 0.21 | 0.99 | 2.34 |
+| India → US | 0.26 | 0.92 | 3.29 |
+| India → Brazil | 0.32 | 1.24 | 3.10 |
+| Brazil → Germany | 0.46 | 1.62 | 4.21 |
+| Brazil → US | 0.51 | 1.56 | 3.16 |
+| Brazil → India | 0.53 | 1.66 | 3.87 |
 
-A separate test ran two overlapping Chromium pairs in isolated network namespaces on one Linux host with live TURN TCP/TLS. Each run started fresh browsers. We increased the artificial delay from 35 to 114 ms per shaped leg and back four times in the first 18 transfers. The last two used constant delay. Across the pairs we observed about **30 min 55 s** of active transfer time, counting overlaps once from sampled progress. [All 20 files](soak-500MiB.csv) passed SHA-256 (10,000 MiB). Median per-file throughput was **2.89 MiB/s** (2.10–3.37 MiB/s). This measures repeated transfers under load. It does not establish the maximum number of simultaneous rooms or endurance of a single browser session.
+Round trip to iced.cloud: Germany 4 ms, US 76 ms, India 112 ms, Brazil 204 ms.
 
-## Crypto and memory
+## Crypto
 
-We ran the native Rust benchmark three times on 15 December 2026 at tag `v1.0.5`. The machine ran Debian 13, kernel `6.12.117+deb13-amd64`, Rust 1.100.1 and an AMD EPYC 9354P with eight allocated vCPUs. These single-threaded native measurements exclude WebRTC, disk, and browser overhead.
+Native build, one thread, AMD EPYC 9355P, median of three runs. [All runs](crypto.csv)
+
+| Operation | Median | Range |
+| --- | ---: | ---: |
+| Hybrid handshake (SPAKE2, X25519, ML-KEM-768) | 0.36 ms | 0.35–0.37 |
+| Seal, 64 KiB frames | 788.7 MiB/s | 788.2–823.3 |
+| Open, 64 KiB frames | 1,100.5 MiB/s | 1,089.1–1,109.7 |
+| Seal and open, 1 GiB stream | 585.8 MiB/s | 581.8–589.0 |
+| Lane key derivation | 5.67 µs | 5.54–7.52 |
+| Rekey | 8.11 µs | 8.04–8.87 |
 
 ```bash
 cargo run --locked --release -p iced-crypto --example bench_protocol
 ```
 
-| Operation | Median | Range |
-| --- | ---: | ---: |
-| Hybrid handshake, 200 per run | 0.51 ms | 0.51–0.56 ms |
-| Frame seal, 256 MiB | 543.5 MiB/s | 521.5–552.1 |
-| Frame open, 256 MiB | 1,075.6 MiB/s | 1,022.7–1,083.9 |
-| Streaming seal and open, 1 GiB | 584.1 MiB/s | 572.7–593.3 |
-| Lane key derivation | 10.97 µs | 10.75–13.22 |
-| Directional rekey | 13.22 µs | 13.10–14.85 |
+## Memory
 
-The [benchmark](../../crates/crypto/examples/bench_protocol.rs) uses 64 KiB frames. Median process RSS was 2.64 MiB at the end and peak RSS was 258.82 MiB. The buffered frame test holds many allocations at once. [Individual measurements](crypto.csv)
+Resident memory on iced.cloud, 77 minutes after the start and after 2.5 GiB of relayed files: `iced-api` 122 MiB, `iced-web` 90 MiB.
 
-### Live service memory
+## Method
 
-We sampled the main processes on the live iced.cloud host five times, roughly five seconds apart at 16:17 UTC on 15 December 2026. All five samples showed **211.7 MiB** for `iced-api` (216,760 KiB) and **93.1 MiB** for `iced-web` (95,352 KiB). This snapshot covers the running deployment, which can differ from the release build. RSS includes shared pages. It excludes separate database, cache and relay processes. Use the [capacity study](CAPACITY.md) for the earlier whole-stack PSS measurements.
+- One server each in Germany, the US, India and Brazil, a second one in Germany. Headless Chromium on Linux, a new browser for every transfer, public networks without added delay. Phones and Safari were not measured.
+- One random file per size. Length and SHA-256 of every download were checked.
+- **Other services:** the automation runs beside each browser and starts on the loaded page. The link reaches the other browser at once, PIN and approval follow without a human pause. The order of the services rotates. A run ends after 230 s. The distance to the servers of a service is part of its result: iced.cloud is in Germany. Send uploads the whole file before it shows the link, Wormhole can download during the upload, FilePizza connects the browsers directly.
+- **Between continents:** the host waits three seconds before the approval, and the pointer reaches the button 0.3 s before the click.
+
+[`compare_services.mjs`](../../scripts/bench/compare_services.mjs) and [`turn_file.mjs`](../../scripts/bench/turn_file.mjs) run the transfers.

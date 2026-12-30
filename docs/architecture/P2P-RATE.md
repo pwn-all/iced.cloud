@@ -107,36 +107,7 @@ A transfer runs either completely over WebRTC (direct or TURN) or completely ove
 - A lost or silent lane is dialled again by both pages on their own for up to 10 minutes with fresh keys of the same session (`n` incremented), without a new join or approval; unconfirmed frames move over the other lanes. If the server answers but the host does not come back to the relay (for example after a page reload), the receiver rejoins the room with its resume ticket, as on direct transfers.
 - On the server, sockets are counted from upgrade to close globally, per IPv4 address or IPv6 /64, and per IPv6 /48. Unauthenticated waiting peers cannot fill the pending table. Pairs end after 5 minutes without file data, after 60 s idle once data has flowed, when the room ends, or when a reader stops consuming for 30 s. `ICED_RELAY_DISABLED=1` turns the endpoint off. The Nginx site needs the `/api/v1/relay` WebSocket location in `infrastructure/nginx`.
 
-Measured on 30 December, from the click on Send to the saved file, in seconds: median of two runs, headless Chromium on servers. Version 1.2.0 ran on iced.cloud, this version on a copy of the service in another data centre in Germany. Three of the 72 runs of 1.2.0 were stopped after 72 s, two did not get as far as the transfer and are left out. Round trip to either: Germany 4 ms, US 86 ms, India 119 ms, Brazil 205 ms.
-
-| Route | 200 KB, 1.2.0 | 200 KB | 10 MB, 1.2.0 | 10 MB | 64 MB, 1.2.0 | 64 MB |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Germany to US | 1.02 | 0.15 | 5.23 | 0.53 | 34 | 1.53 |
-| Germany to India | 1.39 | 0.19 | 8.07 | 0.90 | 50 | 4.47 |
-| Germany to Brazil | 2.28 | 0.18 | 8.71 | 1.13 | 61 | 2.94 |
-| US to Germany | 1.03 | 0.23 | 3.34 | 0.97 | 19 | 1.93 |
-| US to India | 3.29 | 0.33 | 14 | 1.18 | 63 | 3.77 |
-| US to Brazil | 1.48 | 0.36 | 3.85 | 1.27 | 21 | 3.35 |
-| India to Germany | 1.47 | 0.33 | 4.06 | 1.29 | 34 | 3.03 |
-| India to US | 3.03 | 0.39 | 9.68 | 1.13 | 64, one over 72 | 3.35 |
-| India to Brazil | 3.22 | 0.46 | 8.44 | 1.46 | 44 | 3.69 |
-| Brazil to Germany | 2.39 | 0.54 | 8.92 | 2.05 | 58 | 4.24 |
-| Brazil to US | 1.48 | 0.63 | 5.48 | 2.32 | 44 | 4.58 |
-| Brazil to India | 3.15 | 0.64 | 16 | 2.38 | over 72 | 4.56 |
-
-The pointer that reaches the Send button opens the window of the host's connections. With 300 ms between the two, 200 KB from India to the US take 0.24 s and 10 MB from Brazil to Germany 1.8 s. Twenty photos (87 MiB) from India to Brazil took 5.6 s (15.5 s in 1.2.0). After an outage of 8 to 30 s, data flowed again 1 to 3 s after its end; after a restart of the API, within 1.7 s. A line of 32 KB/s carried 1 MB in 51 s without a new connection.
-
-Earlier mixed-mode relay (16 December, before the rewrite, when the control lane still ran over WebRTC and needed TURN TCP on UDP-blocked paths, with first data arriving after 6.9 s on iced.cloud): `scripts/bench/wan` ran the receiver on a second server behind a shaped, optionally UDP-blocked namespace with NAT (`ICED_LAB_RECV_IP_POLICY=disable_non_proxied_udp` reproduces a phone that offers no candidates).
-
-| 64 MiB from approval (earlier mixed-mode relay) | WebRTC, TURN TCP | Old mixed relay |
-|---|---:|---:|
-| Lab, 390 ms, 200 Mbit/s | 30.9 s | 11.5–13.7 s |
-| Second server over the internet, 300 ms, 100 Mbit/s, 150 MiB | 45.9 s | 19.6 s |
-| Android phone, 5G roaming (no UDP), test deployment behind a Cloudflare quick tunnel | 31.5 s | 20.5 s |
-| iced.cloud from the second server, 300 ms, 50 Mbit/s, no UDP (TLS TURN for L0) | 62.3 s | 22.6 s |
-| iced.cloud from the second server, 300 ms, 100 Mbit/s, no UDP, 150 MiB | 103.0 s | 26.6 s |
-
-The same phone took 77 s before the coturn buffer fix and 38 s after it. On the phone the receiver spent 2.2–2.5 s closing the file when the user had picked a save folder: Chrome checks files written through the File System Access API on close. Without a folder the in-memory export took 15 ms.
+Current times: [benchmarks](BENCHMARKS.md).
 
 ## Long Direct P2P paths
 
