@@ -553,6 +553,28 @@ describe('receiver limits', () => {
 		await done;
 	});
 
+	it('fills relay batches without ICE stats and stops at the remaining receiver credit', async () => {
+		const sender = new HostFileSender();
+		sender.useRelayRoute();
+		const bulk = channel();
+		const sealFrameBatch = vi.fn(session.sealFrameBatch);
+		sender.attachLane(1, pc, bulk as unknown as RTCDataChannel, { ...session, sealFrameBatch }, true);
+		await feedback(sender, { type: 'manifest_ready' });
+		sender['flowCreditBytes'] = 17 * CHUNK_PAYLOAD_BYTES;
+		const file = new File([new Uint8Array(4 * 1024 * 1024)], 'f');
+		file.stream = () => new ReadableStream({
+			pull(controller) { controller.enqueue(new Uint8Array(65536)); }
+		});
+		const done = sender.sendFiles(pc, channel() as unknown as RTCDataChannel, session,
+			[{ fileId: 1, relativePath: 'f', file, size: file.size, mimeType: '' }], () => {}, { dedicatedControlLane: true });
+		const stopped = expect(done).rejects.toThrow(/cancelled/);
+		await vi.advanceTimersByTimeAsync(500);
+		sender.cancel();
+		await stopped;
+		expect(sent(bulk, FRAME_FILE_CHUNK)).toBe(17);
+		expect(sealFrameBatch.mock.calls[0][0]).toHaveLength(16);
+	});
+
 	it('seals frames for a WebSocket relay lane in batches', async () => {
 		const sender = new HostFileSender();
 		const batches: number[] = [];

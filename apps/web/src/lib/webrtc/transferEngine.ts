@@ -4118,7 +4118,8 @@ export class HostFileSender {
 
 				if (startOffset < item.size || (item.size === 0 && !isResumedFile)) {
 					const sourceBlob = startOffset > 0 ? item.file.slice(startOffset) : item.file;
-					const reader = (this.isTcpTurnRoute(cachedConn) || (cachedConn.rttMs ?? 0) > LOSSY_DIRECT_RTT_MS) && sourceBlob.size >= 4 * 1024 * 1024 &&
+					const reader = (this.usedRelayWs || this.isTcpTurnRoute(cachedConn) || (cachedConn.rttMs ?? 0) > LOSSY_DIRECT_RTT_MS) &&
+						sourceBlob.size >= 4 * 1024 * 1024 &&
 						typeof sourceBlob.arrayBuffer === 'function' && typeof sourceBlob.slice === 'function'
 						? relayFileReader(sourceBlob, chunkPayloadBytes)
 						: sourceBlob.stream().getReader();
