@@ -118,12 +118,12 @@ test.describe('iced.cloud UI & Legal E2E flows', () => {
 				value: async () => { throw new DOMException('Cancelled', 'AbortError'); }
 			});
 		});
-		// The socket may stand ready while the PIN is typed, but nothing goes over it.
+		// The socket and the admission may stand ready while the PIN is typed, but nothing goes over it.
 		await page.routeWebSocket('**/api/v1/signaling', (socket) => { socket.onMessage(() => { joins++; }); });
-		await page.route('**/api/v1/rooms/admission', (route) => {
-			joins++;
-			return route.abort();
-		});
+		await page.route('**/api/v1/rooms/admission', (route) => route.fulfill({ json: {
+			room_id: 'Abc1234', admission_token: 'test', peer_id: 'peer',
+			peer_name: 'Receiver', host_peer_id: 'host', ice_servers: []
+		} }));
 		await page.goto('/f#Abc1234');
 		await page.getByPlaceholder('Enter PIN or password').fill('849203');
 		await page.getByRole('button', { name: /Choose Save Folder & Connect/i }).click();
@@ -160,7 +160,7 @@ test.describe('iced.cloud UI & Legal E2E flows', () => {
 		await worker;
 		expect([sockets, admissions]).toEqual([0, 0]);
 		await page.getByPlaceholder('Enter PIN or password').fill('849203');
-		await expect.poll(() => [sockets, admissions]).toEqual([1, 0]);
+		await expect.poll(() => [sockets, admissions]).toEqual([1, 1]);
 		try {
 			await page.getByRole('button', { name: /Authenticate & Request Access/i }).click();
 			await expect.poll(() => [sockets, admissions]).toEqual([1, 1]);
