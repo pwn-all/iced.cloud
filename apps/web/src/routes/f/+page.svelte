@@ -2116,7 +2116,7 @@
 					.then((channel) => {
 						relayPaired = true;
 						// Two people this far apart have no short route that would be worth waiting for.
-						farApart = !resumes && (channel.rttGapMs > LOSSY_DIRECT_RTT_MS ? totalBytes < RELAY_START_MAX_BYTES
+						farApart = !resumes && (channel.rttGapMs > LOSSY_DIRECT_RTT_MS ? totalBytes <= RELAY_START_MAX_BYTES
 							: channel.rttGapMs > RELAY_START_GAP_MS && totalBytes < ADAPTIVE_STRIPE_MIN_BYTES);
 						if (farApart && offered) void useRelayControl?.();
 						return channel;

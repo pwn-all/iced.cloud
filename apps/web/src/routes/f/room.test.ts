@@ -1324,7 +1324,7 @@ describe('control lane over the relay', () => {
 	});
 
 	it('takes the relay for the control and the data of a mid-sized transfer', async () => {
-		const { ws, relay } = await waitingReceiver(86, 32 * 1024 * 1024);
+		const { ws, relay } = await waitingReceiver(86, 64 * 1024 * 1024);
 		await click('Send files');
 		expect(relay.frames).toEqual(expect.arrayContaining(['manifest', 'relay_offer']));
 		expect(laneOffers(ws)).toEqual([]);
