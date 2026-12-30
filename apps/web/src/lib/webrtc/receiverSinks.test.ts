@@ -104,10 +104,10 @@ function receiver(
 	const saver = new ReceiverFileSaver(dir as unknown as FileSystemDirectoryHandle | null, opts);
 	const pc = { getStats: async () => new Map() } as unknown as RTCPeerConnection;
 	const dc = { readyState: 'open', send: () => {} } as unknown as RTCDataChannel;
-	const receive = (frame_type: number, plaintext: Uint8Array, file_id = 0) => {
+	const receive = (frame_type: number, plaintext: Uint8Array, file_id = 0, chunk_index = 0, flags = FLAG_FINAL_CHUNK) => {
 		const session = {
 			openFrame: async () => ({
-				header: { frame_type, file_id, chunk_index: 0, flags: FLAG_FINAL_CHUNK, seq: 0 },
+				header: { frame_type, file_id, chunk_index, flags, seq: 0 },
 				plaintext
 			}),
 			getTxControlSeq: () => 0n,
@@ -149,6 +149,32 @@ afterEach(() => {
 });
 
 describe('saving into a chosen folder', () => {
+	it('starts from zero when a suspended receiver gets a fresh fragmented manifest without resume_rejected', async () => {
+		const dir = new FakeDirectory();
+		const onResumeState = vi.fn();
+		const rx = receiver(dir, { 'done.txt': 'done', 'next.txt': 'next' }, { onResumeState });
+		await rx.start();
+		await rx.chunk();
+		await rx.finish();
+		await rx.receive(FRAME_FILE_CHUNK, new TextEncoder().encode('ne'), 2);
+		expect(await rx.saver.suspendForReconnect()).toMatchObject({ completedFileIds: [1], byteOffset: 2 });
+
+		const manifest = json({
+			protocol_version: 1, total_files: 1, total_bytes: 4,
+			entries: [{ file_id: 1, relative_path: 'next.txt', size: 4 }]
+		});
+		await rx.receive(FRAME_MANIFEST, manifest.subarray(0, 20), 0, 0, 0);
+		expect(rx.saver.isSuspended()).toBe(false);
+		expect(dir.files.has('next.txt')).toBe(false);
+		await rx.receive(FRAME_MANIFEST, manifest.subarray(20), 0, 1);
+		expect(onResumeState.mock.calls).toEqual([[false, null]]);
+		expect(await rx.saver.getResumeCheckpoint()).toMatchObject({ completedFileIds: [], transferredBytes: 0 });
+		await rx.receive(FRAME_FILE_CHUNK, new TextEncoder().encode('full'), 1);
+		await rx.finish();
+		expect(dir.files.get('next.txt')).toBe('full');
+		await expect(rx.start()).rejects.toThrow('Duplicate manifest');
+	});
+
 	it('handles a replacement relay offer while an L0 chunk waits for the file to open', async () => {
 		const dir = new FakeDirectory();
 		const onRelayOffer = vi.fn();

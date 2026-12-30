@@ -4750,6 +4750,7 @@ export class ReceiverFileSaver {
 		await this.abortActiveWriter();
 		this.manifest = null;
 		this.entryById.clear();
+		this.folderNames.clear();
 		this.manifestFragments = [];
 		this.manifestAccumBytes = 0;
 		this.expectedManifestChunkIndex = 0;
@@ -4769,6 +4770,7 @@ export class ReceiverFileSaver {
 		this.speedSamples = [];
 		this.lastProgressAt = 0;
 		this.suspended = false;
+		if (!this.aborted) this.onResumeState?.(false, null);
 	}
 
 	async abort(): Promise<void> {
@@ -5299,12 +5301,16 @@ export class ReceiverFileSaver {
 				}
 			} else if (msg.type === 'resume_rejected') {
 				await this.resetForFreshTransfer();
-				if (!this.aborted) this.onResumeState?.(false, null);
 			}
 			return;
 		}
 
 		if (header.frame_type === FRAME_MANIFEST) {
+			// Manual approval can precede the resume proof, so the host may skip resume_rejected.
+			if (this.suspended) {
+				await this.resetForFreshTransfer();
+				if (this.aborted) return;
+			}
 			if (this.manifest) {
 				throw new Error('Duplicate manifest frame rejected.');
 			}
