@@ -13,7 +13,7 @@
 // the receiver use, so a relay lane plugs into the same scheduling.
 
 import type { AsyncTransferSession } from '@lib/crypto/cryptoWorkerClient';
-import { LOSSY_DIRECT_RTT_MS } from './adaptiveLanes';
+import { LOSSY_DIRECT_RTT_MS, MAX_SECONDARY_LANE_ID } from './adaptiveLanes';
 import type { StreamLane } from './relayStream';
 import {
 	unthrottledClearInterval, unthrottledClearTimeout, unthrottledSetInterval, unthrottledSetTimeout
@@ -280,7 +280,11 @@ export function openRelay(url: string, hello: RelayHello, laneId: number, connec
 			} catch {
 				// fall through
 			}
-			finish(msg.paired === true ? null : new Error(`Relay refused: ${msg.error ?? 'unknown'}`), msg.n, msg.rtt_ms);
+			if (msg?.paired !== true) return finish(new Error(`Relay refused: ${msg?.error ?? 'unknown'}`));
+			if (!msg.n || !Number.isInteger(msg.n) || msg.n < hello.n || msg.n >= DIRECT_BASE) {
+				return finish(new Error('Invalid relay lane number.'));
+			}
+			finish(null, msg.n, msg.rtt_ms);
 		};
 		const late = () => finish(new Error('Relay pairing timed out.'));
 		let timer = unthrottledSetTimeout(late, connectMs);
@@ -299,7 +303,15 @@ export function openRelay(url: string, hello: RelayHello, laneId: number, connec
 	});
 }
 
-/** A browser opens sockets to one server one after the other, three round trips each. */
+// Rust requires increasing incarnations per key slot. WebRTC warms slot 1 while the
+// relay uses the last three. Once WebRTC wins it can use all eight in the upper half.
+const DIRECT_BASE = 2 ** 31;
+export function deriveDirectLane(session: AsyncTransferSession, id: number, n: number) {
+	if (!Number.isInteger(n) || n < 1 || n >= DIRECT_BASE) throw new Error('Invalid direct lane number.');
+	return session.deriveLane(id, DIRECT_BASE + n);
+}
+
+
 const STREAM_LANES = 3;
 /** From the start of one attempt to the next, for a server that refuses at once. */
 const REDIAL_MS = [0, 300, 1_000, 3_000, 5_000];
@@ -349,7 +361,7 @@ export class RelayLanes {
 				const connectMs = tries++ % 3 ? 3_000 : 10_000;
 				channel = await openRelay(this.url, this.options.hello(ticket, n), id, connectMs, signal);
 				n = channel.n + 1;
-				const session = await this.session.deriveLane(id, channel.n);
+				const session = await this.session.deriveLane(MAX_SECONDARY_LANE_ID - STREAM_LANES + id, channel.n);
 				if (signal.aborted || channel.readyState !== 'open') {
 					channel.close();
 					void session.free();

@@ -85,7 +85,7 @@
 		ADAPTIVE_STRIPE_MIN_BYTES,
 		LOSSY_DIRECT_RTT_MS
 	} from '@lib/webrtc/adaptiveLanes';
-	import { preconnectRelay, RelayLanes, relayStartBytes, relaySuitsRoute, relayUrl } from '@lib/webrtc/relayLane';
+	import { deriveDirectLane, preconnectRelay, RelayLanes, relayStartBytes, relaySuitsRoute, relayUrl } from '@lib/webrtc/relayLane';
 	import { StreamReceiver, StreamSender } from '@lib/webrtc/relayStream';
 	import {
 		unthrottledClearInterval,
@@ -1628,7 +1628,7 @@
 		try {
 			await renewHostIce();
 			if (!current()) return;
-			const laneSession = await primarySession.deriveLane(laneId, incarnation);
+			const laneSession = await deriveDirectLane(primarySession, laneId, incarnation);
 			if (!current() || hostControlState(primary) !== 'ready') {
 				await laneSession.free();
 				return;
@@ -3191,7 +3191,7 @@
 		const myPrimaryPc = receiverPc;
 		try {
 			// Rust TransferSession strictly enforces monotonic non-reusable laneIncarnation!
-			const laneSession = await myPrimarySession.deriveLane(laneId, laneIncarnation);
+			const laneSession = await deriveDirectLane(myPrimarySession, laneId, laneIncarnation);
 			if (myGen !== receiverSessionGen) {
 				await laneSession.free();
 				return;

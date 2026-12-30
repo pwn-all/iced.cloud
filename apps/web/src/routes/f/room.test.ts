@@ -733,6 +733,16 @@ describe('host choosing the relay', () => {
 		expect(at).toBe(4 + new DataView(frames[0].bytes.buffer).getUint32(0) + MiB);
 	});
 
+	it.each([0, 3])('keeps WebRTC warmup and the first relay dial independent with %i lanes already up', async (count) => {
+		const { ws, pc, lane } = await offer(4 * MiB, count);
+		expect(ws.last('rtc_offer')).toMatchObject({ lane_id: 1 });
+		if (!count) await pair(lane, near);
+		pc.iceConnectionState = 'failed';
+		pc.oniceconnectionstatechange!();
+		await settle();
+		expect(lane.data[0].at).toBe(0);
+	});
+
 	it('keeps nearby peers on the direct channel and releases every lane', async () => {
 		const { pc, lanes } = await offer(1024, 3);
 		pc.main.open();
@@ -988,6 +998,15 @@ describe('receiving over the relay', () => {
 		expect(text()).toContain('Files 1/1');
 		await vi.advanceTimersByTimeAsync(61000);
 		expect(text()).toContain('Files 1/1');
+	});
+
+	it('can still use the highest WebRTC lane after all three relay lanes paired', async () => {
+		const { ws } = await relayReceiver();
+		await pair(FakeSocket.relays[1]);
+		await pair(FakeSocket.relays[2]);
+		await connect(ws);
+		await ws.receive({ ...offer, lane_id: 8, lane_incarnation: 1 });
+		expect(ws.last('rtc_answer')).toMatchObject({ lane_id: 8 });
 	});
 
 	it('releases the lanes with the first direct frame and keeps saving', async () => {

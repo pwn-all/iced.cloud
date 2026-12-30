@@ -106,7 +106,7 @@ describe('relay pairing', () => {
 		expect(opened).toHaveLength(2);
 		const paired = openRelay(url, hello, 2);
 		expect(opened[1].send).toHaveBeenCalledWith(JSON.stringify(hello));
-		opened[1].dispatchEvent(new MessageEvent('message', { data: '{"paired":true,"rtt_ms":[4,95]}' }));
+		opened[1].dispatchEvent(new MessageEvent('message', { data: '{"paired":true,"n":1,"rtt_ms":[4,95]}' }));
 		const channel = await paired;
 		expect(channel.rttMs).toEqual([4, 95]);
 		preconnectRelay(url);
@@ -141,6 +141,14 @@ describe('relay pairing', () => {
 		vi.advanceTimersByTime(13_000);
 		await expect(timeout).rejects.toThrow('timed out');
 		expect(opened.at(-1)!.close).toHaveBeenCalledOnce();
+	});
+
+	it.each([undefined, 0, 1.5, 2 ** 31])('refuses an invalid relay key number %s', async (n) => {
+		const opened = sockets();
+		const result = expect(openRelay(url, hello, 1)).rejects.toThrow('number');
+		await opened[0].reply({ paired: true, n });
+		await result;
+		expect(opened[0].readyState).toBe(3);
 	});
 
 	it('starts the pairing timeout only after connecting', async () => {
@@ -186,7 +194,7 @@ describe('relay pairing', () => {
 		await opened[0].reply({ paired: true, n: 7, rtt_ms: [10, 90] });
 		await lanes.ready;
 		expect(lanes.rttMs).toEqual([10, 90]);
-		expect(deriveLane).toHaveBeenCalledWith(1, 7);
+		expect(deriveLane).toHaveBeenCalledWith(6, 7);
 		expect(onLane.mock.calls[0][0].id).toBe(1);
 		expect(opened.slice(1).map((ws) => ws.open().ticket)).toEqual(['relay-lane:2', 'relay-lane:3']);
 		opened[0].close();

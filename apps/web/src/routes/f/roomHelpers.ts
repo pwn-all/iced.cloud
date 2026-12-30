@@ -214,12 +214,17 @@ export const openLaneFrame = vi.fn(async (wire: Uint8Array) => decodeFrame(wire)
 function fakeSession(open = async (wire: Uint8Array) => decodeFrame(wire)): AsyncTransferSession {
 	const id = ++sessions;
 	let freed = false;
+	const incarnations = new Map<number, number>();
 	return {
 		sasCode: `SAS-${id}`,
 		sessionIdHex: `session-${id}`,
 		getTxDataSeq: () => 0n,
 		getTxControlSeq: () => 0n,
-		deriveLane: async () => fakeSession((wire) => openLaneFrame(wire)),
+		deriveLane: async (id: number, n: number) => {
+			if (id < 1 || id > 8 || n <= (incarnations.get(id) ?? 0)) throw new Error('Lane key reused');
+			incarnations.set(id, n);
+			return fakeSession((wire) => openLaneFrame(wire));
+		},
 		sealFrame: async (type: number, file: number, chunk: bigint, flags: number, plaintext: Uint8Array) =>
 			encodeFrame(type, plaintext, file, Number(chunk), flags),
 		sealFrameBatch: async (items: Parameters<AsyncTransferSession['sealFrameBatch']>[0]) =>
