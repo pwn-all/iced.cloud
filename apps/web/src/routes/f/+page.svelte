@@ -2462,7 +2462,8 @@
 		errorMsg = '';
 		noticeMsg = '';
 		clearReceiverReconnectTimers();
-		runReconnectWindow(RECEIVER_RECONNECT_GRACE_MS);
+		// Suspension waits for Chrome to finish checking a file that's already closing.
+		runReconnectWindow(Math.min(2_147_483_647, RECEIVER_RECONNECT_GRACE_MS + activeReceiverSaver.fileCloseAllowanceMs()));
 		// The server connection stays until the next attempt. It can still say that the host ended this.
 		await suspendAndReconnect(1200);
 	}
@@ -2500,6 +2501,9 @@
 			}
 			closeReceiverPc(undefined, true);
 			receiverResumeCheckpoint = checkpoint;
+			if (receiverGraceEndsAt - performance.now() > RECEIVER_RECONNECT_GRACE_MS) {
+				runReconnectWindow(RECEIVER_RECONNECT_GRACE_MS);
+			}
 			scheduleReceiverReconnect(delayMs);
 		} catch (err) {
 			if (receiverUserCancelled || activeReceiverSaver !== saver) return;

@@ -331,6 +331,34 @@ describe('receiver limits', () => {
 	const sent = (dc: ReturnType<typeof channel>, type: number) =>
 		dc.send.mock.calls.filter(([[t]]) => t === type).length;
 
+	it('waits for a confirmed large file to close on both acknowledgment paths', async () => {
+		const size = 2 * 1024 ** 3;
+		const slice = new ArrayBuffer(HASH_SLICE_BYTES);
+		const digest = 'a'.repeat(64);
+		for (const sizes of [[size], [size, 1]]) {
+			const sender = new HostFileSender();
+			const dc = channel();
+			const files = items(sizes);
+			files[0].file = { size, slice: () => ({ arrayBuffer: async () => slice }) } as unknown as File;
+			await feedback(sender, {
+				type: 'resume_request', completed_file_ids: [], current_file_id: 1, byte_offset: size,
+				expected_chunk_index: Math.ceil(size / CHUNK_PAYLOAD_BYTES), prefix_sha256_hex: digest
+			});
+			const done = sender.sendFiles(pc, dc as unknown as RTCDataChannel, session, files, () => {}, {
+				expectResumeRequest: true,
+				createSha256: async () => ({ update: async () => {}, snapshotHex: async () => digest, free: async () => {} })
+			}).catch(err => err);
+			await vi.advanceTimersByTimeAsync(90_000);
+			expect(sent(dc, FRAME_FILE_COMPLETE)).toBe(1);
+			await feedback(sender, { type: 'file_complete_ack', file_id: 1 });
+			await vi.advanceTimersByTimeAsync(10);
+			expect(sent(dc, FRAME_FILE_COMPLETE)).toBe(files.length);
+			await feedback(sender, { type: 'transfer_complete_ack', files: files.length, bytes: size + files.length - 1 });
+			expect(await done).toBeUndefined();
+			expect(vi.getTimerCount()).toBe(0);
+		}
+	});
+
 	it('recovers a queued retry before FileComplete when the remaining lane is stuck', async () => {
 		const sender = new HostFileSender();
 		const dc = channel();

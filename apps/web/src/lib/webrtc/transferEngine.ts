@@ -201,6 +201,8 @@ const QUEUED_WIRE_HEADROOM_BYTES = 512 * 1024; // Extra headroom over two credit
 // Each ordered chunk can return credit, each file an ACK. Leave room for a
 // trailing credit after its file ACK and the final transfer ACK.
 const MAX_UNACKED_FRAMES = DEFAULT_HOST_CTRL_MAX_FRAMES - 2;
+// Chrome can scan the whole file on close. Allow 10 MB/s after confirmed delivery.
+const FILE_CLOSE_BYTES_PER_MS = 10_000;
 const NO_PROGRESS_WATCHDOG_MS = 45_000; // Adaptive completion watchdog (never kills slow transfers making progress)
 const TELEMETRY_INTERVAL_MS = 250;
 const SPEED_WINDOW_MS = 3000; // 3-second smoothed goodput window for low/medium RTT links
@@ -466,9 +468,10 @@ export class HostFileSender {
 	}
 
 	// A retry or a falling local bufferedAmount says nothing about delivery to the receiver.
-	private receiverProgressTimedOut(now: number, since = 0): boolean {
+	private receiverProgressTimedOut(now: number, since = 0, closingBytes = 0): boolean {
 		const last = Math.max(this.progressBaselineAt, this.lastUniqueAuthAt, this.lastContiguousAt, since);
-		return !this.paused && now - last >= NO_PROGRESS_WATCHDOG_MS;
+		const closeMs = this.outstandingChunks.size ? 0 : closingBytes / FILE_CLOSE_BYTES_PER_MS;
+		return !this.paused && now - last >= NO_PROGRESS_WATCHDOG_MS + closeMs;
 	}
 
 	private isChunkAlreadyConfirmed(fileId: number, chunkIndex: number): boolean {
@@ -1858,6 +1861,7 @@ export class HostFileSender {
 						this.retryKeys.delete(k);
 					}
 				}
+				if (!this.outstandingChunks.size) this.retryChunks.length = 0;
 				for (const lane of sampled) this.refreshAckPercentiles(lane);
 				if (directAcked) {
 					this.directCc.onAckBatchEnd(now, this.directNetInflightBytes());
@@ -2614,7 +2618,8 @@ export class HostFileSender {
 		primaryDc: RTCDataChannel,
 		fileId: number,
 		highWater: number,
-		lowWater: number
+		lowWater: number,
+		fileSize = 0
 	): Promise<void> {
 		let nextHealthCheckAt = 0;
 		while (!this.completedFileAckSet.has(fileId) && !this.cancelled) {
@@ -2622,7 +2627,9 @@ export class HostFileSender {
 				throw new Error('Primary DataChannel closed while confirming file completion.');
 			}
 			const now = performance.now();
-			if (this.receiverProgressTimedOut(now)) {
+			const delivered = this.receiverContiguousFileId === fileId &&
+				this.receiverContiguousChunkIndex >= Math.ceil(fileSize / this.negotiatedPayloadBytes);
+			if (this.receiverProgressTimedOut(now, 0, delivered ? fileSize : 0)) {
 				throw new Error('Timed out waiting for receiver file confirmation (no progress).');
 			}
 			if (!this.paused && now >= nextHealthCheckAt) {
@@ -2681,7 +2688,8 @@ export class HostFileSender {
 	private async waitForTransferAck(
 		primaryDc: RTCDataChannel,
 		expectedFiles: number,
-		expectedBytes: number
+		expectedBytes: number,
+		lastFileSize = expectedBytes
 	): Promise<void> {
 		if (this.cancelled) return;
 		// ALWAYS validate early ACK too (prevents skipping file/byte count verification!)
@@ -2715,10 +2723,14 @@ export class HostFileSender {
 					finish(undefined, new Error('Transfer cancelled.'));
 					return;
 				}
-				if (this.receiverProgressTimedOut(performance.now())) {
+				const delivered = this.receiverConfirmedBytes === expectedBytes ||
+					this.completedFileAckSet.size === expectedFiles;
+				if (primaryDc.readyState !== 'open') {
+					onClose();
+				} else if (this.receiverProgressTimedOut(performance.now(), 0, delivered ? lastFileSize : 0)) {
 					finish(
 						undefined,
-						new Error('Timed out waiting for receiver completion acknowledgment (no progress for 45s).')
+						new Error('Timed out waiting for receiver completion acknowledgment (no progress).')
 					);
 				}
 			}, 1000);
@@ -4053,7 +4065,8 @@ export class HostFileSender {
 				return true;
 			};
 
-			const unackedFiles: { fileId: number; frames: number }[] = [];
+			const unackedFiles: { fileId: number; frames: number; size: number }[] = [];
+			let lastFileSize = 0;
 			let unackedFrames = 0;
 			for (const item of files) {
 				if (this.cancelled) break;
@@ -4062,14 +4075,16 @@ export class HostFileSender {
 				}
 				this.fileTransitionActive = false;
 				activeFileName = item.relativePath;
+				lastFileSize = item.size;
 				const isResumedFile = resumePlan !== null && resumePlan.resumeFileId === item.fileId;
 				const startOffset = isResumedFile && resumePlan ? resumePlan.resumeByteOffset : 0;
 				let chunkIndex = isResumedFile && resumePlan ? resumePlan.resumeChunkIndex : 0;
 				let bytesRemaining = Math.max(0, item.size - startOffset);
-				const frames = 1 + Math.max(1, Math.ceil(bytesRemaining / chunkPayloadBytes));
+				// A resumed file with a tiny tail can still take minutes to close.
+				const frames = 1 + Math.max(1, Math.ceil(item.size / chunkPayloadBytes));
 				while (unackedFiles.length && unackedFrames + frames > MAX_UNACKED_FRAMES) {
 					const oldest = unackedFiles.shift()!;
-					await this.waitForFileCompleteAck(dc, oldest.fileId, watermarks.high, watermarks.low);
+					await this.waitForFileCompleteAck(dc, oldest.fileId, watermarks.high, watermarks.low, oldest.size);
 					unackedFrames -= oldest.frames;
 				}
 				if (this.cancelled) break;
@@ -4319,9 +4334,9 @@ export class HostFileSender {
 						this.isControlPlaneDedicated() ||
 						this.outstandingChunks.size > 0
 					) {
-						await this.waitForFileCompleteAck(dc, item.fileId, watermarks.high, watermarks.low);
+						await this.waitForFileCompleteAck(dc, item.fileId, watermarks.high, watermarks.low, item.size);
 					} else {
-						unackedFiles.push({ fileId: item.fileId, frames });
+						unackedFiles.push({ fileId: item.fileId, frames, size: item.size });
 						unackedFrames += frames;
 					}
 					this.fileTransitionActive = false;
@@ -4331,7 +4346,7 @@ export class HostFileSender {
 
 			if (!this.cancelled) {
 				this.fileTransitionActive = true;
-				await this.waitForTransferAck(dc, files.length, totalBytes);
+				await this.waitForTransferAck(dc, files.length, totalBytes, lastFileSize);
 				transferCompleted = true;
 			}
 		} finally {
@@ -4544,6 +4559,11 @@ export class ReceiverFileSaver {
 				this.laneDecryptQueues.delete(laneId);
 			}
 		}
+	}
+
+	fileCloseAllowanceMs(): number {
+		return this.currentFileBytes === this.entryById.get(this.currentFileId)?.size
+			? this.currentFileBytes / FILE_CLOSE_BYTES_PER_MS : 0;
 	}
 
 	isSuspended(): boolean {
