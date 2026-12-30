@@ -120,6 +120,8 @@
 	const RELAY_SILENCE_MS = 4_000;
 	/** For so long both pages dial the relay again after an outage. */
 	const RELAY_GIVE_UP_MS = 600_000;
+	/** The server keeps a room for this long without its host. */
+	const HOST_ABSENCE_MS = 120_000;
 	const DTLS_HANDSHAKE_GRACE_MS = 6_000;
 	const TURN_TLS_FALLBACK_TIMEOUT_MS = 10_000;
 	const LANE_SCALE_TICK_MS = 500;
@@ -662,13 +664,14 @@
 			void startHostSignaling(hostData);
 		}
 		for (const ws of [hostWs, receiverWs]) {
-			if (ws?.readyState !== WebSocket.OPEN || document.visibilityState !== 'visible') continue;
+			if (ws?.readyState !== WebSocket.OPEN || document.visibilityState !== 'visible' || navigator.onLine === false) continue;
 			// The connection can have died with the old network. Do not wait for two regular pings.
 			let heard = false;
 			ws.addEventListener('message', () => (heard = true), { once: true });
 			ws.send(JSON.stringify({ type: 'ping' }));
 			setTimeout(() => {
-				if (!heard && ws.readyState === WebSocket.OPEN) closeStalledSocket(ws);
+				// Offline again: the next `online` asks anew.
+				if (!heard && ws.readyState === WebSocket.OPEN && navigator.onLine !== false) closeStalledSocket(ws);
 			}, 5_000);
 		}
 		if (mode === 'receiver') attemptReceiverReconnect();
@@ -2861,7 +2864,8 @@
 							: 'Signaling disconnected during authentication. Please retry.');
 					}
 					// No offer can come any more, but a connection that is being set up can still succeed.
-					if (receiverStage === 'connected' && !receiverPrimaryDc) expectReceiverProgress(20_000, lostReason);
+					// The host waits a minute for the lanes of a receiver that changes its network.
+					if (receiverStage === 'connected' && !receiverPrimaryDc) expectReceiverProgress(receiverRelay ? 60_000 : 20_000, lostReason);
 					if (receiverStage === 'reconnecting') retryUnlessConnected();
 				});
 			};
@@ -3234,10 +3238,11 @@
 			if (stream.complete) return;
 			if (relay.lanes.outageMs >= RELAY_GIVE_UP_MS) {
 				endReceiverAttempt('The connection did not come back within ten minutes. Please restart the transfer.');
-			} else if (relay.lanes.alone >= 2 && receiverResumeTicket && !receiverUnavailable()) {
+			} else if (receiverStage === 'connected' && relay.lanes.outageMs > HOST_ABSENCE_MS) {
+				endReceiverAttempt('The host left before the first file arrived. Please try again.');
+			} else if (receiverStage === 'transferring' && relay.lanes.alone >= 2 && receiverResumeTicket && !receiverUnavailable()) {
 				// The server answers, but the host is not there: its page may have been reloaded.
-				if (receiverStage === 'transferring') void triggerReceiverReconnect(receiverPc, 0);
-				else endReceiverAttempt('The host left before the first file arrived. Please try again.');
+				void triggerReceiverReconnect(receiverPc, 0);
 			} else if (relay.lanes.outageMs > 1_500) {
 				noticeMsg = INTERRUPTED;
 			}
@@ -3511,9 +3516,9 @@
 			const reason = receiverTurnAvailable
 				? 'Unable to connect via LAN, Direct P2P, or STUN/TURN relay.'
 				: 'Direct (LAN) and Direct P2P could not traverse NAT/firewall. Ask Host to enable STUN/TURN fallback.';
-			// The host turns to the relay for the same reason. Its first frame is on the way.
-			if (receiverRelay?.stream.laneCount) expectReceiverProgress(RELAY_GRACE_MS, reason);
-			else if (isResumingTransfer) void retryReceiverReconnect();
+			// The host turns to the relay for the same reason, unless it is offline for a moment.
+			if (isResumingTransfer && !receiverRelay?.stream.laneCount) void retryReceiverReconnect();
+			else if (receiverRelay?.lanes.works) expectReceiverProgress(isResumingTransfer ? RELAY_GRACE_MS : 50_000, reason);
 			else endReceiverAttempt(reason);
 		};
 		if (isFinalAttempt) {

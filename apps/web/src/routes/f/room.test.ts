@@ -1557,10 +1557,40 @@ describe('receiving over the relay', () => {
 		const { lane } = await relayReceiver();
 		await overRelay(lane, ticket);
 		expect(text()).toContain('Waiting for the file list');
+		// The host may only have lost its network for a moment.
 		await pairTimeouts(lane);
+		expect(atForm()).toBe(false);
+		expect(text()).toContain('Connection interrupted');
+		await vi.advanceTimersByTimeAsync(100_000);
 		expect(atForm()).toBe(true);
 		expect(alertText()).toContain('The host left before the first file arrived');
 		await expectReleased();
+	});
+
+	it('waits at the end of ICE for a host that is offline, if the relay works', async () => {
+		const { ws, lane } = await relayReceiver();
+		await ws.receive(approved, offer);
+		for (const l of FakeSocket.relays) l.close();
+		await vi.advanceTimersByTimeAsync(30_000);
+		expect(atForm()).toBe(false);
+		const back = FakeSocket.relays.find((l) => !l.readyState && l !== lane)!;
+		await pair(back);
+		await overRelay(back, ticket, first);
+		expect(text()).toContain('a.bin');
+	});
+
+	it('does not test its connection while the browser says that there is no network', async () => {
+		const { ws } = await relayReceiver();
+		const online = vi.spyOn(navigator, 'onLine', 'get').mockReturnValue(false);
+		ws.dead = true;
+		window.dispatchEvent(new Event('offline'));
+		await vi.advanceTimersByTimeAsync(6000);
+		expect(ws.readyState).toBe(1);
+		expect(atForm()).toBe(false);
+		online.mockReturnValue(true);
+		window.dispatchEvent(new Event('online'));
+		await vi.advanceTimersByTimeAsync(5000);
+		expect(ws.readyState).not.toBe(1);
 	});
 
 	it('confirms the saved file on a lane that returns a minute after completion', async () => {

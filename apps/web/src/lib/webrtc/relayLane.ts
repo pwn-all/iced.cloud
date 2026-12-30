@@ -268,8 +268,11 @@ export class RelayLanes {
 	ready = new Promise<void>((resolve) => (this.paired = resolve));
 	private readonly channels = new Set<RelayChannel>();
 	private closed = false;
+	/** The server has answered here, so a missing lane is a matter of time. */
+	works = false;
 	/** The first lane waits for its next attempt. */
 	private resting = false;
+	private wanted = false;
 	private dial = new AbortController();
 
 	constructor(private readonly url: string, private readonly session: AsyncTransferSession,
@@ -318,6 +321,8 @@ export class RelayLanes {
 					for (let next = 2; next <= STREAM_LANES; next++) void this.keep(next).catch(() => {});
 				}
 				if (id === 1) this.alone = 0;
+				this.works = true;
+				this.wanted = false;
 				this.options.onLane({ id, channel: up, session });
 				this.paired();
 				await gone;
@@ -330,7 +335,12 @@ export class RelayLanes {
 				started = performance.now();
 			} catch (err) {
 				channel?.close();
-				if (id === 1) this.alone = /pair_timeout/.test(String(err)) ? this.alone + 1 : 0;
+				if (id === 1) {
+					this.alone = /pair_timeout/.test(String(err)) ? this.alone + 1 : 0;
+					this.works ||= this.alone > 0;
+					if (this.wanted) tries = 0;
+					this.wanted = false;
+				}
 			}
 			if (signal.aborted) tries = 0;
 		}
@@ -343,9 +353,11 @@ export class RelayLanes {
 		for (const channel of this.channels) channel.close();
 	}
 
-	/** A transfer needs a lane now: skip the pause after an attempt that has failed. */
+	/** A transfer needs a lane now: skip the pause after an attempt that has failed or is about to. */
 	wake(): void {
-		if (this.resting && !this.channels.size) this.redial();
+		if (this.channels.size) return;
+		if (this.resting) this.redial();
+		else this.wanted = true;
 	}
 
 	/** Dial no more. Open lanes belong to the stream, which may still have something to say. */

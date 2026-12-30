@@ -192,22 +192,27 @@ describe('relay pairing', () => {
 		const { lanes, opened } = await dial();
 		for (const wait of [300, 1000, 3000]) {
 			opened.at(-1)!.open();
-			lanes.wake();
-			expect(opened.at(-1)!.close).not.toHaveBeenCalled();
 			await opened.at(-1)!.reply({ error: 'relay_busy' });
 			await vi.advanceTimersByTimeAsync(wait);
 		}
+		// An attempt under way is not disturbed. If it fails, the next one follows at once.
+		opened.at(-1)!.open();
+		lanes.wake();
+		expect(opened.at(-1)!.close).not.toHaveBeenCalled();
+		await opened.at(-1)!.reply({ error: 'relay_busy' });
+		await vi.advanceTimersByTimeAsync(0);
+		expect(opened).toHaveLength(5);
 		opened.at(-1)!.open();
 		await opened.at(-1)!.reply({ error: 'relay_busy' });
 		await vi.advanceTimersByTimeAsync(100);
-		expect(opened).toHaveLength(4);
 		lanes.wake();
 		await vi.advanceTimersByTimeAsync(0);
-		expect(opened).toHaveLength(5);
-		opened[4].open();
-		await opened[4].reply({ paired: true, n: 1 });
+		expect(lanes.works).toBe(false);
+		opened.at(-1)!.open();
+		await opened.at(-1)!.reply({ paired: true, n: 1 });
 		lanes.wake();
-		expect(opened[4].close).not.toHaveBeenCalled();
+		expect(opened.at(-1)!.close).not.toHaveBeenCalled();
+		expect(lanes.works).toBe(true);
 		lanes.close();
 	});
 
