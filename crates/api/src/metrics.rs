@@ -96,6 +96,7 @@ impl AppMetrics {
                     "cancelled",
                     "closed",
                     "room_ended",
+                    "unused",
                     "idle",
                     "unexpected_frame",
                     "read_error",

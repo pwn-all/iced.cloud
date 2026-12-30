@@ -166,17 +166,22 @@ async function instrument(page, receiver) {
 				}
 			};
 		};
-		if (receiver) {
-			const NativeWebSocket = window.WebSocket;
-			window.WebSocket = class extends NativeWebSocket {
-				constructor(url, ...rest) {
-					super(url, ...rest);
-					if (!String(url).endsWith('/relay')) return;
-					this.addEventListener('open', () => mark('relayOpen'));
-					this.addEventListener('message', arrivalListener());
-				}
-			};
-		}
+		// First message of each kind in each direction, by its type or as "relay" for sealed frames.
+		const NativeWebSocket = window.WebSocket;
+		const kind = (data) => typeof data === 'string' ? data.match(/"type":"(\w+)"/)?.[1] ?? data.slice(0, 14) : 'relay';
+		window.WebSocket = class extends NativeWebSocket {
+			constructor(url, ...rest) {
+				super(url, ...rest);
+				this.addEventListener('message', (e) => mark('< ' + kind(e.data)));
+				if (!String(url).endsWith('/relay')) return;
+				this.addEventListener('open', () => mark('relayOpen'));
+				if (receiver) this.addEventListener('message', arrivalListener());
+			}
+			send(data) {
+				mark('> ' + kind(data));
+				super.send(data);
+			}
+		};
 		window.RTCPeerConnection = class extends window.RTCPeerConnection {
 			constructor(config, ...rest) {
 				// ICED_LAB_FALLBACK: the receiver offers no candidate until the
@@ -273,6 +278,8 @@ const launch = (side) => chromium.launch({
 			: process.env.ICED_LAB_RESOLVE_HOST) || 'MAP localhost 127.0.0.1'}`] : []),
 		// Real browsers hide host addresses, which also decides the route label.
 		...(remote ? [] : ['--disable-features=WebRtcHideLocalIpsWithMdns']),
+		// ICED_LAB_ARGS: for example --ignore-certificate-errors for a server with its own certificate.
+		...(process.env.ICED_LAB_ARGS?.split(' ') ?? []),
 		`--force-webrtc-ip-handling-policy=${(side === 'iced-recv' && process.env.ICED_LAB_RECV_IP_POLICY) ||
 			'default_public_and_private_interfaces'}`
 	]

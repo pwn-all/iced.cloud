@@ -1315,8 +1315,8 @@ describe('control lane over the relay', () => {
 	}
 	const laneOffers = (ws: FakeSocket) => ws.sent.filter((m) => m.type === 'rtc_offer' && m.lane_id);
 
-	it('starts with the click when the two are far apart', async () => {
-		const { ws, relay } = await waitingReceiver(86);
+	it.each([86, 33])('starts with the click when the two are %s ms apart or more', async (gap) => {
+		const { ws, relay } = await waitingReceiver(gap);
 		await click('Send files');
 		expect(ws.last('rtc_offer')).toMatchObject({ attempt_id: 1, lane_id: 0 });
 		expect(relay.frames).toEqual(['resume_ticket', 'manifest', 'data', 'data']);
@@ -1330,7 +1330,7 @@ describe('control lane over the relay', () => {
 		expect(laneOffers(ws)).toEqual([]);
 	});
 
-	it.each([[20, 4], [undefined, 4], [86, 65 * 1024 * 1024]])('lets ICE decide with a gap of %s ms and %i bytes', async (gap, size) => {
+	it.each([[20, 4], [undefined, 4], [33, 32 * 1024 * 1024], [86, 65 * 1024 * 1024]])('lets ICE decide with a gap of %s ms and %i bytes', async (gap, size) => {
 		const { relay } = await waitingReceiver(gap, size);
 		await click('Send files');
 		expect(lastRoom().main).toBeDefined();

@@ -120,6 +120,8 @@
 	/** Farther apart than this, a transfer up to this size starts over the relay at once. A larger one
 	 * waits for ICE: the start matters less, and a colleague behind a VPN only looks distant. */
 	const RELAY_START_MAX_BYTES = 64 * 1024 * 1024;
+	/** Enough for a small one: a direct route needs six round trips before its first data. */
+	const RELAY_START_GAP_MS = 25;
 	/** Before the server ends an unused pair after five minutes, so that a click never meets a dying one. */
 	const EARLY_RELAY_MAX_AGE_MS = 240_000;
 	const RELAY_KEEPALIVE_MS = 25_000;
@@ -1804,6 +1806,7 @@
 		let relayPaired = false;
 		let awaitingRelay = false;
 		let farApart = false;
+		let udpBlocked = false;
 		let offered = false;
 		/** Whether giving up on UDP leads anywhere. An old receiver never pairs. */
 		const canLeaveUdp = () => canFallbackTcpTurn || relayPaired;
@@ -1815,7 +1818,8 @@
 			if (awaitingRelay) return;
 			// Without an offer the receiver does not listen there yet.
 			if (offered && useRelayControl && (relayPaired || graceMs > 0)) {
-				// No UDP route. The relay needs no TURN.
+				// The relay needs no TURN.
+				udpBlocked = true;
 				const relay = useRelayControl;
 				useRelayControl = null;
 				awaitingRelay = true;
@@ -1985,7 +1989,8 @@
 			const openWebRtcLane = (id: number) => {
 				if (openingLanes.has(id) || hostLanePcs.get(peerId)?.has(id)) return;
 				openingLanes.add(id);
-				const noUdp = relayControlled.has(pc) && pc.iceConnectionState !== 'connected' && pc.iceConnectionState !== 'completed';
+				const noUdp = pc.iceConnectionState === 'failed' ||
+					(udpBlocked && pc.iceConnectionState !== 'connected' && pc.iceConnectionState !== 'completed');
 				void startHostParallelLane(peerId, id, includeTcpTurn || noUdp, attemptId)
 					.finally(() => openingLanes.delete(id));
 			};
@@ -2112,7 +2117,8 @@
 					.then((channel) => {
 						relayPaired = true;
 						// Two people this far apart have no short route that would be worth waiting for.
-						farApart = !resumes && totalBytes < RELAY_START_MAX_BYTES && channel.rttGapMs > LOSSY_DIRECT_RTT_MS;
+						farApart = !resumes && (channel.rttGapMs > LOSSY_DIRECT_RTT_MS ? totalBytes < RELAY_START_MAX_BYTES
+							: channel.rttGapMs > RELAY_START_GAP_MS && totalBytes < ADAPTIVE_STRIPE_MIN_BYTES);
 						if (farApart && offered) void useRelayControl?.();
 						return channel;
 					}, () => null);
@@ -2915,6 +2921,12 @@
 										payload: finishRes.clientConfirmJson
 									})
 								);
+								if (!isReconnect && receiverRelayAllowed) {
+									dropEarlyRelay();
+									// The server keeps an unpaired socket for twelve seconds.
+									receiverEarlyRelay = openReceiverRelay(crypto, receiverSession.sessionIdHex, 1, 13_000);
+									receiverEarlyRelay.catch(() => {});
+								}
 							} catch {
 								await releaseHandshake();
 								if (!current()) return;
@@ -2926,12 +2938,6 @@
 						) {
 							if (authConfirmed) return;
 							authConfirmed = true;
-							if (!isReconnect && receiverRelayAllowed && receiverSession) {
-								dropEarlyRelay();
-								// The server keeps an unpaired socket for twelve seconds.
-								receiverEarlyRelay = openReceiverRelay(crypto, receiverSession.sessionIdHex, 1, 13_000);
-								receiverEarlyRelay.catch(() => {});
-							}
 							if (isReconnect && receiverResumeTicket && receiverSession) {
 								const proof = await crypto.computeResumeProof(
 									receiverResumeTicket,

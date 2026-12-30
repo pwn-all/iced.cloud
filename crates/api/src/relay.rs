@@ -155,14 +155,29 @@ fn parse_ticket(hex_ticket: &str) -> Option<[u8; 32]> {
 struct PairGuard {
     room: RelayRoom,
     closed: watch::Receiver<()>,
+    max_pairs: usize,
 }
 
 impl PairGuard {
-    /// Completes when the room expires or its host closes it.
-    async fn room_ended(&mut self) {
+    /// Completes when the room expires, when its host closes it, or when the first data took
+    /// too long. Running transfers need the place of a waiting pair once half of all are taken.
+    async fn ended(&mut self, last: &AtomicU64) -> &'static str {
+        let max_pairs = self.max_pairs;
+        let unused = async {
+            for _ in 0..RELAY_UNUSED_TIMEOUT.as_secs() / RELAY_IDLE_TIMEOUT.as_secs() {
+                tokio::time::sleep(RELAY_IDLE_TIMEOUT).await;
+                if last.load(Ordering::Relaxed) != 0 {
+                    std::future::pending::<()>().await;
+                }
+                if registry().pairs * 2 > max_pairs {
+                    break;
+                }
+            }
+        };
         tokio::select! {
-            _ = self.closed.changed() => {}
-            _ = tokio::time::sleep_until(self.room.expires.into()) => {}
+            _ = self.closed.changed() => "room_ended",
+            _ = tokio::time::sleep_until(self.room.expires.into()) => "room_ended",
+            _ = unused => "unused",
         }
     }
 }
@@ -432,7 +447,12 @@ fn join(
             });
         pairs.count += 1;
         let closed = pairs.closed.subscribe();
-        return Join::Handoff(other.tx, PairGuard { room, closed });
+        let guard = PairGuard {
+            room,
+            closed,
+            max_pairs,
+        };
+        return Join::Handoff(other.tx, guard);
     }
     let from_prefix = reg.pending.values().filter(|p| p.prefix == prefix).count();
     let site = ipv6_site(prefix);
@@ -513,7 +533,7 @@ async fn pipe(
     open.cause = tokio::select! {
         cause = forward(a_rx, b_tx, started, &last, metrics) => cause,
         cause = forward(b_rx, a_tx, started, &last, metrics) => cause,
-        _ = pair.room_ended() => "room_ended",
+        cause = pair.ended(&last) => cause,
     };
 }
 
@@ -531,10 +551,13 @@ async fn forward(
     let cause = loop {
         let msg = tokio::select! {
             _ = tokio::time::sleep_until(idle_deadline.into()) => {
-                idle_deadline = started + match last.load(Ordering::Relaxed) {
-                    0 => RELAY_UNUSED_TIMEOUT,
-                    elapsed => Duration::from_millis(elapsed) + RELAY_IDLE_TIMEOUT,
-                };
+                let elapsed = last.load(Ordering::Relaxed);
+                if elapsed == 0 {
+                    // `PairGuard::ended` limits the time before the first data
+                    idle_deadline += RELAY_IDLE_TIMEOUT;
+                    continue;
+                }
+                idle_deadline = started + Duration::from_millis(elapsed) + RELAY_IDLE_TIMEOUT;
                 if Instant::now() >= idle_deadline {
                     break "idle";
                 }
@@ -676,6 +699,30 @@ mod tests {
         };
         assert!(idle(0).await.is_err());
         assert_eq!(idle(1).await, Ok("idle"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_unused_pair_leaves_a_busy_server_first() {
+        let _serial = PAIR_TESTS.lock().await;
+        let wait = async |n, max_pairs| {
+            let Join::Wait(_, _rx) = super::join(key(n), Side::Peer, v4(n), None, max_pairs) else {
+                panic!("first side waits");
+            };
+            let Join::Handoff(_, mut pair) = super::join(
+                key(n),
+                Side::Host,
+                v4(n + 1),
+                Some(room("unused")),
+                max_pairs,
+            ) else {
+                panic!("second side pairs");
+            };
+            let since = tokio::time::Instant::now();
+            let cause = pair.ended(&AtomicU64::new(0)).await;
+            (cause, since.elapsed())
+        };
+        assert_eq!(wait(120, 512).await, ("unused", RELAY_UNUSED_TIMEOUT));
+        assert_eq!(wait(122, 1).await, ("unused", RELAY_IDLE_TIMEOUT));
     }
 
     #[tokio::test]
@@ -873,7 +920,7 @@ mod tests {
             panic!("second arrival pairs");
         };
         bus.trigger_reconnect_resync();
-        tokio::time::timeout(Duration::from_secs(2), pair.room_ended())
+        tokio::time::timeout(Duration::from_secs(2), pair.ended(&AtomicU64::new(1)))
             .await
             .expect("the room sweep must not wait for PostgreSQL");
     }
@@ -890,7 +937,7 @@ mod tests {
             let Join::Handoff(_, mut pair) = join(key(n), second, v4(6), of(second)) else {
                 panic!("second arrival pairs");
             };
-            tokio::time::timeout(Duration::from_secs(2), pair.room_ended())
+            tokio::time::timeout(Duration::from_secs(2), pair.ended(&AtomicU64::new(1)))
                 .await
                 .expect("an expired room ends its pair");
         }
@@ -906,9 +953,11 @@ mod tests {
             panic!("first arrival waits");
         };
         close_room("another");
-        assert!(tokio::time::timeout(soon, pair.room_ended()).await.is_err());
+        assert!(tokio::time::timeout(soon, pair.ended(&AtomicU64::new(1)))
+            .await
+            .is_err());
         close_room("closing");
-        tokio::time::timeout(Duration::from_secs(2), pair.room_ended())
+        tokio::time::timeout(Duration::from_secs(2), pair.ended(&AtomicU64::new(1)))
             .await
             .expect("a closed room ends its pair");
         assert!(waiting.await.is_err(), "nobody may join a closed room");
