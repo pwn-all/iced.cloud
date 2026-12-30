@@ -253,6 +253,7 @@ async fn handle_relay_socket(
 ) {
     let hello = match tokio::time::timeout(RELAY_HELLO_TIMEOUT, socket.next()).await {
         Ok(Some(Ok(Message::Text(txt)))) if txt.len() <= RELAY_HELLO_MAX_BYTES => txt,
+        Ok(Some(Ok(Message::Close(_))) | None) => return,
         _ => return reject(&state.metrics, socket, "hello_required").await,
     };
     let Ok(hello) = serde_json::from_str::<RelayHello>(&hello) else {

@@ -858,12 +858,7 @@ mod tests {
     /// Address of the clients behind `open_websocket`. Another test uses up the limit of 127.0.0.1.
     const WS_CLIENT: &str = "198.51.100.77";
 
-    /// Open a WebSocket and send its first message.
-    async fn open_websocket(
-        addr: SocketAddr,
-        path: &str,
-        hello: serde_json::Value,
-    ) -> tokio::net::TcpStream {
+    async fn upgrade_websocket(addr: SocketAddr, path: &str) -> tokio::net::TcpStream {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let mut socket = tokio::net::TcpStream::connect(addr).await.unwrap();
         let request = format!(
@@ -876,6 +871,17 @@ mod tests {
         while !head.ends_with(b"\r\n\r\n") {
             head.push(socket.read_u8().await.unwrap());
         }
+        assert!(head.starts_with(b"HTTP/1.1 101"));
+        socket
+    }
+
+    /// Open a WebSocket and send its first message.
+    async fn open_websocket(
+        addr: SocketAddr,
+        path: &str,
+        hello: serde_json::Value,
+    ) -> tokio::net::TcpStream {
+        let mut socket = upgrade_websocket(addr, path).await;
         send_text(&mut socket, hello).await;
         socket
     }
@@ -934,6 +940,25 @@ mod tests {
         .await
         .expect("the server closes the socket")
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn closing_an_unused_relay_socket_is_not_a_refusal() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (app, state, _) = test_app();
+        let addr = serve(app).await;
+        for (opcode, count) in [(0x88, 0), (0x82, 1)] {
+            let mut socket = upgrade_websocket(addr, "/api/v1/relay").await;
+            socket.write_all(&[opcode, 0x80, 0, 0, 0, 0]).await.unwrap();
+            tokio::time::timeout(Duration::from_secs(2), socket.read_to_end(&mut Vec::new()))
+                .await
+                .unwrap()
+                .unwrap();
+            let metrics = state.metrics.render_prometheus(&Default::default(), 0);
+            assert!(metrics.contains(&format!(
+                "iced_relay_refusals_total{{reason=\"hello_required\"}} {count}\n"
+            )));
+        }
     }
 
     #[tokio::test]
