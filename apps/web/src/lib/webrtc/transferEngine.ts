@@ -340,7 +340,7 @@ interface ActiveLane {
 	stunSamples?: number;
 	/** A long TCP relay lane has reached its feedback window after slow start on this path. */
 	relayStartDone?: boolean;
-	/** Bulk lane over the server's WebSocket relay (relayLane.ts). TCP paces it. */
+	/** Lane over the server's WebSocket relay (relayLane.ts). TCP paces it. */
 	relayWs?: boolean;
 	relayPeakBps?: number;
 	relayMinAckMs?: number;
@@ -1062,8 +1062,8 @@ export class HostFileSender {
 
 	private steadyLaneOutstandingLimit(lane: ActiveLane, fallbackOnly: boolean, delayCap = true): number {
 		const scale = this.negotiatedPayloadBytes === DIRECT_PAYLOAD_BYTES ? DIRECT_FRAME_SCALE : 1;
-		if (lane.laneId === 0) return 256 / scale;
 		if (lane.relayWs) return this.relayWsWindow(lane);
+		if (lane.laneId === 0) return 256 / scale;
 		if (!fallbackOnly && this.isDirectCcLane(lane)) {
 			// One shared window across direct lanes for data that has left the
 			// browser queues. Counting queued frames would stop feeding a lane
@@ -1357,9 +1357,9 @@ export class HostFileSender {
 
 	/** Give WebRTC replacements four seconds before sharing their control channel with file data. */
 	isControlPlaneDedicated(): boolean {
-		if (!this.dedicatedControlLane) return false;
+		if (!this.dedicatedControlLane || this.controlOnRelay) return false;
 		if (this.getActiveBulkLaneCount() > 0) return true;
-		if (this.controlOnRelay || !this.hasEverOpenedBulkLane) return false;
+		if (!this.hasEverOpenedBulkLane) return false;
 		if (this.zeroBulkLanesSince === 0) return true;
 		return performance.now() - this.zeroBulkLanesSince < 4_000;
 	}
@@ -1381,7 +1381,7 @@ export class HostFileSender {
 
 	private canUseDirectFrames(): boolean {
 		for (const lane of this.lanes.values()) {
-			if (lane.closed || lane.relayWs || (lane.laneId === 0 && this.controlOnRelay)) continue;
+			if (lane.closed || lane.relayWs) continue;
 			if (!supportsDirectFrames(lane.pc)) return false;
 		}
 		return true;
@@ -1744,7 +1744,7 @@ export class HostFileSender {
 			const totals = new Map<number, number>();
 			for (const [id, lane] of this.lanes) {
 				const bytes = msg.lane_rx_bytes[id];
-				if (lane.relayWs && Number.isSafeInteger(bytes) && bytes >= 0) totals.set(id, bytes);
+				if (id > 0 && lane.relayWs && Number.isSafeInteger(bytes) && bytes >= 0) totals.set(id, bytes);
 			}
 			this.onRxReceipt(totals);
 		} else if (msg.type === 'relay_limits') {
@@ -2152,7 +2152,7 @@ export class HostFileSender {
 
 	private hasDeliveringSibling(owner: ActiveLane, since: number): boolean {
 		for (const other of this.lanes.values()) {
-			if (other !== owner && !other.frontierProbe && other.laneId > 0 && !other.closed && !other.draining &&
+			if (other !== owner && !other.frontierProbe && (other.laneId > 0 || other.relayWs) && !other.closed && !other.draining &&
 				other.health === 'healthy' && other.dc.readyState === 'open' &&
 				other.lastAuthBytes > other.initialAuthBytes &&
 				other.lastAuthProgressAt > Math.max(since, other.pathStartedAt)) return true;
@@ -2237,11 +2237,10 @@ export class HostFileSender {
 		const soloDeadThresholdMs = 8_000; // Only quarantine the LAST remaining bulk lane after 8s of total silence
 		const replaceAfterQuarantineMs = 3_000;
 
-		// Check if at least one bulk lane is actively delivering authenticated bytes recently
-		let deliveringBulkLanes = 0;
+		let deliveringLanes = 0;
 		for (const lane of this.lanes.values()) {
 			if (
-				lane.laneId > 0 &&
+				(lane.laneId > 0 || lane.relayWs) &&
 				!lane.closed &&
 				!lane.draining &&
 				lane.health !== 'quarantined' &&
@@ -2249,7 +2248,7 @@ export class HostFileSender {
 				lane.lastAuthBytes > lane.initialAuthBytes &&
 				nowMs - lane.lastAuthProgressAt <= 2_500
 			) {
-				deliveringBulkLanes += 1;
+				deliveringLanes += 1;
 			}
 		}
 
@@ -2283,9 +2282,9 @@ export class HostFileSender {
 			const authIdleMs = nowMs - Math.max(this.progressBaselineAt, lane.lastAuthProgressAt,
 				oldestTs ?? lane.lastSentAt);
 			const delivering = lane.lastAuthBytes > lane.initialAuthBytes && nowMs - lane.lastAuthProgressAt <= 2_500;
-			const hasOtherDelivering = deliveringBulkLanes > (delivering ? 1 : 0);
+			const hasOtherDelivering = deliveringLanes > (delivering ? 1 : 0);
 			const otherHealthyBulkCount =
-				this.getActiveBulkLaneCount() - (lane.health !== 'quarantined' ? 1 : 0);
+				this.getActiveBulkLaneCount() + Number(this.controlOnRelay) - (lane.health !== 'quarantined' ? 1 : 0);
 			const effectiveQuarantineMs = Math.max(4 * frameMs,
 				otherHealthyBulkCount > 0 ? quarantineThresholdMs : soloDeadThresholdMs);
 
@@ -2444,8 +2443,8 @@ export class HostFileSender {
 			for (const rec of this.outstandingChunks.values()) {
 				if (rec.fileId !== currentFileId) continue;
 				if (this.retryKeys.has(rec.key) || this.hasArrived(rec)) continue;
-				// FileComplete must wait behind every original on the same TCP stream.
-				if (atEof && this.controlOnRelay && rec.lastLaneId === 0) continue;
+				// L0 must drain before FileComplete can arrive. A lost L0 ends the attempt.
+				if (this.controlOnRelay && rec.lastLaneId === 0) continue;
 				const owner = this.lanes.get(rec.lastLaneId);
 				if (owner?.health === 'suspect' && rec.chunkIndex >= this.receiverContiguousChunkIndex + 4) continue;
 				if (owner && !owner.closed && owner.health === 'healthy' &&
@@ -2660,7 +2659,6 @@ export class HostFileSender {
 			}
 			if (!this.paused && this.retryChunks.length > 0) {
 				const retryHw = Math.max(highWater, 256 * 1024);
-				// Prefer healthy bulk lanes first; fall back to L0 ONLY if no bulk lane is healthy & open
 				const retryLane = this.selectReadyLane(
 					retryHw,
 					Math.floor(retryHw / 2),
@@ -3035,14 +3033,14 @@ export class HostFileSender {
 			if (best.early) return bestSuspect;
 			// Under elevated reorder pressure (>=70% lead), avoid assigning NEW work to a heavily skewed lane
 			// if its delivery estimate exceeds the fastest sibling by > 1 base RTT (let it drain cleanly!).
-			if (leadRatio >= 0.7 && healthyCandidates.length === 1 && !ignoreOutCap) {
+			if (leadRatio >= 0.7 && healthyCandidates.length === 1 && !ignoreOutCap && (allowSecondary || !this.controlOnRelay)) {
 				// Check if a faster healthy sibling exists (even if temporarily paced/busy) so we don't freeze lead!
 				let bestActiveSiblingScore = Infinity;
 				let medianBaseRttSec = best.baseRttSec;
 				const rtts: number[] = [];
 				for (const other of this.lanes.values()) {
 					if (
-						other.laneId === 0 ||
+						(other.laneId === 0 && !other.relayWs) ||
 						other.laneId === best.lane.laneId ||
 						other.closed ||
 						other.draining ||
@@ -3190,13 +3188,16 @@ export class HostFileSender {
 				this.directCcDecided = true;
 			}
 		}
-		let watermarks = getBackpressureWatermarks(cachedConn.connectionType);
+		let watermarks = this.controlOnRelay
+			? { high: RELAY_WS_HIGH_WATER, low: RELAY_WS_HIGH_WATER / 2 }
+			: getBackpressureWatermarks(cachedConn.connectionType);
 		this.currentHighWater = watermarks.high;
 
 		const initNow = performance.now();
 		const onPrimaryLow = () => this.wakeAll();
 		const primaryLane: ActiveLane = {
 			laneId: 0,
+			relayWs: this.controlOnRelay,
 			pc,
 			dc,
 			session,
@@ -3220,8 +3221,8 @@ export class HostFileSender {
 			ackP50Ms: null,
 			fullBufStrikes: 0,
 			packetsDiscardedOnSend: 0,
-			discardCeilingHw: RELAY_MAX_HIGH_WATER,
-			pacingRateBps: RELAY_TCP_INIT_PACING_BPS,
+			discardCeilingHw: this.controlOnRelay ? RELAY_WS_HIGH_WATER : RELAY_MAX_HIGH_WATER,
+			pacingRateBps: this.controlOnRelay ? 0 : RELAY_TCP_INIT_PACING_BPS,
 			nextSendAllowedAt: initNow,
 			lastPacingAdjustAt: initNow,
 			reservedWireBytes: 0,
@@ -3332,10 +3333,7 @@ export class HostFileSender {
 			if (this.cancelled) return;
 		}
 
-		// Prewarmed bulk lanes (L1..LN) open in parallel via TURN TCP/TLS (~1.5–4s at 200ms+ RTT);
-		// wait up to 8s for the first bulk lane so L0 stays strictly 0K pure control from chunk 0!
 		if (this.dedicatedControlLane) {
-			// A control lane on the relay is as fast as they are and carries the data until they open.
 			if (!this.controlOnRelay) await this.waitForFirstBulkLane(dc, 8_000);
 			if (this.cancelled) return;
 			this.startRttPings(options?.rttChannel);
@@ -3445,7 +3443,7 @@ export class HostFileSender {
 				const confirmedRate = hasReceiverFeedback ? cur : 0;
 				const activeDataCount = Math.max(1, this.getActiveLaneCount());
 				const tcpTurn = this.isTcpTurnRoute(cachedConn);
-				const targetMarks = getBackpressureWatermarks(
+				const targetMarks = this.controlOnRelay ? watermarks : getBackpressureWatermarks(
 					cachedConn.connectionType,
 					confirmedRate,
 					cachedConn.rttMs,
@@ -3891,7 +3889,7 @@ export class HostFileSender {
 						!(preferredLane.laneId === 0 && dedicatedCtrl) &&
 						(preferredLane.laneId === 0 || allowSecondary) &&
 						(preferredLane.laneId === 0 || nowMs >= preferredLane.nextSendAllowedAt) &&
-						(preferredLane.laneId === 0 ||
+						((preferredLane.laneId === 0 && !preferredLane.relayWs) ||
 							this.outstandingChunks.count(preferredLane.laneId) <
 								this.getLaneOutstandingLimit(preferredLane)) &&
 						this.laneCanAdmitWire(
@@ -3929,7 +3927,7 @@ export class HostFileSender {
 						let anyOutBlocked = false;
 						for (const cand of this.lanes.values()) {
 							if (
-								cand.laneId > 0 &&
+								(cand.laneId > 0 || cand.relayWs) &&
 								!cand.closed &&
 								!cand.draining &&
 								cand.health === 'healthy' &&
@@ -4034,6 +4032,7 @@ export class HostFileSender {
 
 				if (this.cancelled) return false;
 				if (lane.closed || lane.dc.readyState !== 'open') {
+					if (lane.laneId === 0 && lane.relayWs) throw new Error('Primary DataChannel closed during transfer.');
 					// Lane closed mid-encrypt -> record in outstandingChunks & requeue cleanly (credit already reserved!)
 					const now = performance.now();
 					for (const b of batch) {
@@ -4208,7 +4207,7 @@ export class HostFileSender {
 								this.outstandingChunks.size > 0 ||
 								this.isControlPlaneDedicated();
 							const reorderRoom = !trackOrder
-								? CRYPTO_BATCH_CHUNKS
+								? wsBatch || CRYPTO_BATCH_CHUNKS
 								: Math.max(
 										1,
 										this.negotiatedMaxReorderChunks -
@@ -4220,7 +4219,7 @@ export class HostFileSender {
 							// emit 1 frame per send step; on warmed WAN Direct P2P (>=40ms RTT) cap at 2 frames.
 							const isChosenCold = chosen.laneId > 0 && chosen.lastAuthBytes <= chosen.initialAuthBytes;
 							const outRoomChunks =
-								chosen.laneId > 0
+								chosen.laneId > 0 || chosen.relayWs
 									? Math.max(
 											1,
 											this.getLaneOutstandingLimit(chosen) -
@@ -4326,7 +4325,6 @@ export class HostFileSender {
 				if (!this.cancelled) {
 					this.fileTransitionActive = true;
 					this.directCc.markAppLimited(this.directInflightBytes());
-					// Flush any pending retries on healthy bulk lanes (never forcing retries onto L0!)
 					while (this.retryChunks.length > 0 && !this.cancelled) {
 						if (this.paused) {
 							await this.waitIfPaused();
