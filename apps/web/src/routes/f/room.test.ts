@@ -1472,7 +1472,14 @@ describe('receiving over the relay', () => {
 
 	it('rejoins with the delivered ticket when only the server answers and saves the rest', async () => {
 		const { lane } = await receivingStream();
+		const suspend = ReceiverFileSaver.prototype.suspendForReconnect;
+		let openAtSuspend: FakeSocket[] | undefined;
+		vi.spyOn(ReceiverFileSaver.prototype, 'suspendForReconnect').mockImplementationOnce(function (this: ReceiverFileSaver) {
+			openAtSuspend = FakeSocket.relays.filter((l) => l.readyState !== FakeSocket.CLOSED);
+			return suspend.call(this);
+		});
 		await pairTimeouts(lane);
+		expect(openAtSuspend).toEqual([]);
 		expect(FakeSocket.all).toHaveLength(2);
 		expect(fetchMock.mock.calls.at(-1)![1]?.body).toContain('hijkmnp');
 		const ws = await handshake();
