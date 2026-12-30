@@ -1469,10 +1469,21 @@ mod tests {
             .await;
         repo.seed_report(record("AbCd124", "actioned", "spam", "wrong pin"))
             .await;
-        repo.seed_report(record("AbCd125", "reviewing", "spam", "other"))
-            .await;
-        repo.seed_report(record("AbCd126", "dismissed", "other", "closed"))
-            .await;
+        for (start, count, status) in [
+            (125, 2, "reviewing"),
+            (127, 2, "open"),
+            (129, 4, "dismissed"),
+        ] {
+            for number in start..start + count {
+                repo.seed_report(record(
+                    &format!("AbCd{number}"),
+                    status,
+                    "other",
+                    "unrelated",
+                ))
+                .await;
+            }
+        }
         let mut filter = AbuseReportFilter {
             search_query: Some("Pin".into()),
             category: Some("spam".into()),
@@ -1482,8 +1493,8 @@ mod tests {
         let page = repo.list_abuse_groups(&filter).await.unwrap();
         assert_eq!(page.total, 1);
         assert_eq!(page.groups[0].resource_id, "AbCd124");
-        assert_eq!(page.counts.total_raw_reports, 5);
-        assert_eq!(page.counts.total, 4);
+        assert_eq!(page.counts.total_raw_reports, 11);
+        assert_eq!(page.counts.total, 10);
         assert_eq!(
             (
                 page.counts.actioned,
@@ -1491,7 +1502,7 @@ mod tests {
                 page.counts.open,
                 page.counts.dismissed
             ),
-            (1, 1, 1, 1)
+            (1, 2, 3, 4)
         );
         filter.category = None;
         filter.resource_id = Some("AbCd123".into());
@@ -1512,7 +1523,7 @@ mod tests {
         assert!(repo.get_abuse_report(id).await.unwrap().is_none());
         assert_eq!(
             repo.list_abuse_groups(&filter).await.unwrap().counts.total,
-            3
+            9
         );
     }
 
