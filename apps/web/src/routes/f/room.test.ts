@@ -806,6 +806,17 @@ describe('host choosing the relay', () => {
 		}
 	});
 
+	it('waits for a new pair if the prepared lanes died before a long direct route opened', async () => {
+		const { pc, lane, lanes } = await offer(4 * MiB);
+		lane.close();
+		await connected(pc, 100);
+		pc.main.open();
+		await vi.advanceTimersByTimeAsync(300);
+		expect(pc.main.log()).toEqual([]);
+		await pair(lanes[3]);
+		expect(lanes[3].data[0].at).toBe(0);
+	});
+
 	it('takes a distant lane that pairs after the click', async () => {
 		const { lane, pc } = await offer(1024, 0);
 		await pair(lane);

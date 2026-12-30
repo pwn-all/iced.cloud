@@ -313,11 +313,10 @@ const REDIAL_MS = [0, 300, 1_000, 3_000, 5_000];
 export class RelayLanes {
 	/** Distances of both browsers from the server. */
 	rttMs: readonly [number, number] = [0, 0];
-	/** The first lane is up. */
-	readonly ready: Promise<void>;
 	/** How often in a row the server had nobody to pair the first lane with, for twelve seconds each. */
 	alone = 0;
 	private paired!: () => void;
+	ready = new Promise<void>((resolve) => (this.paired = resolve));
 	private readonly channels = new Set<RelayChannel>();
 	private closed = false;
 	private dial = new AbortController();
@@ -328,7 +327,6 @@ export class RelayLanes {
 			hello: (ticket: string, n: number) => RelayHello;
 			onLane: (lane: StreamLane) => void;
 		}) {
-		this.ready = new Promise((resolve) => (this.paired = resolve));
 		// The first lane of everybody comes before the second one of anybody.
 		void this.keep(1).catch(() => {});
 	}
@@ -358,10 +356,10 @@ export class RelayLanes {
 				}
 				const up = channel;
 				const gone = new Promise<void>((resolve) => up.addEventListener('close', () => resolve(), { once: true }));
+				if (!this.channels.size) this.rttMs = up.rttMs;
 				this.channels.add(up);
 				if (first) {
 					first = false;
-					this.rttMs = up.rttMs;
 					for (let next = 2; next <= STREAM_LANES; next++) void this.keep(next).catch(() => {});
 				}
 				if (id === 1) this.alone = 0;
@@ -369,6 +367,7 @@ export class RelayLanes {
 				this.paired();
 				await gone;
 				this.channels.delete(up);
+				if (!this.channels.size) this.ready = new Promise((resolve) => (this.paired = resolve));
 				tries = 1;
 				started = performance.now();
 			} catch (err) {

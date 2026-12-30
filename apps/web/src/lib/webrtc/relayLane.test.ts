@@ -226,6 +226,23 @@ describe('relay pairing', () => {
 		lanes.close();
 	});
 
+	it('waits for a replacement after losing the last pair', async () => {
+		const { lanes, opened } = await dial();
+		opened[0].open();
+		await opened[0].reply({ paired: true, n: 1 });
+		opened[0].close();
+		await vi.advanceTimersByTimeAsync(0);
+		const ready = vi.fn();
+		void lanes.ready.then(ready);
+		await vi.advanceTimersByTimeAsync(300);
+		expect(ready).not.toHaveBeenCalled();
+		opened[3].open();
+		await opened[3].reply({ paired: true, n: 2, rtt_ms: [10, 11] });
+		expect(ready).toHaveBeenCalledOnce();
+		expect(lanes.rttMs).toEqual([10, 11]);
+		lanes.close();
+	});
+
 	it('redials open and connecting lanes immediately', async () => {
 		const { lanes, opened } = await dial();
 		opened[0].open();
