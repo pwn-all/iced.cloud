@@ -306,12 +306,17 @@ try {
 	await host.goto(origin + '/file');
 	await host.waitForLoadState('networkidle');
 	await host.waitForTimeout(450);
-	const pin = String(randomInt(100000, 1000000));
+	let pin;
 	const start = Date.now();
 	await host.locator('input[type=file]:not([webkitdirectory])').first().setInputFiles(payload);
 	await host.getByRole('button', { name: /Set PIN \/ Password/i }).click();
-	await host.getByRole('textbox', { name: 'Room PIN' }).fill(pin);
-	await host.getByRole('button', { name: /^Freeze Room$/i }).click();
+	const freeze = host.getByRole('button', { name: /^Freeze Room$/i });
+	// The page refuses simple patterns.
+	do {
+		pin = String(randomInt(100000, 1000000));
+		await host.getByRole('textbox', { name: 'Room PIN' }).fill(pin);
+	} while (await freeze.isDisabled());
+	await freeze.click();
 	await host.waitForURL(/\/f#[1-9A-HJ-NP-Za-km-z]{7}$/);
 	note('room ' + (Date.now() - start) + ' ms');
 	await peer.goto(host.url());
