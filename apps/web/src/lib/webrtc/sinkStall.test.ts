@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { AsyncTransferSession } from '@lib/crypto/cryptoWorkerClient';
-import { FRAME_FILE_CHUNK, FRAME_WIRE_OVERHEAD_BYTES as overhead, openRttEcho } from './protocolFrames';
+import { decodeRxReceipt, FRAME_FILE_CHUNK, FRAME_WIRE_OVERHEAD_BYTES as overhead, openRttEcho } from './protocolFrames';
 import { HostFileSender, ReceiverFileSaver } from './transferEngine';
 
 const MIB = 1024 * 1024;
@@ -161,6 +161,25 @@ async function transfer({ route, stallMs = 0, deadLanes = [], receipts = true }:
 }
 
 afterEach(() => vi.useRealTimers());
+
+it('sends receipts on arrival despite a late timer and flushes the last frame once', () => {
+	vi.useFakeTimers();
+	const totals: number[] = [];
+	const channel = {
+		readyState: 'open', bufferedAmount: 0,
+		send: (data: ArrayBuffer) => totals.push(decodeRxReceipt(data)!.get(1)!)
+	};
+	const echo = openRttEcho({ createDataChannel: () => channel } as unknown as RTCPeerConnection);
+	echo.noteLaneBytes(1, 100);
+	echo.noteLaneBytes(1, 100);
+	const clock = vi.spyOn(performance, 'now').mockReturnValue(10);
+	echo.noteLaneBytes(1, 100);
+	echo.noteLaneBytes(1, 100);
+	clock.mockRestore();
+	expect(totals).toEqual([100, 300]);
+	vi.advanceTimersByTime(20);
+	expect(totals).toEqual([100, 300, 400]);
+});
 
 describe.each(['direct', 'relay'] as const)('receiver disk on a %s path', (route) => {
 	it.each([4_000, 10_000])('continues after the disk blocked for %i ms and repeats nothing', async (stallMs) => {

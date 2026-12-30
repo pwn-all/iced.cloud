@@ -4,6 +4,7 @@
 
 import type { AsyncSha256Handle } from '@lib/crypto/cryptoWorkerClient';
 import { iceReceiptTime } from './iceHelpers';
+import { unthrottledClearTimeout, unthrottledSetTimeout, type UnthrottledTimerHandle } from './unthrottledTimer';
 
 export const FRAME_MANIFEST = 0x01;
 export const FRAME_CONTROL = 0x02;
@@ -297,7 +298,7 @@ export interface RttEcho {
 export function openRttEcho(pc: RTCPeerConnection): RttEcho {
 	const channel = openRttChannel(pc, true);
 	const totals = new Map<number, number>();
-	let timer: ReturnType<typeof setTimeout> | null = null;
+	let timer: UnthrottledTimerHandle | null = null;
 	let lastSent = -Infinity;
 	const flush = () => {
 		timer = null;
@@ -324,10 +325,13 @@ export function openRttEcho(pc: RTCPeerConnection): RttEcho {
 		noteLaneBytes(laneId, bytes) {
 			if (!channel || laneId <= 0 || laneId > 255) return;
 			totals.set(laneId, (totals.get(laneId) ?? 0) + bytes);
-			if (timer) return;
 			const wait = RX_RECEIPT_INTERVAL_MS - (performance.now() - lastSent);
-			if (wait <= 0) flush();
-			else timer = setTimeout(flush, wait);
+			if (wait <= 0) {
+				unthrottledClearTimeout(timer);
+				flush();
+			} else if (!timer) {
+				timer = unthrottledSetTimeout(flush, wait);
+			}
 		},
 		resetLane(laneId) {
 			totals.delete(laneId);
