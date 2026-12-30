@@ -143,8 +143,9 @@ static REGISTRY: LazyLock<Mutex<Registry>> = LazyLock::new(|| Mutex::new(Registr
 fn sockets(max_pairs: usize) -> &'static SocketLimit {
     static SOCKETS: OnceLock<SocketLimit> = OnceLock::new();
     SOCKETS.get_or_init(|| {
+        // Twice as many pairs may wait as can run, and half of the running ones fit beside them.
         SocketLimit::new(
-            2 * max_pairs + RELAY_MAX_PENDING,
+            5 * max_pairs + RELAY_MAX_PENDING,
             RELAY_MAX_SOCKETS_PER_PREFIX,
         )
     })
@@ -706,11 +707,12 @@ async fn forward(
             _ = host_text.notified(), if to == Side::Host => Message::Text("".into()),
             msg = rx.next() => match msg {
                 Some(Ok(msg @ Message::Binary(_))) => {
-                    // Bulk data usually flows one way. Idle means neither direction moved.
-                    let now = started.elapsed().as_millis().max(1) as u64;
-                    if last.swap(now, Ordering::Relaxed) == 0 && !run() {
+                    if last.load(Ordering::Relaxed) == 0 && !run() {
                         break "busy";
                     }
+                    // Bulk data usually flows one way. Idle means neither direction moved.
+                    let now = started.elapsed().as_millis().max(1) as u64;
+                    last.store(now, Ordering::Relaxed);
                     msg
                 }
                 Some(Ok(Message::Pong(data))) if to == Side::Host && data == WARM_UP_PING => {

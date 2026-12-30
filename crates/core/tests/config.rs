@@ -76,7 +76,7 @@ fn production_startup_checks_keys_and_limits_without_logging_secrets() {
         cfg.admin_setup_token.as_ref().unwrap().expose(),
         "private-setup"
     );
-    assert_eq!(cfg.relay_max_pairs, 4096);
+    assert_eq!(cfg.relay_max_pairs, 2560);
     assert_eq!(cfg.pg_max_connections, 4);
     assert_eq!(cfg.room_admit_global_per_min, 60);
     let log = format!("{cfg:?}");

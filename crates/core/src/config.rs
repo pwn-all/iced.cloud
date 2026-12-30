@@ -328,7 +328,7 @@ impl AppConfig {
                 .and_then(|s| s.parse().ok())
                 .unwrap_or(512)
                 // Leave descriptors for 50,000 signaling sockets and HTTP under a 65,536 limit.
-                .clamp(1, 4096),
+                .clamp(1, 2560),
             pg_max_connections: env::var("ICED_PG_MAX_CONNECTIONS")
                 .ok()
                 .and_then(|s| s.parse().ok())
