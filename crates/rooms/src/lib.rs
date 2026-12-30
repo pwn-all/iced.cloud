@@ -15,7 +15,6 @@ use serde::{Deserialize, Serialize};
 use sha1::Sha1;
 use std::net::IpAddr;
 use std::sync::Arc;
-use subtle::ConstantTimeEq;
 
 pub const ADMISSION_TOKEN_TTL_SECS: u64 = 120;
 pub const MAX_FAILED_AUTH_BEFORE_FREEZE: u32 = 3;
@@ -503,63 +502,6 @@ impl RoomService {
             ice_servers,
             hosted_relay: room.explicit_relay_consent,
         })
-    }
-
-    /// Atomically consume a single-use admission token (retained for unit tests & standalone callers;
-    /// `SignalingHub::register_peer` uses the single-script `atomic_admit_peer` so offline/frozen/full
-    /// checks happen BEFORE consumption).
-    pub async fn consume_admission_token(
-        &self,
-        expected_room_id: &str,
-        admission_token: &str,
-        connecting_ip: IpAddr,
-    ) -> Result<AdmissionRecord, ApiError> {
-        let room_uid = self.resolve_room_uid(expected_room_id).await?;
-        let key = room_admit_key(&room_uid, admission_token);
-        let Some(raw) =
-            self.ephemeral.get_del(&key).await.map_err(|_| {
-                ApiError::new(ErrorCode::ServiceUnavailable, "Room store unavailable.")
-            })?
-        else {
-            return Err(ApiError::new(
-                ErrorCode::AuthenticationFailed,
-                "Invalid or expired admission token.",
-            ));
-        };
-        let rec: AdmissionRecord = serde_json::from_str(&raw).map_err(|_| {
-            ApiError::new(
-                ErrorCode::AuthenticationFailed,
-                "Malformed admission token.",
-            )
-        })?;
-        if rec.room_id != expected_room_id {
-            return Err(ApiError::new(
-                ErrorCode::AuthenticationFailed,
-                "Admission token does not match room.",
-            ));
-        }
-        let connecting_hash = self.rate_limiter.ip_hash(connecting_ip);
-        if !bool::from(
-            rec.client_ip_hash
-                .as_bytes()
-                .ct_eq(connecting_hash.as_bytes()),
-        ) {
-            return Err(ApiError::new(
-                ErrorCode::AuthenticationFailed,
-                "Admission token does not match connecting client.",
-            ));
-        }
-        let room = self.load_active_room_by_uid(&room_uid).await?;
-        if room.room_id != expected_room_id {
-            return Err(ApiError::new(
-                ErrorCode::RoomUnavailable,
-                "This file room invitation has been rotated.",
-            ));
-        }
-        if room.state == RoomState::Frozen {
-            return Err(ApiError::room_frozen());
-        }
-        Ok(rec)
     }
 
     pub async fn verify_host(
@@ -1389,44 +1331,13 @@ mod tests {
             .unwrap();
         assert!(lan_room.ice_servers.is_empty());
 
-        // Single-use admission token bound to requesting IP
-        let adm = svc
-            .request_admission(
-                &lan_room.room_id,
-                attacker_ip,
-                "Chrome".into(),
-                "Linux".into(),
-            )
-            .await
-            .unwrap();
-        // Wrong IP cannot redeem someone else's admission token
-        let adm_mismatch = svc
-            .request_admission(
-                &lan_room.room_id,
-                honest_ip,
-                "Firefox".into(),
-                "Linux".into(),
-            )
-            .await
-            .unwrap();
-        assert!(svc
-            .consume_admission_token(
-                &lan_room.room_id,
-                &adm_mismatch.admission_token,
-                attacker_ip
-            )
-            .await
-            .is_err());
-
-        assert!(svc
-            .consume_admission_token(&lan_room.room_id, &adm.admission_token, attacker_ip)
-            .await
-            .is_ok());
-        // Replay of admission token fails
-        assert!(svc
-            .consume_admission_token(&lan_room.room_id, &adm.admission_token, attacker_ip)
-            .await
-            .is_err());
+        assert_eq!(
+            svc.request_admission("bad", honest_ip, "Firefox".into(), "Linux".into())
+                .await
+                .unwrap_err()
+                .code,
+            ErrorCode::RoomUnavailable
+        );
 
         // 3 failed auth attempts freeze the room and ban attacker_ip
         assert!(
@@ -1954,29 +1865,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn rotation_invalidates_outstanding_admissions_even_during_alias_recovery() {
-        let (svc, _) = service();
-        let ip = "198.51.100.8".parse().unwrap();
-        let room = new_room(&svc, "198.51.100.7").await.unwrap();
-        let admission = svc
-            .request_admission(&room.room_id, ip, "Firefox".into(), "Linux".into())
-            .await
-            .unwrap();
-        let rotated = svc
-            .rotate_invitation(&room.room_id, &room.host_token)
-            .await
-            .unwrap();
-        assert_eq!(
-            svc.consume_admission_token(&room.room_id, &admission.admission_token, ip)
-                .await
-                .unwrap_err()
-                .code,
-            ErrorCode::RoomUnavailable
-        );
-        assert!(svc.is_reportable_room(&rotated.new_room_id).await.unwrap());
-    }
-
-    #[tokio::test]
     async fn relay_requires_consent_configuration_and_host_authorization_to_refresh() {
         let (mut svc, clock) = service();
         let ip = "198.51.100.10".parse().unwrap();
@@ -2165,50 +2053,5 @@ mod tests {
             assert_eq!(svc.get_host_lease(&uid).await.unwrap(), None);
             assert!(!svc.is_reportable_room(&room.room_id).await.unwrap());
         }
-    }
-
-    #[tokio::test]
-    async fn outstanding_tokens_do_not_bypass_a_freeze_or_cross_invitations() {
-        let (svc, _) = service();
-        let ip = "198.51.100.6".parse().unwrap();
-        let room = new_room(&svc, "198.51.100.1").await.unwrap();
-        let request = |id| svc.request_admission(id, ip, "Firefox".into(), "Linux".into());
-        assert_eq!(
-            request("bad").await.unwrap_err().code,
-            ErrorCode::RoomUnavailable
-        );
-        let first = request(&room.room_id).await.unwrap();
-        let second = request(&room.room_id).await.unwrap();
-        for n in 1..=3 {
-            svc.record_failed_auth_attempt(&room.room_id, format!("192.0.2.{n}").parse().unwrap())
-                .await
-                .unwrap();
-        }
-        assert_eq!(
-            svc.consume_admission_token(&room.room_id, &first.admission_token, ip)
-                .await
-                .unwrap_err()
-                .code,
-            ErrorCode::RoomFrozen
-        );
-        let rotated = svc
-            .rotate_invitation(&room.room_id, &room.host_token)
-            .await
-            .unwrap();
-        assert_eq!(
-            svc.consume_admission_token(&rotated.new_room_id, &second.admission_token, ip)
-                .await
-                .unwrap_err()
-                .code,
-            ErrorCode::AuthenticationFailed
-        );
-        let fresh = request(&rotated.new_room_id).await.unwrap();
-        assert_eq!(
-            svc.consume_admission_token(&rotated.new_room_id, &fresh.admission_token, ip)
-                .await
-                .unwrap()
-                .peer_id,
-            fresh.peer_id
-        );
     }
 }

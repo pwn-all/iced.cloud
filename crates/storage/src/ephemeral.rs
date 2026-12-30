@@ -143,7 +143,7 @@ pub trait EphemeralStore: Send + Sync {
         value: &str,
         ttl_secs: u64,
     ) -> Result<bool, EphemeralError>;
-    /// Atomically get and delete a key (used for single-use PoW & admission tokens).
+    /// Atomically get and delete a key (used for single-use PoW & WebAuthn challenges).
     async fn get_del(&self, key: &str) -> Result<Option<String>, EphemeralError>;
     async fn del(&self, key: &str) -> Result<(), EphemeralError>;
     /// Atomically delete multiple keys in a single command; returns number of keys deleted.

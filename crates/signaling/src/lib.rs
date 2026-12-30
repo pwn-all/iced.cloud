@@ -3305,28 +3305,34 @@ mod tests {
             .await
             .unwrap();
 
-        // Rotate invitation FIRST (atomic_rotate_room_and_prune updates state to new_room_id)
+        let new_peer_ip: IpAddr = "198.51.100.31".parse().unwrap();
+        let request =
+            |id| room_svc.request_admission(id, new_peer_ip, "Chrome".into(), "Linux".into());
+        let old = request(&room.room_id).await.unwrap();
         let rot = room_svc
             .rotate_invitation(&room.room_id, &room.host_token)
             .await
             .unwrap();
+        assert!(room_svc.is_reportable_room(&rot.new_room_id).await.unwrap());
+        let (peer_tx, mut peer_rx) = mpsc::channel(32);
+        for (id, code) in [
+            (&room.room_id, ErrorCode::RoomUnavailable),
+            (&rot.new_room_id, ErrorCode::AuthenticationFailed),
+        ] {
+            let result = hub_b
+                .register_peer(id, &old.admission_token, new_peer_ip, peer_tx.clone())
+                .await;
+            assert!(matches!(result, Err(e) if e.code == code));
+        }
 
         // A brand-new peer joins using the NEW invitation BEFORE migrate_room_id runs (SIG-01 race!)
-        let new_peer_ip: IpAddr = "198.51.100.31".parse().unwrap();
-        let adm = room_svc
-            .request_admission(
-                &rot.new_room_id,
-                new_peer_ip,
-                "Chrome".into(),
-                "Linux".into(),
-            )
-            .await
-            .unwrap();
-        let (peer_tx, mut peer_rx) = mpsc::channel(32);
+        let adm = request(&rot.new_room_id).await.unwrap();
         let reg_peer = hub_b
             .register_peer(&rot.new_room_id, &adm.admission_token, new_peer_ip, peer_tx)
             .await
             .unwrap();
+
+        assert_eq!(reg_peer.peer_id, adm.peer_id);
 
         // Now migrate_room_id runs -> must NOT evict the new peer admitted on the new invitation!
         hub_a
