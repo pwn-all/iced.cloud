@@ -263,7 +263,6 @@
 	let receiverStageDeadlineMs: number | null = null;
 	let receiverTurnAvailable = false;
 	let receiverRelayAllowed = false;
-
 	let receiverManifest: FileManifest | null = null;
 	let receiverRenamed: Array<{ original: string; saved: string }> = [];
 	let receiverTelemetry: TransferTelemetry | null = null;
@@ -1514,11 +1513,6 @@
 		// Acquire Screen Wake Lock synchronously inside user click gesture (critical for Safari iOS!)
 		void wakeLock?.setActive(true);
 
-		// Best-effort local-only prewarm from explicit user click (never prompts mic/cam)
-		if (!hostPeerResumeExpected.has(peerId)) {
-			void prewarmLocalNetworkAccess();
-		}
-
 		updatePeer(peerId, { stage: 'approving' });
 		sendHostApproval(peerId);
 	}
@@ -1782,6 +1776,9 @@
 		if (relay?.stream.started) return;
 		const totalBytes = hostData.files.reduce((acc, f) => acc + f.size, 0);
 		if (relay?.stream.laneCount && totalBytes <= relayStartBytes(relay.lanes.rttMs)) return sendOverRelay(peerId, relay);
+
+		// Still in the click, so that the browser asks for the local network before the ICE timers begin.
+		if (!hostPeerResumeExpected.has(peerId)) void prewarmLocalNetworkAccess();
 
 		// The attempt before a repeated approval may already be sending.
 		hostSenders.get(peerId)?.markTransportLost();

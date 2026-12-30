@@ -776,7 +776,8 @@ describe('host choosing the relay', () => {
 		await click('Send files');
 		expect(ws.types().at(-1)).toBe('host_approve_peer');
 		expect(ws.types()).not.toContain('rtc_offer');
-		expect(FakePeerConnection.rooms).toHaveLength(0);
+		// Not even the one that makes the browser ask for the local network
+		expect(FakePeerConnection.all).toHaveLength(0);
 		expect(lanes).toHaveLength(3);
 		for (const lane of lanes) expect(lane.data.length).toBeGreaterThan(0);
 		const frames = lanes.flatMap((l) => l.data).sort((a, b) => a.at - b.at);
