@@ -197,6 +197,7 @@
 	const hostIceDiags = new Map<string, IceDiagSummary>();
 	const approvalIce = new Map<string, Promise<void>>();
 	let hostIceRenewal: Promise<RTCIceServer[] | null> | null = null;
+	const pendingHostAuth = new Set<string>();
 	const hostStageTimers = new Map<string, ReturnType<typeof setTimeout>>();
 	const hostSenders = new Map<string, HostFileSender>();
 	const hostAttemptSeq = new Map<string, number>();
@@ -831,6 +832,7 @@
 	}
 
 	function cleanupPeer(peerId: string) {
+		pendingHostAuth.delete(peerId);
 		approvalIce.delete(peerId);
 		hostSenders.get(peerId)?.cancel();
 		hostSenders.delete(peerId);
@@ -1110,7 +1112,8 @@
 				const existing = peers.find((p) => p.peerId === pid);
 				if (existing) {
 					// The store can say approved before the receiver was notified.
-					if (existing.stage === 'approving') sendHostApproval(pid);
+					if (pendingHostAuth.has(pid) && msg.stage === 'authenticating') sendHostAuthOutcome(pid);
+					else if (existing.stage === 'approving') sendHostApproval(pid);
 					if (existing.stage === 'rejected') rejectPeer(pid);
 					updatePeer(pid, {
 						peerName: String(msg.peer_name),
@@ -1148,6 +1151,7 @@
 				const pid = String(msg.peer_id);
 				const stage = String(msg.stage);
 				const existing = peers.find((p) => p.peerId === pid);
+				if (stage === 'awaiting_host_approval') confirmHostAuth(pid);
 				if (existing && existing.stage === 'authenticating') {
 					// Only a handshake on this page can put a receiver up for approval, with
 					// the code from that handshake. After a reload the server still lists
@@ -1224,15 +1228,8 @@
 					hostLaneIncarnations.delete(fromPeer);
 					updatePeer(fromPeer, { stage: 'awaiting_host_approval', sasCode: session.sasCode });
 					if (hostData.hostedRelay !== false) preconnectRelay(relayUrl(signalingUrl()), 1);
-					// Both sides compute the code. The server has no use for it.
-					hostWs.send(
-						JSON.stringify({
-							type: 'host_auth_outcome',
-							peer_id: fromPeer,
-							authenticated: true,
-							sas_code: null
-						})
-					);
+					pendingHostAuth.add(fromPeer);
+					sendHostAuthOutcome(fromPeer);
 				} catch {
 					await hsEntry.hs.free();
 					hostPakeBudget.forgetPeer(fromPeer);
@@ -1253,6 +1250,9 @@
 				const proof = String(msg.proof || '');
 				const session = hostSessions.get(fromPeer);
 				if (!session || !proof) break;
+				// The server only forwards proofs after accepting the outcome. An older
+				// receiver would send a second, forbidden proof on a repeated notice.
+				confirmHostAuth(fromPeer);
 				pruneExpiredResumeTickets();
 				const crypto = await ensureCrypto();
 				const sid = session.sessionIdHex;
@@ -1423,6 +1423,13 @@
 					handleHostRoomEnded(reason, msg.code === 'UNAUTHORIZED');
 				} else {
 					errorMsg = reason;
+					if (msg.code === 'SERVICE_UNAVAILABLE' || msg.code === 'INTERNAL_ERROR') {
+						// Errors have no peer ID. Only unconfirmed outcomes can need a retry.
+						for (const pid of pendingHostAuth) {
+							clearHostStageTimer(pid);
+							hostStageTimers.set(pid, setTimeout(() => sendHostAuthOutcome(pid), 2_500));
+						}
+					}
 				}
 				break;
 			}
@@ -1466,7 +1473,25 @@
 		sendHostApproval(peerId);
 	}
 
+	function confirmHostAuth(peerId: string) {
+		if (!pendingHostAuth.delete(peerId)) return;
+		clearHostStageTimer(peerId);
+		if (peers.find((p) => p.peerId === peerId)?.stage === 'approving') sendHostApproval(peerId);
+	}
+
+	function sendHostAuthOutcome(peerId: string) {
+		clearHostStageTimer(peerId);
+		if (!hostAuthenticated || hostWs?.readyState !== WebSocket.OPEN) return;
+		// Without a server error, allow an old receiver's 13s relay preconnect to
+		// expire first. A duplicate notice makes it pair the same ticket twice.
+		hostStageTimers.set(peerId, setTimeout(() => sendHostAuthOutcome(peerId), 14_000));
+		hostWs.send(JSON.stringify({
+			type: 'host_auth_outcome', peer_id: peerId, authenticated: true, sas_code: null
+		}));
+	}
+
 	function sendHostApproval(peerId: string) {
+		if (pendingHostAuth.has(peerId) || hostWs?.readyState !== WebSocket.OPEN) return;
 		clearHostStageTimer(peerId);
 		const ws = hostWs;
 		if (!approvalIce.has(peerId)) {
@@ -2743,6 +2768,7 @@
 			if (!isReconnect) expectReceiverProgress(30_000, 'The host did not answer. Please try again.');
 			let hs: AsyncReceiverHandshake | null = null;
 			let admitted = false;
+			let authConfirmed = false;
 			const current = () => !signal.aborted && receiverWs === ws;
 			// Only an admission gives a receiver a TURN login, and the approval or a new lane can
 			// come after its end. The rest of the new admission stays unused and expires.
@@ -2858,6 +2884,8 @@
 							msg.type === 'peer_auth_updated' &&
 							msg.stage === 'awaiting_host_approval'
 						) {
+							if (authConfirmed) return;
+							authConfirmed = true;
 							if (!isReconnect && receiverRelayAllowed && receiverSession) {
 								dropEarlyRelay();
 								// The server keeps an unpaired socket for twelve seconds.

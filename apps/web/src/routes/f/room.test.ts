@@ -295,6 +295,7 @@ async function authenticate(ws: FakeSocket, id = 'p1') {
 	await ws.receive(joined(id));
 	await ws.receive(hello(id));
 	await ws.receive(confirmed(id));
+	await ws.receive({ type: 'peer_auth_updated', peer_id: id, stage: 'awaiting_host_approval' });
 }
 
 const button = (label: string | RegExp) =>
@@ -409,6 +410,23 @@ describe('host approval', () => {
 		await ws.receive(confirmed('p1'));
 		expect(engine.hostHandshakeRespond).toHaveBeenCalledOnce();
 		expect(button('Send files')).toBeUndefined();
+	});
+
+	it('retries an unconfirmed authentication outcome before sending a pending approval', async () => {
+		const ws = await openHost();
+		await ws.receive(joined('p1'), hello('p1'), confirmed('p1'));
+		const outcome = ws.last('host_auth_outcome');
+		await vi.advanceTimersByTimeAsync(6_000);
+		expect(ws.types().filter((type) => type === 'host_auth_outcome')).toHaveLength(1);
+		await ws.receive({ type: 'error', code: 'SERVICE_UNAVAILABLE', message: 'Room store unavailable.' });
+		await click('Send files');
+		await vi.advanceTimersByTimeAsync(3_000);
+		expect(ws.sent.filter((m) => m.type === 'host_auth_outcome')).toEqual([outcome, outcome]);
+		expect(ws.last('host_approve_peer')).toBeUndefined();
+		const notice = { type: 'peer_auth_updated', peer_id: 'p1', stage: 'awaiting_host_approval' };
+		await ws.receive(notice, notice);
+		expect(ws.types().filter((type) => type === 'host_approve_peer')).toHaveLength(1);
+		expect(FakePeerConnection.rooms).toHaveLength(1);
 	});
 
 	it('repeats an unconfirmed approval after reconnect and lets the host retry a failed one', async () => {
@@ -2242,7 +2260,8 @@ describe('resume ticket of the host', () => {
 		const { ws, ticket } = await resuming();
 		connections().at(-1)!.open();
 		await settle();
-		await authenticate(ws, 'p3');
+		// The server can deliver the proof even if the host missed its own auth notice.
+		await ws.receive(joined('p3'), hello('p3'), confirmed('p3'));
 		await ws.receive(proof('p3', ticket));
 		expect(connections().map((dc) => dc.readyState)).toEqual(['closed', 'closed', 'connecting']);
 		connections().at(-1)!.open();
