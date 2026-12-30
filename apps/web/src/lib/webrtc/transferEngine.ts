@@ -174,6 +174,12 @@ const RELAY_START_FRAMES = 4;
 const DIRECT_PACE_BURST_MS = 4;
 const DIRECT_PACE_MAX_BURST_MS = 12;
 
+/** The route badge names the route of the file data. The control lane can stay on a direct one. */
+function shownRoute(connectionType: ConnectionTypeLabel, transportDetail: string | null, relayWs: boolean) {
+	return relayWs && connectionType !== 'Secure Relay'
+		? { connectionType: 'Secure Relay' as const, transportDetail: 'WebSocket' } : { connectionType, transportDetail };
+}
+
 const STRIPE_BLOCK_CHUNKS = 8; // ~128 KiB dynamic work-pull block per lane
 const CRYPTO_BATCH_CHUNKS = 4;
 const FAST_DIRECT_BATCH_CHUNKS = 8;
@@ -1135,7 +1141,7 @@ export class HostFileSender {
 	): boolean {
 		if (this.cancelled || laneId === 0 || dc.readyState !== 'open') return false;
 		// A late or replacement association cannot change the file's chunk indices.
-		if (this.negotiatedPayloadBytes === DIRECT_PAYLOAD_BYTES && (relayWs || !supportsDirectFrames(pc))) return false;
+		if (this.negotiatedPayloadBytes === DIRECT_PAYLOAD_BYTES && !relayWs && !supportsDirectFrames(pc)) return false;
 		const existing = this.lanes.get(laneId);
 		if (existing && !existing.closed) {
 			this.detachLane(laneId);
@@ -1187,6 +1193,7 @@ export class HostFileSender {
 			}
 		};
 		if (relayWs) {
+			this.usedRelayWs = true;
 			lane.relayWs = true;
 			lane.highWater = RELAY_WS_HIGH_WATER;
 			lane.pacingRateBps = 0;
@@ -1366,8 +1373,10 @@ export class HostFileSender {
 	// at capacity it queues about one such product, and a slow lane holds
 	// only twice what it delivers per cycle. On a phone behind a tunnel the
 	// lowest ACK delay was 1.1-1.5 s, so no fixed time target fits.
+	private usedRelayWs = false;
 	private relayWsWindow(lane: ActiveLane): number {
-		if (lane.lastAuthBytes <= lane.initialAuthBytes || lane.recentAuthRateBps <= 0) return RELAY_WS_START_FRAMES;
+		const scale = this.negotiatedPayloadBytes === DIRECT_PAYLOAD_BYTES ? DIRECT_FRAME_SCALE : 1;
+		if (lane.lastAuthBytes <= lane.initialAuthBytes || lane.recentAuthRateBps <= 0) return RELAY_WS_START_FRAMES / scale;
 		const now = performance.now();
 		const dt = Math.max(0, (now - (lane.relayFilterAt ?? now)) / 1000);
 		lane.relayFilterAt = now;
@@ -1387,7 +1396,7 @@ export class HostFileSender {
 		if (this.relayLaneKeepsUp(lane)) {
 			frames = Math.max(frames, Math.floor(this.negotiatedMaxCreditBytes / this.relayWsLaneCount() / this.negotiatedPayloadBytes));
 		}
-		return Math.max(RELAY_WS_MIN_FRAMES, Math.min(RELAY_WS_WINDOW_FRAMES, frames));
+		return Math.max(RELAY_WS_MIN_FRAMES / scale, Math.min(RELAY_WS_WINDOW_FRAMES / scale, frames));
 	}
 
 	private relayWsLaneCount(): number {
@@ -3657,8 +3666,7 @@ export class HostFileSender {
 				currentFileName: activeFileName,
 				filesCompleted,
 				totalFiles: files.length,
-				connectionType: cachedConn.connectionType,
-				transportDetail: transportLabel,
+				...shownRoute(cachedConn.connectionType, transportLabel, this.usedRelayWs),
 				rttMs: cachedConn.rttMs,
 				activeLanes: this.getActiveLaneCount(),
 				senderBufferedBytes: buffered,
@@ -3680,8 +3688,7 @@ export class HostFileSender {
 			currentFileName: activeFileName,
 			filesCompleted,
 			totalFiles: files.length,
-			connectionType: cachedConn.connectionType,
-			transportDetail: this.resolveTransportLabel(cachedConn),
+			...shownRoute(cachedConn.connectionType, this.resolveTransportLabel(cachedConn), this.usedRelayWs),
 			rttMs: cachedConn.rttMs,
 			activeLanes: this.getActiveLaneCount(),
 			senderBufferedBytes: 0,
@@ -4283,8 +4290,7 @@ export class HostFileSender {
 			currentFileName: '',
 			filesCompleted,
 			totalFiles: files.length,
-			connectionType: connDetails.connectionType,
-			transportDetail: this.resolveTransportLabel(connDetails),
+			...shownRoute(connDetails.connectionType, this.resolveTransportLabel(connDetails), this.usedRelayWs),
 			rttMs: connDetails.rttMs,
 			activeLanes: this.getActiveLaneCount(),
 			postQuantumActive: true,
@@ -5031,8 +5037,7 @@ export class ReceiverFileSaver {
 			currentFileName: entry.relative_path,
 			filesCompleted: this.completedFileIds.size,
 			totalFiles: this.manifest.total_files,
-			connectionType: connDetails.connectionType,
-			transportDetail: connDetails.transportDetail,
+			...shownRoute(connDetails.connectionType, connDetails.transportDetail, this.relayLimits),
 			rttMs: connDetails.rttMs,
 			activeLanes: this.activeLaneCount,
 			receiverBacklogBytes: 0,
@@ -5320,8 +5325,7 @@ export class ReceiverFileSaver {
 					currentFileName: entry.relative_path,
 					filesCompleted: this.completedFileIds.size,
 					totalFiles: this.manifest.total_files,
-					connectionType: this.cachedConn.connectionType,
-					transportDetail: this.cachedConn.transportDetail,
+					...shownRoute(this.cachedConn.connectionType, this.cachedConn.transportDetail, this.relayLimits),
 					rttMs: this.cachedConn.rttMs,
 					activeLanes: this.activeLaneCount,
 					receiverBacklogBytes: this.diskBatchBytes + this.reorderBytes,

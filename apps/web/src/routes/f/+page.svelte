@@ -85,6 +85,7 @@
 		newRelayTicket,
 		openRelay,
 		preconnectRelay,
+		relaySuitsRoute,
 		relayUrl,
 		type RelayChannel,
 		type RelayOffer
@@ -1943,12 +1944,12 @@
 				// For transfers >= 4 MiB, PC0 (L0) is a dedicated Control Plane while L1..LN are disposable bulk data lanes.
 				const useDedicatedControlPlane = totalBytes >= ADAPTIVE_STRIPE_MIN_BYTES;
 				const lastLaneReplacedAt = new Map<number, number>();
-				// A browser pins WebRTC TCP relay sockets at 128 KiB. On a TCP-only
-				// path, carry bulk data over the server's WebSocket relay instead.
+				// Carry bulk data over the server's WebSocket relay where WebRTC is
+				// slow (see relaySuitsRoute). The control lane stays on its route.
 				// A host that chose its own TURN or direct-only never sends data
 				// through iced.cloud; the server enforces the same consent.
 				const relayPlanned = useDedicatedControlPlane && relayUsable() && hostData?.hostedRelay !== false &&
-					(includeTcpTurn || details.transportDetail === 'TURN TCP/TLS');
+					(includeTcpTurn || relaySuitsRoute(details));
 				let startWebRtcLanes: (() => void) | null = null;
 				let relayCarriesBulk = false;
 				if (useDedicatedControlPlane) {

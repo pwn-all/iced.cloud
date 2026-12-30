@@ -100,7 +100,7 @@ export const DIRECT_RATE_MAX_RTT_MS = 50;
  * and 0.05% loss. Throughput then grows with the number of associations,
  * so long direct paths start with more lanes instead of probing up to them.
  */
-const LOSSY_DIRECT_RTT_MS = 50;
+export const LOSSY_DIRECT_RTT_MS = 50;
 const LOSSY_DIRECT_LANES = 6;
 
 /**

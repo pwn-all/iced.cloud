@@ -6,10 +6,19 @@
 // connection whose buffers the kernel autotunes. Lanes keep their own sealed
 // frames, so the relay only forwards ciphertext.
 //
+// Long UDP routes use it too. Internet routes reorder packets, SCTP takes three
+// overtaking packets for a loss and halves its window, and TCP does not.
+//
 // RelayChannel exposes the subset of RTCDataChannel the transfer engine and
 // the receiver use, so a relay lane plugs into the same scheduling.
 
+import { LOSSY_DIRECT_RTT_MS } from './adaptiveLanes';
 import { unthrottledClearInterval, unthrottledSetInterval } from './unthrottledTimer';
+
+/** Whether bulk data does better over the relay than over WebRTC on the route of the control lane. */
+export function relaySuitsRoute(route: { transportDetail: string | null; rttMs: number | null }): boolean {
+	return route.transportDetail === 'TURN TCP/TLS' || (route.rttMs ?? 0) > LOSSY_DIRECT_RTT_MS;
+}
 
 /** Bulk lanes a host opens over the relay. */
 export const RELAY_LANES = 2;
