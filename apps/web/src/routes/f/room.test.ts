@@ -371,6 +371,22 @@ describe('host connection to the server', () => {
 		expect(text()).toContain('Superseded');
 	});
 
+	it('does not start dialing when a pending host confirmation finishes after leaving', async () => {
+		const ws = await openHost();
+		await ws.receive(joined('p1'), hello('p1'));
+		const hs = await engine.hostHandshakeRespond.mock.results.at(-1)!.value;
+		const session = await hs.finish();
+		const free = vi.spyOn(session, 'free');
+		let finish!: () => void;
+		hs.finish = () => new Promise((resolve) => finish = () => resolve(session));
+		await ws.receive(confirmed('p1'));
+		await leaveRoom();
+		finish();
+		await settle();
+		expect(free).toHaveBeenCalledOnce();
+		await expectReleased();
+	});
+
 	it('opens no connection after the page was left during startup', async () => {
 		let ready!: (value: unknown) => void;
 		crypto.load.mockReturnValue(new Promise((resolve) => { ready = resolve; }));
@@ -429,6 +445,14 @@ describe('another room link opened in the same tab', () => {
 		expect(window.location.hash).toBe(`#${HOST.roomId}`);
 		expect(alertText()).toContain('new tab');
 	}
+
+	it('releases waiting lanes before reloading a different invitation', async () => {
+		const { ws } = await relayReceiver();
+		window.location.hash = '#hijkmnp';
+		await vi.advanceTimersByTimeAsync(10);
+		expect(ws.readyState).toBe(FakeSocket.CLOSED);
+		await expectReleased();
+	});
 
 	it('does not end the room that is hosted here', async () => {
 		const ws = await openHost();

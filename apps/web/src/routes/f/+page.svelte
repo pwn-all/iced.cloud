@@ -449,6 +449,7 @@
 			? !hostExplicitlyClosed || peers.some((p) => hostTransferRunning(p.peerId))
 			: mode === 'receiver' && (receiverStage === 'transferring' || receiverStage === 'reconnecting');
 		if (!inUse) {
+			cleanupAll();
 			window.location.reload();
 			return;
 		}
@@ -1232,6 +1233,7 @@
 						hostData.pinOrPassword,
 						String(msg.payload)
 					);
+					if (hostExplicitlyClosed) return void hs.free();
 					hostHandshakes.set(fromPeer, { hs, epoch: reservation.epoch });
 					hostWs.send(
 						JSON.stringify({
@@ -1253,6 +1255,7 @@
 				if (!hsEntry) return;
 				try {
 					const session = await hsEntry.hs.finish(String(msg.payload));
+					if (hostExplicitlyClosed) return void session.free();
 					// Cryptographically verified confirm -> refund reservation ONLY within the same unlock epoch!
 					hostPakeBudget.refundConfirmed(fromPeer, hsEntry.epoch);
 					hostSessions.set(fromPeer, session);
