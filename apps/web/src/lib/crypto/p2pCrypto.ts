@@ -229,11 +229,15 @@ export function supportsWasmSimd(): boolean {
 	));
 }
 
-async function loadCryptoVariant(base: string): Promise<WasmCryptoModule> {
+// A timed-out import can still be pending in the browser's module map.
+let wasmRetry = 0;
+
+async function loadCryptoVariant(base: string, signal: AbortSignal): Promise<WasmCryptoModule> {
 	const [mod, binary] = await Promise.all([
-		import(/* @vite-ignore */ `${base}.js`) as Promise<WasmCryptoModule>,
-		fetch(`${base}_bg.wasm`)
+		import(/* @vite-ignore */ `${base}.js${wasmRetry ? `?retry=${wasmRetry}` : ''}`) as Promise<WasmCryptoModule>,
+		fetch(`${base}_bg.wasm`, { signal })
 	]);
+	signal.throwIfAborted();
 	if (!binary.ok) throw new Error(`WASM download failed (HTTP ${binary.status}).`);
 	await mod.default({ module_or_path: binary });
 	return mod;
@@ -244,7 +248,8 @@ let cachedWasm: Promise<WasmCryptoModule> | null = null;
 /** Lazily loads the compiled Rust/WASM ML-KEM-768 + SPAKE2 + XChaCha20-Poly1305 module on demand. */
 export async function loadP2pCryptoWasm(): Promise<WasmCryptoModule> {
 	if (!cachedWasm) {
-		cachedWasm = (async () => {
+		const controller = new AbortController();
+		const loading = (async () => {
 			// Dynamic runtime import served from same origin (`<base>/wasm/iced_crypto_wasm.js`, zero external CDN).
 			// Uses compile-time `__ICED_BASE_PATH__` rather than `import.meta.env.BASE_URL` (which SvelteKit sets to `"./"`).
 			const basePrefix =
@@ -255,14 +260,24 @@ export async function loadP2pCryptoWasm(): Promise<WasmCryptoModule> {
 			const root = `${origin}${basePrefix}/wasm`;
 			if (supportsWasmSimd()) {
 				try {
-					return await loadCryptoVariant(`${root}/simd/iced_crypto_wasm`);
+					return await loadCryptoVariant(`${root}/simd/iced_crypto_wasm`, controller.signal);
 				} catch {
 					// A rolling update or older host may only have the portable build.
 					// Both artifacts implement the same protocol and crypto suite.
 				}
 			}
-			return loadCryptoVariant(`${root}/iced_crypto_wasm`);
-		})().catch((err) => {
+			controller.signal.throwIfAborted();
+			return loadCryptoVariant(`${root}/iced_crypto_wasm`, controller.signal);
+		})();
+		let timer: ReturnType<typeof setTimeout>;
+		const timeout = new Promise<never>((_, reject) => {
+			timer = setTimeout(() => {
+				wasmRetry++;
+				reject(new Error('WASM startup timed out.'));
+				controller.abort();
+			}, 20_000);
+		});
+		cachedWasm = Promise.race([loading, timeout]).finally(() => clearTimeout(timer)).catch((err) => {
 			cachedWasm = null;
 			throw new Error(
 				`Post-quantum WASM crypto module unavailable (${err instanceof Error ? err.message : String(err)}). Silent classical fallback is forbidden.`

@@ -55,6 +55,38 @@ describe('shared crypto startup', () => {
 		expect(fallback).toHaveBeenCalledOnce();
 	});
 
+	it('lets a PIN retry start again after both worker and WASM startup stall', async () => {
+		const { loadAsyncCryptoEngine } = await import('./cryptoWorkerClient');
+		const { loadP2pCryptoWasm } = await vi.importActual<typeof import('./p2pCrypto')>('./p2pCrypto');
+		const glue = location.origin + '/wasm/iced_crypto_wasm.js';
+		vi.doMock(glue, () => ({ default: vi.fn() }));
+		vi.doMock(glue + '?retry=1', () => ({ default: vi.fn() }));
+		vi.spyOn(WebAssembly, 'validate').mockReturnValue(false);
+		const download = vi.fn()
+			.mockReturnValueOnce(new Promise<Response>(() => {}))
+			.mockImplementation(() => new Promise((resolve) => setTimeout(() => resolve(new Response()), 13_000)));
+		vi.stubGlobal('fetch', download);
+		fallback.mockImplementation(loadP2pCryptoWasm);
+		vi.useFakeTimers();
+		try {
+			const failed = vi.fn();
+			void loadAsyncCryptoEngine().catch(failed);
+			await vi.advanceTimersByTimeAsync(30_000);
+			expect(workers[0].terminate).toHaveBeenCalledOnce();
+			expect(failed).toHaveBeenCalledWith(expect.objectContaining({ message: expect.stringMatching(/timed out/) }));
+			const retry = expect(loadAsyncCryptoEngine()).resolves.toMatchObject({ isWorkerBacked: false });
+			workers[1].onerror({ message: 'Unavailable' });
+			await vi.advanceTimersByTimeAsync(14_000);
+			await retry;
+			expect(download).toHaveBeenCalledTimes(2);
+		} finally {
+			vi.useRealTimers();
+			vi.restoreAllMocks();
+			vi.doUnmock(glue);
+			vi.doUnmock(glue + '?retry=1');
+		}
+	});
+
 	it('retries a rejected warmup when the user submits', async () => {
 		const { loadAsyncCryptoEngine } = await import('./cryptoWorkerClient');
 		fallback.mockRejectedValueOnce(new Error('offline'));

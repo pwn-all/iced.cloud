@@ -243,7 +243,13 @@ class WorkerBackedCryptoEngine implements AsyncCryptoEngine {
 	}
 
 	async init(): Promise<void> {
-		await this.call({ op: 'init' });
+		// Leave the fallback its 20 seconds inside the receiver's 30-second join.
+		const timer = setTimeout(() => this.terminate(), 9_000);
+		try {
+			await this.call({ op: 'init' });
+		} finally {
+			clearTimeout(timer);
+		}
 	}
 
 	async validateManifestJson(json: string): Promise<void> {
@@ -596,15 +602,15 @@ export async function loadAsyncCryptoEngine(): Promise<AsyncCryptoEngine> {
 	if (!cachedEngine) {
 		cachedEngine = (async () => {
 			if (typeof Worker !== 'undefined') {
-				let worker: Worker | null = null;
+				let eng: WorkerBackedCryptoEngine | undefined;
 				try {
-					worker = new Worker(new URL('@lib/workers/crypto.worker.ts', import.meta.url), {
+					const worker = new Worker(new URL('@lib/workers/crypto.worker.ts', import.meta.url), {
 						type: 'module'
 					});
 					// Failure during init still has a pending main-thread fallback.
 					// Only an already published worker may invalidate the cache.
 					let initialized = false;
-					const eng = new WorkerBackedCryptoEngine(worker, () => {
+					eng = new WorkerBackedCryptoEngine(worker, () => {
 						if (initialized) {
 							initialized = false;
 							cachedEngine = null;
@@ -614,11 +620,7 @@ export async function loadAsyncCryptoEngine(): Promise<AsyncCryptoEngine> {
 					initialized = true;
 					return eng;
 				} catch {
-					try {
-						worker?.terminate();
-					} catch {
-						// Ignore cleanup errors
-					}
+					eng?.terminate();
 					// Graceful fallback to main-thread WASM (e.g., strict CSP/old browser)
 				}
 			}
