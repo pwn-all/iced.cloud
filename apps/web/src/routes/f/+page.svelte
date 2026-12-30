@@ -810,6 +810,8 @@
 	}
 
 	function closeHostPc(peerId: string) {
+		hostActiveAttempt.delete(peerId);
+		hostIceDiags.delete(peerId);
 		clearEmptyRemoteTimer(peerId);
 		clearHostStageTimer(peerId);
 		closeHostLanes(peerId);
@@ -853,7 +855,6 @@
 		hostSenders.get(peerId)?.cancel();
 		hostSenders.delete(peerId);
 		closeHostPc(peerId);
-		hostActiveAttempt.delete(peerId);
 		hostPeerQueues.delete(peerId);
 		hostPeerResumeExpected.delete(peerId);
 		hostPeerResumeUnknown.delete(peerId);

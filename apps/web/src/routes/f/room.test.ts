@@ -1866,6 +1866,25 @@ describe('TURN login of the server', () => {
 		return ws;
 	}
 
+	it('does not start a second stream when an earlier approval finishes renewing TURN', async () => {
+		let finish!: (response: Response) => void;
+		fetchMock.mockImplementation(() => new Promise((resolve) => finish = resolve));
+		const { ws, lane } = await relayHost(0, [5, 95], 1024, [login('old')]);
+		vi.setSystemTime(Date.now() + HOUR);
+		ws.confirmApprovals = false;
+		await click('Send files');
+		await pair(lane);
+		await ws.receive(joined('p1', 'approved'));
+		expect(lane.data).toHaveLength(1);
+		finish(json({ ice_servers: [login('new')] }));
+		await settle();
+		expect(ws.types()).not.toContain('rtc_offer');
+		expect(lane.controls.filter((c) => c.type === 'ticket')).toHaveLength(1);
+		await leaveRoom();
+		await vi.advanceTimersByTimeAsync(15000);
+		expect(vi.getTimerCount()).toBe(0);
+	});
+
 	it('uses the admission for every lane even when the device clock is 50 minutes ahead', async () => {
 		const fresh = login('fresh');
 		vi.setSystemTime(Date.now() + 50 * 60_000);

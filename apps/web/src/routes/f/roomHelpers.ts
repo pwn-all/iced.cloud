@@ -480,13 +480,13 @@ export async function pair(lane: FakeSocket, rtt_ms = [5, 95]) {
 	return lane;
 }
 
-export async function relayHost(count = 1, distances = [5, 95], size = 1024) {
+export async function relayHost(count = 1, distances = [5, 95], size = 1024, iceServers = HOST.iceServers) {
 	// jsdom blobs lack arrayBuffer. Allocate only the slices actually read.
 	vi.stubGlobal('Blob', NodeBlob);
 	const file = Object.assign(source(''), {
 		slice: (from: number, to: number) => new Blob([new Uint8Array(to - from)])
 	});
-	const ws = await openHost({ files: [{ ...HOST.files[0], file, size }] });
+	const ws = await openHost({ iceServers, files: [{ ...HOST.files[0], file, size }] });
 	await authenticate(ws);
 	const lanes = FakeSocket.relays;
 	for (let i = 0; i < count; i++) await pair(lanes[i], distances);
