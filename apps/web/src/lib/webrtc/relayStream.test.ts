@@ -166,6 +166,16 @@ beforeEach(() => { vi.useFakeTimers(); });
 afterEach(() => { vi.useRealTimers(); });
 
 describe('stream receiver', () => {
+	it('announces the chosen route on the ticket even when data waits for Resume', async () => {
+		const p = receive();
+		await p.push(0, encoder.encode(JSON.stringify({ type: 'ticket', ticket: 'a'.repeat(43) })), FRAME_CONTROL);
+		expect(p.onStart).toHaveBeenCalledOnce();
+		expect(p.receiver.started).toBe(true);
+		await p.push(0, prefix(selection(new Uint8Array())));
+		expect(p.onStart).toHaveBeenCalledOnce();
+		expect(p.files.size).toBe(1);
+	});
+
 	it('reports the host goodbye immediately after the final save', async () => {
 		const p = receive();
 		await p.push(0, prefix(selection(new Uint8Array())));

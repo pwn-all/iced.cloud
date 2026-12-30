@@ -185,12 +185,19 @@ export class StreamReceiver extends Endpoint<ReceiveLane> {
 		this.win = this.at + WINDOW;
 	}
 
-	get started() { return this.active; }
+	// A paused host can choose this route long before the first byte decides whether to resume.
+	started = false;
+
+	private start() {
+		if (this.started) return;
+		this.started = true;
+		this.options.onStart();
+	}
 
 	attach(link: StreamLane) {
 		const lane = new ReceiveLane(link);
 		this.connect(lane);
-		if (this.started || this.at) this.ack(lane);
+		if (this.active || this.at) this.ack(lane);
 	}
 
 	protected lost(lane: ReceiveLane) {
@@ -204,7 +211,7 @@ export class StreamReceiver extends Endpoint<ReceiveLane> {
 		lane.pending = 0;
 		this.win = (this.resetting ? 0 : this.saver.streamPosition) + WINDOW;
 		let have: number[][] | undefined;
-		if (this.started && !lane.rx && !lane.reported) {
+		if (this.active && !lane.rx && !lane.reported) {
 			lane.reported = true;
 			have = [];
 			for (const from of [...this.held.keys()].sort((a, b) => a - b)) {
@@ -232,13 +239,14 @@ export class StreamReceiver extends Endpoint<ReceiveLane> {
 				return;
 			}
 			if (msg.type === 'ticket' && typeof msg.ticket === 'string' && msg.ticket.length >= 32) {
+				this.start();
 				return this.options.onTicket(msg.ticket, isValidPublicId(String(msg.room_id)) ? msg.room_id : null);
 			}
 			if (msg.type !== 'keepalive' || !Number.isInteger(msg.next) || msg.next < 0 || msg.next > 20000) {
 				throw new Error('Invalid relay keepalive.');
 			}
 			this.last += msg.next;
-			if (this.started) this.ack(lane);
+			if (this.active) this.ack(lane);
 			else if (this.at && msg.next === 2000) {
 				this.resuming = true;
 				const m = this.saver.streamManifest!;
@@ -246,7 +254,7 @@ export class StreamReceiver extends Endpoint<ReceiveLane> {
 					// WebRTC may have lost FileComplete after the very last byte.
 					this.active = true;
 					this.begin(m.total_bytes);
-					this.options.onStart();
+					this.start();
 					void this.saver.acceptStream(new Uint8Array(), this.options.validateManifestJson,
 						this.options.onManifest, () => this.report(true)).catch((err) => this.fail(err));
 				}
@@ -260,7 +268,7 @@ export class StreamReceiver extends Endpoint<ReceiveLane> {
 		}
 		if (!this.active) {
 			this.active = true;
-			this.options.onStart();
+			this.start();
 			if (this.at && (!this.resuming || !from)) {
 				this.at = this.accepted = 0;
 				this.win = WINDOW;

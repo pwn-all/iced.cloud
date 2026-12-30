@@ -2373,7 +2373,8 @@
 			window.history.replaceState(null, '', appPath(`/f#${res.new_room_id}`));
 			for (const { ticket, peerId } of hostResumeTickets.values()) {
 				void hostSenders.get(peerId)?.sendResumeTicket(ticket, roomId).catch(() => {});
-				hostRelays.get(peerId)?.stream.setTicket(ticket, roomId);
+				const relay = hostRelays.get(peerId);
+				if (relay?.stream.started) relay.stream.setTicket(ticket, roomId);
 			}
 			// Nobody who guessed at the old link knows the new one.
 			hostPakeBudget.unlock();

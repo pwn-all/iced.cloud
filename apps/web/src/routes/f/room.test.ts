@@ -1039,6 +1039,17 @@ describe('sending over the relay', () => {
 		}
 	});
 
+	it('does not select a relay by rotating while a returning peer is trying ICE', async () => {
+		const { ws, lanes, ticket } = await sendingStream();
+		await authenticate(ws, 'p2');
+		const lane = await pair(lanes[3], [5, 6]);
+		await ws.receive(proof(ticket));
+		expect(ws.last('rtc_offer')).toMatchObject({ to_peer_id: 'p2' });
+		fetchMock.mockResolvedValue(json({ new_room_id: 'hijkmnp', new_share_url: 'https://one.example/f#hijkmnp' }));
+		await click(/^ ?Rotate/);
+		expect(lane.controls).toEqual([]);
+	});
+
 	it('sends a rotation over every lane and uses the new ID for replacements', async () => {
 		const { lanes, ticket } = await sendingStream();
 		const room_id = 'hijkmnp';
@@ -1114,6 +1125,28 @@ describe('receiving over the relay', () => {
 		await overRelay(lane, rest);
 		expect(text()).toContain('Files 1/1');
 		await vi.advanceTimersByTimeAsync(61000);
+		expect(text()).toContain('Files 1/1');
+	});
+
+	it('keeps a paused relay resume through a late offer and the old approval deadline', async () => {
+		const { dc } = await receiving();
+		fetchMock.mockImplementation(async () => json({ ...ADMISSION, hosted_relay: true }));
+		dc.close();
+		await vi.advanceTimersByTimeAsync(1201);
+		const ws = await handshake();
+		const lane = await pair(FakeSocket.relays[0]);
+		const paused = { type: 'keepalive', next: 20000 };
+		await overRelay(lane, ticket, paused);
+		await ws.receive(approved, offer);
+		expect(ws.last('rtc_answer')).toBeUndefined();
+		for (let i = 0; i < 4; i++) {
+			await vi.advanceTimersByTimeAsync(20000);
+			await overRelay(lane, paused);
+		}
+		expect(lastSocket()).toBe(ws);
+		expect(lane.readyState).toBe(1);
+		const at = 4 + manifestBytes().length + FILE_SIZE / 2;
+		await overRelay(lane, { type: 'keepalive', next: 2000 }, streamFrame(at, new Uint8Array(FILE_SIZE / 2)));
 		expect(text()).toContain('Files 1/1');
 	});
 
