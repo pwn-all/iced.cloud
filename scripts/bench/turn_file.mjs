@@ -6,6 +6,7 @@ import { createHash, randomInt } from 'node:crypto';
 import { createReadStream } from 'node:fs';
 import { stat } from 'node:fs/promises';
 import { resolve } from 'node:path';
+import { routeMatches } from './route.mjs';
 
 const require = createRequire(new URL('../../apps/web/package.json', import.meta.url));
 const { chromium, devices } = require('@playwright/test');
@@ -396,7 +397,7 @@ try {
 			streamed: window.streamed, measuredBytes: window.measuredBytes, duplicateBytes: window.duplicateBytes, arrivals: window.arrivals, peerMarks: window.marks
 		}))
 	]);
-	const routeMatched = !!remote || [hostPairs, peerPairs].every((pairs) => pairs.length > 0 && pairs.every(Boolean));
+	const routeMatched = routeMatches({ remote, wan, direct, streamed, hostPairs, peerPairs });
 	const got = await received(file);
 	const verified = got.size === bytes && got.hash === expected;
 	const bulk = last - first;
