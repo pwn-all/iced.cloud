@@ -338,7 +338,7 @@ export const fetchMock = vi.fn(async (url: string, _init?: RequestInit): Promise
 
 beforeEach(() => {
 	vi.useFakeTimers();
-	fetchMock.mockClear();
+	fetchMock.mockReset();
 	vi.stubGlobal('fetch', fetchMock);
 	FakeSocket.all = [];
 	FakeSocket.relays = [];

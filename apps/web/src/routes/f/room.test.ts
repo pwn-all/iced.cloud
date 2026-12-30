@@ -1195,7 +1195,7 @@ describe('control lane over the relay', () => {
 	});
 
 	async function receivingOverRelay() {
-		fetchMock.mockImplementationOnce(async () => json({
+		fetchMock.mockImplementation(async () => json({
 			room_id: HOST.roomId, admission_token: 'token', peer_id: 'me', peer_name: 'Me', host_peer_id: HOST.hostPeerId,
 			ice_servers: [{ urls: 'turn:turn.example', username: 'u', credential: 'c' }]
 		}));
