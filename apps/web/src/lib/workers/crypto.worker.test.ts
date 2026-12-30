@@ -123,18 +123,6 @@ describe('opened frame ownership', () => {
 		expect(plaintext.buffer).toBeInstanceOf(ArrayBuffer);
 		expect([...plaintext]).toEqual([8]);
 	});
-
-	it('preserves the JSON fallback with a variable offset and empty plaintext', async () => {
-		const json = new TextEncoder().encode(JSON.stringify({ frame_type: 7 }));
-		const packed = new Uint8Array(4 + json.byteLength);
-		new DataView(packed.buffer).setUint32(0, json.byteLength);
-		packed.set(json, 4);
-		const session = await startSession({ open_frame: () => packed });
-		const { header, plaintext } = await session.openFrame(new Uint8Array([1]));
-		expect(header.frame_type).toBe(7);
-		expect(plaintext.byteOffset).toBe(4 + json.byteLength);
-		expect(plaintext.byteLength).toBe(0);
-	});
 });
 
 async function startLanes(count: number) {
@@ -157,8 +145,7 @@ async function startLanes(count: number) {
 					data = control = 0n;
 					return Uint8Array.of(laneId);
 				},
-				rekey_epoch: vi.fn(),
-				open_frame: vi.fn(),
+				open_frame_binary: vi.fn(),
 				derive_lane: vi.fn(),
 				free: vi.fn()
 			};
@@ -177,6 +164,14 @@ function seal(lane: AsyncTransferSession, bytes = Uint8Array.of(1)) {
 }
 
 describe('independent data seals', () => {
+	it('rejects a seal when WASM cannot report the control sequence', async () => {
+		const session = await startSession({
+			tx_data_seq: () => 1n,
+			seal_frame: () => Uint8Array.of(1)
+		});
+		await expect(seal(session)).rejects.toThrow(/tx_control_seq/);
+	});
+
 	it('uses one RPC and transfers exact snapshots and results for concurrent lanes', async () => {
 		const [a, b] = await startLanes(2);
 		const source = Uint8Array.of(9, 4, 5, 9);

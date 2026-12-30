@@ -11,7 +11,7 @@ export interface SealFrameRequest {
 export interface SealFrameResult {
 	wireBuf: ArrayBuffer;
 	txDataSeq: string;
-	txControlSeq?: string;
+	txControlSeq: string;
 }
 
 export type SealFrameOutcome = SealFrameResult | { error: string };

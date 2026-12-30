@@ -1,33 +1,10 @@
 use iced_crypto::{
-    generate_secure_pin, sanitize_relative_path, validate_credential, ClientConfirm, ClientHello,
-    CredentialKind, FileManifest, FrameType, HandshakeContext, HostHandshake, ReceiverHandshake,
-    ServerHello, TransferSession,
+    ClientConfirm, ClientHello, FileManifest, FrameType, HandshakeContext, HostHandshake,
+    ReceiverHandshake, ServerHello, TransferSession,
 };
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use wasm_bindgen::prelude::*;
-
-#[wasm_bindgen]
-pub fn wasm_validate_credential(value: &str, is_pin: bool) -> Result<String, JsValue> {
-    let kind = if is_pin {
-        CredentialKind::Pin
-    } else {
-        CredentialKind::Password
-    };
-    validate_credential(value, kind)
-        .map(|strength| format!("{strength:?}").to_ascii_lowercase())
-        .map_err(|e| JsValue::from_str(&e.to_string()))
-}
-
-#[wasm_bindgen]
-pub fn wasm_generate_secure_pin(digits: usize) -> String {
-    generate_secure_pin(digits)
-}
-
-#[wasm_bindgen]
-pub fn wasm_sanitize_path(path: &str) -> Result<String, JsValue> {
-    sanitize_relative_path(path).map_err(|e| JsValue::from_str(&e.to_string()))
-}
 
 #[wasm_bindgen]
 pub fn wasm_validate_manifest_json(json: &str) -> Result<(), JsValue> {
@@ -51,10 +28,6 @@ impl WasmTransferSession {
 
     pub fn sas_code(&self) -> String {
         self.inner.sas_code().to_string()
-    }
-
-    pub fn rekey_epoch(&self) -> u32 {
-        self.inner.rekey_epoch()
     }
 
     pub fn tx_data_seq(&self) -> u64 {
@@ -112,29 +85,6 @@ impl WasmTransferSession {
         out[5..13].copy_from_slice(&hdr.seq.to_be_bytes());
         out[13..21].copy_from_slice(&hdr.chunk_index.to_be_bytes());
         out[21..23].copy_from_slice(&hdr.flags.to_be_bytes());
-        Ok(out)
-    }
-
-    /// Returns a JSON header object + decrypted payload packed as:
-    /// `[4-byte u32_be header_json_len][header_json][plaintext]`
-    pub fn open_frame(&mut self, wire: &[u8]) -> Result<Vec<u8>, JsValue> {
-        let (hdr, plaintext) = self
-            .inner
-            .open_frame(wire)
-            .map_err(|e| JsValue::from_str(&e.to_string()))?;
-        let hdr_json = serde_json::json!({
-            "frame_type": hdr.frame_type as u8,
-            "file_id": hdr.file_id,
-            "seq": hdr.seq,
-            "chunk_index": hdr.chunk_index,
-            "flags": hdr.flags,
-        })
-        .to_string();
-        let hdr_bytes = hdr_json.as_bytes();
-        let mut out = Vec::with_capacity(4 + hdr_bytes.len() + plaintext.len());
-        out.extend_from_slice(&(hdr_bytes.len() as u32).to_be_bytes());
-        out.extend_from_slice(hdr_bytes);
-        out.extend_from_slice(&plaintext);
         Ok(out)
     }
 }
@@ -281,10 +231,6 @@ impl WasmSha256 {
     /// Non-destructive snapshot of the current digest (clones 108-byte state so streaming can continue).
     pub fn snapshot_hex(&self) -> String {
         hex::encode(self.hasher.clone().finalize())
-    }
-
-    pub fn reset(&mut self) {
-        self.hasher = Sha256::new();
     }
 }
 

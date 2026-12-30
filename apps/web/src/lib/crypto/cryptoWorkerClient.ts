@@ -317,7 +317,7 @@ class WorkerBackedCryptoEngine implements AsyncCryptoEngine {
 					plaintext: copyToExactBuffer(plaintext)
 				});
 				txSeq = BigInt(res.txDataSeq);
-				if (res.txControlSeq !== undefined) txCtrlSeq = BigInt(res.txControlSeq);
+				txCtrlSeq = BigInt(res.txControlSeq);
 				return new Uint8Array(res.wireBuf);
 			},
 			sealFrameBatch: async (items) => {
@@ -337,10 +337,10 @@ class WorkerBackedCryptoEngine implements AsyncCryptoEngine {
 				const res = await this.call<{
 					wireBufs: ArrayBuffer[];
 					txDataSeq: string;
-					txControlSeq?: string;
+					txControlSeq: string;
 				}>({ op: 'session_seal_batch', sessionHandle, items: packed }, transfers);
 				txSeq = BigInt(res.txDataSeq);
-				if (res.txControlSeq !== undefined) txCtrlSeq = BigInt(res.txControlSeq);
+				txCtrlSeq = BigInt(res.txControlSeq);
 				return res.wireBufs.map((b) => new Uint8Array(b));
 			},
 			openFrame: (wire, options) => {
@@ -486,8 +486,7 @@ class MainThreadCryptoEngine implements AsyncCryptoEngine {
 			sasCode,
 			sessionIdHex,
 			getTxDataSeq: () => (freed ? 0n : sess.tx_data_seq()),
-			getTxControlSeq: () =>
-				freed ? 0n : sess.tx_control_seq ? sess.tx_control_seq() : 0n,
+			getTxControlSeq: () => (freed ? 0n : sess.tx_control_seq()),
 			deriveLane: async (laneId, incarnation) =>
 				this.wrapSession(sess.derive_lane(laneId, incarnation)),
 			sealFrame: async (frameType, fileId, chunkIndex, flags, plaintext) =>

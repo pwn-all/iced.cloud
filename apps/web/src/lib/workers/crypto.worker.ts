@@ -40,7 +40,7 @@ function sealFrame(item: SealFrameRequest): SealFrameResult {
 	return {
 		wireBuf: toExactArrayBuffer(wire),
 		txDataSeq: sess.tx_data_seq().toString(),
-		txControlSeq: sess.tx_control_seq ? sess.tx_control_seq().toString() : '0'
+		txControlSeq: sess.tx_control_seq().toString()
 	};
 }
 
@@ -244,7 +244,7 @@ self.onmessage = async (ev: MessageEvent) => {
 						result: {
 							wireBufs,
 							txDataSeq: sess.tx_data_seq().toString(),
-							txControlSeq: sess.tx_control_seq ? sess.tx_control_seq().toString() : '0'
+							txControlSeq: sess.tx_control_seq().toString()
 						}
 					},
 					wireBufs

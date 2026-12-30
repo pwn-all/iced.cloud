@@ -151,15 +151,11 @@ export function generateRandomPin(digits = 8): string {
 export interface WasmSha256Instance {
 	update(data: Uint8Array): void;
 	snapshot_hex(): string;
-	reset(): void;
 	free(): void;
 }
 
 export interface WasmCryptoModule {
 	default: (input?: unknown) => Promise<unknown>;
-	wasm_validate_credential: (value: string, isPin: boolean) => string;
-	wasm_generate_secure_pin: (digits: number) => string;
-	wasm_sanitize_path: (path: string) => string;
 	wasm_validate_manifest_json: (json: string) => void;
 	wasm_compute_resume_proof: (ticket: string, sessionIdHex: string) => string;
 	wasm_verify_resume_proof: (
@@ -204,9 +200,8 @@ export interface WasmReceiverHandshakeInstance {
 export interface WasmTransferSessionInstance {
 	session_id_hex(): string;
 	sas_code(): string;
-	rekey_epoch(): number;
 	tx_data_seq(): bigint;
-	tx_control_seq?(): bigint;
+	tx_control_seq(): bigint;
 	seal_rekey_and_ratchet(): Uint8Array;
 	derive_lane(laneId: number, incarnation: number): WasmTransferSessionInstance;
 	seal_frame(
@@ -216,8 +211,7 @@ export interface WasmTransferSessionInstance {
 		flags: number,
 		plaintext: Uint8Array
 	): Uint8Array;
-	open_frame(wire: Uint8Array): Uint8Array;
-	open_frame_binary?(wire: Uint8Array): Uint8Array;
+	open_frame_binary(wire: Uint8Array): Uint8Array;
 	free(): void;
 }
 
@@ -262,8 +256,7 @@ export async function loadP2pCryptoWasm(): Promise<WasmCryptoModule> {
 				try {
 					return await loadCryptoVariant(`${root}/simd/iced_crypto_wasm`, controller.signal);
 				} catch {
-					// A rolling update or older host may only have the portable build.
-					// Both artifacts implement the same protocol and crypto suite.
+					// The portable build can still load if the SIMD download fails.
 				}
 			}
 			controller.signal.throwIfAborted();
@@ -301,11 +294,8 @@ export function toExactArrayBuffer(view: Uint8Array): ArrayBuffer {
 
 /** wasm-bindgen returns a fresh packed frame. Isolate partial or shared views before retaining it. */
 export function openSessionFrame(session: WasmTransferSessionInstance, wire: Uint8Array) {
-	const packed = session.open_frame_binary
-		? session.open_frame_binary(wire)
-		: session.open_frame(wire);
-	const bytes = new Uint8Array(toExactArrayBuffer(packed));
-	return session.open_frame_binary ? unpackOpenedFrameBinary(bytes) : unpackOpenedFrame(bytes);
+	const packed = session.open_frame_binary(wire);
+	return unpackOpenedFrameBinary(new Uint8Array(toExactArrayBuffer(packed)));
 }
 
 /** Unpack `WasmTransferSession.open_frame_binary()` output: `[u8 type][u32 file_id][u64 seq][u64 chunk_index][u16 flags][plaintext]`. */
@@ -333,23 +323,4 @@ export function unpackOpenedFrameBinary<T extends ArrayBufferLike>(buf: Uint8Arr
 		header: { frame_type, file_id, seq, chunk_index, flags },
 		plaintext
 	};
-}
-
-/** Unpack `WasmTransferSession.open_frame()` output: `[u32_be hdrLen][hdrJson][plaintext]`. */
-export function unpackOpenedFrame<T extends ArrayBufferLike>(buf: Uint8Array<T>): {
-	header: {
-		frame_type: number;
-		file_id: number;
-		seq: number;
-		chunk_index: number;
-		flags: number;
-	};
-	plaintext: Uint8Array<T>;
-} {
-	const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
-	const hdrLen = view.getUint32(0, false);
-	const hdrBytes = buf.subarray(4, 4 + hdrLen);
-	const header = JSON.parse(new TextDecoder().decode(hdrBytes));
-	const plaintext = buf.subarray(4 + hdrLen);
-	return { header, plaintext };
 }
