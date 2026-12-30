@@ -27,8 +27,9 @@
 			</div>
 			<p>
 				Both browsers must stay online. WebRTC prefers a direct LAN or Internet connection.
-				A TURN relay can forward encrypted packets when needed. On networks without UDP, the API's
-				WebSocket relay forwards the same encrypted frames without storing them. There is no file
+				A TURN relay can forward encrypted packets when needed. On networks without UDP, and on routes with a round trip above 50 ms, the API's WebSocket relay
+				forwards the same encrypted frames without storing them when hosted relays are enabled
+				(shown as <strong>Secure Relay · WebSocket</strong>). There is no file
 				upload endpoint. File contents, filenames, folder structure and keys stay private to the peers.
 			</p>
 		</article>
@@ -59,7 +60,9 @@
 			<li>
 				<strong>Server sees during File Sharing:</strong> temporary room ID, anonymous peer labels,
 				connection public IPs, opaque handshake frames, and (only after explicit Host approval)
-				WebRTC SDP/ICE signaling messages.
+				WebRTC SDP/ICE signaling messages. When the WebSocket relay carries bulk data (networks
+				without UDP, or routes with a round trip above 50 ms, with hosted relays enabled), the API also forwards sealed frames and sees traffic timing, volume, and
+				the number and size of the files.
 			</li>
 			<li>
 				<strong>Server never stores:</strong> file contents, filenames, folder structure, PINs or
@@ -105,10 +108,10 @@
 			<li>
 				<strong>STUN and TURN</strong> are enabled by default on iced.cloud. Both services can see
 				your IP address during connection setup. A selected TURN relay, or the WebSocket relay used
-				on networks without UDP, also sees traffic timing and volume. The WebSocket relay can also
+				on networks without UDP and on routes with a round trip above 50 ms, also sees traffic timing and volume. The WebSocket relay can also
 				tell how many files you send and how large they are. To prevent relay use, turn off
-				<strong>Fallback to TURN / STUN</strong> in File Sharing Settings before creating a room, or
-				choose your own TURN server. STUN can still help establish a direct connection.
+				<strong>Allow relays (TURN / WebSocket)</strong> in File Sharing Settings before creating a
+				room, or choose your own TURN server. STUN can still help establish a direct connection.
 			</li>
 			<li>
 				<strong>No Malware Scanning of Encrypted Files:</strong> Because transfers are end-to-end

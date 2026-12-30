@@ -43,7 +43,7 @@
 
 **🧊 File rooms** send files and folders over WebRTC. Share the room link and PIN separately, compare the verification codes, then approve the receiver. Both browsers stay online. The service stores no file copies.
 
-Direct connections are preferred. Hosted STUN/TURN fallback is **on by default**. A TURN relay can forward encrypted traffic. On networks without UDP, such as many mobile and roaming networks, bulk data then moves over the API's WebSocket relay, which forwards the same end-to-end encrypted frames several times faster than TURN over TCP. Turn fallback off in File Sharing Settings, or choose your own TURN server, to exclude both. STUN may still see your public IP. [Connection modes](docs/architecture/BROWSER_COMPATIBILITY.md)
+Direct connections are used on local and nearby paths. Hosted relays are **on by default**. A TURN relay can forward encrypted traffic when no direct path works. On networks without UDP, and on routes with a round trip above 50 ms, bulk data moves over the API's WebSocket relay (shown as **Secure Relay · WebSocket**). Internet packet reordering slows browser SCTP on long routes, so the relay forwards the same end-to-end encrypted frames much faster while seeing traffic timing, volume, and the number and size of the files. Turn relays off in File Sharing Settings, or choose your own TURN server, to exclude both. STUN may still see your public IP. [Connection modes](docs/architecture/BROWSER_COMPATIBILITY.md)
 
 The browser combines SPAKE2, X25519 and ML-KEM-768 for the handshake and uses XChaCha20-Poly1305 for file encryption. The project has not undergone an independent cryptographic audit. [Protocol](docs/crypto-protocol/CRYPTO_PROTOCOL.md) · [Threat model](docs/threat-model/THREAT_MODEL.md) · [Security policy](SECURITY.md)
 
@@ -56,7 +56,7 @@ curl -fsSLo install.sh https://raw.githubusercontent.com/pwn-all/iced.cloud/main
 sudo bash install.sh --mode docker
 ```
 
-The installer sets up the API, web client, PostgreSQL, Valkey and automatic HTTPS. The API includes the WebSocket relay for networks without UDP. Configure a TURN service separately for relayed WebRTC connections.
+The installer sets up the API, web client, PostgreSQL, Valkey and automatic HTTPS, with STUN only. The API includes the WebSocket relay for bulk data on long routes (above 50 ms round trip) and TCP-only paths, which also serves networks without UDP. Add a TURN service separately if you want relayed WebRTC connections as well.
 
 [Native binaries and installer flags](docs/deployment/INSTALL.md) · [Operations](docs/deployment/DEPLOYMENT.md) · [High availability](docs/deployment/HIGH_AVAILABILITY.md)
 

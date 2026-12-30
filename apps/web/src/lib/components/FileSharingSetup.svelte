@@ -230,7 +230,7 @@
 <SettingsModal
 	open={settingsOpen}
 	title="File Sharing Settings"
-	subtitle="Network route & STUN/TURN fallback · Applied immediately"
+	subtitle="Network route & relay settings · Applied immediately"
 	maxWidth={520}
 	onClose={() => (settingsOpen = false)}
 >
@@ -244,8 +244,8 @@
 
 	<label class="md-switch-row">
 		<span class="md-switch-copy">
-			<span class="md-switch-title">Fallback to TURN / STUN</span>
-			<span class="md-switch-sub">Allow encrypted TURN relay. Turning this off keeps STUN for direct connections.</span>
+			<span class="md-switch-title">Allow relays (TURN / WebSocket)</span>
+			<span class="md-switch-sub">Use encrypted TURN or WebSocket relays when UDP is blocked or the route exceeds 50 ms. Turning this off keeps STUN for direct connections.</span>
 		</span>
 		<span class="md-switch">
 			<input type="checkbox" role="switch" bind:checked={fallbackEnabled} />
@@ -276,8 +276,10 @@
 
 			{#if fallbackProvider === 'hosted'}
 				<p class="muted">
-					The browser can contact the backend’s STUN and TURN servers while checking direct routes. File traffic stays encrypted
-					with ML-KEM-768 + XChaCha20-Poly1305 above WebRTC.
+					The browser can use the backend’s STUN, TURN and WebSocket relays. Transfers use the
+					WebSocket relay on networks without UDP and on routes with a round trip above 50 ms. File traffic stays end-to-end encrypted with ML-KEM-768 +
+					XChaCha20-Poly1305; the WebSocket relay sees traffic timing, volume, and the number and
+					size of the files.
 				</p>
 			{:else}
 				<div class="custom-ice-fields" transition:slide={{ duration: 160, easing: cubicOut }}>

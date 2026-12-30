@@ -2,8 +2,10 @@
 //!
 //! Browsers pin WebRTC TCP relay sockets at a 128 KiB buffer, so a TURN TCP
 //! lane carries at most one receive window per round trip. An ordinary
-//! WebSocket uses the kernel's autotuned buffers. Clients use this endpoint
-//! only on TCP-only paths.
+//! WebSocket uses the kernel's autotuned buffers. On long Internet routes
+//! packet reordering also makes browser SCTP treat out-of-order packets as
+//! loss. Clients use this endpoint on TCP-only paths and on
+//! routes with a round trip above 50 ms, for the control lane too.
 //!
 //! The relay never sees plaintext. Every message is a frame that is already
 //! sealed with the lane key the two browsers derived from their end-to-end

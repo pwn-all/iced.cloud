@@ -39,10 +39,10 @@ test.describe('iced.cloud UI & Legal E2E flows', () => {
 	});
 
 	for (const hosted of [true, false]) {
-		test(`File rooms request hosted TURN ${hosted ? 'by default' : 'only when enabled'}`, async ({ page }) => {
+		test(`File rooms request hosted relays ${hosted ? 'by default' : 'only when enabled'}`, async ({ page }) => {
 			await page.goto('/file');
 			await page.getByRole('button', { name: 'File sharing settings' }).click();
-			const toggle = page.getByRole('switch', { name: /Fallback to TURN/i });
+			const toggle = page.getByRole('switch', { name: /Allow relays/i });
 			await expect(toggle).toBeChecked();
 			const provider = page.getByRole('button', { name: 'iced.cloud (Ours)' });
 			await expect(provider).toHaveAttribute('aria-pressed', 'true');

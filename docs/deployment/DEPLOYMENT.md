@@ -29,7 +29,7 @@ The site tells browsers to use HTTPS only, for two years and for all subdomains 
 
 ### WebRTC connectivity
 
-The web app enables hosted STUN/TURN fallback for new rooms. The provider uses the selected API deployment. The sample environment and installer configure STUN and leave TURN unconfigured.
+The web app enables hosted relays (TURN and the WebSocket relay) for new rooms. The provider uses the selected API deployment. The sample environment and installer configure STUN and leave TURN unconfigured.
 
 - `ICED_STUN_SERVERS` lists comma-separated STUN URLs for direct Internet connectivity.
 - Set `ICED_TURN_SERVER_URL` to the comma-separated URLs served by your TURN deployment. Include a UDP endpoint for the first attempt and a TCP or TLS endpoint for restrictive networks.
@@ -38,9 +38,9 @@ The web app enables hosted STUN/TURN fallback for new rooms. The provider uses t
 
 - With coturn, install the files in [`infrastructure/turn`](../../infrastructure/turn): the sysctls, the `LD_PRELOAD` shim and its systemd drop-in. coturn otherwise fixes every socket buffer at 64 KiB, which turns off TCP autotuning. A phone on a 300 ms roaming path then receives at most about 80 KB per round trip on each TCP/TLS connection. In a test with six relay lanes and no packet loss this capped a 64 MiB transfer at about 1 MiB/s, and the shim raised it to 2.8 MiB/s. Confirm with `ss -tm '( sport = :3478 )'`: `tb` and `rb` must exceed 131072 on loaded connections.
 
-- The API's WebSocket relay (`/api/v1/relay`) carries bulk data on TCP-only paths in rooms that accepted the hosted relays. Caddy forwards it under `/api/*`. With Nginx add the `location = /api/v1/relay` block from [`infrastructure/nginx`](../../infrastructure/nginx/iced.cloud.conf). Relay pairs live in one API process, and host and receiver connect separately. With several API instances, route this path to one fixed instance; sticky sessions do not bring the two together. Set `ICED_RELAY_DISABLED=1` to turn it off; clients then fall back to WebRTC lanes.
+- The API's WebSocket relay (`/api/v1/relay`) carries transfers on TCP-only paths and on routes with a round trip above 50 ms, in rooms that accepted the hosted relays. Caddy forwards it under `/api/*`. With Nginx add the `location = /api/v1/relay` block from [`infrastructure/nginx`](../../infrastructure/nginx/iced.cloud.conf). Relay pairs live in one API process, and host and receiver connect separately. With several API instances, route this path to one fixed instance; sticky sessions do not bring the two together. Set `ICED_RELAY_DISABLED=1` to turn it off; clients then fall back to WebRTC lanes.
 
-Check the route badge during a transfer. **Secure Relay** means the relay forwards encrypted traffic. A direct connection can still have gathered relay candidates. Plan for relay bandwidth separately from the signaling API. [Measured transfer rates](../architecture/BENCHMARKS.md#500-mib-file-transfers)
+Check the route badge during a transfer. **Secure Relay** means a relay forwards encrypted traffic (**Secure Relay · WebSocket** when the API's WebSocket relay carries bulk data over a direct control lane). A direct connection can still have gathered relay candidates. Plan for relay bandwidth separately from the signaling API. [Measured transfer rates](../architecture/BENCHMARKS.md#500-mib-file-transfers)
 
 ### Automatic HTTPS (Let's Encrypt)
 Caddy automatically requests, validates (HTTP-01 / TLS-ALPN-01), and renews **Let's Encrypt** certificates for `ICED_DOMAIN` as soon as DNS `A`/`AAAA` points to the server and ports `80`/`443` are open. Certificates are persisted in the `caddy_data` Docker volume.

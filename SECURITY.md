@@ -6,8 +6,8 @@
 
 ## Security Architecture Summary
 
-- **End-to-End Encrypted File Transfers:** Files, filenames, directory trees, and manifests are encrypted in-browser via Rust/WASM using SPAKE2 PAKE + Hybrid X25519 + ML-KEM-768 (FIPS 203) + HKDF-SHA-384 + XChaCha20-Poly1305 before entering `RTCDataChannel`.
-- **Zero Server-Side File Storage:** No file upload endpoints exist in the backend. Signaling routes only room control, authentication handshake messages, and (post-host-approval) WebRTC SDP/ICE. On TCP-only paths the WebSocket relay forwards encrypted frames in memory; it can see the number and size of the files.
+- **End-to-End Encrypted File Transfers:** Files, filenames, directory trees, and manifests are encrypted in-browser via Rust/WASM using SPAKE2 PAKE + Hybrid X25519 + ML-KEM-768 (FIPS 203) + HKDF-SHA-384 + XChaCha20-Poly1305 before entering `RTCDataChannel` or the WebSocket relay.
+- **Zero Server-Side File Storage:** No file upload endpoints exist in the backend. Signaling routes only room control, authentication handshake messages, and (post-host-approval) WebRTC SDP/ICE. On TCP-only paths, and on routes with a round trip above 50 ms when hosted relays are enabled, the WebSocket relay forwards encrypted bulk frames in memory; it can see traffic timing and volume as well as the number and size of the files.
 - **Envelope-Encrypted Shortened URLs:** Destination URLs are encrypted at rest in PostgreSQL using an external KEK. Note that shortened URLs are **not** end-to-end encrypted because the server must evaluate policies and deliver the URL on resolve.
 - **Capability-Based Link Management:** Private analytics and management use a 44-character Base58 secret in the URL fragment (`#ID!ADMIN_SECRET`), stored server-side only as a domain-separated HMAC-SHA-256 verifier checked in constant time.
 - **Fail-Closed Policies:** GeoIP, Tor/VPN blocking, the local and DNS checks of link destinations, and PQ key establishment fail closed when required checks cannot be completed safely. The optional external reputation providers are advisory: an outage of one of them does not stop link creation.

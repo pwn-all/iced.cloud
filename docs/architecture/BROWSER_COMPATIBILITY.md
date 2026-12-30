@@ -29,9 +29,9 @@ This document honestly records real-world browser capabilities and limitations a
 - **Guest Wi-Fi, AP isolation and iOS local network permissions** can prevent a LAN connection even on the same SSID. The web app uses automatic routing by default. The separate `local_network_only` API mode restricts ICE to host candidates.
 
 ### 2.3. NAT, CGNAT, and Corporate Firewalls
-- **Fallback to TURN / STUN** starts on with the hosted provider. The browser can contact STUN to discover a public address and gather UDP TURN candidates while it checks direct routes. The connection badge shows **Secure Relay** when TURN carries the transfer.
+- **Allow relays (TURN / WebSocket)** starts on with the hosted provider. The browser can contact STUN to discover a public address and gather UDP TURN candidates while it checks direct routes. Transfers use the API's WebSocket relay on networks without UDP and on routes above 50 ms round trip (shown as **Secure Relay · WebSocket** when the control lane is direct). The connection badge shows **Secure Relay** whenever TURN or the WebSocket relay carries the transfer.
 - Restrictive NATs and firewalls can block direct connectivity. When configured, TURN over TCP or TLS can provide an alternative if UDP fails. Throughput depends on the relay path, congestion and browser resources.
-- Turn fallback off in **File Sharing Settings** to allow direct paths only. Configured STUN servers can still be contacted. If no direct route works, the transfer cannot start in this mode.
+- Turn relays off in **File Sharing Settings** to allow direct paths only (excluding both TURN and the WebSocket relay). Configured STUN servers can still be contacted. If no direct route works, the transfer cannot start in this mode.
 
 ### 2.4. OS Detection for URL Shortener
 - Server-side OS enforcement uses `Sec-CH-UA-Platform` (User-Agent Client Hints) combined with `User-Agent` parsing and consistency validation. Browser headers are client-supplied heuristics and can be spoofed by determined attackers; `iced.cloud` explicitly documents that OS restrictions are not hardware device attestation.

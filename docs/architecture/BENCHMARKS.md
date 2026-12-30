@@ -4,7 +4,7 @@
 
 The [cross-service study](TRANSFERS.md) times file selection through download. The tests below start at sender approval and measure the transport. Keep these clocks separate.
 
-These 500 MiB tests predate the 16 December release. For rate control on direct paths, the WebSocket relay on TCP-only paths and the before/after runs against iced.cloud, see [P2P-RATE](P2P-RATE.md).
+These 500 MiB tests predate the 16 December release. For rate control on direct paths, the WebSocket relay and the before/after runs against iced.cloud, see [P2P-RATE](P2P-RATE.md).
 
 ## 500 MiB file transfers
 

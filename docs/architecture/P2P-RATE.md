@@ -2,7 +2,7 @@
 
 16 December 2026 · [Controller](../../apps/web/src/lib/webrtc/directRate.ts) · [Model](../../apps/web/src/lib/webrtc/directRateSim.ts) · [Lab script](../../scripts/bench/direct_matrix.sh) · [Earlier experiments](P2P-FEEDBACK.md)
 
-Direct UDP transfers with an initial ICE round trip of at most 50 ms now use one shared rate controller for all bulk lanes. Longer direct paths and every relay path keep the per-lane logic of E34 (`85f63de`). The wire format, crypto and receiver limits are unchanged. Two optional additions travel on a new pre-negotiated channel of the control connection, described below. Older peers ignore them.
+Direct UDP transfers with an initial ICE round trip of at most 50 ms now use one shared rate controller for all bulk lanes. Longer routes (above 50 ms) and TCP-only paths use the WebSocket relay when hosted relays are enabled; when the relay is off or unavailable, longer direct paths and TURN paths keep the per-lane logic of E34 (`85f63de`). The wire format, crypto and receiver limits are unchanged. Two optional additions travel on a new pre-negotiated channel of the control connection, described below. Older peers ignore them.
 
 ## Results
 
@@ -91,15 +91,15 @@ On the client side:
 
 At 390 ms and 50 Mbit/s six lanes stayed near 2.2 MiB/s and eight near 3.0 MiB/s. Both match lanes times window over RTT. More than eight lanes needs a protocol change: `derive_lane` and the signaling server accept lane IDs 1–8.
 
-## WebSocket relay for TCP-only paths
+## WebSocket relay
 
-Eight lanes still cap a long TCP relay at eight receive windows per round trip. A browser WebSocket is an ordinary connection whose buffers the kernel autotunes: in the lab one fetch reached 79 Mbit/s and four reached 131 Mbit/s over 390 ms, where eight TURN TCP lanes stayed near 25 Mbit/s.
+Eight lanes still cap a long TCP relay at eight receive windows per round trip. A browser WebSocket is an ordinary connection whose buffers the kernel autotunes: in the lab one fetch reached 79 Mbit/s and four reached 131 Mbit/s over 390 ms, where eight TURN TCP lanes stayed near 25 Mbit/s. On long Internet routes (above 50 ms round trip), packet reordering also makes browser SCTP treat out-of-order packets as loss; direct transfers between continents ran at 9–50 Mbit/s compared with 60–200 Mbit/s over the relay.
 
 `/api/v1/relay` (`crates/api/src/relay.rs`) pairs two WebSockets and forwards binary messages between them:
 
 - The host authenticates with its host token. Both sides present a random 256-bit ticket that the host sends to the receiver over the encrypted control lane. Each frame stays sealed with the lane key from `derive_lane`, so the relay cannot read file contents or names. Unlike TURN it can read the frame headers, which show the number and size of the files.
 - Sockets are counted from upgrade to close, globally, per IPv4 address or IPv6 /64, and per IPv6 /48, including those still waiting for their hello. Unauthenticated waiting peers cannot fill the pending table. Pair slots are RAII guards that travel with the handed-off socket. Pairs end when idle for 60 s, after the room lifetime, or when a reader stops consuming for 30 s. `ICED_RELAY_DISABLED=1` turns the endpoint off. The nginx site needs the `/api/v1/relay` WebSocket location in `infrastructure/nginx`.
-- When L0 runs over TCP TURN, the host offers two relay lanes with the manifest. A receiver on a TCP retry opens the sockets while L0 is still being set up. If none pairs, or the receiver does not advertise `relay_ws`, the host opens WebRTC lanes. A failed connection pauses relay plans for a minute.
+- For transfers of 4 MiB or more in rooms that allow hosted relays, when L0 runs over TCP TURN or has a round trip above 50 ms, the host offers two relay lanes with the manifest (the route badge shows `Secure Relay · WebSocket` when L0 is direct). A receiver on a TCP retry opens the sockets while L0 is still being set up. If none pairs, or the receiver does not advertise `relay_ws`, the host opens WebRTC lanes. A failed connection pauses relay plans for a minute.
 - TCP paces relay lanes. Each lane may keep twice its peak rate times its lowest ACK delay in flight. A lane that keeps up with the fastest one may also hold an even share of the receiver's credit, which the receiver raises to 16 MiB once a relay lane carries data. A lane that falls behind keeps the smaller window, and HOL rescue copies its head frame once it is three times slower than the fastest relay lane. On the phone one lane once ran at 0.5 MB/s next to 3 MB/s and queued 15 s of data before these limits existed.
 
 `scripts/bench/wan` runs the receiver on a second server behind a shaped, optionally UDP-blocked namespace with NAT, against a public test deployment. `ICED_LAB_RECV_IP_POLICY=disable_non_proxied_udp` reproduces a phone that offers no candidates.
@@ -118,7 +118,7 @@ The same phone took 77 s before the coturn buffer fix and 38 s after it. On the 
 
 ## Long Direct P2P paths
 
-Above 50 ms the per-lane logic still runs. One SCTP association settles near 1.22 MSS / (RTT √p) after random loss, about 5 Mbit/s at 100 ms and 0.05%, so long Direct P2P paths now start with six lanes (iPhones with four of their five). Over the internet from the second server at 100 ms, 50 Mbit/s and 0.05% loss this cut 64 MiB from 20–28 s to 15–21 s. On an iPhone over Wi-Fi at 110 ms a 64 MiB transfer took 20.5 s instead of 25.0 s.
+Above 50 ms, rooms with hosted relays off (or when the WebSocket relay is unavailable) still run the per-lane WebRTC logic. One SCTP association settles near 1.22 MSS / (RTT √p) after random loss, about 5 Mbit/s at 100 ms and 0.05%, so long Direct P2P paths now start with six lanes (iPhones with four of their five). Over the internet from the second server at 100 ms, 50 Mbit/s and 0.05% loss this cut 64 MiB from 20–28 s to 15–21 s. On an iPhone over Wi-Fi at 110 ms a 64 MiB transfer took 20.5 s instead of 25.0 s.
 
 ## Limitations and next steps
 
