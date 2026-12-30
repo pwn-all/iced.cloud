@@ -108,11 +108,11 @@ export {
 	getPendingHostRoom,
 	getSessionHostRoomMeta,
 	isBitmapBitSet,
-	openRttChannel,
-	openRttEcho,
+	openReceiptChannel,
+	openReceipts,
 	sanitizeLocalPath,
 	setPendingHostRoom,
-	type RttEcho,
+	type Receipts,
 	type ConnectionDetails,
 	type ConnectionTypeLabel,
 	type FileManifest,
@@ -410,7 +410,7 @@ export class HostFileSender {
 	/** Decided once per transfer from the control connection's ICE RTT. */
 	private directCcEnabled = false;
 	private directCcDecided = false;
-	private rttChannel: RTCDataChannel | null = null;
+	private receiptChannel: RTCDataChannel | null = null;
 	private retiredLaneIds = new Set<number>();
 	private directRecycles = 0;
 
@@ -563,7 +563,7 @@ export class HostFileSender {
 
 	private startReceipts(ch: RTCDataChannel | null | undefined): void {
 		if (!directRateSettings.enabled || !ch) return;
-		this.rttChannel = ch;
+		this.receiptChannel = ch;
 		ch.onmessage = (ev) => {
 			const receipt = decodeRxReceipt(ev.data);
 			if (receipt) this.onRxReceipt(receipt);
@@ -571,8 +571,8 @@ export class HostFileSender {
 	}
 
 	private stopReceipts(): void {
-		if (this.rttChannel) this.rttChannel.onmessage = null;
-		this.rttChannel = null;
+		if (this.receiptChannel) this.receiptChannel.onmessage = null;
+		this.receiptChannel = null;
 	}
 
 	private laneSend(lane: ActiveLane, wire: Uint8Array, rec?: OutstandingChunkRecord): void {
@@ -3069,7 +3069,7 @@ export class HostFileSender {
 		if (this.dedicatedControlLane) {
 			await this.waitForFirstBulkLane(dc, 8_000);
 			if (this.cancelled) return;
-			this.startReceipts(options?.rttChannel);
+			this.startReceipts(options?.receiptChannel);
 		}
 
 		if (!resumePlan && this.shouldUseDirectFrames(cachedConn, totalBytes)) {
@@ -4754,9 +4754,6 @@ export class ReceiverFileSaver {
 		this.controlSendQueue = job.catch(() => {});
 		return job;
 	}
-
-	// The room page still passes this callback to openRttEcho, which only uses the receipt channel.
-	sendRelayReceipt(_totals: Record<string, number>): void {}
 
 	private async sendControlFeedback(
 		primaryDc: RTCDataChannel,

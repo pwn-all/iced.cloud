@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { AsyncTransferSession } from '@lib/crypto/cryptoWorkerClient';
-import { decodeRxReceipt, FRAME_FILE_CHUNK, FRAME_WIRE_OVERHEAD_BYTES as overhead, openRttEcho } from './protocolFrames';
+import { decodeRxReceipt, FRAME_FILE_CHUNK, FRAME_WIRE_OVERHEAD_BYTES as overhead, openReceipts } from './protocolFrames';
 import { HostFileSender, ReceiverFileSaver } from './transferEngine';
 
 const MIB = 1024 * 1024;
@@ -97,7 +97,7 @@ async function transfer({ route, stallMs = 0, deadLanes = [], receipts = true }:
 	});
 	const hostProbe = channel(() => {});
 	const probe = channel((data) => setTimeout(() => hostProbe.onmessage?.({ data } as unknown as MessageEvent), rttMs / 2));
-	const echo = openRttEcho({ createDataChannel: () => probe } as unknown as RTCPeerConnection);
+	const echo = openReceipts({ createDataChannel: () => probe } as unknown as RTCPeerConnection);
 
 	let duplicateBytes = 0;
 	const seen = new Set<number>();
@@ -151,7 +151,7 @@ async function transfer({ route, stallMs = 0, deadLanes = [], receipts = true }:
 	let done = 0;
 	const sending = sender.sendFiles(pc, lane(0, false), crypto,
 		[{ fileId: 1, relativePath: 'big.bin', file, size: SIZE, mimeType: '' }], () => {}, {
-			dedicatedControlLane: true, rttChannel: hostProbe,
+			dedicatedControlLane: true, receiptChannel: hostProbe,
 			onRequestLaneReplacement: (id) => {
 				replaced.push(id);
 				replaceLane(id);
@@ -172,7 +172,7 @@ it('sends receipts on arrival despite a late timer and flushes the last frame on
 		readyState: 'open', bufferedAmount: 0,
 		send: (data: ArrayBuffer) => totals.push(decodeRxReceipt(data)!.get(1)!)
 	};
-	const echo = openRttEcho({ createDataChannel: () => channel } as unknown as RTCPeerConnection);
+	const echo = openReceipts({ createDataChannel: () => channel } as unknown as RTCPeerConnection);
 	echo.noteLaneBytes(1, 100);
 	echo.noteLaneBytes(1, 100);
 	const clock = vi.spyOn(performance, 'now').mockReturnValue(10);

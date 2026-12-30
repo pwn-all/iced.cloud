@@ -1,7 +1,7 @@
 import { afterEach, expect, it, vi } from 'vitest';
 import {
 	clearPendingHostRoom, collectDroppedFiles, collectFileList, computeFilePrefixSha256,
-	decodeRxReceipt, getPendingHostRoom, getSessionHostRoomMeta, openRttEcho, setPendingHostRoom
+	decodeRxReceipt, getPendingHostRoom, getSessionHostRoomMeta, openReceipts, setPendingHostRoom
 } from './protocolFrames';
 
 afterEach(() => {
@@ -71,7 +71,7 @@ it('coalesces lane receipts, retires reset totals and excludes invalid lanes', (
 	vi.useFakeTimers();
 	const send = vi.fn();
 	const channel = { readyState: 'open', send, bufferedAmount: 0 };
-	const echo = openRttEcho({ createDataChannel: () => channel } as unknown as RTCPeerConnection);
+	const echo = openReceipts({ createDataChannel: () => channel } as unknown as RTCPeerConnection);
 	echo.noteLaneBytes(0, 100);
 	echo.noteLaneBytes(256, 200);
 	echo.noteLaneBytes(1, 10);

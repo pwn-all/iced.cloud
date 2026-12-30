@@ -268,30 +268,26 @@ export interface ResumeCheckpoint {
 	totalBytes: number;
 }
 
-const RTT_CHANNEL_ID = 77;
+const RECEIPT_CHANNEL_ID = 77;
 const RX_RECEIPT_MAGIC = 0x69637278; // 'icrx'
 const RX_RECEIPT_INTERVAL_MS = 5;
 
 /**
- * The receiver reports how many
- * wire bytes each bulk lane has delivered to the page, before decryption.
+ * The receiver reports how many wire bytes each bulk lane has delivered to the page, before decryption.
  * The sender maps these counts onto its own per-lane send order, so its
  * rate controller sees deliveries within one path RTT instead of after the
  * receiver's crypto and feedback pipeline. It also does not repeat what the
  * page already holds while the disk is busy. Authenticated feedback still
  * decides credit and completion.
  */
-export interface RttEcho {
+export interface Receipts {
 	channel: RTCDataChannel | null;
 	noteLaneBytes(laneId: number, bytes: number): void;
 	resetLane(laneId: number): void;
 }
 
-export function openRttEcho(
-	pc: RTCPeerConnection,
-	_unused?: (totals: Record<string, number>) => void
-): RttEcho {
-	const channel = openRttChannel(pc);
+export function openReceipts(pc: RTCPeerConnection): Receipts {
+	const channel = openReceiptChannel(pc);
 	const totals = new Map<number, number>();
 	let timer: UnthrottledTimerHandle | null = null;
 	let lastSent = -Infinity;
@@ -350,10 +346,10 @@ export function decodeRxReceipt(data: unknown): Map<number, number> | null {
 	return out;
 }
 
-export function openRttChannel(pc: RTCPeerConnection, _echo?: false): RTCDataChannel | null {
+export function openReceiptChannel(pc: RTCPeerConnection): RTCDataChannel | null {
 	try {
-		const ch = pc.createDataChannel('iced-rtt', {
-			negotiated: true, id: RTT_CHANNEL_ID, ordered: false, maxRetransmits: 0
+		const ch = pc.createDataChannel('iced-receipts', {
+			negotiated: true, id: RECEIPT_CHANNEL_ID, ordered: false, maxRetransmits: 0
 		});
 		ch.binaryType = 'arraybuffer';
 		return ch;
@@ -363,8 +359,8 @@ export function openRttChannel(pc: RTCPeerConnection, _echo?: false): RTCDataCha
 }
 
 export interface HostSendOptions {
-	/** Bulk receipt channel on the control connection (see `openRttChannel`). */
-	rttChannel?: RTCDataChannel | null;
+	/** Bulk receipt channel on the control connection (see `openReceiptChannel`). */
+	receiptChannel?: RTCDataChannel | null;
 	/** Fresh 256-bit resume ticket delivered inside the PQ-encrypted DataChannel. */
 	resumeTicket?: string;
 	/** Room ID that a receiver needs to come back with this ticket. */

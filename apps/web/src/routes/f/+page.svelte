@@ -63,9 +63,9 @@
 		getSessionHostRoomMeta,
 		HostFileSender,
 		isMobileDevice,
-		openRttChannel,
-		openRttEcho,
-		type RttEcho,
+		openReceiptChannel,
+		openReceipts,
+		type Receipts,
 		ReceiverFileSaver,
 		warmOpfsSupport,
 		setPendingHostRoom,
@@ -269,7 +269,7 @@
 	let receiverWs: WebSocket | null = null;
 	let receiverPingTimer: UnthrottledTimerHandle | null = null;
 	let receiverPc: RTCPeerConnection | null = null;
-	let receiverRttEcho: RttEcho | null = null;
+	let receiverReceipts: Receipts | null = null;
 	let receiverPrimaryDc: RTCDataChannel | null = null;
 	let receiverRelay: {
 		lanes: RelayLanes;
@@ -2097,7 +2097,7 @@
 			dc = pc.createDataChannel('iced-pq-transfer', { ordered: true });
 			dc.binaryType = 'arraybuffer';
 			hostDcs.set(peerId, dc);
-			const rttDc = openRttChannel(pc, false);
+			const receiptDc = openReceiptChannel(pc);
 
 			hostSenders.set(peerId, sender);
 
@@ -2247,7 +2247,7 @@
 							rejectResume,
 							createSha256: () => crypto.createSha256(),
 							dedicatedControlLane: useDedicatedControlPlane,
-							rttChannel: rttDc,
+							receiptChannel: receiptDc,
 							onRequestLaneReplacement: (laneId): boolean => {
 								if (
 									laneId <= 0 || hostControlState(pc) !== 'ready' || openingLanes.has(laneId) ||
@@ -3321,7 +3321,7 @@
 				}
 				acceptedLaneDc = true;
 				laneDc.binaryType = 'arraybuffer';
-				receiverRttEcho?.resetLane(laneId);
+				receiverReceipts?.resetLane(laneId);
 				laneDc.onopen = () => {
 					if (myGen !== receiverSessionGen) return;
 					mySaver.setActiveLaneCount(1 + receiverLanePcs.size);
@@ -3379,7 +3379,7 @@
 					) {
 						return;
 					}
-					if (msgEv.data instanceof ArrayBuffer) receiverRttEcho?.noteLaneBytes(laneId, msgEv.data.byteLength);
+					if (msgEv.data instanceof ArrayBuffer) receiverReceipts?.noteLaneBytes(laneId, msgEv.data.byteLength);
 					dispatchLaneMsg(msgEv.data);
 				};
 			};
@@ -3449,7 +3449,7 @@
 		const rtcCfg = buildRtcConfiguration(allIceServers, receiverTurnAvailable, includeTcpTurn);
 		const pc = new RTCPeerConnection(rtcCfg);
 		receiverPc = pc;
-		receiverRttEcho = openRttEcho(pc);
+		receiverReceipts = openReceipts(pc);
 		pc.addEventListener('icecandidateerror', (ev) => {
 			if (receiverPc !== pc) return;
 			const errEv = ev as RTCPeerConnectionIceErrorEvent;
