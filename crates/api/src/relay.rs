@@ -713,10 +713,10 @@ async fn forward(
                     peer_pong.notify_one();
                     continue;
                 }
-                Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
+                // With text a host opens the window of its own connection before the click
+                Some(Ok(Message::Ping(_) | Message::Pong(_) | Message::Text(_))) => continue,
                 Some(Ok(Message::Close(_))) | None => break "closed",
                 Some(Err(_)) => break "read_error",
-                Some(Ok(Message::Text(_))) => break "unexpected_frame",
             }
         };
         let bytes = if let Message::Binary(data) = &msg {
@@ -1013,6 +1013,30 @@ mod tests {
         let files = futures_util::stream::iter([Ok(Message::Binary(Default::default()))]);
         let steps = warm_up_steps(ms(1000), ms(0), files.chain(idle())).await;
         assert!(steps.iter().sum::<usize>() < 15);
+    }
+
+    #[tokio::test]
+    async fn text_goes_nowhere_and_does_not_make_a_pair_a_used_one() {
+        let text = || Ok(Message::Text("-".into()));
+        let mut sent = Vec::new();
+        let used = flow(Instant::now(), 0);
+        let host = futures_util::stream::iter([text(), text()]);
+        assert_eq!(forward(host, &mut sent, &used, None).await, "closed");
+        assert_eq!(used.last.load(Ordering::Relaxed), 0);
+
+        let from_host = [text(), Ok(Message::Binary(Default::default())), text()];
+        sent.clear();
+        forward(
+            futures_util::stream::iter(from_host),
+            &mut sent,
+            &used,
+            None,
+        )
+        .await;
+        assert!(matches!(
+            sent.as_slice(),
+            [Message::Binary(_), Message::Close(_)]
+        ));
     }
 
     #[test]

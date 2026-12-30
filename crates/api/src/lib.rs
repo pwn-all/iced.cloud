@@ -1202,7 +1202,7 @@ mod tests {
             .await
             .unwrap();
         peer.read_exact(&mut [0; 5]).await.unwrap();
-        send_text(&mut peer, serde_json::json!({})).await;
+        drop(peer);
         tokio::time::timeout(Duration::from_secs(2), host.read_to_end(&mut Vec::new()))
             .await
             .unwrap()
@@ -1211,7 +1211,7 @@ mod tests {
         assert!(body.contains("iced_relay_open_pairs 0\n"));
         assert!(body.contains("iced_relay_forwarded_bytes_total 3\n"));
         assert!(body.contains("iced_relay_refusals_total{reason=\"bad_ticket\"} 1\n"));
-        assert!(body.contains("iced_relay_ended_pairs_total{cause=\"unexpected_frame\"} 1\n"));
+        assert!(body.contains("iced_relay_ended_pairs_total{cause=\"read_error\"} 1\n"));
         assert!(
             !body.contains(&ticket) && !body.contains(&room.room_id) && !body.contains(WS_CLIENT)
         );

@@ -101,7 +101,6 @@ impl AppMetrics {
                     "idle",
                     "replaced",
                     "busy",
-                    "unexpected_frame",
                     "read_error",
                     "write_error",
                     "write_timeout",
