@@ -1041,6 +1041,7 @@ fn combine_verdicts(a: ReputationVerdict, b: ReputationVerdict) -> ReputationVer
 
 #[cfg(test)]
 mod tests {
+    mod remote;
     use super::*;
     use iced_common::SecretString;
     use iced_core::SystemClock;
