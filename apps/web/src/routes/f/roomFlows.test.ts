@@ -7,7 +7,7 @@ import {
 	ADMISSION, FILE_SIZE, HOST, FakeChannel, FakePeerConnection, FakeSocket,
 	alertText, atForm, authenticate, button, chunkFrame, click, confirmed, connect, control, crypto,
 	encodeFrame, engine, fetchMock, handshake, hello, interrupted, join, joined, json, lastRoom, lastSocket,
-	leaveRoom, manifestFrame, open, openHost, overRelay, receiving, reloadHost, sending, settle, submitPin,
+	leaveRoom, manifestFrame, open, openHost, receiving, reloadHost, sending, settle, submitPin,
 	submitResume, text
 } from './roomHelpers';
 
@@ -367,16 +367,6 @@ function acceptChannel(pc: FakePeerConnection, label: string) {
 	return channel;
 }
 
-async function pairRelay(dc: FakeChannel, incarnation: number) {
-	const ticket = incarnation.toString(16).padStart(64, '0');
-	await dc.receive(control({ type: 'relay_offer', lane: 1, incarnation, ticket }));
-	const relay = FakeSocket.relays.at(-1)!;
-	relay.open();
-	expect(relay.sent).toEqual([{ role: 'peer', ticket }]);
-	await relay.receive({ paired: true });
-	return relay;
-}
-
 describe('receiver bulk lanes', () => {
 	const complete = () => encodeFrame(FRAME_FILE_COMPLETE, new Uint8Array(), 1);
 	const invalid = () => encodeFrame(FRAME_FILE_CHUNK, new Uint8Array(4), 9, 0);
@@ -396,35 +386,10 @@ describe('receiver bulk lanes', () => {
 		expect(pc.connectionState).toBe('closed');
 	});
 
-	it('finishes over a replacement relay and ignores frames from the displaced WebRTC and relay lanes', async () => {
+	it('aborts on an unknown file on an active WebRTC lane', async () => {
 		const { ws, dc } = await receiving();
 		await ws.receive(offer(1));
-		const pc = lastRoom();
-		const lane = acceptChannel(pc, 'iced-pq-lane-1');
-		const first = await pairRelay(dc, 2);
-		expect(pc.connectionState).toBe('closed');
-		const second = await pairRelay(dc, 3);
-		expect(first.readyState).toBe(FakeSocket.CLOSED);
-		await lane.receive(invalid());
-		overRelay(first, invalid());
-		await dc.receive(complete());
-		expect(dc.log()).not.toContain('transfer_complete_ack');
-		overRelay(second, chunkFrame(1, true));
-		await settle();
-		expect(dc.log()).toContain('transfer_complete_ack');
-		expect(text()).toContain('Files 1/1');
-		expect(second.readyState).toBe(FakeSocket.CLOSED);
-	});
-
-	it.each(['WebRTC', 'relay'])('aborts on an unknown file on the active %s lane', async (transport) => {
-		const { ws, dc } = await receiving();
-		if (transport === 'relay') {
-			overRelay(await pairRelay(dc, 1), invalid());
-			await settle();
-		} else {
-			await ws.receive(offer(1));
-			await acceptChannel(lastRoom(), 'iced-pq-lane-1').receive(invalid());
-		}
+		await acceptChannel(lastRoom(), 'iced-pq-lane-1').receive(invalid());
 		expect(alertText()).toContain('Unknown file_id 9');
 		expect(atForm()).toBe(true);
 		expect(dc.readyState).toBe('closed');
@@ -433,9 +398,6 @@ describe('receiver bulk lanes', () => {
 
 	it('keeps the primary usable as individual bulk channels close', async () => {
 		const { ws, dc } = await receiving();
-		const relay = await pairRelay(dc, 1);
-		relay.close();
-		await settle();
 		await ws.receive(offer(1, 2));
 		const pc = lastRoom();
 		acceptChannel(pc, 'iced-pq-lane-1').close();

@@ -1,3 +1,4 @@
+import { Blob as NodeBlob } from 'node:buffer';
 import { mount, tick, unmount } from 'svelte';
 import { afterEach, beforeEach, expect, vi } from 'vitest';
 import type { AsyncTransferSession } from '@lib/crypto/cryptoWorkerClient';
@@ -40,8 +41,7 @@ export class FakeSocket extends EventTarget {
 		super();
 		(url.endsWith('/relay') ? FakeSocket.relays : FakeSocket.all).push(this);
 	}
-	/** Names of the control messages and manifests sent through a relay socket. */
-	frames: string[] = [];
+	data: { at: number; bytes: Uint8Array }[] = [];
 	controls: Array<Record<string, unknown>> = [];
 	send(data: string | Uint8Array) {
 		if (this.readyState === 0) throw new Error('Socket is not open.');
@@ -51,7 +51,7 @@ export class FakeSocket extends EventTarget {
 			const { header, plaintext } = decodeFrame(data);
 			const body = header.frame_type === FRAME_CONTROL ? JSON.parse(new TextDecoder().decode(plaintext)) : null;
 			if (body) this.controls.push(body);
-			this.frames.push(header.frame_type === FRAME_MANIFEST ? 'manifest' : body?.type ?? 'data');
+			else this.data.push({ at: header.chunk_index, bytes: plaintext });
 			return;
 		}
 		const message = JSON.parse(data);
@@ -171,6 +171,7 @@ export class FakePeerConnection extends EventTarget {
 	async setRemoteDescription(d: { type: string; sdp: string }) {
 		this.remoteDescription = d;
 		this.signalingState = d.type === 'answer' ? 'stable' : 'have-remote-offer';
+		this.dispatchEvent(new Event('signalingstatechange'));
 	}
 	readonly candidates: RTCIceCandidateInit[] = [];
 	async addIceCandidate(candidate: RTCIceCandidateInit) {
@@ -194,14 +195,16 @@ export class FakePeerConnection extends EventTarget {
 
 /** Test framing: [type, flags, file, chunk] followed by the plaintext. */
 export function encodeFrame(type: number, plaintext: Uint8Array, file = 0, chunk = 0, flags = FLAG_FINAL_CHUNK) {
-	const wire = new Uint8Array(4 + plaintext.byteLength);
-	wire.set([type, flags, file, chunk]);
-	wire.set(plaintext, 4);
+	const wire = new Uint8Array(11 + plaintext.byteLength);
+	wire.set([type, flags, file]);
+	new DataView(wire.buffer).setBigUint64(3, BigInt(chunk));
+	wire.set(plaintext, 11);
 	return wire;
 }
 function decodeFrame(wire: Uint8Array) {
-	const [frame_type, flags, file_id, chunk_index] = wire;
-	return { header: { frame_type, flags, file_id, chunk_index, seq: 0 }, plaintext: wire.slice(4) };
+	const [frame_type, flags, file_id] = wire;
+	const chunk_index = Number(new DataView(wire.buffer, wire.byteOffset).getBigUint64(3));
+	return { header: { frame_type, flags, file_id, chunk_index, seq: 0 }, plaintext: wire.slice(11) };
 }
 export const control = (body: object) => encodeFrame(FRAME_CONTROL, new TextEncoder().encode(JSON.stringify(body)));
 
@@ -391,10 +394,11 @@ export const ADMISSION = {
 	host_peer_id: HOST.hostPeerId, hosted_relay: false, ice_servers: [{ urls: 'stun:stun.example' }]
 };
 export const FILE_SIZE = 2 * CHUNK_PAYLOAD_BYTES;
-export const manifestFrame = (size = FILE_SIZE, name = 'a.bin') => encodeFrame(FRAME_MANIFEST, new TextEncoder().encode(JSON.stringify({
+export const manifestFrame = (size = FILE_SIZE, name = 'a.bin') => encodeFrame(FRAME_MANIFEST, manifestBytes(size, name));
+export const manifestBytes = (size = FILE_SIZE, name = 'a.bin') => new TextEncoder().encode(JSON.stringify({
 	protocol_version: 1, total_files: 1, total_bytes: size,
 	entries: [{ file_id: 1, relative_path: name, size, mime_type: null, sha256_hex: null }]
-})));
+}));
 export const chunkFrame = (index: number, last = false) =>
 	encodeFrame(FRAME_FILE_CHUNK, new Uint8Array(CHUNK_PAYLOAD_BYTES), 1, index, last ? FLAG_FINAL_CHUNK : 0);
 export const TICKET = 't'.repeat(43);
@@ -465,6 +469,49 @@ export async function interrupted() {
 	return { ws, dc };
 }
 
-export const overRelay = (relay: FakeSocket, ...frames: Uint8Array[]) => {
-	for (const frame of frames) relay.dispatchEvent(new MessageEvent('message', { data: frame.slice().buffer }));
-};
+export async function pair(lane: FakeSocket, rtt_ms = [5, 95]) {
+	lane.open();
+	await lane.receive({ paired: true, n: lane.sent[0].n, rtt_ms });
+	return lane;
+}
+
+export async function relayHost(count = 1, distances = [5, 95], size = 1024) {
+	// jsdom blobs lack arrayBuffer. Allocate only the slices actually read.
+	vi.stubGlobal('Blob', NodeBlob);
+	const file = Object.assign(source(''), {
+		slice: (from: number, to: number) => new Blob([new Uint8Array(to - from)])
+	});
+	const ws = await openHost({ files: [{ ...HOST.files[0], file, size }] });
+	await authenticate(ws);
+	const lanes = FakeSocket.relays;
+	for (let i = 0; i < count; i++) await pair(lanes[i], distances);
+	return { ws, lanes, lane: lanes[0] };
+}
+
+export async function relayReceiver() {
+	fetchMock.mockImplementation(async () => json({ ...ADMISSION, hosted_relay: true }));
+	await open();
+	await submitPin();
+	const ws = await handshake();
+	const lane = await pair(FakeSocket.relays[0]);
+	return { ws, lane };
+}
+
+export async function overRelay(lane: FakeSocket, ...frames: (Uint8Array | object)[]) {
+	for (const frame of frames) {
+		const wire = frame instanceof Uint8Array ? frame
+			: encodeFrame(FRAME_CONTROL, new TextEncoder().encode(JSON.stringify(frame)), 0, 0, 0);
+		lane.dispatchEvent(new MessageEvent('message', { data: wire.slice().buffer }));
+	}
+	await settle();
+}
+
+export const streamFrame = (at: number, bytes: Uint8Array) => encodeFrame(FRAME_FILE_CHUNK, bytes, 0, at, 0);
+
+export function streamBytes() {
+	const list = manifestBytes(1024);
+	const bytes = new Uint8Array(4 + list.length + 1024);
+	new DataView(bytes.buffer).setUint32(0, list.length);
+	bytes.set(list, 4);
+	return bytes;
+}

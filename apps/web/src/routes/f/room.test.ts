@@ -9,15 +9,14 @@ import {
 	FRAME_MANIFEST,
 	HostFileSender,
 	ReceiverFileSaver,
-	setPendingHostRoom,
-	type PendingHostRoomHandoff
+	setPendingHostRoom
 } from '@lib/webrtc/transferEngine';
 import {
 	crypto, FakeSocket, FakeChannel, FakePeerConnection, encodeFrame, control, openLaneFrame, engine,
 	settle, text, source, HOST, open, openHost, joined, hello, confirmed, authenticate, button, click,
 	reloadHost, submitResume, json, fetchMock, leaveRoom, sending, ADMISSION, FILE_SIZE, manifestFrame,
 	chunkFrame, TICKET, lastSocket, lastRoom, alertText, atForm, submitPin, handshake, connect, join,
-	receiving, interrupted, overRelay
+	receiving, interrupted, manifestBytes, pair, relayHost, relayReceiver, overRelay, streamFrame, streamBytes
 } from './roomHelpers';
 
 describe('backend of a room', () => {
@@ -705,385 +704,147 @@ describe('receiver during a transfer', () => {
 	});
 });
 
-describe('host bulk lanes', () => {
-	/** A large transfer over the relay, with a control lane and two bulk lanes. */
-	async function relayTransfer({ refused = 0 } = {}) {
-		const ws = await openHost({ files: [{ ...HOST.files[0], size: 64 * 1024 * 1024 }] });
-		await authenticate(ws);
-		const l0 = FakeSocket.relays[0];
-		l0.open();
-		await l0.receive({ paired: true, rtt_ms: [119, 205] });
+describe('host choosing the relay', () => {
+	const MiB = 1024 * 1024;
+	const near = [100, 110];
+
+	async function offer(size = 1024, count = 1) {
+		const host = await relayHost(count, near, size);
 		await click('Send files');
-		const relays = FakeSocket.relays.slice(1);
-		for (const [i, relay] of relays.entries()) {
-			relay.open();
-			await relay.receive(i < relays.length - refused ? { paired: true } : { error: 'relay_busy' });
-		}
-		return { ws, l0, relays, offers: () => l0.controls.filter((m) => m.type === 'relay_offer') };
+		expect(host.ws.last('rtc_offer')).toBeDefined();
+		expect(host.lane.data).toHaveLength(0);
+		return { ...host, pc: FakePeerConnection.rooms[0] };
 	}
 
-	it.each([[64 * 1024 * 1024, 3], [1024, 1]])('opens the relay sockets of a %i byte transfer before the route is known', async (size, sockets) => {
-		const ws = await openHost({ files: [{ ...HOST.files[0], size }] });
-		await authenticate(ws);
-		await click('Send files');
-		expect(lastRoom().main.readyState).not.toBe('open');
-		expect(FakeSocket.relays).toHaveLength(sockets);
-		// Unused ones close by themselves, the control channel after a second try.
-		await vi.advanceTimersByTimeAsync(21_000);
-		expect(FakeSocket.relays.filter((socket) => socket.readyState !== FakeSocket.CLOSED)).toHaveLength(0);
-	});
-
-	it('replaces a closed relay lane while its sibling keeps carrying data', async () => {
-		const { l0, relays, offers } = await relayTransfer();
-		const first = offers().find((offer) => offer.lane === 2)!;
-		relays[1].close();
-		await settle();
-		expect(offers()).toHaveLength(3);
-		expect(offers().at(-1)).toMatchObject({ lane: 2, incarnation: Number(first.incarnation) + 1 });
-		const replacement = FakeSocket.relays.at(-1)!;
-		replacement.open();
-		await replacement.receive({ paired: true });
-		replacement.close();
-		await settle();
-		expect(offers()).toHaveLength(3);
-		await vi.advanceTimersByTimeAsync(8_000);
-		expect(offers()).toHaveLength(4);
-		expect(relays[0].readyState).toBe(FakeSocket.OPEN);
-
-		const late = FakeSocket.relays.at(-1)!;
-		vi.spyOn(relays[0], 'send').mockImplementation(() => {});
-		vi.spyOn(l0, 'send').mockImplementation(() => {});
-		overRelay(l0, control({ type: 'manifest_ready', relay_ws: 1 }));
-		await settle();
-		overRelay(l0, control({ type: 'file_complete_ack', file_id: 1 }),
-			control({ type: 'transfer_complete_ack', files: 1, bytes: 64 * 1024 * 1024 }));
-		await vi.advanceTimersByTimeAsync(1_000);
-		expect(text()).toContain('100.0%');
-		late.open();
-		await late.receive({ paired: true });
-		expect(late.readyState).toBe(FakeSocket.CLOSED);
-	});
-
-	it('asks for a lost relay lane until it is back', async () => {
-		const { l0, relays, offers } = await relayTransfer();
-		const asked = offers().length;
-		relays[1].close();
-		await settle();
-		FakeSocket.relays.at(-1)!.dispatchEvent(new Event('error'));
-		await vi.advanceTimersByTimeAsync(2_999);
-		expect(offers()).toHaveLength(asked + 1);
-		await vi.advanceTimersByTimeAsync(1);
-		expect(offers()).toHaveLength(asked + 2);
-		const back = FakeSocket.relays.at(-1)!;
-		back.open();
-		await back.receive({ paired: true });
-		await vi.advanceTimersByTimeAsync(10_000);
-		expect(offers()).toHaveLength(asked + 2);
-		expect(back.readyState).toBe(FakeSocket.OPEN);
-		expect(l0.readyState).toBe(FakeSocket.OPEN);
-	});
-
-	it('does not ask more and more often while the server has no place for the lanes', async () => {
-		const { relays, offers } = await relayTransfer();
-		const wait = async (seconds: number) => {
-			const before = offers().length;
-			for (let t = 0; t < seconds; t++) {
-				for (const relay of FakeSocket.relays.slice(1)) relay.close();
-				await vi.advanceTimersByTimeAsync(1_000);
-			}
-			return offers().length - before;
-		};
-		for (const relay of relays) relay.close();
-		await wait(120);
-		// Every three seconds for the first lane, every half a minute for the second.
-		expect(await wait(60)).toBeLessThan(25);
-	});
-
-	it('keeps its lanes when the receiver has lost the server and could not answer an offer', async () => {
-		const send = vi.spyOn(HostFileSender.prototype, 'sendFiles');
-		const ws = await openHost({ files: [{ ...HOST.files[0], size: 64 * 1024 * 1024 }], hostedRelay: false });
-		await authenticate(ws);
-		await click('Send files');
-		const dc = lastRoom().main;
-		dc.open();
-		await settle();
-		const lanes = () => ws.sent.filter((m) => m.type === 'rtc_offer' && m.lane_id).length;
-		await vi.advanceTimersByTimeAsync(500);
-		const offered = lanes();
-		expect(offered).toBeGreaterThan(0);
-		await ws.receive({ type: 'peer_disconnected', peer_id: 'p1' });
-		const replace = send.mock.calls[0][5]!.onRequestLaneReplacement!;
-		await vi.advanceTimersByTimeAsync(20_000);
-		expect(replace(1, 'direct_recycle')).toBe(false);
-		await settle();
-		expect(lanes()).toBe(offered);
-	});
-
-	it('lets a lane finish pairing before it asks for another one', async () => {
-		const send = vi.spyOn(HostFileSender.prototype, 'sendFiles');
-		const { ws, relays, offers } = await relayTransfer();
-		const replace = send.mock.calls[0][5]!.onRequestLaneReplacement!;
-		for (const relay of relays) relay.close();
-		await settle();
-		const asked = offers().length;
-		await vi.advanceTimersByTimeAsync(3_000);
-		expect(replace(1, 'all_bulk_lanes_lost')).toBe(false);
-		await settle();
-		expect(offers()).toHaveLength(asked);
-		expect(ws.sent.filter((m) => m.type === 'rtc_offer' && m.lane_id)).toEqual([]);
-	});
-
-	it.each([[1, [1, 2, 2]], [2, [1, 2, 1, 2]]])('asks again for %i relay lanes that did not open at the start', async (refused, lanes) => {
-		const { ws, offers } = await relayTransfer({ refused });
-		expect(offers().map((offer) => offer.lane)).toEqual([1, 2]);
-		await vi.advanceTimersByTimeAsync(3_000);
-		expect(offers().map((offer) => offer.lane)).toEqual(lanes);
-		expect(ws.sent.filter((m) => m.type === 'rtc_offer' && m.lane_id)).toEqual([]);
-	});
-});
-
-describe('control lane over the relay', () => {
-	const relaySocket = () => FakeSocket.relays[0];
-	const route = (seconds: number) => async () => new Map<string, object>([
-		['t', { type: 'transport', selectedCandidatePairId: 'p' }],
-		['p', { id: 'p', type: 'candidate-pair', state: 'succeeded', currentRoundTripTime: seconds, localCandidateId: 'l', remoteCandidateId: 'r' }],
-		['l', { candidateType: 'srflx', protocol: 'udp' }], ['r', { candidateType: 'srflx' }]
-	]);
-
-	async function approved(seconds: number, size = 4) {
-		const ws = await openHost({ files: [{ ...HOST.files[0], size }], iceServers: [{ urls: 'turns:turn.example?transport=tcp', username: 'u', credential: 'c' }] });
-		await authenticate(ws);
-		await click('Send files');
-		const pc = lastRoom();
-		Object.assign(pc, { getStats: route(seconds) });
-		relaySocket().open();
-		await settle();
-		return { ws, pc, relay: relaySocket() };
-	}
-	async function connected(pc: FakePeerConnection) {
-		// DTLS is still under way at this point.
-		Object.assign(pc, { iceConnectionState: 'connected', connectionState: 'connecting' });
+	async function connected(pc: FakePeerConnection, ...ms: number[]) {
+		pc.getStats = async () => new Map<string, object>([
+			['t', { type: 'transport', selectedCandidatePairId: 'p' }],
+			['p', { id: 'p', type: 'candidate-pair', state: 'succeeded', currentRoundTripTime: (ms.length > 1 ? ms.shift()! : ms[0]) / 1000, localCandidateId: 'l', remoteCandidateId: 'r' }],
+			['l', { candidateType: 'srflx', protocol: 'udp' }], ['r', { candidateType: 'srflx' }]
+		]);
+		pc.iceConnectionState = 'connected';
 		pc.oniceconnectionstatechange!();
 		await settle();
 	}
-	async function lose(pc: FakePeerConnection) {
-		pc.connectionState = 'failed';
-		pc.onconnectionstatechange?.();
-		await settle();
-	}
 
-	it('starts as soon as the route turns out to be long, and outlives the WebRTC connection', async () => {
-		const { pc, relay } = await approved(0.2);
-		await relay.receive({ paired: true });
-		expect(relay.frames).toEqual([]);
-		await connected(pc);
-		expect(relay.frames).toEqual(['resume_ticket', 'manifest', 'data', 'data']);
-		pc.main.open();
-		await lose(pc);
-		expect(pc.main.frames).toEqual([]);
-		expect(relay.readyState).toBe(FakeSocket.OPEN);
-		expect(text()).toContain('WebSocket');
-		await vi.advanceTimersByTimeAsync(25_000);
-		expect(relay.frames.at(-1)).toBe('keepalive');
-		const relayed = (body: object) => relay.dispatchEvent(new MessageEvent('message', { data: control(body).slice().buffer }));
-		relayed({ type: 'manifest_ready' });
-		relayed({ type: 'transfer_complete_ack', files: 1, bytes: 4 });
-		await vi.advanceTimersByTimeAsync(1_000);
-		expect(text()).toContain('100.0%');
-		// A finished transfer must not hold its place on the relay while the tab stays open.
-		expect(relay.readyState).toBe(FakeSocket.OPEN);
-		await vi.advanceTimersByTimeAsync(1_000);
-		expect(relay.readyState).toBe(FakeSocket.CLOSED);
-		expect(text()).toContain('100.0%');
+	it('approves distant peers and sends one stream across all three waiting lanes without an offer', async () => {
+		const { ws, lanes } = await relayHost(3, [86, 119], MiB);
+		for (const lane of lanes) {
+			expect(lane.sent[0]).toMatchObject({ role: 'host', early: true });
+			expect(lane.data).toHaveLength(0);
+			expect(lane.controls).toHaveLength(0);
+		}
+		await click('Send files');
+		expect(ws.types().at(-1)).toBe('host_approve_peer');
+		expect(ws.types()).not.toContain('rtc_offer');
+		expect(lanes).toHaveLength(3);
+		for (const lane of lanes) expect(lane.data.length).toBeGreaterThan(0);
+		const frames = lanes.flatMap((l) => l.data).sort((a, b) => a.at - b.at);
+		let at = 0;
+		for (const frame of frames) {
+			expect(frame.at).toBe(at);
+			at += frame.bytes.length;
+		}
+		expect(at).toBe(4 + new DataView(frames[0].bytes.buffer).getUint32(0) + MiB);
 	});
 
-	it('moves a large transfer to the relay, but only once the route is known to be long', async () => {
-		const { ws, pc, relay } = await approved(0.2, 64 * 1024 * 1024);
-		await relay.receive({ paired: true });
-		await ws.receive({ type: 'rtc_answer', from_peer_id: 'p1', sdp: 'v=0', attempt_id: 1, lane_id: 0 });
-		pc.dispatchEvent(new Event('signalingstatechange'));
-		await vi.advanceTimersByTimeAsync(1_000);
-		expect(relay.frames).toEqual([]);
-		await connected(pc);
-		await vi.advanceTimersByTimeAsync(120);
-		expect(relay.frames).toEqual(expect.arrayContaining(['manifest', 'relay_offer']));
-		pc.main.open();
-		await settle();
-		expect(pc.main.log()).toEqual([]);
-	});
-
-	it.each([[1_000, true], [3_000, false]])('waits a moment for the relay when a long direct route is ready first, paired after %i ms', async (after, relayed) => {
-		const { pc, relay } = await approved(0.2, 64 * 1024 * 1024);
-		await connected(pc);
-		pc.main.open();
-		await vi.advanceTimersByTimeAsync(after);
-		await relay.receive({ paired: true });
-		await vi.advanceTimersByTimeAsync(3_000);
-		expect(relay.frames.includes('manifest')).toBe(relayed);
-		expect(pc.main.log().includes('manifest')).toBe(!relayed);
-	});
-
-	it('does not send a large transfer between neighbours through the server after one slow answer', async () => {
-		const { pc, relay } = await approved(0.2, 64 * 1024 * 1024);
-		await relay.receive({ paired: true });
-		await connected(pc);
-		pc.main.open();
-		await settle();
-		Object.assign(pc, { getStats: route(0.004) });
-		await vi.advanceTimersByTimeAsync(60);
-		Object.assign(pc, { getStats: route(0.2) });
-		await vi.advanceTimersByTimeAsync(200);
-		expect(pc.main.log()).toContain('manifest');
-		expect(pc.main.log()).not.toContain('relay_offer');
-	});
-
-	it('leaves a short route to WebRTC', async () => {
-		const { pc, relay } = await approved(0.02);
-		await relay.receive({ paired: true });
-		await connected(pc);
-		expect(relay.frames).toEqual([]);
+	it('keeps nearby peers on the direct channel and releases every lane', async () => {
+		const { pc, lanes } = await offer(1024, 3);
 		pc.main.open();
 		await settle();
 		expect(pc.main.log()).toContain('manifest');
-		expect(relay.readyState).toBe(FakeSocket.CLOSED);
+		expect(lanes.every((l) => !l.data.length && !l.controls.length && l.readyState === 3)).toBe(true);
+		await vi.advanceTimersByTimeAsync(15000);
+		expect(lanes).toHaveLength(3);
 	});
 
-	/** The receiver stands at the relay while the host compares the code. */
-	async function waitingReceiver(far: number | number[] | undefined, size: number | PendingHostRoomHandoff['files'] = 4) {
-		const rtt_ms = typeof far === 'number' ? [4, 4 + far] : far;
-		const ws = await openHost({ files: typeof size === 'number' ? [{ ...HOST.files[0], size }] : size });
-		await authenticate(ws);
-		const relay = relaySocket();
-		relay.open();
-		expect(relay.sent[0]).toMatchObject({ role: 'host', ticket: expect.stringContaining('relay-control:1'), early: true });
-		await relay.receive({ paired: true, rtt_ms });
-		await vi.advanceTimersByTimeAsync(20_000);
-		expect(relay.frames).toEqual([]);
-		return { ws, relay };
-	}
-	const laneOffers = (ws: FakeSocket) => ws.sent.filter((m) => m.type === 'rtc_offer' && m.lane_id);
-
-	it.each([86, 33])('starts with the click when the two are %s ms apart or more', async (gap) => {
-		const { ws, relay } = await waitingReceiver(gap);
-		await click('Send files');
-		expect(ws.last('rtc_offer')).toMatchObject({ attempt_id: 1, lane_id: 0 });
-		expect(relay.frames).toEqual(['resume_ticket', 'manifest', 'data', 'data']);
-		expect(relaySocket()).toBe(relay);
+	it('switches on a long ICE check before the direct channel opens', async () => {
+		const { pc, lane } = await offer();
+		await connected(pc, 150);
+		expect(pc.connectionState).toBe('closed');
+		expect(lane.data[0].at).toBe(0);
 	});
 
-	it('takes the relay for the control and the data of a mid-sized transfer', async () => {
-		const { ws, relay } = await waitingReceiver(86, 64 * 1024 * 1024);
-		await click('Send files');
-		expect(relay.frames).toEqual(expect.arrayContaining(['manifest', 'relay_offer']));
-		expect(laneOffers(ws)).toEqual([]);
-	});
-
-	const documents = (count: number, size: number) =>
-		Array.from({ length: count }, (_, i) => ({ ...HOST.files[0], fileId: i + 1, relativePath: `d${i}`, size }));
-
-	it.each([[33, 40, 200 * 1024], [86, 20, 2 * 1024 * 1024]])('takes the relay for documents that would wait for each other: gap %i ms, %i files', async (gap, count, size) => {
-		const { ws, relay } = await waitingReceiver(gap, documents(count, size));
-		await click('Send files');
-		expect(relay.frames).toContain('manifest');
-		// They all go over the control lane. Bulk lanes would only take places on the relay.
-		await vi.advanceTimersByTimeAsync(10_000);
-		expect(relay.frames).not.toContain('relay_offer');
-		expect(laneOffers(ws)).toEqual([]);
+	it.each([20, 90])('uses the lowest of the first checks for a large file, last %i ms', async (last) => {
+		const { pc, lane } = await offer(65 * MiB);
+		await connected(pc, 130, 100, last);
+		await vi.advanceTimersByTimeAsync(119);
+		expect(lane.controls).toHaveLength(0);
+		await vi.advanceTimersByTimeAsync(1);
+		expect(pc.connectionState === 'closed').toBe(last === 90);
+		expect(lane.data.length > 0).toBe(last === 90);
 	});
 
 	it.each([
-		[1, 23 * 1024 * 1024, false], [1, 24 * 1024 * 1024, true],
-		[6, 8_000_000, false], [6, 8 * 1024 * 1024, true]
-	])('sends %i files of %i bytes with bulk lanes: %s', async (count, size, bulk) => {
-		const { relay } = await waitingReceiver(86, documents(count, size));
-		await click('Send files');
-		expect(relay.frames.includes('relay_offer')).toBe(bulk);
-	});
-
-	it('does not send photos between neighbours through the server after one slow answer', async () => {
-		const { relay } = await waitingReceiver(0, documents(100, 2 * 1024 * 1024));
-		await click('Send files');
-		const pc = lastRoom();
-		Object.assign(pc, { getStats: route(0.2) });
-		await connected(pc);
-		Object.assign(pc, { getStats: route(0.004) });
-		await vi.advanceTimersByTimeAsync(60);
-		Object.assign(pc, { getStats: route(0.2) });
-		await vi.advanceTimersByTimeAsync(1_000);
-		expect(relay.frames).toEqual([]);
-	});
-
-	it('leaves a long direct route for many documents, but only once it is known to be long', async () => {
-		const { ws, relay } = await waitingReceiver(33, documents(100, 2 * 1024 * 1024));
-		await click('Send files');
-		const pc = lastRoom();
-		await ws.receive({ type: 'rtc_answer', from_peer_id: 'p1', sdp: 'v=0', attempt_id: 1, lane_id: 0 });
-		pc.dispatchEvent(new Event('signalingstatechange'));
-		await vi.advanceTimersByTimeAsync(1_000);
-		expect(relay.frames).toEqual([]);
-		const prepared = FakePeerConnection.all.find((lane) => lane.channels.some((c) => c.label === 'iced-pq-lane-1'))!;
-		Object.assign(pc, { getStats: route(0.24) });
-		await connected(pc);
-		await vi.advanceTimersByTimeAsync(120);
-		expect(relay.frames).toContain('manifest');
-		// Documents need no other lane, and the one prepared for a short route is of no use now.
-		expect(prepared.connectionState).toBe('closed');
-	});
-
-	it('takes the relay for a smaller transfer of two people who are both far from the server', async () => {
-		const { relay } = await waitingReceiver([119, 121], 16 * 1024 * 1024);
-		await click('Send files');
-		expect(relay.frames).toContain('manifest');
-	});
-
-	it.each<[number | number[] | undefined, number]>([
-		[20, 4], [undefined, 4], [86, 65 * 1024 * 1024], [[119, 121], 17 * 1024 * 1024]
-	])('lets ICE decide with the distances %s and %i bytes', async (far, size) => {
-		const { relay } = await waitingReceiver(far, size);
-		await click('Send files');
-		expect(lastRoom().main).toBeDefined();
-		expect(relay.frames).toEqual([]);
-	});
-
-	it('pairs again when the host took longer than a pair may wait', async () => {
-		const { relay } = await waitingReceiver(86);
-		await vi.advanceTimersByTimeAsync(220_000);
-		expect(relay.readyState).toBe(FakeSocket.CLOSED);
-		await click('Send files');
-		const next = FakeSocket.relays.at(-1)!;
-		expect(next).not.toBe(relay);
-		next.open();
-		await next.receive({ paired: true, rtt_ms: [119, 205] });
-		expect(next.frames).toContain('manifest');
-	});
-
-	it.each([false, true])('gives up the channel of a receiver that left, sent to: %s', async (sent) => {
-		const { ws, relay } = await waitingReceiver(20);
-		if (sent) await click('Send files');
-		expect(relay.readyState).toBe(FakeSocket.OPEN);
-		await ws.receive({ type: 'peer_disconnected', peer_id: 'p1' });
-		expect(relay.readyState).toBe(FakeSocket.CLOSED);
-	});
-
-	it('replaces the TURN attempt when there is no UDP route', async () => {
-		const { ws, pc, relay } = await approved(0.2);
-		await relay.receive({ paired: true });
-		await lose(pc);
-		expect(relay.frames).toContain('manifest');
-		expect(ws.sent.filter((m) => m.type === 'rtc_offer')).toHaveLength(1);
-	});
-
-	it('does not wait for blocked UDP with a small file', async () => {
-		const { ws, pc, relay } = await approved(0.2);
-		await relay.receive({ paired: true });
-		await ws.receive({ type: 'rtc_answer', from_peer_id: 'p1', sdp: 'v=0', attempt_id: 1, lane_id: 0 });
-		pc.dispatchEvent(new Event('signalingstatechange'));
-		await vi.advanceTimersByTimeAsync(349);
-		expect(relay.frames).toEqual([]);
+		[1, 350, false], [64 * MiB, 1200, false], [65 * MiB, 4500, false], [65 * MiB, 1200, true]
+	] as const)('leaves ICE for %i bytes after %i ms from the answer, blocked UDP %s', async (size, ms, blocked) => {
+		const { pc, lane, ws } = await offer(size);
+		await vi.advanceTimersByTimeAsync(200);
+		const sdp = blocked ? 'v=0' : 'a=candidate:1 1 UDP 1 1.2.3.4 42 typ srflx';
+		pc.localDescription = { sdp };
+		await ws.receive({ type: 'rtc_answer', from_peer_id: 'p1', attempt_id: 1, lane_id: 0, sdp });
+		await vi.advanceTimersByTimeAsync(ms - 1);
+		expect(lane.controls).toHaveLength(0);
 		await vi.advanceTimersByTimeAsync(1);
-		expect(relay.frames).toContain('manifest');
+		expect(lane.data[0].at).toBe(0);
+		expect(pc.connectionState).toBe('closed');
 	});
 
+	it.each([0, 1])('handles both ICE and connection failure with %i paired lanes', async (count) => {
+		const { pc, lane } = await offer(1024, count);
+		pc.iceConnectionState = pc.connectionState = 'failed';
+		pc.oniceconnectionstatechange!();
+		pc.onconnectionstatechange?.();
+		await settle();
+		if (count) expect(lane.data[0].at).toBe(0);
+		else {
+			await vi.advanceTimersByTimeAsync(1999);
+			expect(text()).not.toContain('blocked by NAT');
+			await vi.advanceTimersByTimeAsync(1);
+			expect(text()).toContain('blocked by NAT');
+		}
+	});
+
+	it.each([true, false])('waits up to two seconds on a long direct route, paired in time %s', async (paired) => {
+		const { pc, lane } = await offer(4 * MiB, 0);
+		await connected(pc, 100);
+		pc.main.open();
+		await vi.advanceTimersByTimeAsync(1999);
+		expect(pc.main.log()).toEqual([]);
+		if (paired) {
+			await pair(lane);
+			expect(lane.data[0].at).toBe(0);
+		} else {
+			await vi.advanceTimersByTimeAsync(1);
+			expect(pc.main.log()).toContain('manifest');
+			expect(lane.readyState).toBe(3);
+		}
+	});
+
+	it('takes a distant lane that pairs after the click', async () => {
+		const { lane, pc } = await offer(1024, 0);
+		await pair(lane);
+		expect(pc.connectionState).toBe('closed');
+		expect(lane.data[0].at).toBe(0);
+	});
+
+	it.each(['lanes', 'signaling'])('replaces lost %s while comparing the code', async (lost) => {
+		const { ws, lanes } = await relayHost(3);
+		if (lost === 'lanes') for (const lane of lanes) lane.close();
+		else ws.close();
+		await vi.advanceTimersByTimeAsync(1500);
+		if (lost === 'signaling') {
+			lastSocket().open();
+			await lastSocket().receive({ type: 'authenticated' }, joined('p1', 'awaiting_host_approval'));
+		}
+		expect(lanes.slice(0, 3).every((l) => l.readyState === 3)).toBe(true);
+		await pair(lanes[3]);
+		await click('Send files');
+		expect(lanes[3].data[0].at).toBe(0);
+	});
+});
+
+describe('relay permission', () => {
 	it.each([[true, 1], [false, 0]])('pairs while the host decides if the room says so without TURN: %s', async (hosted_relay, sockets) => {
 		fetchMock.mockImplementationOnce(async () => json({ ...ADMISSION, ice_servers: [{ urls: 'stun:stun.example' }], hosted_relay }));
 		await open();
@@ -1103,408 +864,6 @@ describe('control lane over the relay', () => {
 		expect(FakeSocket.relays).toHaveLength(0);
 	});
 
-	it('resumes over the relay at once when the two are far apart', async () => {
-		const send = vi.spyOn(HostFileSender.prototype, 'sendFiles');
-		const { ws, relay } = await waitingReceiver(86);
-		await click('Send files');
-		const { resumeTicket } = send.mock.calls[0][5]!;
-		relay.close();
-		await settle();
-		await authenticate(ws, 'p2');
-		const again = FakeSocket.relays.at(-1)!;
-		again.open();
-		await again.receive({ paired: true, rtt_ms: [119, 205] });
-		await ws.receive({ type: 'crypto_resume_proof', from_peer_id: 'p2', proof: `${resumeTicket}/x` });
-		await settle();
-		expect(again.frames).toEqual(['resume_ticket']);
-	});
-
-	it('resumes over the relay where only the relay gets through', async () => {
-		const send = vi.spyOn(HostFileSender.prototype, 'sendFiles');
-		const first = await approved(0.2);
-		await first.relay.receive({ paired: true });
-		await lose(first.pc);
-		const { resumeTicket } = send.mock.calls[0][5]!;
-		first.relay.close();
-		await settle();
-		await authenticate(first.ws, 'p2');
-		await first.ws.receive({ type: 'crypto_resume_proof', from_peer_id: 'p2', proof: `${resumeTicket}/x` });
-		await settle();
-		const again = FakeSocket.relays.at(-1)!;
-		expect(again).not.toBe(first.relay);
-		again.open();
-		await again.receive({ paired: true });
-		await lose(lastRoom());
-		expect(again.frames).toEqual(['resume_ticket']);
-		again.dispatchEvent(new MessageEvent('message', { data: control({
-			type: 'resume_request', completed_file_ids: [], current_file_id: 0, byte_offset: 0, expected_chunk_index: 0, prefix_sha256_hex: ''
-		}).slice().buffer }));
-		await vi.advanceTimersByTimeAsync(10);
-		expect(again.frames).toContain('resume_accepted');
-	});
-
-	it('waits for the pairing once when ICE and the connection both report the failure', async () => {
-		const { ws, pc, relay } = await approved(0.2);
-		pc.iceConnectionState = 'failed';
-		pc.oniceconnectionstatechange!();
-		await lose(pc);
-		await vi.advanceTimersByTimeAsync(500);
-		expect(ws.sent.filter((m) => m.type === 'rtc_offer')).toHaveLength(1);
-		await relay.receive({ paired: true });
-		await settle();
-		expect(relay.frames).toContain('manifest');
-	});
-
-	it('leaves blocked UDP after 1.2 s with a large file, without any TURN server', async () => {
-		const ws = await openHost({ files: [{ ...HOST.files[0], size: 64 * 1024 * 1024 }] });
-		await authenticate(ws);
-		await click('Send files');
-		const pc = lastRoom(), relay = FakeSocket.relays[0];
-		relay.open();
-		await relay.receive({ paired: true });
-		await ws.receive({ type: 'rtc_answer', from_peer_id: 'p1', sdp: 'v=0', attempt_id: 1, lane_id: 0 });
-		pc.iceConnectionState = 'checking';
-		pc.dispatchEvent(new Event('signalingstatechange'));
-		await ws.receive({
-			type: 'rtc_ice_candidate', from_peer_id: 'p1', attempt_id: 1, lane_id: 0,
-			candidate: { candidate: 'candidate:1 1 udp 1 receiver.local 5000 typ host' }
-		});
-		await vi.advanceTimersByTimeAsync(1_100);
-		expect(relay.frames).toEqual([]);
-		await vi.advanceTimersByTimeAsync(200);
-		expect(relay.frames).toContain('manifest');
-	});
-
-	it('restarts a partial transfer that this page cannot verify over the relay as well', async () => {
-		const ws = await openHost();
-		await authenticate(ws);
-		await ws.receive({ type: 'crypto_resume_proof', from_peer_id: 'p1', proof: 'unknown/x' });
-		await click('Send files');
-		const pc = lastRoom(), relay = relaySocket();
-		Object.assign(pc, { getStats: route(0.2) });
-		relay.open();
-		await relay.receive({ paired: true });
-		await connected(pc);
-		expect(relay.frames.slice(0, 3)).toEqual(['resume_ticket', 'resume_rejected', 'manifest']);
-	});
-
-	it.each([undefined, [119, 205]])('does not send over the relay when the offer could not leave, distances %s', async (rtt_ms) => {
-		const ws = await openHost();
-		await authenticate(ws);
-		if (rtt_ms) {
-			relaySocket().open();
-			await relaySocket().receive({ paired: true, rtt_ms });
-		}
-		vi.spyOn(FakePeerConnection.prototype, 'createOffer').mockImplementation(async function (this: FakePeerConnection) {
-			if (this.main) ws.readyState = FakeSocket.CLOSING;
-			return { type: 'offer', sdp: 'v=0' };
-		});
-		await click('Send files');
-		const pc = lastRoom(), relay = relaySocket();
-		if (!rtt_ms) {
-			relay.open();
-			await relay.receive({ paired: true });
-		}
-		await lose(pc);
-		expect(relay.frames).toEqual([]);
-	});
-
-	it('gives ICE its full time when the prepared channel has ended meanwhile', async () => {
-		const { ws, relay } = await waitingReceiver(20, 65 * 1024 * 1024);
-		await click('Send files');
-		const pc = lastRoom();
-		relay.close();
-		await ws.receive({ type: 'rtc_answer', from_peer_id: 'p1', sdp: 'v=0', attempt_id: 1, lane_id: 0 });
-		pc.iceConnectionState = 'checking';
-		pc.dispatchEvent(new Event('signalingstatechange'));
-		await ws.receive({
-			type: 'rtc_ice_candidate', from_peer_id: 'p1', attempt_id: 1, lane_id: 0,
-			candidate: { candidate: 'candidate:1 1 udp 1 receiver.local 5000 typ host' }
-		});
-		await vi.advanceTimersByTimeAsync(5_000);
-		expect(pc.connectionState).not.toBe('closed');
-		expect(text()).not.toContain('blocked by NAT');
-	});
-
-	it('does not start on a prepared channel that a network change of the host has killed', async () => {
-		const { ws, relay } = await waitingReceiver(86);
-		ws.close();
-		await settle();
-		expect(relay.readyState).toBe(FakeSocket.CLOSED);
-		await vi.advanceTimersByTimeAsync(1_500);
-		const next = lastSocket();
-		next.open();
-		await next.receive({ type: 'authenticated', role: 'host' }, joined('p1', 'awaiting_host_approval'));
-		await click('Send files');
-		// The receiver still holds its end of the first pair and opens a new one only for another number.
-		expect(next.last('rtc_offer')).toMatchObject({ attempt_id: 2 });
-		const fresh = FakeSocket.relays.at(-1)!;
-		expect(fresh).not.toBe(relay);
-		fresh.open();
-		await fresh.receive({ paired: true, rtt_ms: [119, 205] });
-		expect(fresh.frames).toContain('manifest');
-	});
-
-	it('goes on to TURN when the receiver does not pair at the relay', async () => {
-		const { ws, pc, relay } = await approved(0.2);
-		await lose(pc);
-		await vi.advanceTimersByTimeAsync(2_000);
-		expect(ws.last('rtc_offer')).toMatchObject({ stage: 'turn_tls', attempt_id: 2 });
-		// Nobody needs this channel any more.
-		await relay.receive({ paired: true });
-		await settle();
-		expect(relay.readyState).toBe(FakeSocket.CLOSED);
-	});
-
-	async function receivingOverRelay() {
-		fetchMock.mockImplementation(async () => json({
-			room_id: HOST.roomId, admission_token: 'token', peer_id: 'me', peer_name: 'Me', host_peer_id: HOST.hostPeerId, hosted_relay: true,
-			ice_servers: [{ urls: 'turn:turn.example', username: 'u', credential: 'c' }]
-		}));
-		await open();
-		await submitPin();
-		const dc = await connect(await handshake());
-		const relay = relaySocket();
-		relay.open();
-		expect(relay.sent[0]).toMatchObject({ role: 'peer', ticket: expect.stringContaining('relay-control:1') });
-		await relay.receive({ paired: true });
-		for (const frame of [control({ type: 'resume_ticket', ticket: TICKET }), manifestFrame(), chunkFrame(0)]) {
-			relay.dispatchEvent(new MessageEvent('message', { data: frame.slice().buffer }));
-		}
-		await settle();
-		expect(relay.controls.find((m) => m.type === 'manifest_ready')).toMatchObject({ max_reorder_bytes: 16 * 1024 * 1024 });
-		expect(dc.log()).not.toContain('manifest_ready');
-		dc.close();
-		await lose(lastRoom());
-		expect(text()).not.toContain('Connection interrupted');
-		return relay;
-	}
-
-	it('receives on the channel that the host chose', async () => {
-		const relay = await receivingOverRelay();
-		relay.close();
-		await settle();
-		expect(text()).toContain('Connection interrupted');
-	});
-
-	async function waitingWithRelay() {
-		fetchMock.mockImplementation(async () => json({ ...ADMISSION, hosted_relay: true }));
-		await open();
-		await submitPin();
-		const ws = await handshake();
-		const relay = relaySocket();
-		relay.open();
-		await relay.receive({ paired: true });
-		return { ws, relay };
-	}
-	const offer = { type: 'rtc_offer', from_peer_id: HOST.hostPeerId, sdp: 'v=0', stage: 'auto', attempt_id: 1, lane_id: 0 };
-
-	it('notices that the early channel closed before the offer came', async () => {
-		const { ws, relay } = await waitingWithRelay();
-		overRelay(relay, control({ type: 'resume_ticket', ticket: TICKET }));
-		relay.close();
-		await ws.receive({ type: 'peer_approved', peer_id: 'me' }, offer);
-		await vi.advanceTimersByTimeAsync(5_000);
-		expect(atForm()).toBe(true);
-		expect(alertText()).toContain('Connection lost');
-	});
-
-	it('opens another channel when the early one ended unused', async () => {
-		const { ws, relay } = await waitingWithRelay();
-		relay.close();
-		await ws.receive({ type: 'peer_approved', peer_id: 'me' }, offer);
-		const next = FakeSocket.relays.at(-1)!;
-		expect(next).not.toBe(relay);
-		next.open();
-		await next.receive({ paired: true });
-		overRelay(next, control({ type: 'resume_ticket', ticket: TICKET }), manifestFrame(), chunkFrame(0));
-		await settle();
-		expect(next.frames).toContain('manifest_ready');
-	});
-
-	it('stands at the relay again when its channel ends unused right after the click', async () => {
-		const { ws, relay } = await waitingWithRelay();
-		await ws.receive({ type: 'peer_approved', peer_id: 'me' }, offer);
-		relay.close();
-		await settle();
-		const next = FakeSocket.relays.at(-1)!;
-		expect(next).not.toBe(relay);
-		next.open();
-		await next.receive({ paired: true });
-		overRelay(next, control({ type: 'resume_ticket', ticket: TICKET }), manifestFrame(), chunkFrame(0));
-		await settle();
-		expect(next.frames).toContain('manifest_ready');
-	});
-
-	it('gives the host a moment to turn to the relay when ICE fails for both', async () => {
-		const { ws, relay } = await waitingWithRelay();
-		await ws.receive({ type: 'peer_approved', peer_id: 'me' }, offer);
-		await vi.advanceTimersByTimeAsync(14_000);
-		const pc = lastRoom();
-		pc.iceConnectionState = pc.connectionState = 'failed';
-		pc.oniceconnectionstatechange?.();
-		pc.onconnectionstatechange?.();
-		await vi.advanceTimersByTimeAsync(1_500);
-		expect(atForm()).toBe(false);
-		overRelay(relay, control({ type: 'resume_ticket', ticket: TICKET }), manifestFrame(), chunkFrame(0));
-		await vi.advanceTimersByTimeAsync(5_000);
-		expect(relay.frames).toContain('manifest_ready');
-		expect(atForm()).toBe(false);
-	});
-
-	it('returns to the form when the host does not turn to the relay either', async () => {
-		const { ws } = await waitingWithRelay();
-		await ws.receive({ type: 'peer_approved', peer_id: 'me' }, offer);
-		const pc = lastRoom();
-		pc.iceConnectionState = 'failed';
-		await vi.advanceTimersByTimeAsync(16_000);
-		expect(atForm()).toBe(true);
-		expect(alertText()).toContain('could not traverse NAT');
-	});
-
-	/** The receiver of a broken transfer is back and has the offer. The host has chosen no channel yet. */
-	async function returning() {
-		const { dc } = await receiving();
-		fetchMock.mockImplementation(async () => json({ ...ADMISSION, hosted_relay: true }));
-		dc.close();
-		await vi.advanceTimersByTimeAsync(1_200);
-		const ws = await handshake();
-		await ws.receive({ type: 'peer_approved', peer_id: 'me' }, offer);
-		const relay = FakeSocket.relays.at(-1)!;
-		relay.open();
-		await relay.receive({ paired: true });
-		return { ws, relay };
-	}
-
-	it.each(['before', 'after'])('names its checkpoint once when the relay takes over %s WebRTC is ready', async (moment) => {
-		const { relay } = await returning();
-		let measured!: (stats: Map<string, object>) => void;
-		const pc = lastRoom(), dc = new FakeChannel('iced-pq-transfer');
-		Object.assign(pc, { connectionState: 'connected', getStats: () => new Promise((resolve) => { measured = resolve; }) });
-		pc.ondatachannel!({ channel: dc });
-		dc.open();
-		const ready = async () => {
-			measured(await route(0.004)());
-			await settle();
-		};
-		if (moment === 'after') await ready();
-		overRelay(relay, control({ type: 'resume_ticket', ticket: TICKET }));
-		await settle();
-		if (moment === 'before') await ready();
-		expect(relay.frames).toEqual(['resume_request']);
-		expect(dc.log()).toEqual([]);
-	});
-
-	it('notices a dead network also while the host checks a partial file', async () => {
-		const { ws, relay } = await returning();
-		overRelay(relay, control({ type: 'resume_ticket', ticket: TICKET }));
-		await settle();
-		expect(relay.frames).toEqual(['resume_request']);
-		await vi.advanceTimersByTimeAsync(50_000);
-		overRelay(relay, control({ type: 'keepalive' }));
-		await vi.advanceTimersByTimeAsync(50_000);
-		expect(relay.readyState).toBe(FakeSocket.OPEN);
-		await vi.advanceTimersByTimeAsync(25_000);
-		expect(relay.readyState).toBe(FakeSocket.CLOSED);
-		expect(lastSocket()).not.toBe(ws);
-	});
-
-	it('resumes on a new connection when the old one hangs after an outage', async () => {
-		const relay = await receivingOverRelay();
-		const joinedOver = lastSocket();
-		await vi.advanceTimersByTimeAsync(6_500);
-		expect(relay.frames).toContain('ping');
-		await vi.advanceTimersByTimeAsync(1_500);
-		// Still no network: the new connection does not come up, and nothing changes.
-		const first = lastSocket();
-		expect(first).not.toBe(joinedOver);
-		await vi.advanceTimersByTimeAsync(4_500);
-		expect(relay.readyState).toBe(FakeSocket.OPEN);
-		const second = lastSocket();
-		expect(second).not.toBe(first);
-		second.open();
-		await settle();
-		expect(relay.readyState).toBe(FakeSocket.CLOSED);
-		expect(text()).toContain('Connection interrupted');
-		// The return goes over the connection that has just come up.
-		await settle();
-		expect(lastSocket()).toBe(second);
-		expect(second.types()).toContain('auth_peer');
-	});
-
-	it('does not leave a silent connection while a phone hides the page', async () => {
-		const relay = await receivingOverRelay();
-		const joinedOver = lastSocket();
-		vi.spyOn(navigator, 'userAgent', 'get').mockReturnValue('Android');
-		const visibility = vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('hidden');
-		await vi.advanceTimersByTimeAsync(20_000);
-		expect(relay.frames).toContain('ping');
-		expect(lastSocket()).toBe(joinedOver);
-		visibility.mockReturnValue('visible');
-		await vi.advanceTimersByTimeAsync(1_500);
-		expect(lastSocket()).not.toBe(joinedOver);
-	});
-
-	it('goes on at once when the new channel hangs as well', async () => {
-		const { relay } = await returning();
-		overRelay(relay, control({ type: 'resume_ticket', ticket: TICKET }));
-		await vi.advanceTimersByTimeAsync(8_000);
-		const next = lastSocket();
-		next.open();
-		await settle();
-		expect(relay.readyState).toBe(FakeSocket.CLOSED);
-		expect(next.types()).toContain('auth_peer');
-	});
-
-	it('stays when the host only had nothing to say', async () => {
-		const relay = await receivingOverRelay();
-		const socket = lastSocket();
-		for (let i = 0; i < 10; i++) {
-			await vi.advanceTimersByTimeAsync(6_500);
-			overRelay(relay, control({ type: 'keepalive' }));
-			await settle();
-		}
-		expect(lastSocket()).toBe(socket);
-		expect(relay.readyState).toBe(FakeSocket.OPEN);
-	});
-
-	it('notices a dead network although the socket still looks open', async () => {
-		const relay = await receivingOverRelay();
-		await vi.advanceTimersByTimeAsync(50_000);
-		relay.dispatchEvent(new MessageEvent('message', { data: control({ type: 'keepalive' }).slice().buffer }));
-		await vi.advanceTimersByTimeAsync(50_000);
-		expect(text()).not.toContain('Connection interrupted');
-		await vi.advanceTimersByTimeAsync(20_000);
-		expect(relay.readyState).toBe(FakeSocket.CLOSED);
-		expect(text()).toContain('Connection interrupted');
-	});
-});
-
-describe('receiver lanes', () => {
-	const laneOffer = (lane_incarnation: number) => ({
-		type: 'rtc_offer', from_peer_id: HOST.hostPeerId, sdp: 'v=0', stage: 'auto',
-		attempt_id: 1, lane_id: 1, lane_incarnation
-	});
-
-	it('drops late frames of a relay lane that a WebRTC lane replaced', async () => {
-		const { ws, dc } = await receiving();
-		await dc.receive(control({ type: 'relay_offer', lane: 1, incarnation: 1, ticket: 'ab'.repeat(32) }));
-		const relay = FakeSocket.relays.at(-1)!;
-		expect(relay.url).toContain('/relay');
-		relay.open();
-		relay.dispatchEvent(new MessageEvent('message', { data: '{"paired":true}' }));
-		await settle();
-		const late = () => new MessageEvent('message', { data: chunkFrame(1).slice().buffer });
-		relay.dispatchEvent(late());
-		await settle();
-		await ws.receive(laneOffer(2));
-		expect(ws.last('rtc_answer')).toMatchObject({ lane_id: 1, lane_incarnation: 2 });
-		relay.dispatchEvent(late());
-		await settle();
-		expect(alertText()).toBe('');
-		expect(dc.readyState).toBe('open');
-		expect(relay.readyState).toBe(FakeSocket.CLOSED);
-	});
 });
 
 describe('receiver after a failed transfer', () => {
@@ -2088,7 +1447,7 @@ describe('receiver that hears nothing', () => {
 
 	it('waits for a long file list as long as parts of it arrive', async () => {
 		const dc = await connect(await join());
-		const list = manifestFrame().slice(4);
+		const list = manifestBytes();
 		const size = Math.ceil(list.byteLength / 4);
 		for (let i = 0; i < 4; i++) {
 			await vi.advanceTimersByTimeAsync(40_000);
