@@ -1609,6 +1609,31 @@ describe('receiver resume', () => {
 		await finish(await connect(await handshake()));
 	});
 
+	it('saves the last seconds of backoff on offline and during a hidden mobile attempt', async () => {
+		await interrupted();
+		await vi.advanceTimersByTimeAsync(592_800);
+		await click('Retry now');
+		await vi.advanceTimersByTimeAsync(0);
+		lastSocket().close();
+		await settle();
+		await vi.advanceTimersByTimeAsync(1_000);
+		const online = vi.spyOn(navigator, 'onLine', 'get').mockReturnValue(false);
+		window.dispatchEvent(new Event('offline'));
+		await vi.advanceTimersByTimeAsync(10_000);
+		expect(atForm()).toBe(false);
+		online.mockReturnValue(true);
+		window.dispatchEvent(new Event('online'));
+		await settle();
+		vi.spyOn(navigator, 'userAgent', 'get').mockReturnValue('Android');
+		const visibility = vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('hidden');
+		document.dispatchEvent(new Event('visibilitychange'));
+		await vi.advanceTimersByTimeAsync(10_000);
+		expect(atForm()).toBe(false);
+		visibility.mockReturnValue('visible');
+		document.dispatchEvent(new Event('visibilitychange'));
+		await finish(await connect(await handshake()));
+	});
+
 	it('resumes after four minutes without a connection', async () => {
 		await interrupted();
 		await vi.advanceTimersByTimeAsync(240_000);

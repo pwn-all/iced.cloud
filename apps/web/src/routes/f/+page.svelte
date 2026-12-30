@@ -400,6 +400,7 @@
 		}
 		if (typeof window !== 'undefined') {
 			window.addEventListener('online', handleWakeOrOnline);
+			window.addEventListener('offline', handleWakeOrOnline);
 		}
 		supportsDirectoryPicker =
 			typeof (window as unknown as { showDirectoryPicker?: unknown }).showDirectoryPicker ===
@@ -525,6 +526,7 @@
 		}
 		if (typeof window !== 'undefined') {
 			window.removeEventListener('online', handleWakeOrOnline);
+			window.removeEventListener('offline', handleWakeOrOnline);
 		}
 		wakeLock?.destroy();
 		wakeLock = null;
@@ -589,7 +591,16 @@
 		}, ms);
 	}
 
+	const receiverUnavailable = () =>
+		navigator.onLine === false || (isMobileDevice() && document.visibilityState !== 'visible');
+
 	function runReconnectWindow(ms: number) {
+		if (receiverUnavailable()) {
+			receiverGraceLeftMs = ms;
+			clearTimeout(receiverGraceTimer ?? undefined);
+			receiverGraceTimer = null;
+			return;
+		}
 		receiverGraceLeftMs = null;
 		receiverGraceEndsAt = performance.now() + ms;
 		endReconnectAfter(ms, 'Reconnect window expired (10 minutes). Partial data was discarded — please restart the transfer.');
@@ -598,7 +609,7 @@
 	/** To resume, the host first reads and hashes its copy of the partial file. That is no lost connection. */
 	function pauseReconnectWindow() {
 		clearReceiverProgressTimer();
-		receiverGraceLeftMs = Math.max(0, receiverGraceEndsAt - performance.now());
+		receiverGraceLeftMs ??= Math.max(0, receiverGraceEndsAt - performance.now());
 		// Ten minutes, and the time to read the partial file at 10 MB/s.
 		endReconnectAfter(
 			600_000 + (receiverResumeCheckpoint?.byteOffset ?? 0) / 10_000,
@@ -2573,7 +2584,7 @@
 			}
 			closeReceiverPc(undefined, true);
 			receiverResumeCheckpoint = checkpoint;
-			if (receiverGraceEndsAt - performance.now() > RECEIVER_RECONNECT_GRACE_MS) {
+			if ((receiverGraceLeftMs ?? receiverGraceEndsAt - performance.now()) > RECEIVER_RECONNECT_GRACE_MS) {
 				runReconnectWindow(RECEIVER_RECONNECT_GRACE_MS);
 			}
 			scheduleReceiverReconnect(delayMs);
@@ -2601,14 +2612,15 @@
 	}
 
 	function attemptReceiverReconnect() {
-		if (receiverStage !== 'reconnecting' || receiverReconnectInFlight || receiverSuspending) return;
-		if (navigator.onLine === false || (isMobileDevice() && document.visibilityState !== 'visible')) {
-			receiverGraceLeftMs ??= Math.max(0, receiverGraceEndsAt - performance.now());
-			clearTimeout(receiverGraceTimer ?? undefined);
-			receiverGraceTimer = null;
+		if (receiverStage !== 'reconnecting') return;
+		// The separate deadline for checking a prefix runs even while offline.
+		if (receiverGraceLeftMs !== null && receiverGraceTimer) return;
+		if (receiverUnavailable()) {
+			if (receiverGraceLeftMs === null) runReconnectWindow(Math.max(0, receiverGraceEndsAt - performance.now()));
 			return;
 		}
 		continueReconnectWindow();
+		if (receiverReconnectInFlight || receiverSuspending) return;
 		// Online events and Retry now can bypass the normal backoff.
 		const wait = receiverRateLimitedUntil - performance.now();
 		if (wait > 0) {
