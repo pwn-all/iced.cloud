@@ -1344,12 +1344,37 @@ impl SignalingHub {
         }
     }
 
-    async fn verify_host_generation(
-        &self,
-        room_uid: &str,
+    async fn verify_host_generation<F>(
+        signal: &ClientSignal,
         expected_generation: u64,
-    ) -> Result<HostLease, ApiError> {
-        match self.room_service.get_host_lease(room_uid).await {
+        mut read: impl FnMut() -> F,
+    ) -> Result<HostLease, ApiError>
+    where
+        F: std::future::Future<Output = Result<Option<HostLease>, ApiError>>,
+    {
+        // The host sends these once. After dispatch a failed write may already have reached the peer.
+        let retry = matches!(
+            signal,
+            ClientSignal::RtcOffer {
+                lane_id: None | Some(0),
+                ..
+            }
+        );
+        // A first read can succeed after waiting for the shared connection to reconnect.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
+        let mut current = read().await;
+        while let Err(e) = current {
+            if !retry || e.code != ErrorCode::ServiceUnavailable {
+                return Err(e);
+            }
+            current = tokio::time::timeout_at(deadline, async {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                read().await
+            })
+            .await
+            .map_err(|_| e)?;
+        }
+        match current {
             Ok(Some(lease)) if lease.generation == expected_generation => Ok(lease),
             other => Err(host_lease_lost(&other)),
         }
@@ -1861,10 +1886,11 @@ impl SignalingHub {
         signal: ClientSignal,
     ) -> Result<(), ApiError> {
         // Verify authoritative room state is still active (R7) AND host generation matches.
-        let _room = self.room_service.load_active_room_by_uid(room_uid).await?;
-        let lease = self
-            .verify_host_generation(room_uid, host_generation)
-            .await?;
+        let lease = Self::verify_host_generation(&signal, host_generation, || async {
+            self.room_service.load_active_room_by_uid(room_uid).await?;
+            self.room_service.get_host_lease(room_uid).await
+        })
+        .await?;
         let lease_key = room_host_lease_key(room_uid);
         let lease_json = serde_json::to_string(&lease)
             .map_err(|_| ApiError::new(ErrorCode::InternalError, "Lease encode failed."))?;
@@ -3861,6 +3887,37 @@ mod tests {
             drop(lock);
             let err = connecting.await.unwrap().err().expect("no lease, no host");
             assert_eq!(is_takeover(&err), taken_over, "{err:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn primary_offer_survives_a_store_timeout() {
+        let cluster = TwoReplicas::start().await;
+        let room = cluster.host_room().await;
+        let lease = cluster.rooms.get_host_lease(&room.uid).await.unwrap();
+        for lane_id in [None, Some(0), Some(1)] {
+            let offer = ClientSignal::RtcOffer {
+                to_peer_id: "peer".into(),
+                sdp: "v=0".into(),
+                stage: None,
+                attempt_id: None,
+                lane_id,
+                lane_incarnation: None,
+            };
+            let mut reads = [
+                Err(ApiError::new(ErrorCode::ServiceUnavailable, "timeout")),
+                Ok(lease.clone()),
+            ]
+            .into_iter();
+            let result = SignalingHub::verify_host_generation(&offer, room.generation, || {
+                std::future::ready(reads.next().unwrap())
+            })
+            .await;
+            if lane_id == Some(1) {
+                assert_eq!(result.unwrap_err().code, ErrorCode::ServiceUnavailable);
+            } else {
+                assert_eq!(Some(result.unwrap()), lease);
+            }
         }
     }
 
