@@ -1625,7 +1625,11 @@
 		revokeHostTicketsForPeer(peerId);
 		if (hostRelays.get(peerId) === relay) hostRelays.delete(peerId);
 		const { telemetry } = peers.find((p) => p.peerId === peerId) ?? {};
-		updatePeer(peerId, { connError: problem, ...(!done && telemetry && { telemetry: { ...telemetry, state: 'cancelled' as const } }) });
+		updatePeer(peerId, {
+			connError: problem,
+			...(!done && { connStage: null, connectedStage: null, failedStages: [],
+				telemetry: telemetry ? { ...telemetry, state: 'cancelled' as const } : null })
+		});
 	}
 
 	async function startHostParallelLane(

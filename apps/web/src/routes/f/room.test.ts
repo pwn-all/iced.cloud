@@ -776,6 +776,7 @@ describe('host choosing the relay', () => {
 		await click('Send files');
 		expect(ws.types().at(-1)).toBe('host_approve_peer');
 		expect(ws.types()).not.toContain('rtc_offer');
+		expect(FakePeerConnection.rooms).toHaveLength(0);
 		expect(lanes).toHaveLength(3);
 		for (const lane of lanes) expect(lane.data.length).toBeGreaterThan(0);
 		const frames = lanes.flatMap((l) => l.data).sort((a, b) => a.at - b.at);
@@ -935,6 +936,17 @@ describe('sending over the relay', () => {
 	}
 
 	const proof = (ticket: unknown) => ({ type: 'crypto_resume_proof', from_peer_id: 'p2', proof: ticket + '/session' });
+
+	it('shows a file read error and closes the route instead of leaving it connected', async () => {
+		const { lane } = await relayHost();
+		vi.spyOn(Blob.prototype, 'arrayBuffer').mockRejectedValueOnce(new Error('File disappeared'));
+		await click('Send files');
+		expect(text()).toContain('File disappeared');
+		expect(lane.controls.at(-1)).toEqual({ type: 'cancel' });
+		expect(button('Pause')).toBeUndefined();
+		expect(document.querySelector('.stage-pill.is-connected')).toBeNull();
+		await expectReleased();
+	});
 
 	it('pauses and resumes the stream', async () => {
 		const { lane } = await sendingStream();
