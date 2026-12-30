@@ -2091,7 +2091,7 @@
 					firstChecks ??= (async () => {
 						let route = await readRoute();
 						// A small transfer can afford to believe the first answer.
-						for (let i = 0; i < 2 && !small && lowestRtt > LOSSY_DIRECT_RTT_MS; i++) {
+						for (let i = 0; i < 2 && lowestRtt > (small ? Number.MAX_VALUE : LOSSY_DIRECT_RTT_MS); i++) {
 							if (opened || hostPcs.get(peerId) !== pc) break;
 							await new Promise<void>((r) => after(r, 60));
 							route = await readRoute();
@@ -2316,7 +2316,7 @@
 			dc.onopen = () => {
 				if (!relay || (small && !relayReady())) return void beginTransfer();
 				// A long route is worth a moment of waiting until the relay is ready.
-				void (firstChecks ?? readRoute()).then(async (route) => {
+				void (small || !firstChecks ? readRoute() : firstChecks).then(async (route) => {
 					if (route.rttMs === null || route.connectionType === 'Secure Relay') route = await readRoute();
 					if (relaySuitsRoute(route)) await takeRelay(offeredAt + RELAY_GRACE_MS - performance.now());
 					// TURN passes a server as well, and the lanes through this one are open and faster.
