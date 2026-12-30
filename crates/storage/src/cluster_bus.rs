@@ -83,6 +83,23 @@ pub struct ValkeyClusterBus {
     reconnects: Arc<AtomicU64>,
 }
 
+const PUBSUB_TIMEOUT: Duration = Duration::from_secs(3);
+
+async fn open_subscription(
+    client: &redis::Client,
+    channels: &[String],
+) -> Result<redis::aio::PubSub, EphemeralError> {
+    let mut ps = tokio::time::timeout(PUBSUB_TIMEOUT, client.get_async_pubsub())
+        .await
+        .map_err(|_| EphemeralError::Backend("Valkey Pub/Sub connection timed out".into()))?
+        .map_err(|e| EphemeralError::Backend(e.to_string()))?;
+    tokio::time::timeout(PUBSUB_TIMEOUT, ps.subscribe(channels))
+        .await
+        .map_err(|_| EphemeralError::Backend("Valkey subscription timed out".into()))?
+        .map_err(|e| EphemeralError::Backend(e.to_string()))?;
+    Ok(ps)
+}
+
 impl ValkeyClusterBus {
     pub async fn connect(url: &str) -> Result<Self, EphemeralError> {
         let client =
@@ -137,17 +154,7 @@ impl ClusterBus for ValkeyClusterBus {
     ) -> Result<ClusterSubscription, EphemeralError> {
         // Establish initial subscription synchronously so callers know the subscriber is ready
         // before returning (critical for race-free startup and integration tests).
-        let mut initial_pubsub = self
-            .client
-            .get_async_pubsub()
-            .await
-            .map_err(|e| EphemeralError::Backend(e.to_string()))?;
-        for ch in &channels {
-            initial_pubsub
-                .subscribe(ch)
-                .await
-                .map_err(|e| EphemeralError::Backend(e.to_string()))?;
-        }
+        let initial_pubsub = open_subscription(&self.client, &channels).await?;
 
         let (tx, rx) = mpsc::channel::<BusEvent>(2048);
         let (cancel_tx, mut cancel_rx) = tokio::sync::oneshot::channel::<()>();
@@ -159,27 +166,15 @@ impl ClusterBus for ValkeyClusterBus {
             let mut backoff_ms = 200u64;
 
             loop {
-                let mut pubsub = match active_pubsub.take() {
+                let pubsub = match active_pubsub.take() {
                     Some(ps) => ps,
                     None => {
                         tokio::select! {
                             _ = &mut cancel_rx => break,
                             _ = tokio::time::sleep(Duration::from_millis(backoff_ms)) => {}
                         }
-                        match client.get_async_pubsub().await {
-                            Ok(mut ps) => {
-                                let mut sub_ok = true;
-                                for ch in &channels {
-                                    if let Err(e) = ps.subscribe(ch).await {
-                                        tracing::warn!(error = %e, "Valkey Pub/Sub resubscribe failed");
-                                        sub_ok = false;
-                                        break;
-                                    }
-                                }
-                                if !sub_ok {
-                                    backoff_ms = (backoff_ms * 2).min(5_000);
-                                    continue;
-                                }
+                        match open_subscription(&client, &channels).await {
+                            Ok(ps) => {
                                 backoff_ms = 200;
                                 reconnects.fetch_add(1, Ordering::Relaxed);
                                 tracing::info!(
@@ -199,12 +194,28 @@ impl ClusterBus for ValkeyClusterBus {
                     }
                 };
 
-                let mut stream = pubsub.on_message();
+                let (mut sink, mut stream) = pubsub.split();
+                let heartbeat = async {
+                    loop {
+                        tokio::time::sleep(Duration::from_secs(15)).await;
+                        if !matches!(
+                            tokio::time::timeout(PUBSUB_TIMEOUT, sink.ping::<()>()).await,
+                            Ok(Ok(()))
+                        ) {
+                            break;
+                        }
+                    }
+                };
+                tokio::pin!(heartbeat);
                 let mut cancelled = false;
                 loop {
                     tokio::select! {
                         _ = &mut cancel_rx => {
                             cancelled = true;
+                            break;
+                        }
+                        _ = &mut heartbeat => {
+                            tracing::warn!("Valkey Pub/Sub ping failed; scheduling reconnect");
                             break;
                         }
                         maybe_msg = stream.next() => {
@@ -342,4 +353,51 @@ impl ClusterBus for MemoryClusterBus {
     fn reconnect_count(&self) -> u64 {
         self.reconnects.load(Ordering::Relaxed)
     }
+}
+
+#[tokio::test]
+async fn silent_pubsub_connections_time_out_and_resubscribe() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    use tokio::time::timeout;
+
+    async fn accept(listener: &TcpListener) -> tokio::net::TcpStream {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        socket.write_all(b"+OK\r\n+OK\r\n").await.unwrap(); // CLIENT SETINFO
+        socket
+    }
+
+    async fn subscribed(listener: &TcpListener) -> tokio::net::TcpStream {
+        let mut socket = accept(listener).await;
+        let mut request = Vec::new();
+        while !request.ends_with(b"\r\ninbox\r\n") {
+            assert_ne!(socket.read_buf(&mut request).await.unwrap(), 0);
+        }
+        socket
+            .write_all(b"*3\r\n$9\r\nsubscribe\r\n$5\r\ninbox\r\n:1\r\n")
+            .await
+            .unwrap();
+        socket
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("redis://{}", listener.local_addr().unwrap());
+    let (bus, _publisher) = tokio::join!(ValkeyClusterBus::connect(&url), accept(&listener));
+    let bus = bus.unwrap();
+    let subscribe = || bus.subscribe(vec!["inbox".into()]);
+    let (result, _silent) = tokio::join!(
+        timeout(Duration::from_secs(5), subscribe()),
+        accept(&listener)
+    );
+    assert!(result.unwrap().is_err());
+
+    let (sub, _half_open) = tokio::join!(subscribe(), subscribed(&listener));
+    let mut sub = sub.unwrap();
+    timeout(Duration::from_secs(24), async {
+        let _stalled = accept(&listener).await;
+        let _recovered = subscribed(&listener).await;
+        assert_eq!(sub.recv().await, Some(BusEvent::Reconnected));
+    })
+    .await
+    .unwrap();
 }
