@@ -212,6 +212,7 @@ const HIGH_RTT_SPEED_WINDOW_MS = 5000; // 5-second smoothed goodput window for >
 const STATS_POLL_INTERVAL_MS = 2000;
 
 interface ResumeRequestPayload {
+	max_chunk_payload_bytes?: number;
 	chunk_payload_bytes?: number;
 	completed_file_ids: number[];
 	current_file_id: number;
@@ -1915,6 +1916,7 @@ export class HostFileSender {
 			this.applyNegotiatedReceiverLimits(msg.initial_credit_bytes, msg.max_reorder_bytes);
 			this.lastObservedLaneAuthBytes.clear();
 			const req: ResumeRequestPayload = {
+				max_chunk_payload_bytes: msg.max_chunk_payload_bytes,
 				chunk_payload_bytes: msg.chunk_payload_bytes,
 				completed_file_ids: msg.completed_file_ids.filter(
 					(id): id is number => typeof id === 'number' && Number.isInteger(id)
@@ -3271,6 +3273,7 @@ export class HostFileSender {
 			// A smaller association may have arrived while the prefix was hashed.
 			if (chunkPayloadBytes === DIRECT_PAYLOAD_BYTES && !this.canUseDirectFrames()) resumePlan = null;
 			if (resumePlan && dc.readyState === 'open') {
+				this.peerSupportsDirectFrames = req?.max_chunk_payload_bytes === DIRECT_PAYLOAD_BYTES;
 				this.setPayloadBytes(chunkPayloadBytes);
 				this.manifestReady = true;
 				for (const cid of resumePlan.completedSet) this.completedFileAckSet.add(cid);
@@ -3339,7 +3342,7 @@ export class HostFileSender {
 
 		// Fix geometry only after the authenticated readiness barrier. Keep the
 		// old frame size on unknown paths and for peers without the capability.
-		if (!resumePlan && this.shouldUseDirectFrames(cachedConn, totalBytes)) {
+		if (!resumePlan?.resumeFileId && this.shouldUseDirectFrames(cachedConn, totalBytes)) {
 			chunkPayloadBytes = DIRECT_PAYLOAD_BYTES;
 		}
 		this.setPayloadBytes(chunkPayloadBytes);
@@ -4675,6 +4678,8 @@ export class ReceiverFileSaver {
 		const payload = new TextEncoder().encode(
 			JSON.stringify({
 				type: 'resume_request',
+				// A WebRTC checkpoint can already fill the negotiated SCTP message.
+				max_chunk_payload_bytes: this.relayRoute && !cp.currentFileId ? DIRECT_PAYLOAD_BYTES : undefined,
 				// A partial prefix contains only full frames. A final short frame
 				// needs large geometry only if its index differs from legacy v1.
 				chunk_payload_bytes: cp.byteOffset > cp.expectedChunkIndex * CHUNK_PAYLOAD_BYTES

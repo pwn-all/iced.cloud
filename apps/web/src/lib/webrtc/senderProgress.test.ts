@@ -2,8 +2,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { AsyncTransferSession } from '@lib/crypto/cryptoWorkerClient';
 import { ADAPTIVE_STRIPE_MIN_BYTES } from './adaptiveLanes';
 import { DEFAULT_HOST_CTRL_MAX_FRAMES } from './admissionGuards';
-import { CHUNK_PAYLOAD_BYTES, encodeReceivedBitmap, HASH_SLICE_BYTES } from './protocolFrames';
-import { FRAME_CONTROL, FRAME_FILE_CHUNK, FRAME_FILE_COMPLETE, HostFileSender } from './transferEngine';
+import { CHUNK_PAYLOAD_BYTES, encodeReceivedBitmap, FRAME_WIRE_OVERHEAD_BYTES, HASH_SLICE_BYTES } from './protocolFrames';
+import { FRAME_CONTROL, FRAME_FILE_CHUNK, FRAME_FILE_COMPLETE, HostFileSender, ReceiverFileSaver } from './transferEngine';
 
 const pc = { connectionState: 'connected', getStats: async () => new Map() } as unknown as RTCPeerConnection;
 const session = {
@@ -605,6 +605,39 @@ describe('receiver limits', () => {
 		await check;
 		expect(sent(dc, FRAME_FILE_CHUNK)).toBe(0);
 		expect(vi.getTimerCount()).toBe(0);
+	});
+
+	it('negotiates large relay frames between files only with a capable resuming receiver', async () => {
+		const saver = new ReceiverFileSaver(null);
+		const size = 4 * 1024 * 1024;
+		const checkpoint = {
+			completedFileIds: [1], currentFileId: 0, byteOffset: 0, expectedChunkIndex: 0,
+			prefixSha256Hex: '', transferredBytes: size, totalBytes: 2 * size
+		};
+		vi.spyOn(saver, 'getResumeCheckpoint').mockResolvedValue(checkpoint).mockResolvedValueOnce({
+			...checkpoint, completedFileIds: Array.from({ length: 3450 }, (_, i) => i + 1)
+		});
+		const receiver = channel();
+		const resume = () => saver.sendResumeRequest(receiver as unknown as RTCDataChannel,
+			{ ...session, sealFrame: async (_t, _id, _idx, _flags, payload) => payload });
+		await resume();
+		expect(receiver.send.mock.calls[0][0].byteLength + FRAME_WIRE_OVERHEAD_BYTES).toBeLessThanOrEqual(16384);
+		saver.useRelayRoute();
+		await resume();
+		const request = JSON.parse(new TextDecoder().decode(receiver.send.mock.calls[1][0]));
+		for (const legacy of [false, true]) {
+			const sender = new HostFileSender();
+			sender.useRelayRoute();
+			const dc = channel();
+			if (legacy) delete request.max_chunk_payload_bytes;
+			await feedback(sender, request);
+			const done = sender.sendFiles(pc, dc as unknown as RTCDataChannel, session, items([size, size]),
+				() => {}, { expectResumeRequest: true });
+			await vi.advanceTimersByTimeAsync(100);
+			expect(sent(dc, FRAME_FILE_CHUNK)).toBe(legacy ? 258 : 65);
+			await feedback(sender, { type: 'transfer_complete_ack', files: 2, bytes: 2 * size });
+			await done;
+		}
 	});
 
 	it.each(['late', 'missing'])('preserves the checkpoint when a resume request is %s', async (arrival) => {
