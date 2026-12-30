@@ -5,9 +5,9 @@ use iced_rooms::{
     room_state_key, AdmissionRecord, HostLease, RoomService, PEER_LEASE_TTL_SECS,
 };
 use iced_storage::{
-    node_inbox_channel, node_mailbox_key, node_outbox_data_key, node_outbox_pending_key,
-    AtomicAdmitKeys, AtomicAdmitOutcome, AtomicAdmitParams, BusEvent, ClusterBus, MemoryClusterBus,
-    PeerCasOutcome, PeerRemoveOutcome, CLUSTER_BROADCAST_CHANNEL,
+    node_inbox_channel, node_outbox_data_key, node_outbox_pending_key, AtomicAdmitKeys,
+    AtomicAdmitOutcome, AtomicAdmitParams, BusEvent, ClusterBus, MemoryClusterBus, PeerCasOutcome,
+    PeerRemoveOutcome, CLUSTER_BROADCAST_CHANNEL,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -27,10 +27,9 @@ const SIGNAL_SEND_TIMEOUT: Duration = Duration::from_secs(2);
 /// The cluster listener serves every room of this replica, so one full queue may hold it up only briefly.
 const CLUSTER_SEND_TIMEOUT: Duration = Duration::from_millis(50);
 const PEER_CAS_MAX_RETRIES: usize = 12;
-const NODE_MAILBOX_MAX_LEN: usize = 512;
+const NODE_OUTBOX_MAX_LEN: usize = 512;
 /// Strictly greater than `HOST_LEASE_TTL_SECS` (45s) so buffered frames cannot expire while lease looks live.
-const NODE_MAILBOX_TTL_SECS: u64 = 60;
-const MAILBOX_DRAIN_INTERVAL: Duration = Duration::from_secs(2);
+const NODE_OUTBOX_TTL_SECS: u64 = 60;
 const OUTBOX_RETRY_INTERVAL: Duration = Duration::from_millis(500);
 const OUTBOX_INITIAL_RETRY_DELAY_MS: u64 = 400;
 const OUTBOX_CLAIM_BACKOFF_MS: u64 = 1_500;
@@ -375,7 +374,7 @@ pub struct SignalingMetricsSnapshot {
     pub active_local_peers: u64,
     pub cross_replica_relays: u64,
     pub local_relays: u64,
-    pub mailbox_buffered: u64,
+    pub outbox_buffered: u64,
     pub outbox_enqueued: u64,
     pub outbox_acked: u64,
     pub outbox_retries: u64,
@@ -496,7 +495,7 @@ pub struct SignalingHub {
     outbox_seq: AtomicU64,
     cross_replica_relays: AtomicU64,
     local_relays: AtomicU64,
-    mailbox_buffered: AtomicU64,
+    outbox_buffered: AtomicU64,
     outbox_enqueued: AtomicU64,
     outbox_acked: AtomicU64,
     outbox_retries: AtomicU64,
@@ -538,7 +537,7 @@ impl SignalingHub {
             outbox_seq: AtomicU64::new(1),
             cross_replica_relays: AtomicU64::new(0),
             local_relays: AtomicU64::new(0),
-            mailbox_buffered: AtomicU64::new(0),
+            outbox_buffered: AtomicU64::new(0),
             outbox_enqueued: AtomicU64::new(0),
             outbox_acked: AtomicU64::new(0),
             outbox_retries: AtomicU64::new(0),
@@ -606,14 +605,10 @@ impl SignalingHub {
         let hub = Arc::clone(self);
         // Non-destructively claim & deliver any pending outbox frames before subscriber became active
         hub.claim_and_deliver_outbox(true).await;
-        hub.drain_node_mailbox().await;
         tokio::spawn(async move {
             let mut outbox_tick = tokio::time::interval(OUTBOX_RETRY_INTERVAL);
             outbox_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             outbox_tick.tick().await;
-            let mut mailbox_tick = tokio::time::interval(MAILBOX_DRAIN_INTERVAL);
-            mailbox_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            mailbox_tick.tick().await;
             loop {
                 tokio::select! {
                     ev = sub.recv() => {
@@ -627,7 +622,6 @@ impl SignalingHub {
                             BusEvent::Reconnected => {
                                 hub.bus_resyncs.fetch_add(1, Ordering::Relaxed);
                                 hub.claim_and_deliver_outbox(true).await;
-                                hub.drain_node_mailbox().await;
                                 resync.notify_one();
                             }
                         }
@@ -635,12 +629,6 @@ impl SignalingHub {
                     _ = outbox_tick.tick() => {
                         if !hub.local_rooms.read().await.is_empty() {
                             hub.claim_and_deliver_outbox(false).await;
-                        }
-                    }
-                    _ = mailbox_tick.tick() => {
-                        // Drain any legacy mailbox frames pushed right around a subscribe/reconnect boundary
-                        if !hub.local_rooms.read().await.is_empty() {
-                            hub.drain_node_mailbox().await;
                         }
                     }
                 }
@@ -663,7 +651,7 @@ impl SignalingHub {
                 &pending_key,
                 // A new ClientHello must not overtake its PeerJoined on reconnect.
                 if force_all {
-                    NODE_MAILBOX_MAX_LEN
+                    NODE_OUTBOX_MAX_LEN
                 } else {
                     OUTBOX_CLAIM_BATCH_SIZE
                 },
@@ -711,20 +699,6 @@ impl SignalingHub {
         }
     }
 
-    /// Atomically drain any signaling frames buffered in `iced:mailbox:{node_id}` while this
-    /// replica's Pub/Sub subscription was temporarily disconnected.
-    pub async fn drain_node_mailbox(self: &Arc<Self>) {
-        let key = node_mailbox_key(&self.node_id);
-        let Ok(items) = self.room_service.ephemeral().mailbox_drain(&key).await else {
-            return;
-        };
-        for payload in items {
-            if let Ok(env) = serde_json::from_str::<ClusterEnvelope>(&payload) {
-                self.handle_cluster_envelope(env).await;
-            }
-        }
-    }
-
     pub async fn metrics_snapshot(&self) -> SignalingMetricsSnapshot {
         let map = self.local_rooms.read().await;
         let mut hosts = 0u64;
@@ -740,7 +714,7 @@ impl SignalingHub {
             active_local_peers: peers,
             cross_replica_relays: self.cross_replica_relays.load(Ordering::Relaxed),
             local_relays: self.local_relays.load(Ordering::Relaxed),
-            mailbox_buffered: self.mailbox_buffered.load(Ordering::Relaxed),
+            outbox_buffered: self.outbox_buffered.load(Ordering::Relaxed),
             outbox_enqueued: self.outbox_enqueued.load(Ordering::Relaxed),
             outbox_acked: self.outbox_acked.load(Ordering::Relaxed),
             outbox_retries: self.outbox_retries.load(Ordering::Relaxed),
@@ -1124,8 +1098,8 @@ impl SignalingHub {
                         &pending_key,
                         msg_id,
                         &payload,
-                        NODE_MAILBOX_MAX_LEN,
-                        NODE_MAILBOX_TTL_SECS,
+                        NODE_OUTBOX_MAX_LEN,
+                        NODE_OUTBOX_TTL_SECS,
                         OUTBOX_INITIAL_RETRY_DELAY_MS,
                     )
                     .await
@@ -1184,8 +1158,8 @@ impl SignalingHub {
                         &pending_key,
                         &msg_id,
                         &payload,
-                        NODE_MAILBOX_MAX_LEN,
-                        NODE_MAILBOX_TTL_SECS,
+                        NODE_OUTBOX_MAX_LEN,
+                        NODE_OUTBOX_TTL_SECS,
                         0,
                     )
                     .await
@@ -1201,7 +1175,7 @@ impl SignalingHub {
                 }
                 self.outbox_enqueued.fetch_add(1, Ordering::Relaxed);
             }
-            self.mailbox_buffered.fetch_add(1, Ordering::Relaxed);
+            self.outbox_buffered.fetch_add(1, Ordering::Relaxed);
             Ok(())
         }
     }
@@ -1226,7 +1200,7 @@ impl SignalingHub {
         room_uid: &str,
         peer: &DistributedPeerRecord,
         signal: ServerSignal,
-        require_live_for_mailbox: bool,
+        require_live_for_outbox: bool,
     ) -> Result<(), ApiError> {
         if peer.node_id == self.node_id {
             self.local_relays.fetch_add(1, Ordering::Relaxed);
@@ -1262,8 +1236,8 @@ impl SignalingHub {
                         &pending_key,
                         msg_id,
                         &payload,
-                        NODE_MAILBOX_MAX_LEN,
-                        NODE_MAILBOX_TTL_SECS,
+                        NODE_OUTBOX_MAX_LEN,
+                        NODE_OUTBOX_TTL_SECS,
                         OUTBOX_INITIAL_RETRY_DELAY_MS,
                     )
                     .await
@@ -1290,7 +1264,7 @@ impl SignalingHub {
                 return Ok(());
             }
 
-            if require_live_for_mailbox {
+            if require_live_for_outbox {
                 let still_live = self
                     .room_service
                     .ephemeral()
@@ -1328,8 +1302,8 @@ impl SignalingHub {
                         &pending_key,
                         &msg_id,
                         &payload,
-                        NODE_MAILBOX_MAX_LEN,
-                        NODE_MAILBOX_TTL_SECS,
+                        NODE_OUTBOX_MAX_LEN,
+                        NODE_OUTBOX_TTL_SECS,
                         0,
                     )
                     .await
@@ -1345,7 +1319,7 @@ impl SignalingHub {
                 }
                 self.outbox_enqueued.fetch_add(1, Ordering::Relaxed);
             }
-            self.mailbox_buffered.fetch_add(1, Ordering::Relaxed);
+            self.outbox_buffered.fetch_add(1, Ordering::Relaxed);
             Ok(())
         }
     }
@@ -3291,13 +3265,8 @@ mod tests {
         assert_eq!(err.code, ErrorCode::RoomUnavailable);
     }
 
-    /// Proves Pub/Sub zero-subscriber detection + durable Valkey mailbox fallback:
-    /// 1. When Host replica has NO active Pub/Sub subscriber yet (`PUBLISH == 0`) while lease is live,
-    ///    Peer's ClientHello is buffered into `iced:mailbox:{host_node}` (NOT silently dropped!).
-    /// 2. As soon as Host replica starts/reconnects its listener, it drains the mailbox in FIFO order!
-    /// 3. When Host lease expires and `PUBLISH == 0`, Peer receives explicit `RoomUnavailable` error.
     #[tokio::test]
-    async fn zero_subscriber_publish_buffers_in_mailbox_and_delivers_on_reconnect() {
+    async fn zero_subscriber_publish_buffers_in_outbox_and_delivers_on_reconnect() {
         let config = Arc::new(AppConfig::for_testing());
         let clock = Arc::new(FixedClock::new(Utc::now()));
         let id_repo = Arc::new(MemoryLinkRepository::new());
@@ -3358,7 +3327,6 @@ mod tests {
             .await
             .unwrap();
 
-        // Peer sends ClientHello while hub_host has 0 Pub/Sub subscribers -> buffered in mailbox!
         hub_peer
             .handle_peer_signal(
                 &reg_peer.room_uid,
@@ -3371,11 +3339,10 @@ mod tests {
             .unwrap();
         let snap = hub_peer.metrics_snapshot().await;
         assert!(
-            snap.mailbox_buffered >= 2,
+            snap.outbox_buffered >= 2,
             "both PeerJoined and CryptoClientHello must be buffered when PUBLISH returns 0"
         );
 
-        // Now hub_host reconnects its cluster listener -> atomically drains mailbox in FIFO order!
         hub_host.start_cluster_listener().await.unwrap();
         let ev1 = tokio::time::timeout(Duration::from_secs(2), host_rx.recv())
             .await
@@ -4229,7 +4196,7 @@ mod tests {
         let mut room = cluster.host_room().await;
         let data = node_outbox_data_key("node-host");
         let pending = node_outbox_pending_key("node-host");
-        for n in 1..NODE_MAILBOX_MAX_LEN {
+        for n in 1..NODE_OUTBOX_MAX_LEN {
             cluster
                 .rooms
                 .ephemeral()
@@ -4238,7 +4205,7 @@ mod tests {
                     &pending,
                     &n.to_string(),
                     "{}",
-                    NODE_MAILBOX_MAX_LEN,
+                    NODE_OUTBOX_MAX_LEN,
                     60,
                     100,
                 )
@@ -4343,7 +4310,7 @@ mod tests {
             node_outbox_data_key("node-peer"),
             node_outbox_pending_key("node-peer"),
         );
-        for n in 0..NODE_MAILBOX_MAX_LEN {
+        for n in 0..NODE_OUTBOX_MAX_LEN {
             let id = format!("filler-{n}");
             cluster
                 .rooms
@@ -4438,7 +4405,7 @@ mod tests {
         let data = node_outbox_data_key("node-peer");
         let pending = node_outbox_pending_key("node-peer");
         let store = cluster.rooms.ephemeral();
-        for n in 0..NODE_MAILBOX_MAX_LEN {
+        for n in 0..NODE_OUTBOX_MAX_LEN {
             let id = n.to_string();
             store
                 .outbox_enqueue(&data, &pending, &id, "{}", usize::MAX, 60, 3_600_000)
@@ -4480,7 +4447,7 @@ mod tests {
             node_outbox_pending_key("node-peer"),
         );
         let store = cluster.rooms.ephemeral();
-        for n in 0..NODE_MAILBOX_MAX_LEN {
+        for n in 0..NODE_OUTBOX_MAX_LEN {
             let id = format!("filler-{n}");
             store
                 .outbox_enqueue(&data, &pending, &id, "{}", usize::MAX, 60, 3_600_000)
@@ -4493,7 +4460,7 @@ mod tests {
         let err = cluster.host_sends(&room, approve()).await.unwrap_err();
         assert_eq!(err.code, ErrorCode::ServiceUnavailable);
 
-        for n in 0..NODE_MAILBOX_MAX_LEN {
+        for n in 0..NODE_OUTBOX_MAX_LEN {
             let id = format!("filler-{n}");
             store.outbox_ack(&data, &pending, &id).await.unwrap();
         }

@@ -409,7 +409,15 @@ async fn unreadable_challenges_and_account_sessions_fail_closed() {
     );
     valkey.del(&session).await.unwrap();
     assert!(valkey
-        .mailbox_push(&session, "wrong type", 1, 60)
+        .outbox_enqueue(
+            &session,
+            &format!("{session}:pending"),
+            "id",
+            "wrong type",
+            1,
+            60,
+            0
+        )
         .await
         .unwrap());
     assert_eq!(

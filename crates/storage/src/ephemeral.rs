@@ -148,18 +148,6 @@ pub trait EphemeralStore: Send + Sync {
     async fn del(&self, key: &str) -> Result<(), EphemeralError>;
     /// Atomically delete multiple keys in a single command; returns number of keys deleted.
     async fn del_many(&self, keys: &[&str]) -> Result<u64, EphemeralError>;
-    /// Atomically push a payload onto a bounded short-lived mailbox list.
-    /// Rejects new writes (`Ok(false)`) when `LLEN >= max_len` so previously accepted FIFO
-    /// handshake messages are never silently dropped.
-    async fn mailbox_push(
-        &self,
-        key: &str,
-        payload: &str,
-        max_len: usize,
-        ttl_secs: u64,
-    ) -> Result<bool, EphemeralError>;
-    /// Atomically drain all buffered entries from a mailbox list in FIFO order (`LRANGE` + `DEL`).
-    async fn mailbox_drain(&self, key: &str) -> Result<Vec<String>, EphemeralError>;
     /// Atomically enqueue a critical signaling message into a target replica's bounded durable outbox
     /// (`HSET` + `ZADD(now_ms + initial_retry_delay_ms)` + `EXPIRE`).
     /// Rejects (`Ok(false)`) when `HLEN >= max_len` so previously accepted messages are never dropped.
@@ -416,54 +404,6 @@ impl EphemeralStore for ValkeyEphemeralStore {
             .await
             .map_err(|e| EphemeralError::Backend(e.to_string()))?;
         Ok(deleted)
-    }
-
-    async fn mailbox_push(
-        &self,
-        key: &str,
-        payload: &str,
-        max_len: usize,
-        ttl_secs: u64,
-    ) -> Result<bool, EphemeralError> {
-        let mut c = self.conn.clone();
-        let script = redis::Script::new(
-            r"
-            local max_len = tonumber(ARGV[2])
-            if redis.call('LLEN', KEYS[1]) >= max_len then
-                return 0
-            end
-            redis.call('RPUSH', KEYS[1], ARGV[1])
-            redis.call('EXPIRE', KEYS[1], tonumber(ARGV[3]))
-            return 1
-            ",
-        );
-        let pushed: i64 = script
-            .key(key)
-            .arg(payload)
-            .arg(max_len.max(1))
-            .arg(ttl_secs.max(1))
-            .invoke_async(&mut c)
-            .await
-            .map_err(|e| EphemeralError::Backend(e.to_string()))?;
-        Ok(pushed == 1)
-    }
-
-    async fn mailbox_drain(&self, key: &str) -> Result<Vec<String>, EphemeralError> {
-        let mut c = self.conn.clone();
-        let script = redis::Script::new(
-            r"
-            local items = redis.call('LRANGE', KEYS[1], 0, -1)
-            if #items > 0 then
-                redis.call('DEL', KEYS[1])
-            end
-            return items
-            ",
-        );
-        script
-            .key(key)
-            .invoke_async(&mut c)
-            .await
-            .map_err(|e| EphemeralError::Backend(e.to_string()))
     }
 
     async fn outbox_enqueue(
@@ -1377,7 +1317,6 @@ struct MemoryInner {
     kv: HashMap<String, Entry>,
     zsets: HashMap<String, (HashMap<String, i64>, DateTime<Utc>)>,
     hashes: HashMap<String, (HashMap<String, String>, DateTime<Utc>)>,
-    lists: HashMap<String, (Vec<String>, DateTime<Utc>)>,
 }
 
 /// Thread-safe, atomic in-memory EphemeralStore mirroring all Valkey Lua semantics
@@ -1402,7 +1341,6 @@ impl MemoryEphemeralStore {
         guard.kv.retain(|_, e| e.expires_at > now);
         guard.zsets.retain(|_, (_, exp)| *exp > now);
         guard.hashes.retain(|_, (_, exp)| *exp > now);
-        guard.lists.retain(|_, (_, exp)| *exp > now);
     }
 }
 
@@ -1469,7 +1407,6 @@ impl EphemeralStore for MemoryEphemeralStore {
         guard.kv.remove(key);
         guard.zsets.remove(key);
         guard.hashes.remove(key);
-        guard.lists.remove(key);
         Ok(())
     }
 
@@ -1487,51 +1424,11 @@ impl EphemeralStore for MemoryEphemeralStore {
             if guard.hashes.remove(*k).is_some() {
                 hit = true;
             }
-            if guard.lists.remove(*k).is_some() {
-                hit = true;
-            }
             if hit {
                 deleted += 1;
             }
         }
         Ok(deleted)
-    }
-
-    async fn mailbox_push(
-        &self,
-        key: &str,
-        payload: &str,
-        max_len: usize,
-        ttl_secs: u64,
-    ) -> Result<bool, EphemeralError> {
-        let now = self.clock.now();
-        let exp = now + Duration::seconds(ttl_secs.max(1) as i64);
-        let mut guard = self.inner.write().await;
-        let entry = guard
-            .lists
-            .entry(key.to_string())
-            .or_insert_with(|| (Vec::new(), exp));
-        if entry.1 <= now {
-            entry.0.clear();
-        }
-        let cap = max_len.max(1);
-        if entry.0.len() >= cap {
-            return Ok(false);
-        }
-        entry.0.push(payload.to_string());
-        entry.1 = exp;
-        Ok(true)
-    }
-
-    async fn mailbox_drain(&self, key: &str) -> Result<Vec<String>, EphemeralError> {
-        let now = self.clock.now();
-        let mut guard = self.inner.write().await;
-        Ok(guard
-            .lists
-            .remove(key)
-            .filter(|(_, exp)| *exp > now)
-            .map(|(items, _)| items)
-            .unwrap_or_default())
     }
 
     async fn outbox_enqueue(
@@ -2391,32 +2288,18 @@ mod tests {
         for i in 0..100 {
             let id = format!("pow:used:{i}");
             store.set_ex(&id, "link", 120).await.unwrap();
-            let list = format!("mb:{i}");
-            store.mailbox_push(&list, "x", 2, 60).await.unwrap();
         }
         store.set_ex("session", "long", 1_800).await.unwrap();
         clock.advance(Duration::seconds(121));
         store.remove_expired().await;
         let inner = store.inner.read().await;
-        assert_eq!((inner.kv.len(), inner.lists.len()), (1, 0));
+        assert_eq!(inner.kv.len(), 1);
     }
 
     #[tokio::test]
-    async fn expired_peer_cannot_be_revived_and_mailbox_overflow_preserves_fifo() {
+    async fn expired_peer_cannot_be_revived() {
         let clock = Arc::new(FixedClock::new(Utc::now()));
         let store = MemoryEphemeralStore::new(clock.clone());
-
-        // SIG-06: bounded mailbox rejects new pushes when full, preserving accepted FIFO items
-        assert!(store.mailbox_push("mb:1", "first", 2, 60).await.unwrap());
-        assert!(store.mailbox_push("mb:1", "second", 2, 60).await.unwrap());
-        assert!(!store
-            .mailbox_push("mb:1", "third-overflow", 2, 60)
-            .await
-            .unwrap());
-        assert_eq!(
-            store.mailbox_drain("mb:1").await.unwrap(),
-            vec!["first".to_string(), "second".to_string()]
-        );
 
         // R6 + R10: expired peer cannot be revived; stale host lease fenced on CAS/remove
         let room_state =

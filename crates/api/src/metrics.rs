@@ -306,8 +306,8 @@ impl AppMetrics {
             signaling.cross_replica_relays
         ));
         out.push_str(&format!(
-            "iced_signaling_relays_total{{path=\"mailbox_buffered\"}} {}\n",
-            signaling.mailbox_buffered
+            "iced_signaling_relays_total{{path=\"outbox_buffered\"}} {}\n",
+            signaling.outbox_buffered
         ));
         out.push_str(&format!(
             "iced_signaling_relays_total{{path=\"outbox_enqueued\"}} {}\n",

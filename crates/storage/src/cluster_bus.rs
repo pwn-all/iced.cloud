@@ -17,11 +17,6 @@ pub fn node_inbox_channel(node_id: &str) -> String {
     format!("iced:node:{node_id}")
 }
 
-/// Bounded durable Valkey mailbox key used as legacy fallback.
-pub fn node_mailbox_key(node_id: &str) -> String {
-    format!("iced:mailbox:{node_id}")
-}
-
 /// Hash-tagged durable outbox payload HASH (`{node_id}` keeps data + pending in one slot).
 pub fn node_outbox_data_key(node_id: &str) -> String {
     format!("iced:outbox:{{{node_id}}}:data")
@@ -39,7 +34,7 @@ pub enum BusEvent {
         payload: String,
     },
     /// Emitted when the underlying Pub/Sub stream reconnects after a disconnect or lag,
-    /// signalling subscribers to drain durable mailboxes and reconcile state from Valkey/PostgreSQL.
+    /// signalling subscribers to claim pending outbox messages and reconcile state from Valkey/PostgreSQL.
     Reconnected,
 }
 
@@ -178,7 +173,7 @@ impl ClusterBus for ValkeyClusterBus {
                                 backoff_ms = 200;
                                 reconnects.fetch_add(1, Ordering::Relaxed);
                                 tracing::info!(
-                                    "Valkey Pub/Sub reconnected; draining mailbox and triggering state resync"
+                                    "Valkey Pub/Sub reconnected; claiming pending outbox messages and triggering state resync"
                                 );
                                 if tx.send(BusEvent::Reconnected).await.is_err() {
                                     break;
@@ -272,7 +267,7 @@ impl MemoryClusterBus {
         }
     }
 
-    /// Simulate a Pub/Sub disconnect/reconnect event for chaos testing mailbox drain & resync.
+    /// Simulate a Pub/Sub disconnect/reconnect event for chaos testing outbox delivery & resync.
     pub fn trigger_reconnect_resync(&self) {
         self.reconnects.fetch_add(1, Ordering::Relaxed);
         let _ = self
