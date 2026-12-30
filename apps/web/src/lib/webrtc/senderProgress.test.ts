@@ -200,6 +200,32 @@ describe('sender delivery watchdog', () => {
 		await check;
 	});
 
+	it('gives an idle direct lane a full stall interval from its oldest unarrived frame', async () => {
+		const sender = new HostFileSender();
+		for (const id of [1, 2]) sender.attachLane(id, pc, channel() as unknown as RTCDataChannel, session);
+		sender['directCcEnabled'] = true;
+		sender['directCc'].setPathRtt(20);
+		sender['currentCachedConn'].connectionType = 'Direct P2P';
+		const replace = vi.fn(() => true);
+		sender['onRequestLaneReplacement'] = replace;
+		const lane = sender['lanes'].get(1)!;
+		await feedback(sender, { type: 'progress', lane_auth_bytes: { 1: 65536 } });
+		sender['outstandingChunks'].set('1:0', { ...missingChunk(1), wireEnd: 65536 });
+		lane.rxBytes = 65536;
+		await vi.advanceTimersByTimeAsync(10_000);
+		await feedback(sender, { type: 'progress', lane_auth_bytes: { 2: 65536 } });
+		sender['outstandingChunks'].set('1:1', { ...missingChunk(1), key: '1:1', chunkIndex: 1 });
+		lane.lastSentAt = performance.now();
+		const evaluate = () => sender['evaluateLaneHealthAndRecovery'](performance.now(), 1, 0, false);
+		evaluate();
+		expect(replace).not.toHaveBeenCalled();
+		await vi.advanceTimersByTimeAsync(1_100);
+		await feedback(sender, { type: 'progress', lane_auth_bytes: { 2: 131072 } });
+		evaluate();
+		expect(replace).toHaveBeenCalledWith(1, 'direct_stall');
+		expect(sender['retryChunks'].map(r => r.chunkIndex)).toEqual([1]);
+	});
+
 	it('keeps a slow pressure-blocked lane, then evacuates its missing chunk after delivery stops', async () => {
 		const sender = new HostFileSender();
 		const dc = channel();

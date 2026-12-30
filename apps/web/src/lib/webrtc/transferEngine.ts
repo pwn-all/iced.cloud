@@ -1935,7 +1935,7 @@ export class HostFileSender {
 	// An SCTP association in retransmission timeout backs off for seconds while
 	// its siblings deliver. A fresh association starts in slow start within a
 	// few RTTs, so replace a silent direct lane instead of waiting for it.
-	private replaceStalledDirectLanes(now: number): void {
+	private replaceStalledDirectLanes(now: number, oldestByLane: Map<number, number>): void {
 		if (!directRateSettings.enabled || this.paused || this.cancelled || this.bulkDeliveryComplete()) return;
 		const base = this.directCc.baseRttMs();
 		if (!(base > 0)) return;
@@ -1944,13 +1944,10 @@ export class HostFileSender {
 		for (const lane of this.lanes.values()) {
 			if (!this.isDirectCcLane(lane) || lane.closed || lane.draining || lane.health === 'quarantined' ||
 				lane.replacementRequested || lane.dc.readyState !== 'open') continue;
-			let waiting = lane.dc.bufferedAmount > 0;
-			for (const rec of this.outstandingChunks.values()) {
-				if (waiting) break;
-				waiting = rec.lastLaneId === lane.laneId && !this.hasArrived(rec);
-			}
-			const since = Math.max(lane.lastAuthProgressAt, lane.pathStartedAt, this.progressBaselineAt);
-			if (!waiting || lane.lastAuthBytes <= lane.initialAuthBytes || now - since < stallMs ||
+			const oldest = oldestByLane.get(lane.laneId);
+			if (oldest === undefined) continue;
+			const since = Math.max(oldest, lane.lastAuthProgressAt, lane.pathStartedAt, this.progressBaselineAt);
+			if (lane.lastAuthBytes <= lane.initialAuthBytes || now - since < stallMs ||
 				!this.hasDeliveringSibling(lane, now - stallMs)) continue;
 			lane.health = 'quarantined';
 			lane.quarantinedAt = now;
@@ -2261,6 +2258,7 @@ export class HostFileSender {
 				pastStartupGrace &&
 				pressureBlocked &&
 				lane.lastSentAt >= lane.openedAt &&
+				nowMs - (oldestTs ?? lane.lastSentAt) >= effectiveQuarantineMs &&
 				authIdleMs >= effectiveQuarantineMs;
 
 			// A delayed TCP burst can arrive during the replacement grace period.
@@ -2386,7 +2384,7 @@ export class HostFileSender {
 
 		if (!anyImpaired && !atEof) this.probeStalledFrontier(nowMs, currentFileId, controlRtt);
 		if (!atEof) this.rescueDirectFrontier(nowMs, currentFileId);
-		this.replaceStalledDirectLanes(nowMs);
+		this.replaceStalledDirectLanes(nowMs, oldestByLane);
 		this.recycleCrippledRelayLanes(nowMs);
 
 		// Proactive missing-chunk rescue:
