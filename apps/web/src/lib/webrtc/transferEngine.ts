@@ -234,6 +234,7 @@ interface OutstandingChunkRecord {
 	stamp?: DirectSendStamp;
 	/** Where the latest copy ends in the wire bytes of its lane (for receiver receipts). */
 	wireEnd?: number;
+	arrivedBeforeClose?: boolean;
 }
 
 /** Keep the scheduler's outstanding counts in sync with retries and selective ACKs. */
@@ -702,7 +703,7 @@ export class HostFileSender {
 
 	/** The receiver's page holds this chunk, but its disk may still be busy. A copy would only fill its queue. */
 	private hasArrived(rec: OutstandingChunkRecord): boolean {
-		return (this.lanes.get(rec.lastLaneId)?.rxBytes ?? 0) >= (rec.wireEnd ?? Infinity);
+		return rec.arrivedBeforeClose || (this.lanes.get(rec.lastLaneId)?.rxBytes ?? 0) >= (rec.wireEnd ?? Infinity);
 	}
 
 	private directCcSummary(): string {
@@ -1259,19 +1260,20 @@ export class HostFileSender {
 		lane.closed = true;
 		lane.reservedWireBytes = 0;
 		lane.detachListeners?.();
-		this.lanes.delete(laneId);
 		if (lane.txBytes) this.retiredLaneIds.add(laneId);
 		const missing: OutstandingChunkRecord[] = [];
 		for (const rec of this.outstandingChunks.values()) {
 			if (rec.lastLaneId === laneId) {
 				// Disown orphaned chunks from the closed incarnation so a freshly spawned
 				// replacement on the same laneId NEVER inherits stale stall blame!
+				rec.arrivedBeforeClose = this.hasArrived(rec);
 				this.outstandingChunks.move(rec, -1);
-				if (!this.isChunkAlreadyConfirmed(rec.fileId, rec.chunkIndex)) {
+				if (!rec.arrivedBeforeClose && !this.isChunkAlreadyConfirmed(rec.fileId, rec.chunkIndex)) {
 					missing.push(rec);
 				}
 			}
 		}
+		this.lanes.delete(laneId);
 		missing.sort((a, b) =>
 			a.fileId !== b.fileId ? a.fileId - b.fileId : a.chunkIndex - b.chunkIndex
 		);
@@ -2443,7 +2445,7 @@ export class HostFileSender {
 			const relayAckBestMs = this.bestRelayWsAckMs();
 			for (const rec of this.outstandingChunks.values()) {
 				if (rec.fileId !== currentFileId) continue;
-				if (this.retryKeys.has(rec.key)) continue;
+				if (this.retryKeys.has(rec.key) || this.hasArrived(rec)) continue;
 				// FileComplete must wait behind every original on the same TCP stream.
 				if (atEof && this.controlOnRelay && rec.lastLaneId === 0) continue;
 				const owner = this.lanes.get(rec.lastLaneId);
@@ -2586,11 +2588,8 @@ export class HostFileSender {
 			const item = this.retryChunks.shift()!;
 			const key = `${item.fileId}:${item.chunkIndex}`;
 			this.retryKeys.delete(key);
-			// Skip chunks already confirmed contiguously OR selectively ACKed via bitmap!
-			if (
-				this.isChunkAlreadyConfirmed(item.fileId, item.chunkIndex) ||
-				!this.outstandingChunks.has(key)
-			) {
+			const pending = this.outstandingChunks.get(key);
+			if (!pending || this.hasArrived(pending) || this.isChunkAlreadyConfirmed(item.fileId, item.chunkIndex)) {
 				continue;
 			}
 

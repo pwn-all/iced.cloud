@@ -252,6 +252,34 @@ describe('sender delivery watchdog', () => {
 		}
 	});
 
+	it('keeps arrivals pending authentication across two lane losses and retries only missing data', async () => {
+		const sender = new HostFileSender();
+		for (const id of [1, 2]) {
+			sender.attachLane(id, pc, channel() as unknown as RTCDataChannel, session, true);
+			const lane = sender['lanes'].get(id)!;
+			const rec = { ...missingChunk(id), key: '1:' + (id - 1), chunkIndex: id - 1 };
+			sender['outstandingChunks'].set(rec.key, rec);
+			sender['laneSend'](lane, rec.bytes, rec);
+			if (id === 1) sender['queueRetryChunk'](rec);
+		}
+		const missing = { ...missingChunk(2), key: '1:2', chunkIndex: 2 };
+		sender['outstandingChunks'].set(missing.key, missing);
+		sender['laneSend'](sender['lanes'].get(2)!, missing.bytes, missing);
+		await feedback(sender, { type: 'rx_receipt', lane_rx_bytes: { 1: 1, 2: 1 } });
+		sender.detachLane(1);
+		sender.detachLane(2);
+		await vi.advanceTimersByTimeAsync(5000);
+		sender['evaluateLaneHealthAndRecovery'](performance.now(), 1, 0, true);
+		const replacement = channel();
+		sender.attachLane(1, pc, replacement as unknown as RTCDataChannel, session, true);
+		await sender['drainRetriesOnLane'](sender['lanes'].get(1)!, 65536, 0);
+		expect(replacement.send).toHaveBeenCalledOnce();
+		expect(missing.attempts).toBe(2);
+		expect(sender['outstandingChunks'].size).toBe(3);
+		await feedback(sender, { type: 'progress', current_file_id: 1, contiguous_chunk_index: 3 });
+		expect(sender['outstandingChunks'].size).toBe(0);
+	});
+
 	it('retries a stalled frame despite an equal byte total from the previous lane', () => {
 		const sender = new HostFileSender();
 		const attach = () => {
