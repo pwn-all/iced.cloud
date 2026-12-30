@@ -1729,6 +1729,10 @@ export class HostFileSender {
 
 		const now = performance.now();
 		this.lastControlAt = now;
+		if (msg.type === 'ping') {
+			void this.keepControlAlive().catch(() => {});
+			return;
+		}
 
 		if (msg.type === 'manifest_ready') {
 			if (this.manifestReady) return;
@@ -5052,6 +5056,12 @@ export class ReceiverFileSaver {
 		});
 		this.controlSendQueue = job.catch(() => {});
 		return job;
+	}
+
+	/** The host answers at once. If nothing comes after this, the connection hangs. */
+	askForSign(): void {
+		if (!this.activePrimaryDc || !this.activePrimarySession) return;
+		void this.sendPrimaryControlJson(this.activePrimaryDc, this.activePrimarySession, { type: 'ping' }).catch(() => {});
 	}
 
 	sendRelayReceipt(totals: Record<string, number>): void {

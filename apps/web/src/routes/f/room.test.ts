@@ -450,7 +450,11 @@ describe('host approval', () => {
 		);
 		expect(next.last('host_approve_peer')).toMatchObject({ peer_id: 'p1' });
 		expect(next.last('rtc_offer')).toBeUndefined();
+		const asked = () => next.types().filter((type) => type === 'host_approve_peer').length;
+		expect(asked()).toBe(1);
 		await next.receive({ type: 'error', code: 'SERVICE_UNAVAILABLE', message: 'Room store unavailable.' });
+		await vi.advanceTimersByTimeAsync(2_500);
+		expect(asked()).toBe(2);
 		await vi.advanceTimersByTimeAsync(60_000);
 		await click('Send files');
 		const sent = next.types().length;
@@ -1103,7 +1107,7 @@ describe('receiver during a transfer', () => {
 });
 
 describe('host bulk lanes', () => {
-	async function relayTransfer() {
+	async function relayTransfer({ refused = 0 } = {}) {
 		const ws = await openHost({
 			files: [{ ...HOST.files[0], size: 64 * 1024 * 1024 }],
 			iceServers: [{ urls: 'turns:turn.example?transport=tcp', username: 'u', credential: 'c' }]
@@ -1118,9 +1122,9 @@ describe('host bulk lanes', () => {
 		dc.open();
 		await settle();
 		const relays = FakeSocket.relays.slice(-2);
-		for (const relay of relays) {
+		for (const [i, relay] of relays.entries()) {
 			relay.open();
-			await relay.receive({ paired: true });
+			await relay.receive(i < relays.length - refused ? { paired: true } : { error: 'relay_busy' });
 		}
 		return { ws, dc, relays };
 	}
@@ -1222,12 +1226,40 @@ describe('host bulk lanes', () => {
 		await settle();
 		expect(FakeSocket.relays.at(-1)!).toBe(pairing);
 		await vi.advanceTimersByTimeAsync(5_000);
-		expect(ws.last('rtc_offer')).toMatchObject({ attempt_id: 2, lane_id: 1 });
-		const offer = ws.last('rtc_offer');
+		// Both lanes get a stand-in under an ID of its own.
+		const offers = () => ws.sent.filter((m) => m.type === 'rtc_offer' && m.attempt_id === 2 && m.lane_id).map((m) => m.lane_id).sort();
+		expect(offers()).toEqual([3, 4]);
 		replace(1, 'all_bulk_lanes_lost');
 		await settle();
-		expect(ws.last('rtc_offer')).toBe(offer);
+		expect(offers()).toEqual([3, 4]);
 		expect(dc.readyState).toBe('open');
+	});
+
+	it('goes back to the relay although a slower WebRTC lane stands in', async () => {
+		const { relays } = await relayTransfer();
+		relays[1].close();
+		await settle();
+		FakeSocket.relays.at(-1)!.dispatchEvent(new Event('error'));
+		await settle();
+		const standIn = FakePeerConnection.all.flatMap((pc) => pc.channels).find((c) => c.label === 'iced-pq-lane-4')!;
+		standIn.open();
+		await settle();
+		expect(standIn.readyState).toBe('open');
+		await vi.advanceTimersByTimeAsync(3_000);
+		const back = FakeSocket.relays.at(-1)!;
+		back.open();
+		await back.receive({ paired: true });
+		await settle();
+		expect(standIn.readyState).toBe('closed');
+		expect(back.readyState).toBe(FakeSocket.OPEN);
+	});
+
+	it('asks again for a relay lane that did not open at the start', async () => {
+		const { dc } = await relayTransfer({ refused: 1 });
+		const offers = () => dc.frames.filter((f) => f.body?.type === 'relay_offer').map((f) => f.body!.lane);
+		expect(offers()).toEqual([1, 2]);
+		await vi.advanceTimersByTimeAsync(3_000);
+		expect(offers()).toEqual([1, 2, 2]);
 	});
 });
 
@@ -1754,6 +1786,36 @@ describe('control lane over the relay', () => {
 		await vi.advanceTimersByTimeAsync(25_000);
 		expect(relay.readyState).toBe(FakeSocket.CLOSED);
 		expect(lastSocket()).not.toBe(ws);
+	});
+
+	it('resumes on a new connection when the old one hangs after an outage', async () => {
+		const relay = await receivingOverRelay();
+		const before = FakeSocket.relays.length;
+		await vi.advanceTimersByTimeAsync(6_000);
+		expect(relay.frames).toContain('ping');
+		await vi.advanceTimersByTimeAsync(4_000);
+		// Still no network: the new connection does not come up, and nothing changes.
+		expect(FakeSocket.relays).toHaveLength(before + 1);
+		await vi.advanceTimersByTimeAsync(3_000);
+		expect(relay.readyState).toBe(FakeSocket.OPEN);
+		await vi.advanceTimersByTimeAsync(2_000);
+		expect(FakeSocket.relays).toHaveLength(before + 2);
+		FakeSocket.relays.at(-1)!.open();
+		await settle();
+		expect(relay.readyState).toBe(FakeSocket.CLOSED);
+		expect(text()).toContain('Connection interrupted');
+	});
+
+	it('stays when the host only had nothing to say', async () => {
+		const relay = await receivingOverRelay();
+		const before = FakeSocket.relays.length;
+		for (let i = 0; i < 10; i++) {
+			await vi.advanceTimersByTimeAsync(8_000);
+			overRelay(relay, control({ type: 'keepalive' }));
+			await settle();
+		}
+		expect(FakeSocket.relays).toHaveLength(before);
+		expect(relay.readyState).toBe(FakeSocket.OPEN);
 	});
 
 	it('notices a dead network although the socket still looks open', async () => {

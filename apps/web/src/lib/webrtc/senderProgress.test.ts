@@ -980,6 +980,16 @@ describe('receiver limits', () => {
 		await done;
 	});
 
+	it('answers a receiver that asks for a sign', async () => {
+		const sender = new HostFileSender();
+		const dc = channel();
+		sender['controlDc'] = dc as unknown as RTCDataChannel;
+		sender['controlSession'] = session;
+		await feedback(sender, { type: 'ping' });
+		await vi.advanceTimersByTimeAsync(1);
+		expect(sent(dc, FRAME_CONTROL)).toBe(1);
+	});
+
 	it('ignores feedback about lanes and files that do not exist', async () => {
 		const sender = new HostFileSender();
 		const dc = channel();

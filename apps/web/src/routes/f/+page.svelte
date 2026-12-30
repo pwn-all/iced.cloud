@@ -67,6 +67,7 @@
 		openRttEcho,
 		type RttEcho,
 		ReceiverFileSaver,
+		warmOpfsSupport,
 		setPendingHostRoom,
 		type FileManifest,
 		type PendingHostRoomHandoff,
@@ -90,6 +91,7 @@
 		openRelay,
 		preconnectRelay,
 		relayControlTicket,
+		relayReachable,
 		relaySuitsRoute,
 		relayUrl,
 		type RelayChannel,
@@ -97,6 +99,7 @@
 	} from '@lib/webrtc/relayLane';
 	import {
 		unthrottledClearInterval,
+		unthrottledClearTimeout,
 		unthrottledSetInterval,
 		unthrottledSetTimeout,
 		type UnthrottledTimerHandle
@@ -129,6 +132,8 @@
 	const RELAY_KEEPALIVE_MS = 25_000;
 	/** TCP can take a quarter of an hour to notice a dead network. The host sends something every 25 s. */
 	const RELAY_SILENCE_MS = 60_000;
+	/** Ask the host for a sign after this long. */
+	const RELAY_QUIET_MS = 5_000;
 	const DTLS_HANDSHAKE_GRACE_MS = 6_000;
 	const TURN_TLS_FALLBACK_TIMEOUT_MS = 10_000;
 	const LANE_SCALE_TICK_MS = 500;
@@ -209,7 +214,7 @@
 	const approvalIce = new Map<string, Promise<void>>();
 	let hostIceRenewal: Promise<RTCIceServer[] | null> | null = null;
 	const pendingHostAuth = new Set<string>();
-	const hostStageTimers = new Map<string, ReturnType<typeof setTimeout>>();
+	const hostStageTimers = new Map<string, UnthrottledTimerHandle>();
 	const hostSenders = new Map<string, HostFileSender>();
 	const hostAttemptSeq = new Map<string, number>();
 	const emptyRemoteTimers = new Map<string, ReturnType<typeof setTimeout>>();
@@ -565,7 +570,7 @@
 	function clearHostStageTimer(peerId: string) {
 		const tmr = hostStageTimers.get(peerId);
 		if (tmr) {
-			clearTimeout(tmr);
+			unthrottledClearTimeout(tmr);
 			hostStageTimers.delete(peerId);
 		}
 	}
@@ -1466,10 +1471,13 @@
 				} else {
 					errorMsg = reason;
 					if (msg.code === 'SERVICE_UNAVAILABLE' || msg.code === 'INTERNAL_ERROR') {
-						// Errors have no peer ID. Only unconfirmed outcomes can need a retry.
-						for (const pid of pendingHostAuth) {
-							clearHostStageTimer(pid);
-							hostStageTimers.set(pid, setTimeout(() => sendHostAuthOutcome(pid), 2_500));
+						// Errors have no peer ID. Only unconfirmed outcomes and approvals can need a retry.
+						for (const { peerId, stage } of peers) {
+							const again = pendingHostAuth.has(peerId) ? sendHostAuthOutcome
+								: stage === 'approving' ? sendHostApproval : null;
+							if (!again) continue;
+							clearHostStageTimer(peerId);
+							hostStageTimers.set(peerId, unthrottledSetTimeout(() => again(peerId), 2_500));
 						}
 					}
 				}
@@ -1528,7 +1536,7 @@
 		if (!hostAuthenticated || hostWs?.readyState !== WebSocket.OPEN) return;
 		// Without a server error, allow an old receiver's 13s relay preconnect to
 		// expire first. A duplicate notice makes it pair the same ticket twice.
-		hostStageTimers.set(peerId, setTimeout(() => sendHostAuthOutcome(peerId), 14_000));
+		hostStageTimers.set(peerId, unthrottledSetTimeout(() => sendHostAuthOutcome(peerId), 14_000));
 		hostWs.send(JSON.stringify({
 			type: 'host_auth_outcome', peer_id: peerId, authenticated: true, sas_code: null
 		}));
@@ -1551,8 +1559,8 @@
 		};
 		// Only the host's echo may be lost. Retry before the receiver's offer deadline,
 		// then allow two keepalive ticks to detect a dead socket.
-		hostStageTimers.set(peerId, setTimeout(() => {
-			hostStageTimers.set(peerId, setTimeout(failed, 50_000));
+		hostStageTimers.set(peerId, unthrottledSetTimeout(() => {
+			hostStageTimers.set(peerId, unthrottledSetTimeout(failed, 50_000));
 			if (hostWs === ws && ws?.readyState === WebSocket.OPEN) ws.send(request);
 		}, 10_000));
 		ws?.send(request);
@@ -1995,7 +2003,7 @@
 					const fastGraceMs = 1_800;
 					clearHostStageTimer(peerId);
 					updatePeer(peerId, { stageDeadlineMs: Date.now() + fastGraceMs });
-					hostStageTimers.set(peerId, setTimeout(escalateOrFail, fastGraceMs));
+					hostStageTimers.set(peerId, unthrottledSetTimeout(escalateOrFail, fastGraceMs));
 				}
 			};
 			const sender = new HostFileSender();
@@ -2068,7 +2076,7 @@
 					// P1 fix: ICE already succeeded! Never kill it mid-DTLS/SCTP — give a dedicated 6s DTLS grace window
 					clearHostStageTimer(peerId);
 					updatePeer(peerId, { stageDeadlineMs: Date.now() + DTLS_HANDSHAKE_GRACE_MS });
-					hostStageTimers.set(peerId, setTimeout(escalateOrFail, DTLS_HANDSHAKE_GRACE_MS));
+					hostStageTimers.set(peerId, unthrottledSetTimeout(escalateOrFail, DTLS_HANDSHAKE_GRACE_MS));
 				}
 			};
 			pc.onconnectionstatechange = () => {
@@ -2266,12 +2274,23 @@
 					pairing.add(id);
 					return startHostRelayLane(peerId, id, attemptId).finally(() => pairing.delete(id));
 				};
+				/** Until the relay is back a WebRTC lane stands in, unless the control lane carries the data.
+				 * It is far slower on a long route, so keep asking also once it is open. */
+				const askForRelayLane = (id: number, ms = 3_000): void => void openRelayLane(id).then((up) => {
+					if (up) return closeSingleHostLane(peerId, id + RELAY_LANES);
+					if (!relayControlled.has(pc)) openWebRtcLane(id + RELAY_LANES);
+					if (relayProven.has(pc)) askLater(id, ms);
+				});
+				const askLater = (id: number, ms: number) => setTimeout(() => {
+					if (hostPcs.get(peerId) === pc && !sender.bulkDeliveryComplete() && !pairing.has(id) &&
+						!hostRelayLanes.get(peerId)?.has(id)) askForRelayLane(id, Math.min(30_000, 2 * ms));
+				}, ms);
 				const startRelayLanes = async () => {
 					const ids = Array.from({ length: RELAY_LANES }, (_, i) => i + 1);
-					await Promise.all(ids.map((id) => openRelayLane(id).then((up) => {
-						if (up) relayCarriesBulk = true;
-					})));
+					const up = await Promise.all(ids.map(openRelayLane));
+					relayCarriesBulk = up.includes(true);
 					if (!relayCarriesBulk) startWebRtcLanes?.();
+					else ids.forEach((id, i) => up[i] || askLater(id, 3_000));
 				};
 
 				const resume = hostPeerResumeExpected.get(peerId);
@@ -2332,7 +2351,8 @@
 									}, cooldown);
 									return false;
 								}
-								const useRelay = (hostRelayLanes.get(peerId)?.has(laneId) || relayCarriesBulk) && bulkRelayUsable(pc);
+								const useRelay = laneId <= RELAY_LANES && bulkRelayUsable(pc) &&
+									(hostRelayLanes.get(peerId)?.has(laneId) || relayCarriesBulk);
 								// A slow lane is better than none while a new one cannot be offered.
 								if (!useRelay && !canOffer()) return false;
 								lastLaneReplacedAt.set(laneId, nowRep);
@@ -2341,19 +2361,7 @@
 								closeSingleHostLane(peerId, laneId);
 								openingLanes.delete(laneId);
 								if (useRelay) {
-									void openRelayLane(laneId).then((ok) => {
-										if (ok) return;
-										openWebRtcLane(laneId);
-										// While the server restarts neither works. Keep asking.
-										const askAgain = () => setTimeout(() => {
-											const fallback = hostLaneDcs.get(peerId)?.get(laneId)?.readyState;
-											if (hostPcs.get(peerId) !== pc || sender.bulkDeliveryComplete() ||
-												hostRelayLanes.get(peerId)?.has(laneId) || fallback === 'open') return;
-											if (fallback === 'connecting') askAgain();
-											else replace(laneId, 'relay_closed');
-										}, 3_000);
-										if (relayProven.has(pc)) askAgain();
-									});
+									askForRelayLane(laneId);
 								} else {
 									openWebRtcLane(laneId);
 								}
@@ -2422,8 +2430,8 @@
 			}
 
 			updatePeer(peerId, { stageDeadlineMs: Date.now() + timeoutMs });
-			const timer = setTimeout(escalateOrFail, timeoutMs);
-			hostStageTimers.set(peerId, timer);
+			// A hidden tab would delay an ordinary timer until the receiver has given up.
+			hostStageTimers.set(peerId, unthrottledSetTimeout(escalateOrFail, timeoutMs));
 		} catch {
 			escalateOrFail();
 		}
@@ -2990,6 +2998,7 @@
 							} else {
 								clearReceiverProgressTimer();
 								receiverStage = 'awaiting_approval';
+								if (!receiverDirHandle) warmOpfsSupport();
 							}
 						} else if (msg.type === 'peer_approved') {
 							if (!isReconnect) {
@@ -3807,8 +3816,12 @@
 					const dc = relay as unknown as RTCDataChannel;
 					const deliver = bindPrimary(dc);
 					let heardAt = 0;
+					let longestGap = 0;
+					let probing = false;
 					dc.onmessage = (msgEv) => {
-						heardAt = performance.now();
+						const now = performance.now();
+						if (heardAt) longestGap = Math.max(now - heardAt, 0.9 * longestGap);
+						heardAt = now;
 						// The host chooses the control lane by sending its first frame there.
 						if (receiverPc === pc && receiverPrimaryDc !== dc) {
 							acceptedPrimaryDc = true;
@@ -3819,11 +3832,25 @@
 							receiverStageDeadlineMs = null;
 							const watch = unthrottledSetInterval(() => {
 								if (receiverPc !== pc || receiverPrimaryDc !== dc || receiverStage === 'completed') return unthrottledClearInterval(watch);
-								if ((receiverStage !== 'transferring' && receiverStage !== 'reconnecting') ||
-									performance.now() - heardAt < RELAY_SILENCE_MS) return;
-								unthrottledClearInterval(watch);
-								handleReceiverChannelClosed(pc);
-							}, 10_000);
+								// On a very slow link the frames themselves come seconds apart.
+								const quiet = Math.min(RELAY_SILENCE_MS, Math.max(RELAY_QUIET_MS, 3 * longestGap));
+								const silent = () => performance.now() - heardAt;
+								if ((receiverStage !== 'transferring' && receiverStage !== 'reconnecting') || silent() < quiet) return;
+								const leave = () => {
+									unthrottledClearInterval(watch);
+									handleReceiverChannelClosed(pc);
+								};
+								if (silent() >= RELAY_SILENCE_MS) return leave();
+								if (silent() < quiet + 4_000) return saver.askForSign();
+								if (probing) return;
+								// After an outage TCP tries again only after up to twice its length. If the server
+								// answers on a new connection, resuming there is faster.
+								probing = true;
+								void relayReachable(relayUrl(signalingUrl())).then((up) => {
+									probing = false;
+									if (up && receiverPc === pc && receiverPrimaryDc === dc && silent() >= quiet) leave();
+								});
+							}, 2_000);
 							if (saver.isSuspended()) pauseReconnectWindow();
 							else expectReceiverProgress(60_000, fileListLate);
 							nameCheckpoint(dc);
@@ -4284,7 +4311,7 @@
 				failedStages={receiverFailedStages}
 				connectedStage={receiverConnectedStage}
 				stageDeadlineMs={receiverStageDeadlineMs}
-				turnEnabled={receiverTurnAvailable}
+				turnEnabled={receiverTurnAvailable || receiverRelayAllowed}
 			/>
 			<p class="muted">
 				{#if receiverConnStage === 'lan'}
@@ -4322,7 +4349,7 @@
 					failedStages={receiverFailedStages}
 					connectedStage={receiverConnectedStage}
 					stageDeadlineMs={receiverStageDeadlineMs}
-					turnEnabled={receiverTurnAvailable}
+					turnEnabled={receiverTurnAvailable || receiverRelayAllowed}
 				/>
 			{/if}
 			<div class="row" style="justify-content:center">
@@ -4339,7 +4366,7 @@
 				failedStages={receiverFailedStages}
 				connectedStage={receiverConnectedStage}
 				stageDeadlineMs={receiverStageDeadlineMs}
-				turnEnabled={receiverTurnAvailable}
+				turnEnabled={receiverTurnAvailable || receiverRelayAllowed}
 			/>
 			<div class="row" style="justify-content:center">
 				<span class="badge badge-pq">Post-Quantum Protected</span>
