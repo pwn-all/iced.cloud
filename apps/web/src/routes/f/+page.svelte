@@ -205,6 +205,11 @@
 	const confirmTimers = new Map<string, UnthrottledTimerHandle>();
 	const hostSenders = new Map<string, HostFileSender>();
 	const hostAttemptSeq = new Map<string, number>();
+	const routeTimers = new Map<string, UnthrottledTimerHandle[]>();
+	function clearRouteTimers(peerId: string) {
+		routeTimers.get(peerId)?.forEach(unthrottledClearTimeout);
+		routeTimers.delete(peerId);
+	}
 	const emptyRemoteTimers = new Map<string, ReturnType<typeof setTimeout>>();
 	function clearEmptyRemoteTimer(peerId: string) {
 		clearTimeout(emptyRemoteTimers.get(peerId));
@@ -825,6 +830,7 @@
 	}
 
 	function closeHostPc(peerId: string) {
+		clearRouteTimers(peerId);
 		hostActiveAttempt.delete(peerId);
 		hostIceDiags.delete(peerId);
 		hostSenders.delete(peerId);
@@ -1828,17 +1834,20 @@
 		let opened = false;
 		let escalated = false;
 		let offeredAt = performance.now();
+		const timers: UnthrottledTimerHandle[] = [];
+		routeTimers.set(peerId, timers);
+		const after = (fn: () => void, ms: number) => timers.push(unthrottledSetTimeout(fn, ms));
 		let awaitingRelay = false;
 		const relayReady = () => !!relay?.stream.laneCount;
 		/** Leave ICE for the relay if that is ready within `waitMs`. */
 		const takeRelay = async (waitMs = 0) => {
-			if (relay && !relayReady() && waitMs > 0) {
-				await Promise.race([relay.lanes.ready, new Promise<void>((r) => unthrottledSetTimeout(r, waitMs))]);
+			if (!relay || opened || escalated || hostPcs.get(peerId) !== pc) return;
+			if (!relayReady() && waitMs > 0) {
+				await Promise.race([relay.lanes.ready, new Promise<void>((r) => after(r, waitMs))]);
 			}
-			if (!relay || !relayReady() || opened || escalated || hostPcs.get(peerId) !== pc) return opened;
+			if (!relayReady() || opened || escalated || hostPcs.get(peerId) !== pc) return;
 			opened = true;
 			void sendOverRelay(peerId, relay);
-			return true;
 		};
 		/** Whether giving up on UDP leads anywhere. */
 		const canLeaveUdp = () => canFallbackTcpTurn || relayReady();
@@ -1893,7 +1902,7 @@
 						pc.signalingState !== 'stable' || pc.remoteDescription?.type !== 'answer') return;
 					const deadline = totalBytes < ADAPTIVE_STRIPE_MIN_BYTES ? NEARBY_ICE_MS
 						: totalBytes <= LARGE_BYTES ? ICE_DEADLINE_MS : LARGE_ICE_DEADLINE_MS;
-					if (relay) unthrottledSetTimeout(() => void relay.lanes.ready.then(() => {
+					if (relay) after(() => void relay.lanes.ready.then(() => {
 						if (pc.iceConnectionState !== 'connected' && pc.iceConnectionState !== 'completed') void takeRelay();
 					}), Math.max(deadline, performance.now() - offeredAt));
 					clearEmptyRemoteTimer(peerId);
@@ -1973,7 +1982,7 @@
 				) {
 					earlyUdpFallbackArmed = true;
 					// The ordinary deadline keeps running, in case a candidate stops this one.
-					setTimeout(() => {
+					after(() => {
 						if (
 							!opened &&
 							!escalated &&
@@ -2071,7 +2080,8 @@
 						let route = await readRoute();
 						// A small transfer can afford to believe the first answer.
 						for (let i = 0; i < 2 && lowestRtt > (small ? Number.MAX_VALUE : LOSSY_DIRECT_RTT_MS); i++) {
-							await new Promise<void>((r) => unthrottledSetTimeout(r, 60));
+							if (opened || hostPcs.get(peerId) !== pc) break;
+							await new Promise<void>((r) => after(r, 60));
 							route = await readRoute();
 						}
 						return route;
@@ -2153,6 +2163,7 @@
 			const beginTransfer = async () => {
 				if (hostPcs.get(peerId) !== pc) return;
 				opened = true;
+				clearRouteTimers(peerId);
 				clearEmptyRemoteTimer(peerId);
 				clearHostStageTimer(peerId);
 				if (relay) closeHostRelay(peerId);

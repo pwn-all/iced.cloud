@@ -898,6 +898,19 @@ describe('host choosing the relay', () => {
 		await expectReleased();
 	});
 
+	it.each([0, 1])('clears the answer deadline and any pairing grace timer when leaving with %i warm lanes', async (count) => {
+		const { pc, ws, lane } = await offer(65 * MiB, count);
+		await ws.receive({ type: 'rtc_answer', from_peer_id: 'p1', attempt_id: 1, lane_id: 0, sdp: 'v=0' });
+		pc.iceConnectionState = 'failed';
+		pc.oniceconnectionstatechange!();
+		if (!count) await pair(lane);
+		await vi.advanceTimersByTimeAsync(1500);
+		expect(lane.data.length).toBeGreaterThan(0);
+		await leaveRoom();
+		await settle();
+		expect(vi.getTimerCount()).toBe(0);
+	});
+
 	it('takes a distant lane that pairs after the click', async () => {
 		const { lane, pc } = await offer(1024, 0);
 		await pair(lane);
