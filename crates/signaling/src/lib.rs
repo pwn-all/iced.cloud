@@ -1930,9 +1930,9 @@ impl SignalingHub {
                         stage: PeerAuthStage::AwaitingHostApproval,
                         sas_code,
                     };
-                    let notified = self.route_to_peer(room_uid, &peer, msg.clone()).await;
+                    self.route_to_peer(room_uid, &peer, msg.clone()).await?;
                     let _ = self.route_to_host(room_uid, &lease, msg).await;
-                    notified
+                    Ok(())
                 } else {
                     // Atomically remove peer with exact host-lease fence so a superseded host cannot
                     // evict a peer after takeover AND a single admission causes AT MOST 1 strike!
@@ -4116,6 +4116,45 @@ mod tests {
             .insert("id".into(), nearly_forgotten);
         assert!(cache.is_seen("id"));
         assert!(cache.seen.lock().unwrap()["id"].elapsed() < Duration::from_secs(1));
+    }
+
+    #[tokio::test]
+    async fn host_auth_confirmation_waits_for_room_in_the_receiver_outbox() {
+        let cluster = TwoReplicas::start().await;
+        let mut room = cluster.host_room().await;
+        let (peer, mut peer_rx) = cluster.join(&room, "198.51.100.10", 8).await;
+        assert!(matches!(
+            next(&mut room.host_rx).await,
+            ServerSignal::PeerJoined { .. }
+        ));
+        let data = node_outbox_data_key("node-peer");
+        let pending = node_outbox_pending_key("node-peer");
+        let store = cluster.rooms.ephemeral();
+        for n in 0..NODE_MAILBOX_MAX_LEN {
+            let id = n.to_string();
+            store
+                .outbox_enqueue(&data, &pending, &id, "{}", usize::MAX, 60, 3_600_000)
+                .await
+                .unwrap();
+        }
+
+        let outcome = auth_outcome(&peer, true);
+        let err = cluster
+            .host_sends(&room, outcome.clone())
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::ServiceUnavailable);
+        assert!(room.host_rx.try_recv().is_err());
+
+        store.outbox_ack(&data, &pending, "0").await.unwrap();
+        cluster.host_sends(&room, outcome).await.unwrap();
+        for rx in [&mut peer_rx, &mut room.host_rx] {
+            assert!(matches!(
+                next(rx).await,
+                ServerSignal::PeerAuthUpdated { peer_id, stage: PeerAuthStage::AwaitingHostApproval, .. }
+                    if peer_id == peer
+            ));
+        }
     }
 
     #[tokio::test]
