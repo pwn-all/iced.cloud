@@ -2659,7 +2659,10 @@ export class HostFileSender {
 					retryHw,
 					Math.floor(retryHw / 2),
 					true,
-					this.negotiatedPayloadBytes + FRAME_WIRE_OVERHEAD_BYTES
+					this.negotiatedPayloadBytes + FRAME_WIRE_OVERHEAD_BYTES,
+					true,
+					// Repeating a full WebSocket window before evacuation can overflow a stalled receiver.
+					!this.hasRelayLane()
 				);
 				if (retryLane && await this.drainRetriesOnLane(retryLane, retryHw, Math.floor(retryHw / 2))) continue;
 				if (this.retryChunks.length && !this.completedFileAckSet.has(fileId)) {

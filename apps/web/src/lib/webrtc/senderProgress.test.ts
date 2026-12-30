@@ -149,6 +149,32 @@ describe('sender delivery watchdog', () => {
 		expect(vi.getTimerCount()).toBe(0);
 	});
 
+	it('retries the tail on an idle sibling when the direct window is full at EOF', async () => {
+		const sender = new HostFileSender();
+		const idle = channel();
+		sender.attachLane(1, pc, channel() as unknown as RTCDataChannel, session);
+		sender.attachLane(2, pc, idle as unknown as RTCDataChannel, session);
+		sender['directCcEnabled'] = true;
+		sender['currentCachedConn'].connectionType = 'Direct P2P';
+		sender['fileIds'].add(1);
+		await feedback(sender, { type: 'manifest_ready' });
+		const stalled = sender['lanes'].get(1)!;
+		const size = sender['directCc'].cwndBytes();
+		for (let i = 0; i * CHUNK_PAYLOAD_BYTES < size; i++) {
+			const bytes = new Uint8Array(CHUNK_PAYLOAD_BYTES);
+			const rec = { ...missingChunk(1), key: '1:' + i, chunkIndex: i, bytes,
+				stamp: sender['directCc'].onSend(performance.now(), i * bytes.length) };
+			sender['outstandingChunks'].set(rec.key, rec);
+			sender['laneSend'](stalled, bytes, rec);
+		}
+		expect(sender['getLaneOutstandingLimit'](sender['lanes'].get(2)!)).toBe(0);
+		const pending = sender['waitForFileCompleteAck'](channel() as unknown as RTCDataChannel, 1, 65536, 32768);
+		await vi.advanceTimersByTimeAsync(3_800);
+		expect(idle.send).toHaveBeenCalledWith(Uint8Array.of(FRAME_FILE_CHUNK));
+		await feedback(sender, { type: 'file_complete_ack', file_id: 1 });
+		await pending;
+	});
+
 	it('allows slow authentication and contiguous delivery, then times out at EOF if both stop', async () => {
 		const sender = new HostFileSender();
 		const dc = channel() as unknown as RTCDataChannel;
