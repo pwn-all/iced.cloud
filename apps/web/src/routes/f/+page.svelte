@@ -2790,7 +2790,7 @@
 			if (signal.aborted) return;
 			if (!picked || !receiverDirHandle) {
 				void wakeLock?.setActive(false);
-				errorMsg = 'Please choose a folder to save incoming files directly to disk.';
+				errorMsg ||= 'Please choose a folder to save incoming files directly to disk.';
 				return;
 			}
 		}
