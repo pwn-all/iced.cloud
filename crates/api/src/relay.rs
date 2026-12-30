@@ -80,7 +80,6 @@ enum Side {
 }
 
 /// The room a host proved to own. A pair must not outlive it.
-#[derive(Clone)]
 struct RelayRoom {
     uid: String,
     expires: Instant,
@@ -353,22 +352,17 @@ fn join(key: [u8; 32], side: Side, prefix: IpAddr, room: Option<RelayRoom>) -> J
     let now = Instant::now();
     reg.pending
         .retain(|_, p| now.duration_since(p.since) < RELAY_PAIR_TIMEOUT && !p.tx.is_closed());
-    if let Some(other) = reg.pending.get(&key) {
+    if let Some(other) = reg.pending.remove(&key) {
         if other.side == side {
-            // The same side twice: drop both, the ticket is spent.
-            reg.pending.remove(&key);
             return Join::Reject("ticket_conflict");
         }
-        let Some(room) = room.or_else(|| other.room.clone()) else {
+        let Some(room) = room.or(other.room) else {
             return Join::Reject("ticket_conflict");
         };
         let in_room = reg.pairs_per_room.get(&room.uid).map_or(0, |p| p.count);
         if reg.pairs >= RELAY_MAX_PAIRS || in_room >= RELAY_MAX_PAIRS_PER_ROOM {
             return Join::Reject("relay_busy");
         }
-        let Some(other) = reg.pending.remove(&key) else {
-            return Join::Reject("ticket_conflict");
-        };
         reg.pairs += 1;
         let pairs = reg
             .pairs_per_room
@@ -538,6 +532,31 @@ mod tests {
             join(key(1), Side::Host, v4(1), Some(room("room-a"))),
             Join::Wait(..)
         ));
+    }
+
+    #[tokio::test]
+    async fn a_full_room_wakes_the_waiting_peer_at_once() {
+        let _serial = PAIR_TESTS.lock().await;
+        let mut guards = Vec::new();
+        for n in 0..=RELAY_MAX_PAIRS_PER_ROOM {
+            let ticket = key(20 + n as u8);
+            let Join::Wait(_, mut rx) = join(ticket, Side::Peer, v4(7), None) else {
+                panic!("first arrival waits");
+            };
+            let host = join(ticket, Side::Host, v4(7), Some(room("full")));
+            if n == RELAY_MAX_PAIRS_PER_ROOM {
+                assert!(matches!(host, Join::Reject("relay_busy")));
+                assert!(matches!(
+                    rx.try_recv(),
+                    Err(oneshot::error::TryRecvError::Closed)
+                ));
+                assert!(!registry().pending.contains_key(&ticket));
+            } else if let Join::Handoff(_, guard) = host {
+                guards.push(guard);
+            } else {
+                panic!("under the room limit");
+            }
+        }
     }
 
     #[test]
