@@ -1136,12 +1136,14 @@ describe('sending over the relay', () => {
 		await expectReleased();
 	});
 
-	it.each(['reject', 'leave', 'room closed'])('gives back waiting lanes on %s', async (end) => {
-		const { ws } = await relayHost();
+	it.each(['reject', 'leave', 'room closed', 'disconnect'])('gives back waiting lanes on %s', async (end) => {
+		const { ws, lane } = await relayHost();
 		if (end === 'reject') await click('Reject');
 		else if (end === 'leave') await leaveRoom();
+		else if (end === 'disconnect') await ws.receive({ type: 'peer_disconnected', peer_id: 'p1' });
 		else await ws.receive({ type: 'room_closed' });
 		await expectReleased();
+		expect(lane.controls).toEqual(end === 'reject' || end === 'leave' ? [{ type: 'cancel' }] : []);
 	});
 });
 
