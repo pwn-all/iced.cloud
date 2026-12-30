@@ -748,6 +748,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn reconnect_ends_expired_pairs_while_postgres_is_stalled() {
+        let _serial = PAIR_TESTS.lock().await;
+        let (_, mut state, _) = crate::tests::test_app();
+        let bus = Arc::new(iced_storage::MemoryClusterBus::new());
+        let pg = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let pool = sqlx::PgPool::connect_lazy(&format!(
+            "postgres://iced@{}/iced",
+            pg.local_addr().unwrap()
+        ))
+        .unwrap();
+        let app = Arc::get_mut(&mut state).unwrap();
+        app.admin_repo = Arc::new(iced_storage::PgAdminRepository::new(pool));
+        app.cluster_bus = bus.clone();
+        state.start_cluster_workers().await.unwrap();
+
+        let Join::Wait(_, _rx) = join(key(14), Side::Peer, v4(6), None) else {
+            panic!("first arrival waits");
+        };
+        let Join::Handoff(_, mut pair) = join(key(14), Side::Host, v4(6), Some(room("expired")))
+        else {
+            panic!("second arrival pairs");
+        };
+        bus.trigger_reconnect_resync();
+        tokio::time::timeout(Duration::from_secs(2), pair.room_ended())
+            .await
+            .expect("the room sweep must not wait for PostgreSQL");
+    }
+
+    #[tokio::test]
     async fn a_pair_ends_with_its_room_whoever_came_first() {
         let _serial = PAIR_TESTS.lock().await;
         let soon = Duration::from_millis(50);

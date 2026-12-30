@@ -168,6 +168,31 @@ impl AppState {
                 )
             })?;
 
+        // A stalled settings query must not postpone room expiry or the next sweep.
+        let (resync, mut room_sync) = tokio::sync::watch::channel(());
+        let mut pow_sync = room_sync.clone();
+        let rooms = self.rooms.clone();
+        tokio::spawn(async move {
+            while room_sync.changed().await.is_ok() {
+                relay::end_pairs_of_finished_rooms(&rooms).await;
+            }
+        });
+        let settings = self.clone();
+        tokio::spawn(async move {
+            while pow_sync.changed().await.is_ok() {
+                settings.reconcile_pow_settings().await;
+            }
+        });
+        let periodic = resync.clone();
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_secs(30));
+            interval.tick().await;
+            loop {
+                interval.tick().await;
+                periodic.send_replace(());
+            }
+        });
+
         let state = Arc::clone(self);
         tokio::spawn(async move {
             while let Some(ev) = pow_sub.recv().await {
@@ -194,19 +219,13 @@ impl AppState {
                         }
                     }
                     BusEvent::Reconnected => {
-                        state.reconcile_missed_broadcasts().await;
+                        resync.send_replace(());
                     }
                 }
             }
         });
 
         Ok(())
-    }
-
-    /// Catch up on what a lost Pub/Sub message would have changed on this replica.
-    pub async fn reconcile_missed_broadcasts(&self) {
-        self.reconcile_pow_settings().await;
-        relay::end_pairs_of_finished_rooms(&self.rooms).await;
     }
 
     /// Pull the authoritative versioned runtime PoW settings from PostgreSQL and apply ONLY if newer.
@@ -398,7 +417,7 @@ mod tests {
     use std::net::SocketAddr;
     use tower::ServiceExt;
 
-    fn test_app() -> (axum::Router, Arc<AppState>, Arc<MemoryAdminRepository>) {
+    pub(super) fn test_app() -> (axum::Router, Arc<AppState>, Arc<MemoryAdminRepository>) {
         test_app_with(
             Arc::new(MemoryLinkRepository::new()),
             Arc::new(MemoryAccountRepository::new()),
