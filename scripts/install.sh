@@ -1048,7 +1048,7 @@ SQL
   ok "Local PostgreSQL database 'iced_cloud' ready"
 
   # Configure Valkey/Redis ephemeral noeviction + password
-  local vk_svc="valkey-server"
+  vk_svc="valkey-server"
   local vk_conf="/etc/valkey/valkey.conf"
   if ! grep -q '^valkey-server' <<<"$(systemctl list-unit-files)"; then
     vk_svc="redis-server"
@@ -1190,8 +1190,8 @@ NoNewPrivileges=yes"
   cat > /etc/systemd/system/iced-api.service <<UNIT
 [Unit]
 Description=iced.cloud Rust API & Post-Quantum Signaling Server
-After=network-online.target postgresql.service
-Wants=network-online.target
+After=network-online.target postgresql.service ${vk_svc}.service
+Wants=network-online.target ${vk_svc}.service
 
 [Service]
 Type=simple
