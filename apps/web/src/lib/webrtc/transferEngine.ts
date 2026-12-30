@@ -4107,10 +4107,16 @@ export class HostFileSender {
 				let bytesRemaining = Math.max(0, item.size - startOffset);
 				// A resumed file with a tiny tail can still take minutes to close.
 				const frames = 1 + Math.max(1, Math.ceil(item.size / chunkPayloadBytes));
-				orderedRun = this.dedicatedControlLane && item.size <= SMALL_FILE_BYTES &&
-					(orderedRun || files[index + 1]?.size <= SMALL_FILE_BYTES);
+				// A late relay_limits can share the control queue with file ACKs.
+				const budget = MAX_UNACKED_FRAMES - Number(this.dedicatedControlLane && !this.relayLimitsApplied);
+				// Fit two complete files in the ACK window. Keep larger files on fast
+				// WebSocket bulk lanes when the ordered channel still runs over SCTP.
+				const orderedLimit = Math.min((Math.floor(budget / 2) - 1) * chunkPayloadBytes,
+					this.controlOnRelay ? 3 * 1024 * 1024 : this.hasRelayLane() ? SMALL_FILE_BYTES : 1024 * 1024);
+				orderedRun = this.dedicatedControlLane && item.size <= orderedLimit &&
+					(orderedRun || files[index + 1]?.size <= orderedLimit);
 				// A bulk lane could overtake the last FileComplete on L0.
-				while (unackedFiles.length && (unackedFrames + frames > MAX_UNACKED_FRAMES ||
+				while (unackedFiles.length && (unackedFrames + frames > budget ||
 					(this.dedicatedControlLane && !orderedRun))) {
 					const oldest = unackedFiles.shift()!;
 					await this.waitForFileCompleteAck(dc, oldest.fileId, watermarks.high, watermarks.low, oldest.size);

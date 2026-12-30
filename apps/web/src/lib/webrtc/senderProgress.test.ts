@@ -691,6 +691,50 @@ describe('receiver limits', () => {
 		expect(Math.max(...batches)).toBe(16);
 	});
 
+	it.each([
+		{ relay: true, size: 65537, count: 64, window: 42 },
+		{ relay: true, size: 1024 * 1024, count: 5, window: 3 },
+		{ relay: true, size: 3 * 1024 * 1024, count: 5, window: 5 },
+		{ relay: false, size: 320 * 1024, count: 16, window: 11 }
+	])('pipelines $size-byte files within the ACK budget (relay=$relay)', async ({ relay, size, count, window }) => {
+		const sender = new HostFileSender();
+		if (relay) sender.useRelayRoute();
+		const dc = channel(), bulk = channel();
+		sender.attachLane(1, pc, bulk as unknown as RTCDataChannel, session, relay);
+		await feedback(sender, { type: 'manifest_ready', max_chunk_payload_bytes: 65472,
+			initial_credit_bytes: 16 * 1024 * 1024 });
+		const done = sender.sendFiles(pc, dc as unknown as RTCDataChannel, session, items(Array(count).fill(size)),
+			() => {}, { dedicatedControlLane: true });
+		await vi.advanceTimersByTimeAsync(100);
+		expect(sent(dc, FRAME_FILE_COMPLETE)).toBe(window);
+		expect(sent(bulk, FRAME_FILE_CHUNK)).toBe(0);
+		for (let id = 1; id <= count; id++) await feedback(sender, { type: 'file_complete_ack', file_id: id });
+		await vi.advanceTimersByTimeAsync(100);
+		expect(sent(dc, FRAME_FILE_COMPLETE)).toBe(count);
+		await feedback(sender, { type: 'transfer_complete_ack', files: count, bytes: size * count });
+		await done;
+	});
+
+	it('leaves room for late relay limits alongside trailing credit and the final transfer ACK', async () => {
+		const sender = new HostFileSender();
+		sender.useRelayRoute();
+		const dc = channel();
+		await feedback(sender, { type: 'manifest_ready', max_chunk_payload_bytes: 65472,
+			max_reorder_bytes: 8 * 1024 * 1024, initial_credit_bytes: 12 * 1024 * 1024 });
+		const sizes = [8 * 1024 * 1024 - 65536, 65537, 65537, ...Array(124).fill(1)];
+		const done = sender.sendFiles(pc, dc as unknown as RTCDataChannel, session, items(sizes),
+			() => {}, { dedicatedControlLane: true });
+		await vi.advanceTimersByTimeAsync(100);
+		await feedback(sender, { type: 'file_complete_ack', file_id: 1 });
+		await vi.advanceTimersByTimeAsync(100);
+		expect(sent(dc, FRAME_FILE_COMPLETE)).toBe(sizes.length - 1);
+		await feedback(sender, { type: 'file_complete_ack', file_id: 2 });
+		await vi.advanceTimersByTimeAsync(100);
+		expect(sent(dc, FRAME_FILE_COMPLETE)).toBe(sizes.length);
+		await feedback(sender, { type: 'transfer_complete_ack', files: sizes.length, bytes: sizes.reduce((a, b) => a + b) });
+		await done;
+	});
+
 	it('pipelines a small-file run on L0 and drains its ACKs before returning to bulk', async () => {
 		const sender = new HostFileSender();
 		const dc = channel();
