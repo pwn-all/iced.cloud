@@ -36,7 +36,7 @@ function receiver(protocol: 'tls' | 'tcp' | 'udp') {
 		new Uint8Array(chunk), async () => {}, () => {}, () => {}, 1
 	);
 	const feedback = () => send.mock.calls.map(([data]) => JSON.parse(new TextDecoder().decode(data)));
-	return { saver, session, receive, feedback };
+	return { saver, dc, session, receive, feedback };
 }
 
 describe('relay feedback', () => {
@@ -131,6 +131,18 @@ describe('relay feedback', () => {
 		await receive(16);
 		await vi.advanceTimersByTimeAsync(200);
 		expect(feedback()).toMatchObject([{ type: 'credit', bytes: 17 * chunk }]);
+	});
+
+	it('announces the larger windows once per connection when relay lanes rejoin', async () => {
+		const { saver, dc, session, feedback } = receiver('tls');
+		await saver.enableRelayLimits(dc, session);
+		await saver.suspendForReconnect();
+		const next = { ...dc };
+		await saver.sendResumeRequest(next, session);
+		await saver.enableRelayLimits(next, session);
+		await saver.enableRelayLimits(next, session);
+		const limits = { type: 'relay_limits', initial_credit_bytes: 16 * 1024 * KiB, max_reorder_bytes: 16 * 1024 * KiB };
+		expect(feedback()).toMatchObject([limits, { type: 'resume_request' }, limits]);
 	});
 
 	it('does not restore a failed control grant into a replacement session', async () => {

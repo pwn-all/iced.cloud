@@ -4548,6 +4548,7 @@ export class ReceiverFileSaver {
 			await this.flushDiskBatch();
 			const cp = await this.getResumeCheckpoint();
 			if (!cp) return null;
+			this.relayLimits = false;
 			this.suspended = true;
 			return cp;
 		} catch (err) {
