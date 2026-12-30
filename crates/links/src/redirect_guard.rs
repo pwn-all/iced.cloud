@@ -269,25 +269,35 @@ mod tests {
     /// Answers `/r/N` with a redirect to `/r/N-1`, and `/slow` after a second (405 for HEAD).
     /// `/start`, `/page` and `/check` need a cookie that the probe does not send.
     async fn redirect_server() -> SocketAddr {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move {
             while let Ok((mut socket, _)) = listener.accept().await {
                 tokio::spawn(async move {
-                    let mut buf = [0u8; 2048];
-                    let n = socket.read(&mut buf).await.unwrap_or(0);
-                    let request = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let mut reader = BufReader::new(&mut socket);
+                    let mut request = String::new();
+                    while !request.ends_with("\r\n\r\n") {
+                        if !matches!(reader.read_line(&mut request).await, Ok(n) if n > 0) {
+                            return;
+                        }
+                    }
                     let path = request.split(' ').nth(1).unwrap_or("/");
                     let head = match path.strip_prefix("/r/").and_then(|n| n.parse::<u32>().ok()) {
                         Some(n) if n > 0 => format!("302 Found\r\nLocation: /r/{}", n - 1),
                         Some(_) => "200 OK".into(),
-                        None if path == "/private" => "307 Temporary Redirect\r\nLocation: https://files.example/get?token=hidden".into(),
+                        None if path == "/private" => {
+                            "307 Temporary Redirect\r\nLocation: https://files.example/get?token=hidden".into()
+                        }
                         None if path == "/malformed" => "302 Found\r\nLocation: http://[".into(),
                         None if path == "/unsafe" => "302 Found\r\nLocation: file:///tmp/a".into(),
                         None if path == "/missing" => "302 Found".into(),
                         None if path == "/fallback" && request.starts_with("HEAD") => "501 Not Implemented".into(),
-                        None if path == "/fallback" && request.starts_with("GET") && request.to_ascii_lowercase().contains("\r\nrange: bytes=0-0\r\n") => "206 Partial Content\r\nContent-Type: application/x-msdownload".into(),
+                        None if path == "/fallback" && request.starts_with("GET")
+                            && request.to_ascii_lowercase().contains("\r\nrange: bytes=0-0\r\n") =>
+                        {
+                            "206 Partial Content\r\nContent-Type: application/x-msdownload".into()
+                        }
                         None if path == "/self" => "302 Found\r\nLocation: /self".into(),
                         None if path == "/start" => "302 Found\r\nLocation: /page".into(),
                         None if path == "/page" => "302 Found\r\nLocation: /check".into(),

@@ -3200,15 +3200,13 @@ mod tests {
         let mut req = default_create_req("https://files.example/page");
         let owner = Uuid::new_v4();
         let create = |req| svc.create_link(req, Some(owner), ip);
-        assert_eq!(
-            create(req.clone()).await.unwrap_err().code,
-            ErrorCode::PowInvalid
-        );
+        let missing_session = create(req.clone()).await.unwrap_err();
+        assert_eq!(missing_session.code, ErrorCode::PowInvalid);
+        assert!(missing_session.message.contains("verification is required"));
         req.client_session = Some("other".into());
-        assert_eq!(
-            create(req.clone()).await.unwrap_err().code,
-            ErrorCode::PowInvalid
-        );
+        let missing_proof = create(req.clone()).await.unwrap_err();
+        assert_eq!(missing_proof.code, ErrorCode::PowInvalid);
+        assert!(missing_proof.message.contains("solution is required"));
         req.pow = Some(solve_pow(&issued.challenge.unwrap()));
         assert_eq!(
             create(req.clone()).await.unwrap_err().code,
@@ -3471,13 +3469,14 @@ mod tests {
             client_session: "visitor".into(),
             pow: None,
         };
-        for (input, expected) in [
+        for (input, expected, message) in [
             (
                 AbuseReportRequest {
                     resource_id: "bad".into(),
                     ..req.clone()
                 },
                 ErrorCode::BadRequest,
+                "7-character",
             ),
             (
                 AbuseReportRequest {
@@ -3485,6 +3484,7 @@ mod tests {
                     ..req.clone()
                 },
                 ErrorCode::BadRequest,
+                "category",
             ),
             (
                 AbuseReportRequest {
@@ -3492,6 +3492,7 @@ mod tests {
                     ..req.clone()
                 },
                 ErrorCode::BadRequest,
+                "500 characters",
             ),
             (
                 AbuseReportRequest {
@@ -3499,14 +3500,16 @@ mod tests {
                     ..req.clone()
                 },
                 ErrorCode::PowInvalid,
+                "session identifier",
             ),
-            (req, ErrorCode::PowInvalid),
+            (req, ErrorCode::PowInvalid, "verification is required"),
         ] {
             let error = svc
                 .report_abuse(input, ip, |_| async { panic!("premature room check") })
                 .await
                 .unwrap_err();
             assert_eq!(error.code, expected);
+            assert!(error.message.contains(message), "{error}");
         }
     }
 }
