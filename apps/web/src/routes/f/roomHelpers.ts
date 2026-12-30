@@ -42,14 +42,16 @@ export class FakeSocket extends EventTarget {
 	}
 	/** Names of the control messages and manifests sent through a relay socket. */
 	frames: string[] = [];
+	controls: Array<Record<string, unknown>> = [];
 	send(data: string | Uint8Array) {
 		if (this.readyState === 0) throw new Error('Socket is not open.');
 		// A browser drops the message without an error.
 		if (this.readyState !== 1) return;
 		if (typeof data !== 'string') {
 			const { header, plaintext } = decodeFrame(data);
-			this.frames.push(header.frame_type === FRAME_MANIFEST ? 'manifest' : header.frame_type === FRAME_CONTROL
-				? JSON.parse(new TextDecoder().decode(plaintext)).type : 'data');
+			const body = header.frame_type === FRAME_CONTROL ? JSON.parse(new TextDecoder().decode(plaintext)) : null;
+			if (body) this.controls.push(body);
+			this.frames.push(header.frame_type === FRAME_MANIFEST ? 'manifest' : body?.type ?? 'data');
 			return;
 		}
 		const message = JSON.parse(data);
