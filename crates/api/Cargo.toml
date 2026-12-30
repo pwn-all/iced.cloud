@@ -38,6 +38,8 @@ uuid = { workspace = true }
 webauthn-rs = { workspace = true }
 
 [dev-dependencies]
+ring = "0.17.14"
+serde_cbor_2 = "0.13.0"
 tokio = { workspace = true, features = ["test-util"] }
 base64 = { workspace = true }
 redis = { workspace = true }

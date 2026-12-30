@@ -1,0 +1,245 @@
+use super::*;
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD as B64, Engine as _};
+use iced_storage::{AccountRepository, PgAccountRepository, StorageError};
+use ring::{
+    digest::{digest, SHA256},
+    rand::SystemRandom,
+    signature::{EcdsaKeyPair, KeyPair, ECDSA_P256_SHA256_ASN1_SIGNING},
+};
+use serde_cbor_2::Value::{Bytes, Integer, Map, Text};
+
+// A test authenticator for localhost. Use real WebAuthn messages so the server
+// persists and verifies a credential and advances its signature counter.
+struct Passkey {
+    key: EcdsaKeyPair,
+    id: Uuid,
+}
+
+impl Passkey {
+    fn new() -> Self {
+        let rng = SystemRandom::new();
+        let alg = &ECDSA_P256_SHA256_ASN1_SIGNING;
+        let der = EcdsaKeyPair::generate_pkcs8(alg, &rng).unwrap();
+        Self {
+            key: EcdsaKeyPair::from_pkcs8(alg, der.as_ref(), &rng).unwrap(),
+            id: Uuid::new_v4(),
+        }
+    }
+
+    fn registration(&self, start: &Value) -> Value {
+        let point = self.key.public_key().as_ref();
+        // COSE EC2 key, ES256, P-256, uncompressed x and y coordinates.
+        let cose = Map([
+            (Integer(1), Integer(2)),
+            (Integer(3), Integer(-7)),
+            (Integer(-1), Integer(1)),
+            (Integer(-2), Bytes(point[1..33].to_vec())),
+            (Integer(-3), Bytes(point[33..].to_vec())),
+        ]
+        .into());
+        let mut auth = digest(&SHA256, b"localhost").as_ref().to_vec();
+        auth.push(0x45); // user present, verified, attested credential data
+        auth.extend([0; 20]); // counter and AAGUID
+        auth.extend(16u16.to_be_bytes());
+        auth.extend(self.id.as_bytes());
+        auth.extend(serde_cbor_2::to_vec(&cose).unwrap());
+        let attestation = Map([
+            (Text("fmt".into()), Text("none".into())),
+            (Text("attStmt".into()), Map(Default::default())),
+            (Text("authData".into()), Bytes(auth)),
+        ]
+        .into());
+        let client = client_data(start, "webauthn.create");
+        self.finish(
+            start,
+            json!({
+                "attestationObject":B64.encode(serde_cbor_2::to_vec(&attestation).unwrap()),
+                "clientDataJSON":B64.encode(client)
+            }),
+        )
+    }
+
+    fn assertion(&self, start: &Value, counter: u32) -> Value {
+        let mut auth = digest(&SHA256, b"localhost").as_ref().to_vec();
+        auth.push(0x05);
+        auth.extend(counter.to_be_bytes());
+        let client = client_data(start, "webauthn.get");
+        let signed = [auth.as_slice(), digest(&SHA256, &client).as_ref()].concat();
+        let signature = self.key.sign(&SystemRandom::new(), &signed).unwrap();
+        self.finish(
+            start,
+            json!({
+                "authenticatorData":B64.encode(auth), "clientDataJSON":B64.encode(client),
+                "signature":B64.encode(signature.as_ref())
+            }),
+        )
+    }
+
+    fn finish(&self, start: &Value, response: Value) -> Value {
+        let id = B64.encode(self.id.as_bytes());
+        json!({"state_id":start["state_id"], "label":"  Laptop  ",
+            "credential":{"id":id,"rawId":id,"type":"public-key","response":response,"extensions":{}}})
+    }
+}
+
+fn client_data(start: &Value, kind: &str) -> Vec<u8> {
+    json!({"type":kind,"challenge":start["public_key"]["publicKey"]["challenge"].as_str().unwrap(),
+        "origin":"http://localhost:5173","crossOrigin":false})
+    .to_string()
+    .into_bytes()
+}
+
+#[tokio::test]
+async fn passkey_sign_in_rotates_sessions_and_account_deletion_invalidates_other_devices() {
+    let Some((_serial, pool, valkey)) = connect_real_stack().await else {
+        return;
+    };
+    let client = Client::new(assemble_state(pool.clone(), valkey));
+    let repo = PgAccountRepository::new(pool);
+    let key = Passkey::new();
+    let handle = format!("ice_{}", &key.id.simple().to_string()[..16]);
+    let user =
+        json!({"handle":format!(" {} ",handle.to_uppercase()), "display_name":"  Ice Bear "});
+    let start = client
+        .post("accounts/register/start", user.clone(), 200)
+        .await
+        .body;
+    let options = &start["public_key"]["publicKey"];
+    assert_eq!(options["rp"]["id"], "localhost");
+    assert_eq!(options["user"]["name"], handle);
+    assert_eq!(options["user"]["displayName"], "Ice Bear");
+    let finish = key.registration(&start);
+    let registered = client
+        .post("accounts/register/finish", finish.clone(), 201)
+        .await;
+    assert!(registered
+        .cookie
+        .as_ref()
+        .unwrap()
+        .contains("Max-Age=604800"));
+    let first = client.signed_in(&registered, "iced_account_session", "Path=/api/v1");
+    assert_eq!(registered.body["handle"], handle);
+    let id: Uuid = serde_json::from_value(registered.body["user_id"].clone()).unwrap();
+    let records = repo.list_passkeys(id).await.unwrap();
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].credential_id, key.id.as_bytes());
+    assert_eq!(records[0].label, "Laptop");
+    assert!(records[0].last_used_at.is_none());
+    assert_eq!(
+        client
+            .post("accounts/register/finish", finish, 401)
+            .await
+            .body["error"]["code"],
+        "AUTHENTICATION_FAILED"
+    );
+    client
+        .post("accounts/register/start", user.clone(), 400)
+        .await;
+
+    let start = client
+        .post("accounts/login/start", user.clone(), 200)
+        .await
+        .body;
+    assert_eq!(
+        start["public_key"]["publicKey"]["allowCredentials"][0]["id"],
+        B64.encode(key.id.as_bytes())
+    );
+    let assertion = key.assertion(&start, 1);
+    let login = first
+        .post("accounts/login/finish", assertion.clone(), 200)
+        .await;
+    let second = client.signed_in(&login, "iced_account_session", "Path=/api/v1");
+    assert_ne!(first.cookie, second.cookie);
+    assert_ne!(first.csrf, second.csrf);
+    assert_eq!(login.body["user_id"], id.to_string());
+    let updated = repo.list_passkeys(id).await.unwrap();
+    assert!(updated[0].last_used_at.is_some());
+    assert_ne!(records[0].passkey_json, updated[0].passkey_json);
+    first.get("accounts/me", 401).await;
+    client.post("accounts/login/finish", assertion, 401).await;
+    let me = second.get("accounts/me", 200).await;
+    assert_eq!(me["csrf_token"], second.csrf);
+    assert_eq!(me["display_name"], "Ice Bear");
+    assert_eq!(me["passkey_count"], 1);
+    assert_eq!(me["max_link_lifetime_days"], 31);
+
+    let start = client
+        .post("accounts/login/start", user.clone(), 200)
+        .await
+        .body;
+    let other_login = client
+        .post("accounts/login/finish", key.assertion(&start, 2), 200)
+        .await;
+    let other = client.signed_in(&other_login, "iced_account_session", "Path=/api/v1");
+    let wrong_csrf = Client {
+        csrf: other.csrf.clone(),
+        ..second.clone()
+    };
+    wrong_csrf
+        .request("DELETE", "accounts/me", Value::Null, 403)
+        .await;
+    assert_eq!(other.get("accounts/me", 200).await["handle"], handle);
+    let deleted = second
+        .request("DELETE", "accounts/me", Value::Null, 200)
+        .await;
+    assert_eq!(deleted.body["deleted"], true);
+    assert!(deleted.cookie.unwrap().contains("Max-Age=0"));
+    assert!(repo.get_user_by_handle(&handle).await.unwrap().is_none());
+    assert!(repo.list_passkeys(id).await.unwrap().is_empty());
+    second.get("accounts/me", 401).await;
+    other.get("accounts/links", 401).await;
+    client.post("accounts/login/start", user, 401).await;
+}
+
+#[tokio::test]
+async fn credential_collision_rolls_back_the_handle_and_stale_updates_leave_the_key_intact() {
+    let Some((_serial, pool, _)) = connect_real_stack().await else {
+        return;
+    };
+    let repo = PgAccountRepository::new(pool);
+    let first = Uuid::new_v4();
+    let second = Uuid::new_v4();
+    let handle = second.simple().to_string();
+    let cred = Uuid::new_v4().as_bytes().to_vec();
+    let initial = json!({"counter":0});
+    let updated = json!({"counter":1});
+    let owner = repo
+        .create_user(first, &first.simple().to_string(), "First")
+        .await
+        .unwrap();
+    let stored = repo
+        .add_passkey(owner.id, cred.clone(), initial.clone(), "Tablet")
+        .await
+        .unwrap();
+    assert_eq!(stored.user_id, first);
+    assert!(matches!(
+        repo.create_user_with_passkey(
+            second,
+            &handle,
+            "Other",
+            cred.clone(),
+            initial.clone(),
+            "Other"
+        )
+        .await,
+        Err(StorageError::IdCollision)
+    ));
+    assert!(repo.get_user_by_handle(&handle).await.unwrap().is_none());
+    assert!(!repo
+        .update_passkey_json_cas(second, &cred, &initial, updated.clone())
+        .await
+        .unwrap());
+    assert!(repo
+        .update_passkey_json_cas(first, &cred, &initial, updated.clone())
+        .await
+        .unwrap());
+    assert!(!repo
+        .update_passkey_json_cas(first, &cred, &initial, json!({"counter":2}))
+        .await
+        .unwrap());
+    let saved = repo.list_passkeys(first).await.unwrap();
+    assert_eq!(saved[0].id, stored.id);
+    assert_eq!(saved[0].passkey_json, updated);
+    assert!(repo.delete_user(first).await.unwrap());
+    assert!(!repo.delete_user(first).await.unwrap());
+}

@@ -22,6 +22,7 @@ use sqlx::postgres::PgPoolOptions;
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
 
+mod real_stack;
 mod support;
 
 #[tokio::test]
