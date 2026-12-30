@@ -201,7 +201,6 @@ const TELEMETRY_INTERVAL_MS = 250;
 const SPEED_WINDOW_MS = 3000; // 3-second smoothed goodput window for low/medium RTT links
 const HIGH_RTT_SPEED_WINDOW_MS = 5000; // 5-second smoothed goodput window for >= 250ms cellular/WAN links
 const STATS_POLL_INTERVAL_MS = 2000;
-const RESUME_HANDSHAKE_TIMEOUT_MS = 5_000;
 
 interface ResumeRequestPayload {
 	chunk_payload_bytes?: number;
@@ -2716,7 +2715,7 @@ export class HostFileSender {
 				resolve(val);
 			};
 			const onClose = () => finish(null);
-			const timer = setTimeout(() => finish(null), RESUME_HANDSHAKE_TIMEOUT_MS);
+			const timer = setTimeout(() => finish(null), NO_PROGRESS_WATCHDOG_MS);
 			this.resumeReqResolver = finish;
 			dc.addEventListener('close', onClose);
 		});
@@ -3166,6 +3165,8 @@ export class HostFileSender {
 		if (options?.expectResumeRequest || options?.rejectResume) {
 			const req = options.rejectResume ? null : await this.waitForResumeRequest(dc);
 			if (this.cancelled) return;
+			// Rejecting a checkpoint deletes the receiver's partial file. Silence only ends this attempt.
+			if (!req && !options.rejectResume) throw new Error('No resume request received before disconnect or timeout.');
 			if (req && (req.chunk_payload_bytes === undefined ||
 				(req.chunk_payload_bytes === DIRECT_PAYLOAD_BYTES && this.canUseDirectFrames()))) {
 				if (req.chunk_payload_bytes) chunkPayloadBytes = req.chunk_payload_bytes;

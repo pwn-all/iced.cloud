@@ -245,6 +245,32 @@ describe('receiver limits', () => {
 		expect(vi.getTimerCount()).toBe(0);
 	});
 
+	it.each(['late', 'missing'])('preserves the checkpoint when a resume request is %s', async (arrival) => {
+		const sender = new HostFileSender();
+		const dc = channel();
+		const sealFrame = vi.fn<AsyncTransferSession['sealFrame']>(async (_type, _id, _index, _flags, payload) => payload);
+		const done = sender.sendFiles(pc, dc as unknown as RTCDataChannel, { ...session, sealFrame },
+			items([1, 1]), () => {}, { expectResumeRequest: true });
+		await vi.advanceTimersByTimeAsync(10_000);
+		expect(dc.send).not.toHaveBeenCalled();
+		if (arrival === 'missing') {
+			const check = expect(done).rejects.toThrow(/resume request/i);
+			await vi.advanceTimersByTimeAsync(35_000);
+			await check;
+			expect(dc.send).not.toHaveBeenCalled();
+		} else {
+			await feedback(sender, {
+				type: 'resume_request', completed_file_ids: [1], current_file_id: 0,
+				byte_offset: 0, expected_chunk_index: 0, prefix_sha256_hex: ''
+			});
+			await vi.advanceTimersByTimeAsync(1);
+			expect(JSON.parse(new TextDecoder().decode(dc.send.mock.calls[0][0])).type).toBe('resume_accepted');
+			expect(sealFrame.mock.calls.filter(([type]) => type === FRAME_FILE_CHUNK).map(([, id]) => id)).toEqual([2]);
+			await feedback(sender, { type: 'transfer_complete_ack', files: 2, bytes: 2 });
+			await done;
+		}
+	});
+
 	it('starts late when the receiver needs more than a few seconds to prepare', async () => {
 		const sender = new HostFileSender();
 		const dc = channel();
