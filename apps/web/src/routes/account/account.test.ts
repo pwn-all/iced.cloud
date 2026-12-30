@@ -79,8 +79,9 @@ it('passes binary options to WebAuthn, posts a base64url assertion and loads the
 	button('Sign in').click();
 	await settle();
 	expect(request.mock.calls[1][0]).toBe('/api/v1/accounts/login/start');
+	expect(request.mock.calls[1][1].method).toBe('POST');
 	expect(JSON.parse(request.mock.calls[1][1].body)).toEqual({ handle: 'fox' });
-	expect(get).toHaveBeenCalledWith({ publicKey: {
+	expect(get.mock.calls[0][0]).toStrictEqual({ publicKey: {
 		challenge: bytes(251, 255), allowCredentials: [{ id: bytes(1, 2), type: 'public-key' }], timeout: 50000
 	} });
 	expect(request.mock.calls[2][0]).toBe('/api/v1/accounts/login/finish');

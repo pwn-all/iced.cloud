@@ -61,6 +61,7 @@ it('only saves a verified backend, exposes its host and lets the user reset it',
 		expect(backend.textContent).toContain('Same-origin');
 		expect(localStorage.getItem('iced_api_base_url')).toBeNull();
 		await connect('https://mirror.test:8443/');
+		expect(request).toHaveBeenLastCalledWith('https://mirror.test:8443/healthz', { method: 'GET', mode: 'cors' });
 		expect(dialog()).toBeNull();
 		expect(backend.textContent).toContain('mirror.test:8443');
 		expect(localStorage.getItem('iced_api_base_url')).toBe('https://mirror.test:8443');

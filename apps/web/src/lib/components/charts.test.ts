@@ -16,6 +16,9 @@ it('scales for blocked visits but highlights peak opens until the pointer select
 		slots: [slot(1, 0, 19), slot(2, 8, 0), slot(3, 5, 2)]
 	} });
 	const svg = document.querySelector('svg')!;
+	// The first bucket is at the baseline for opens and near the top for blocks.
+	const firstY = (series: string) => Number(svg.querySelector(series)!.getAttribute('d')!.split(' ')[0].split(',')[1]);
+	expect(firstY('.blocked-line')).toBeLessThan(firstY('.opens-line'));
 	const ticks = [...svg.querySelectorAll('text')].map((t) => t.textContent);
 	expect(ticks).toContain('20');
 	expect(ticks).not.toContain('2h');
@@ -76,7 +79,7 @@ it('limits the radar to six platforms, scales vertices by count and links the le
 
 it('displays zero shares without drawing a degenerate polygon', () => {
 	app = mount(RadarChart, { target: document.body, props: { items: [{ label: 'Linux', count: 0 }] } });
-	expect(document.querySelector('li')?.textContent).toContain('0%');
+	expect(document.querySelector('li .leg-pct')?.textContent).toBe('0%');
 	expect(document.querySelector('polygon')).toBeNull();
 });
 

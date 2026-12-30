@@ -29,18 +29,18 @@ afterEach(async () => {
 
 it('ranks exact codes ahead of prefixes and substrings and wraps the keyboard selection', async () => {
 	open();
-	await search(' In ');
+	await search(' De ');
 	const matches = options();
-	expect(matches[0].textContent).toContain('India');
-	expect(matches[1].textContent).toContain('Indonesia');
-	expect(matches.some((m) => m.textContent!.includes('Argentina'))).toBe(true);
+	expect(matches[0].textContent).toContain('Germany');
+	expect(matches[1].textContent).toContain('Denmark');
+	expect(matches.some((m) => m.textContent!.includes('Sweden'))).toBe(true);
 	expect(active()).toBe(matches[0]);
 	await key('ArrowUp');
 	expect(active()).toBe(matches.at(-1));
 	await key('ArrowDown');
 	expect(active()).toBe(matches[0]);
 	await key('Enter');
-	expect(onChange).toHaveBeenCalledWith(['CA', 'FI', 'IN']);
+	expect(onChange).toHaveBeenCalledWith(['CA', 'FI', 'DE']);
 	expect(input().value).toBe('');
 	expect(document.activeElement).toBe(input());
 	await key('Escape');
