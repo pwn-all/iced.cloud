@@ -647,6 +647,8 @@
 
 	/** Never wait forever for the other side. A resume tries again, a first attempt returns to the form. */
 	function expectReceiverProgress(ms: number, message: string) {
+		// Once selected, the stream watches the host's heartbeats even during a pause.
+		if (receiverRelay?.stream.started) return;
 		clearReceiverProgressTimer();
 		receiverProgressTimer = setTimeout(() => {
 			receiverProgressTimer = null;
@@ -3124,6 +3126,8 @@
 		const stream = new StreamReceiver(saver, {
 			validateManifestJson: (json) => crypto.validateManifestJson(json),
 			onStart: () => {
+				// The stream changed its started flag outside Svelte.
+				receiverRelay = relay;
 				closeReceiverPc(receiverActiveAttempt ?? 0, true);
 				receiverConnectedStage = receiverConnStage = 'turn';
 				receiverFailedStages = failedStagesForWinner('turn');
@@ -3134,7 +3138,6 @@
 				} else {
 					clearReceiverReconnectTimers();
 					receiverStage = 'connected';
-					expectReceiverProgress(60_000, FILE_LIST_LATE);
 				}
 			},
 			onTicket: keepResumeTicket,
@@ -4081,7 +4084,9 @@
 				turnEnabled={receiverTurnAvailable || receiverRelayAllowed}
 			/>
 			<p class="muted">
-				{#if receiverConnStage === 'lan'}
+				{#if receiverRelay?.stream.started}
+					Connected over the encrypted relay. Waiting for the file list.
+				{:else if receiverConnStage === 'lan'}
 					Trying Direct (LAN) local connection...
 				{:else if receiverConnStage === 'p2p'}
 					Direct (LAN) unavailable — trying Direct P2P via STUN...
@@ -4189,11 +4194,6 @@
 					saved as "{receiverRenamed[0].saved}".
 				</p>
 			{/if}
-			{#if receiverStage === 'transferring' && receiverRelay}
-				<button type="button" class="btn btn-danger btn-sm" on:click={cancelReceiverTransfer}>
-					Cancel &amp; discard partial file
-				</button>
-			{/if}
 			{#if receiverStage === 'completed' && !receiverDirHandle}
 				<p class="muted" style="font-size:0.78rem">
 					Check your browser's download folder. If a file is missing there, the browser blocked or cancelled
@@ -4226,6 +4226,11 @@
 		{:else if receiverStage === 'rejected'}
 			<p class="muted">Connection was declined by the Host.</p>
 			<a href={appPath('/')} class="btn btn-sm">Return home</a>
+		{/if}
+		{#if (receiverStage === 'transferring' || receiverStage === 'connected') && receiverRelay?.stream.started}
+			<button type="button" class="btn btn-danger btn-sm" on:click={cancelReceiverTransfer}>
+				Cancel &amp; discard partial file
+			</button>
 		{/if}
 	</section>
 {/if}

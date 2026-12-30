@@ -1165,6 +1165,21 @@ describe('receiving over the relay', () => {
 		expect(text()).toContain('Files 1/1');
 	});
 
+	it('waits through a pause before the first file arrives', async () => {
+		const { lane } = await relayReceiver();
+		await lastSocket().receive(approved);
+		await overRelay(lane, ticket);
+		expect(text()).toContain('Waiting for the file list');
+		expect(button('Cancel & discard')).toBeDefined();
+		lastSocket().close();
+		for (let i = 0; i < 4; i++) {
+			await overRelay(lane, { type: 'keepalive', next: 20000 });
+			await vi.advanceTimersByTimeAsync(20000);
+		}
+		await overRelay(lane, first);
+		expect(text()).toContain('a.bin');
+	});
+
 	it('keeps a paused relay resume through a late offer and the old approval deadline', async () => {
 		const { dc } = await receiving();
 		fetchMock.mockImplementation(async () => json({ ...ADMISSION, hosted_relay: true }));
