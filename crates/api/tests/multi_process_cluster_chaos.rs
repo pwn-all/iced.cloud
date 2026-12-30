@@ -28,13 +28,23 @@ struct ApiProcess {
 
 impl ApiProcess {
     fn spawn(node_id: &str, db_url: &str, valkey_url: &str) -> Self {
+        Self::spawn_with(node_id, db_url, valkey_url, |_| {})
+    }
+
+    fn spawn_with(
+        node_id: &str,
+        db_url: &str,
+        valkey_url: &str,
+        configure: impl FnOnce(&mut Command),
+    ) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").expect("allocate ephemeral port");
         let port = listener.local_addr().unwrap().port();
         drop(listener);
 
         let bin = env!("CARGO_BIN_EXE_iced-api");
         let origin = format!("http://127.0.0.1:{port}");
-        let child = Command::new(bin)
+        let mut command = Command::new(bin);
+        command
             .env("ICED_ENV", "development")
             .env("ICED_NODE_ID", node_id)
             .env("ICED_BIND_ADDR", format!("127.0.0.1:{port}"))
@@ -53,9 +63,9 @@ impl ApiProcess {
             .env("VALKEY_URL", valkey_url)
             .env("RUST_LOG", "warn")
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("spawn iced-api child process");
+            .stderr(Stdio::null());
+        configure(&mut command);
+        let child = command.spawn().expect("spawn iced-api child process");
 
         Self {
             node_id: node_id.to_string(),
@@ -646,4 +656,167 @@ async fn real_three_process_cluster_ws_sigkill_chaos_and_load_burst() {
         p50,
         p95
     );
+}
+
+#[cfg(unix)]
+impl ApiProcess {
+    async fn terminate(&mut self) -> String {
+        let child = self.child.as_mut().unwrap();
+        assert!(Command::new("kill")
+            .args(["-TERM", &child.id().to_string()])
+            .status()
+            .unwrap()
+            .success());
+        // Retain the Drop guard in case the shutdown stalls.
+        tokio::time::timeout(Duration::from_secs(8), async {
+            while child.try_wait().unwrap().is_none() {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("SIGTERM did not stop the API");
+        let output = self.child.take().unwrap().wait_with_output().unwrap();
+        let log = String::from_utf8(output.stdout).unwrap();
+        assert!(output.status.success(), "{log}");
+        assert!(log.contains("iced.cloud API shut down cleanly"), "{log}");
+        assert!(
+            !log.contains("Timed out draining signaling leases"),
+            "{log}"
+        );
+        log
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn graceful_shutdown_drains_a_live_host_and_logs_enabled_providers_without_keys() {
+    let Some((db, valkey)) = support::stack_urls().await else {
+        return;
+    };
+    let mut api = ApiProcess::spawn_with("shutdown-host", &db, &valkey, |cmd| {
+        cmd.stdout(Stdio::piped())
+            .env("RUST_LOG", "info")
+            .env("ICED_RDAP_ENABLED", "true");
+        for key in [
+            "ICED_GOOGLE_SAFE_BROWSING_KEY",
+            "ICED_GOOGLE_WEBRISK_KEY",
+            "ICED_VIRUSTOTAL_API_KEY",
+            "ICED_PHISHTANK_KEY",
+            "ICED_URLHAUS_KEY",
+        ] {
+            cmd.env(key, "fixture-provider-secret");
+        }
+    });
+    api.wait_ready().await;
+    let http = reqwest::Client::new();
+    let ready: Value = http
+        .get(format!("{}/readyz", api.base_url()))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(ready["status"], "ready");
+    assert_eq!(ready["postgres"], true);
+    assert_eq!(ready["valkey"], true);
+    let room: Value = http
+        .post(format!("{}/api/v1/rooms", api.base_url()))
+        .header("Origin", api.base_url())
+        .header("X-Forwarded-For", "192.0.2.207")
+        .json(&json!({"connection_mode":"local_network_only"}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let auth =
+        json!({"type":"auth_host","room_id":room["room_id"],"host_token":room["host_token"]});
+    let mut host = RawWsClient::connect(api.port).await;
+    host.send_json(&auth).await;
+    let timeout = Duration::from_secs(3);
+    let reply = host.recv_json_timeout(timeout).await;
+    assert_eq!(reply["type"], "authenticated");
+    assert_eq!(reply["peer_id"], room["host_peer_id"]);
+    let log = api.terminate().await;
+    assert_eq!(host.stream.read(&mut [0]).await.unwrap(), 0);
+    for provider in [
+        "RDAP",
+        "Google Safe Browsing",
+        "Google Web Risk",
+        "VirusTotal",
+        "PhishTank",
+        "URLhaus",
+    ] {
+        assert!(log.contains(&format!("Enabled {provider}")), "{log}");
+    }
+    assert!(!log.contains("fixture-provider-secret"));
+    assert!(!log.contains(room["host_token"].as_str().unwrap()));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn development_without_valkey_rejects_bad_signaling_and_recovers_after_a_schema_error() {
+    let Some((db, valkey)) = support::stack_urls().await else {
+        return;
+    };
+    let mut api = ApiProcess::spawn_with("standalone", &db, &valkey, |cmd| {
+        cmd.env_remove("VALKEY_URL")
+            .env("RUST_LOG", "info")
+            .stdout(Stdio::piped());
+    });
+    api.wait_ready().await;
+    let room: Value = reqwest::Client::new()
+        .post(format!("{}/api/v1/rooms", api.base_url()))
+        .header("Origin", api.base_url())
+        .json(&json!({"connection_mode":"local_network_only"}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let timeout = Duration::from_secs(3);
+    for (hello, code) in [
+        (json!({"type":"unknown"}), "BAD_REQUEST"),
+        (json!({"type":"ping"}), "UNAUTHORIZED"),
+        (
+            json!({"type":"auth_host","room_id":room["room_id"],"host_token":"wrong"}),
+            "UNAUTHORIZED",
+        ),
+    ] {
+        let mut ws = RawWsClient::connect(api.port).await;
+        ws.send_json(&hello).await;
+        let error = ws.recv_json_timeout(timeout).await;
+        assert_eq!(error["type"], "error");
+        assert_eq!(error["code"], code);
+    }
+    let mut host = RawWsClient::connect(api.port).await;
+    host.send_json(
+        &json!({"type":"auth_host","room_id":room["room_id"],"host_token":room["host_token"]}),
+    )
+    .await;
+    assert_eq!(host.recv_json_timeout(timeout).await["role"], "host");
+    let mut peer = RawWsClient::connect(api.port).await;
+    peer.send_json(
+        &json!({"type":"auth_peer","room_id":room["room_id"],"admission_token":"expired"}),
+    )
+    .await;
+    assert_eq!(
+        peer.recv_json_timeout(timeout).await["code"],
+        "AUTHENTICATION_FAILED"
+    );
+    host.send_json(&json!({"type":"unknown"})).await;
+    assert_eq!(host.recv_json_timeout(timeout).await["code"], "BAD_REQUEST");
+    host.send_json(&json!({"type":"ping"})).await;
+    assert_eq!(host.recv_json_timeout(timeout).await["type"], "pong");
+    let log = api.terminate().await;
+    assert!(log.contains("using in-memory ephemeral store"));
 }
