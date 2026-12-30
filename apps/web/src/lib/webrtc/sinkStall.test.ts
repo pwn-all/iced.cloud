@@ -14,7 +14,8 @@ interface Scenario {
 	route: Route;
 	/** The disk of the receiver blocks for this long after 16 MiB. */
 	stallMs?: number;
-	/** These lanes lose everything after 4 MiB, although they stay open. */
+	slowOpen?: boolean;
+	/** These lanes lose everything after the first burst. Only relay sockets close. */
 	deadLanes?: number[];
 	/** A receiver that never opened the probe channel sends no receipts. */
 	receipts?: boolean;
@@ -48,7 +49,7 @@ const session = {
 const crypto = session as unknown as AsyncTransferSession;
 
 /** Real sender and receiver over simulated lanes, in virtual time. */
-async function transfer({ route, stallMs = 0, deadLanes = [], receipts = true }: Scenario) {
+async function transfer({ route, stallMs = 0, slowOpen = false, deadLanes = [], receipts = true }: Scenario) {
 	vi.useFakeTimers();
 	const payload = new Uint8Array(SIZE);
 	for (let i = 0; i < SIZE; i += 4096) payload[i] = i / 4096;
@@ -72,6 +73,7 @@ async function transfer({ route, stallMs = 0, deadLanes = [], receipts = true }:
 	const saver = new ReceiverFileSaver({
 		getFileHandle: async (_name: string, { create }: { create: boolean }) => {
 			if (!create) throw new DOMException('No such file', 'NotFoundError');
+			if (slowOpen) await new Promise(resolve => setTimeout(resolve, 30_000));
 			return { createWritable: async () => ({
 				async write(bytes: Uint8Array) {
 					if (stallMs && !stalled && written >= 16 * MIB) {
@@ -119,6 +121,7 @@ async function transfer({ route, stallMs = 0, deadLanes = [], receipts = true }:
 	function lane(id: number, dead: boolean) {
 		let sent = 0;
 		let busyUntil = 0;
+		if (relayControl && dead) setTimeout(() => sender.detachLane(id), 220);
 		const dc = channel((wire) => {
 			sent += wire.length;
 			const lost = dead && sent > 4 * MIB / LANES.length;
@@ -145,6 +148,7 @@ async function transfer({ route, stallMs = 0, deadLanes = [], receipts = true }:
 	function replaceLane(id: number) {
 		setTimeout(() => {
 			if (done) return;
+			pairing.delete(id);
 			echo.resetLane(id);
 			sender.attachLane(id, pc, lane(id, false), crypto, relayControl);
 		}, RECONNECT_MS);
@@ -163,12 +167,18 @@ async function transfer({ route, stallMs = 0, deadLanes = [], receipts = true }:
 	} as unknown as File;
 	const started = performance.now();
 	let done = 0;
+	const pairing = new Set<number>();
 	const sending = sender.sendFiles(pc, lane(0, false), crypto,
 		[{ fileId: 1, relativePath: 'big.bin', file, size: SIZE, mimeType: '' }], () => {}, {
 			dedicatedControlLane: true, rttChannel: relayControl ? null : hostProbe,
 			onRequestLaneReplacement: (id) => {
+				if (relayControl) {
+					if (pairing.has(id)) return false;
+					pairing.add(id);
+					sender.detachLane(id);
+				}
 				replaced.push(id);
-				if (relayControl) void sender.sendRelayOffer({ lane: id, incarnation: 2, ticket: 'ab'.repeat(32) });
+				if (relayControl) void sender.sendRelayOffer({ lane: id, incarnation: replaced.length + 1, ticket: 'ab'.repeat(32) });
 				else replaceLane(id);
 				return true;
 			}
@@ -202,6 +212,13 @@ it('sends receipts on arrival despite a late timer and flushes the last frame on
 it('waits out a 15 s disk stall with control and both bulk lanes on the WebSocket relay', async () => {
 	const result = await transfer({ route: 'relay-control', stallMs: 15_000 });
 	expect(result).toMatchObject({ errors: [], intact: true, written: SIZE, replaced: [], duplicateBytes: 0 });
+});
+
+it('survives repeated relay replacements while opening the destination takes 30 s', async () => {
+	const result = await transfer({ route: 'relay-control', slowOpen: true, deadLanes: [1, 2] });
+	expect(result).toMatchObject({ errors: [], intact: true, written: SIZE });
+	expect(result.replaced.length).toBeGreaterThan(2);
+	expect(result.duplicateBytes).toBeGreaterThan(0);
 });
 
 it('leaves the host ACK queue free of control receipts when the disk keeps up', async () => {

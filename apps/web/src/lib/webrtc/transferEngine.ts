@@ -4550,6 +4550,7 @@ export class ReceiverFileSaver {
 	// Per-lane decrypt queues run in parallel in Crypto Worker; sinkQueue serializes file/reorder state
 	private laneDecryptQueues = new Map<number, Promise<void>>();
 	private sinkQueue: Promise<void> = Promise.resolve();
+	private queuedChunks = new Set<string>();
 	private aborted = false;
 	private suspending = false;
 	private suspended = false;
@@ -4914,6 +4915,16 @@ export class ReceiverFileSaver {
 
 		const sinkJob = decryptJob.then(
 			(opened) => {
+				// Each replacement lane can repeat a full window while the first copy waits for disk.
+				const key = opened?.header.frame_type === FRAME_FILE_CHUNK
+					? `${opened.header.file_id}:${opened.header.chunk_index}` : null;
+				if (key && this.queuedChunks.has(key)) {
+					this.duplicateChunkCount += 1;
+					this.pendingDecryptCount -= 1;
+					releaseBudget();
+					return;
+				}
+				if (key) this.queuedChunks.add(key);
 				const handle = async () => {
 					this.pendingDecryptCount = Math.max(0, this.pendingDecryptCount - 1);
 					try {
@@ -4933,6 +4944,7 @@ export class ReceiverFileSaver {
 						await this.abort();
 						throw this.opfsRoot && isQuotaExceeded(err) ? opfsQuotaError(err) : err;
 					} finally {
+						if (key) this.queuedChunks.delete(key);
 						releaseBudget();
 					}
 				};
