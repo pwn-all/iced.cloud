@@ -16,6 +16,14 @@ function selection(...parts: Uint8Array<ArrayBuffer>[]): SelectedFileItem[] {
 	});
 }
 
+const createSha256 = async () => {
+	const hash = createHash('sha256');
+	return {
+		update: async (bytes: Uint8Array) => { hash.update(bytes); },
+		snapshotHex: async () => hash.copy().digest('hex'), free: validate
+	};
+};
+
 function disk(opts?: ConstructorParameters<typeof ReceiverFileSaver>[1]) {
 	const files = new Map<string, Blob>();
 	const close = vi.fn(async () => {});
@@ -72,13 +80,6 @@ describe('stream saver', () => {
 	});
 
 	it.each([16_320, 65_472])('continues a stream prefix over WebRTC with %i byte chunks', async payload => {
-		const createSha256 = async () => {
-			const hash = createHash('sha256');
-			return {
-				update: async (bytes: Uint8Array) => { hash.update(bytes); },
-				snapshotHex: async () => hash.copy().digest('hex'), free: validate
-			};
-		};
 		const { saver, files } = disk({ createSha256 });
 		const data = Uint8Array.from({ length: 150_000 }, (_, i) => i % 251);
 		const items = selection(data, new Uint8Array());
@@ -96,10 +97,6 @@ describe('stream saver', () => {
 		const sender = new HostFileSender();
 		const pc = { sctp: { maxMessageSize: 65536 }, getStats: async () => new Map() } as unknown as RTCPeerConnection;
 		const crypto = Object.assign(session(), { getTxDataSeq: () => 0n, getTxControlSeq: () => 0n });
-		const control = {
-			getTxControlSeq: () => 0n, sealFrame: async (...args: unknown[]) => args[4],
-			openFrame: async (plaintext: Uint8Array) => ({ header: { frame_type: FRAME_CONTROL }, plaintext })
-		} as unknown as AsyncTransferSession;
 		const peer = { readyState: 'open', send: (wire: Uint8Array) => sender.handleReceiverControlFrame(control, wire) } as unknown as RTCDataChannel;
 		const sent: Uint8Array[] = [];
 		const host = Object.assign(new EventTarget(), {
@@ -235,6 +232,11 @@ describe('stream saver', () => {
 const MiB = 1024 * 1024;
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
+
+const control = {
+	getTxControlSeq: () => 0n, sealFrame: async (...args: unknown[]) => args[4],
+	openFrame: async (plaintext: Uint8Array) => ({ header: { frame_type: FRAME_CONTROL }, plaintext })
+} as unknown as AsyncTransferSession;
 
 function session() {
 	let tx = 0, rx = 0;
@@ -858,6 +860,198 @@ function direct(saver: ReceiverFileSaver, sent: Record<string, unknown>[] = [], 
 		);
 	}
 }
+
+describe('direct bulk folders', () => {
+	const photos = (n: number) => selection(...Array.from({ length: n }, (_, i) => new Uint8Array(2 * MiB).fill(i + 1)));
+
+	function send(items: SelectedFileItem[], storage = disk({ createSha256 }), loseTail = false) {
+		const { saver } = storage;
+		const sender = new HostFileSender();
+		const pc = { sctp: { maxMessageSize: 65536 }, getStats: async () => new Map<string, object>([
+			['p', { id: 'p', type: 'candidate-pair', state: 'succeeded', nominated: true,
+				currentRoundTripTime: 0.02, localCandidateId: 'l', remoteCandidateId: 'r' }],
+			['l', { candidateType: 'host', protocol: 'udp' }], ['r', { candidateType: 'host' }]
+		]) } as unknown as RTCPeerConnection;
+		const acks: number[] = [], receipts: number[] = [], started: number[] = [];
+		const errors: string[] = [];
+		const peer = {
+			readyState: 'open',
+			send(wire: Uint8Array) {
+				const msg = JSON.parse(decoder.decode(wire));
+				if (msg.type === 'file_complete_ack') acks.push(msg.file_id);
+				if (msg.type === 'file_received') receipts.push(msg.file_id);
+				setTimeout(() => {
+					if (peer.readyState === 'open') void sender.handleReceiverControlFrame(control, wire);
+				}, 10);
+			}
+		};
+		const feedback = peer as unknown as RTCDataChannel;
+		let late: (() => void) | undefined;
+		let lateAt = 0;
+		let tails = 0;
+		function lane(id: number) {
+			const crypto = Object.assign(session(), { getTxDataSeq: () => 0n, getTxControlSeq: () => 0n });
+			const dc = Object.assign(new EventTarget(), {
+				readyState: 'open', bufferedAmount: 0,
+				send(wire: Uint8Array) {
+					const deliver = () => {
+						if (peer.readyState !== 'open') return;
+						void saver.enqueueEncryptedFrame(pc, feedback, crypto, control, wire, validate, noop, noop, id)
+							.catch(err => { errors.push(err.message); disconnect(); });
+					};
+					if (wire[0] === FRAME_FILE_CHUNK) {
+						const file = new DataView(wire.buffer).getUint32(2);
+						if (!offset(wire)) started.push(file);
+						if (file === 2 && !offset(wire) && late) {
+							setTimeout(deliver, 10);
+							setTimeout(late, 10);
+							return;
+						}
+						if (loseTail && file === 1 && wire[1] && ++tails === 1) {
+							dc.bufferedAmount = 8 * MiB;
+							late = () => { lateAt = saver.streamBytes; deliver(); };
+							return;
+						}
+					}
+					setTimeout(deliver, 10);
+				}
+			});
+			if (id) sender.attachLane(id, pc, dc as RTCDataChannel, crypto);
+			return { dc, crypto };
+		}
+		const { dc, crypto } = lane(0);
+		function disconnect() {
+			peer.readyState = dc.readyState = 'closed';
+			dc.dispatchEvent(new Event('close'));
+		}
+		for (let id = 1; id <= 4; id++) lane(id);
+		const resume = saver.isSuspended();
+		if (resume) void saver.sendResumeRequest(feedback, control);
+		const progress: TransferTelemetry[] = [];
+		const done = sender.sendFiles(pc, dc as RTCDataChannel, crypto, items, t => progress.push(t), {
+			dedicatedControlLane: true, expectResumeRequest: resume, createSha256
+		}).then(() => performance.now(), err => err.message);
+		return { ...storage, sender, progress, done, disconnect, errors, acks, receipts, started,
+			get lateAt() { return lateAt; }, get tails() { return tails; } };
+	}
+
+	it('overlaps 100 ms closes across 20 photos at 20 ms RTT', async () => {
+		const p = send(photos(20));
+		let closing = 0, peak = 0;
+		p.close.mockImplementation(async () => {
+			peak = Math.max(peak, ++closing);
+			await new Promise(resolve => setTimeout(resolve, 100));
+			closing--;
+		});
+		await vi.advanceTimersByTimeAsync(5000);
+		expect(p.errors).toEqual([]);
+		expect(await p.done).toBeLessThan(1800);
+		expect(peak).toBeGreaterThan(1);
+		expect(peak).toBeLessThanOrEqual(4);
+		expect(p.acks).toEqual(Array.from({ length: 20 }, (_, i) => i + 1));
+		expect(p.receipts).toEqual(p.acks.slice(0, -1));
+		expect(p.progress.at(-1)).toMatchObject({ state: 'completed', filesCompleted: 20 });
+	});
+
+	it('holds the fifth file until a close frees a slot and confirms saves in order', async () => {
+		const p = send(photos(5));
+		const first = Promise.withResolvers<void>();
+		p.close.mockImplementationOnce(() => first.promise);
+		await vi.advanceTimersByTimeAsync(1500);
+		expect(p.started).toEqual([1, 2, 3, 4]);
+		expect(p.receipts).toEqual([1, 2, 3]);
+		expect(p.acks).toEqual([]);
+		expect(p.sender['completedFileAckSet'].size).toBe(0);
+		expect(p.progress.every(t => !t.filesCompleted)).toBe(true);
+		first.resolve();
+		await vi.advanceTimersByTimeAsync(1000);
+		expect(p.acks).toEqual([1, 2, 3, 4, 5]);
+		expect(await p.done).toBeLessThan(2500);
+	});
+
+	it('leaves room for three pending save acknowledgements in the next ordered run', async () => {
+		const items = selection(...Array(3).fill(new Uint8Array(2 * MiB)), ...Array(126).fill(new Uint8Array()));
+		const p = send(items);
+		const first = Promise.withResolvers<void>();
+		p.close.mockImplementationOnce(() => first.promise);
+		await vi.advanceTimersByTimeAsync(1500);
+		expect(p.receipts).toEqual([1, 2, 3]);
+		expect(p.started).toHaveLength(3 + 125);
+		first.resolve();
+		await vi.advanceTimersByTimeAsync(1000);
+		expect(await p.done).toBeLessThan(2500);
+		expect(p.receipts).toEqual([1, 2, 3]);
+		expect(p.acks).toHaveLength(items.length);
+	});
+
+	it('recovers the missing tail before advancing and ignores its late copy during the next file', async () => {
+		const items = photos(4);
+		const p = send(items, undefined, true);
+		const first = Promise.withResolvers<void>();
+		p.close.mockImplementationOnce(() => first.promise);
+		await vi.advanceTimersByTimeAsync(800);
+		expect(p.started).toEqual([1]);
+		expect(p.receipts).toEqual([]);
+		const lastProgress = p.sender['lastContiguousAt'];
+		await p.sender.handleReceiverControlFrame(control, encoder.encode('{"type":"file_received","file_id":2}'));
+		expect(p.sender['lastContiguousAt']).toBe(lastProgress);
+		await vi.advanceTimersByTimeAsync(4000);
+		expect(p.tails).toBe(2);
+		expect(p.started).toEqual([1, 2, 3, 4]);
+		expect(p.lateAt).toBeGreaterThan(2 * MiB);
+		expect(p.lateAt).toBeLessThan(4 * MiB);
+		first.resolve();
+		await vi.advanceTimersByTimeAsync(1000);
+		expect(p.errors).toEqual([]);
+		expect(await p.done).toBeLessThan(5800);
+		expect(Buffer.compare(await p.files.get('file-0')!.bytes(), await items[0].file.bytes())).toBe(0);
+	});
+
+	it('fails both ends when the first close fails after handoff', async () => {
+		const p = send(photos(3));
+		const first = Promise.withResolvers<void>(), second = Promise.withResolvers<void>();
+		p.close.mockImplementationOnce(() => first.promise).mockImplementationOnce(() => second.promise);
+		await vi.advanceTimersByTimeAsync(1000);
+		expect(p.started).toEqual([1, 2, 3]);
+		first.reject(new Error('disk full'));
+		await vi.advanceTimersByTimeAsync(100);
+		expect(p.errors).toEqual(['disk full']);
+		second.resolve();
+		expect(await p.done).toBe('Primary DataChannel closed while confirming file completion.');
+		expect(p.acks).toEqual([]);
+		expect(p.progress.some(t => t.state === 'completed')).toBe(false);
+		expect(await p.saver.getResumeCheckpoint()).toBeNull();
+	});
+
+	it('drains two closes on disconnect and resumes the third photo at its written prefix', async () => {
+		const items = photos(4);
+		const p = send(items);
+		const first = Promise.withResolvers<void>(), second = Promise.withResolvers<void>();
+		p.close.mockImplementationOnce(() => first.promise).mockImplementationOnce(() => second.promise);
+		for (let ms = 0; ms < 1500 && p.saver.streamBytes <= 4 * MiB; ms++) await vi.advanceTimersByTimeAsync(1);
+		expect(p.close).toHaveBeenCalledTimes(2);
+		expect(p.saver.streamBytes).toBeGreaterThan(4 * MiB);
+		expect(p.saver.streamBytes).toBeLessThan(6 * MiB);
+		expect(p.acks).toEqual([]);
+		p.disconnect();
+		const checkpoint = p.saver.suspendForReconnect();
+		first.resolve();
+		await vi.advanceTimersByTimeAsync(100);
+		expect(p.saver.isSuspended()).toBe(false);
+		second.resolve();
+		expect(await checkpoint).toMatchObject({ completedFileIds: [1, 2], currentFileId: 3,
+			byteOffset: p.saver.streamBytes - 4 * MiB, transferredBytes: p.saver.streamBytes });
+		const resumed = send(items, p);
+		await vi.advanceTimersByTimeAsync(1500);
+		expect(resumed.errors).toEqual([]);
+		expect(resumed.started).toEqual([4]);
+		expect(resumed.acks).toEqual([3, 4]);
+		expect(resumed.progress.at(-1)?.state).toBe('completed');
+		for (const item of items) {
+			expect(Buffer.compare(await p.files.get(item.relativePath)!.bytes(), await item.file.bytes())).toBe(0);
+		}
+	});
+});
 
 describe('WebRTC folder closes', () => {
 	async function folder(...sizes: number[]) {

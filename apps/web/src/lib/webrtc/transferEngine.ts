@@ -137,6 +137,8 @@ const FLOW_CREDIT_GRANT_THRESHOLD = 256 * 1024; // Credit refresh every 256 KiB 
 const CONTROL_FEEDBACK_DELAY_MS = 150;
 const TCP_GAP_COALESCE_MS = 8;
 const TCP_SACK_THRESHOLD = 128 * 1024;
+const FLAG_REQUEST_RECEIPT = 0x0002;
+const BACKGROUND_CLOSE_LIMIT = 16 * 1024 * 1024;
 const SMALL_FILE_BYTES = 64 * 1024;
 // File data only. Control and manifests stay within 16 KiB.
 const DIRECT_FRAME_MIN_BYTES = 8 * 1024 * 1024;
@@ -327,6 +329,8 @@ export class HostFileSender {
 	private ackRejecter: ((err: Error) => void) | null = null;
 	private fileIds = new Set<number>();
 	private completedFileAckSet = new Set<number>();
+	private receiptRequestedFor = 0;
+	private pendingSaves = new Set<number>();
 	private fileAckWaiters = new Map<number, Array<() => void>>();
 	private pendingResumeRequest: ResumeRequestPayload | null = null;
 	private resumeReqResolver: ((req: ResumeRequestPayload | null) => void) | null = null;
@@ -427,7 +431,7 @@ export class HostFileSender {
 
 	private isChunkAlreadyConfirmed(fileId: number, chunkIndex: number): boolean {
 		return (
-			this.completedFileAckSet.has(fileId) ||
+			this.completedFileAckSet.has(fileId) || this.pendingSaves.has(fileId) ||
 			(this.receiverContiguousFileId === fileId &&
 				chunkIndex < this.receiverContiguousChunkIndex)
 		);
@@ -1625,9 +1629,16 @@ export class HostFileSender {
 				this.remoteRelayProtocol = msg.relay_protocol;
 			}
 			this.wakeAll();
-		} else if (msg.type === 'file_complete_ack' && typeof msg.file_id === 'number') {
+		} else if ((msg.type === 'file_received' || msg.type === 'file_complete_ack') && typeof msg.file_id === 'number') {
 			if (!this.fileIds.has(msg.file_id) || this.completedFileAckSet.has(msg.file_id)) return;
-			this.completedFileAckSet.add(msg.file_id);
+			if (msg.type === 'file_received') {
+				if (msg.file_id !== this.receiptRequestedFor) return;
+				this.receiptRequestedFor = 0;
+				this.pendingSaves.add(msg.file_id);
+			} else {
+				this.pendingSaves.delete(msg.file_id);
+				this.completedFileAckSet.add(msg.file_id);
+			}
 			this.lastUniqueAuthAt = now;
 			this.lastContiguousAt = now;
 			for (const [k, rec] of this.outstandingChunks.entries()) {
@@ -1637,6 +1648,7 @@ export class HostFileSender {
 					this.retryKeys.delete(k);
 				}
 			}
+			if (!this.outstandingChunks.size) this.retryChunks.length = 0;
 			const waiters = this.fileAckWaiters.get(msg.file_id);
 			if (waiters) {
 				this.fileAckWaiters.delete(msg.file_id);
@@ -2379,11 +2391,12 @@ export class HostFileSender {
 		lowWater: number,
 		fileSize = 0
 	): Promise<void> {
+		const confirmed = () => this.completedFileAckSet.has(fileId) || this.pendingSaves.has(fileId);
 		let nextHealthCheckAt = 0;
-		while (!this.completedFileAckSet.has(fileId) && !this.cancelled) {
+		while (!confirmed() && !this.cancelled) {
 			if (primaryDc.readyState !== 'open') {
 				await this.controlQueue?.drain();
-				if (this.completedFileAckSet.has(fileId) || this.cancelled) return;
+				if (confirmed() || this.cancelled) return;
 				throw new Error('Primary DataChannel closed while confirming file completion.');
 			}
 			const now = performance.now();
@@ -2405,7 +2418,7 @@ export class HostFileSender {
 					true
 				);
 				if (retryLane && await this.drainRetriesOnLane(retryLane, retryHw, Math.floor(retryHw / 2))) continue;
-				if (this.retryChunks.length && !this.completedFileAckSet.has(fileId)) {
+				if (this.retryChunks.length && !confirmed()) {
 					let waitMs = 50;
 					for (const lane of this.lanes.values()) {
 						if (lane.nextSendAllowedAt > now) {
@@ -2416,7 +2429,7 @@ export class HostFileSender {
 					continue;
 				}
 			}
-			if (this.completedFileAckSet.has(fileId) || this.cancelled) break;
+			if (confirmed() || this.cancelled) break;
 			await new Promise<void>((resolve, reject) => {
 				let settled = false;
 				const finish = (err?: Error) => {
@@ -3808,7 +3821,7 @@ export class HostFileSender {
 				orderedRun = this.dedicatedControlLane && item.size <= orderedLimit &&
 					(orderedRun || files[index + 1]?.size <= orderedLimit);
 				// A bulk lane could overtake the last FileComplete on L0.
-				while (unackedFiles.length && (unackedFrames + frames > budget ||
+				while (unackedFiles.length && (unackedFrames + frames + this.pendingSaves.size > budget ||
 					(this.dedicatedControlLane && !orderedRun))) {
 					const oldest = unackedFiles.shift()!;
 					await this.waitForFileCompleteAck(dc, oldest.fileId, watermarks.high, watermarks.low, oldest.size);
@@ -4039,16 +4052,19 @@ export class HostFileSender {
 					// Send lightweight FileComplete control marker on dedicated control lane L0
 					await this.maybeRekeyLane(primaryLane, watermarks.high, watermarks.low);
 					await this.waitForLaneBackpressure(primaryLane, watermarks.high, watermarks.low);
+					const waitForFile = usedMultiLaneOnFile || this.outstandingChunks.size > 0 ||
+						(!orderedRun && (this.getActiveLaneCount() > 1 || this.isControlPlaneDedicated()));
+					const requestReceipt = waitForFile && index + 1 < files.length && item.size < BACKGROUND_CLOSE_LIMIT;
 					const doneWire = await session.sealFrame(
 						FRAME_FILE_COMPLETE,
 						item.fileId,
 						0n,
-						0,
+						requestReceipt ? FLAG_REQUEST_RECEIPT : 0,
 						new Uint8Array(0)
 					);
+					this.receiptRequestedFor = requestReceipt ? item.fileId : 0;
 					dc.send(doneWire as unknown as ArrayBufferView<ArrayBuffer>);
-					if (usedMultiLaneOnFile || this.outstandingChunks.size > 0 ||
-						(!orderedRun && (this.getActiveLaneCount() > 1 || this.isControlPlaneDedicated()))) {
+					if (waitForFile) {
 						await this.waitForFileCompleteAck(dc, item.fileId, watermarks.high, watermarks.low, item.size);
 					} else {
 						unackedFiles.push({ fileId: item.fileId, frames, size: item.size });
@@ -4185,7 +4201,7 @@ export class ReceiverFileSaver {
 	private reorderBytes = 0;
 	private readonly maxReorderBytes: number;
 	private readonly initialCreditBytes: number;
-	private pendingFileCompleteId = 0;
+	private pendingFileComplete: { file_id: number; flags: number } | null = null;
 
 	private creditAccumBytes = 0;
 	private lastFeedbackAuthBytes = 0;
@@ -4360,7 +4376,7 @@ export class ReceiverFileSaver {
 			this.lastFeedbackAuthBytes = this.authenticatedBytes;
 			this.lastFeedbackAt = -Infinity;
 			this.perLaneAuthenticatedBytes.clear();
-			this.pendingFileCompleteId = 0;
+			this.pendingFileComplete = null;
 			this.laneDecryptQueues.clear();
 			this.queuedWireBytes = 0;
 			this.queuedFrameCount = 0;
@@ -4431,7 +4447,7 @@ export class ReceiverFileSaver {
 		this.completedFileIds.clear();
 		this.reorderMap.clear();
 		this.reorderBytes = 0;
-		this.pendingFileCompleteId = 0;
+		this.pendingFileComplete = null;
 		this.creditAccumBytes = 0;
 		this.speedSamples = [];
 		this.lastProgressAt = 0;
@@ -4837,11 +4853,11 @@ export class ReceiverFileSaver {
 		this.closingBytes += entry.size;
 		closed.catch(onSaved ?? (() => this.abort()));
 		// The host allows extra time for a slow close only while feedback still names the file.
-		if (confirm && (entry.size >= 16 * 1024 * 1024 || entry === this.manifest?.entries.at(-1))) await closed;
+		if (confirm && (entry.size >= BACKGROUND_CLOSE_LIMIT || entry === this.manifest?.entries.at(-1))) await closed;
 		this.currentFileId = 0;
 		this.currentFileBytes = 0;
 		this.expectedChunkIndex = 0;
-		this.pendingFileCompleteId = 0;
+		this.pendingFileComplete = null;
 		if (this.closing.length >= 4) await Promise.race([this.closing[0], closed]);
 		return { closed };
 	}
@@ -4966,7 +4982,6 @@ export class ReceiverFileSaver {
 
 		if (primaryDc.readyState === 'open') {
 			this.clearControlFeedbackTimer();
-			// Acknowledge completed file so multi-lane host safely advances to the next file
 			await this.sendPrimaryControlJson(primaryDc, primarySession, {
 				type: 'file_complete_ack',
 				file_id: entry.file_id
@@ -5285,32 +5300,28 @@ export class ReceiverFileSaver {
 				this.lastProgressAt = now;
 			}
 
-			// If FileComplete arrived slightly ahead of the last parallel-lane chunk, finalize now!
-			if (
-				this.pendingFileCompleteId === entry.file_id &&
-				this.currentFileBytes === entry.size &&
-				this.reorderMap.size === 0
-			) {
-				return this.finishFile(entry, undefined, ms => this.finalizeCurrentFile(pc, primaryDc, primarySession, entry, onProgress, ms));
-			}
+			// FileComplete can overtake the last chunk on a bulk lane.
+			if (this.pendingFileComplete?.file_id !== entry.file_id ||
+				this.currentFileBytes !== entry.size || this.reorderMap.size) return;
 		} else if (header.frame_type === FRAME_FILE_COMPLETE) {
-			// Tolerate early FileComplete arriving before first chunk (including 0-byte files!) if no other file is open
-			if (this.currentFileId === 0) {
-				this.pendingFileCompleteId = entry.file_id;
-				return;
-			}
+			this.pendingFileComplete = header;
+			if (this.currentFileId === 0) return;
 			if (this.currentFileId !== entry.file_id) {
 				throw new Error(`Incomplete file "${entry.relative_path}" on FileComplete.`);
 			}
-			if (this.currentFileBytes === entry.size && this.reorderMap.size === 0) {
-				return this.finishFile(entry, undefined, ms => this.finalizeCurrentFile(pc, primaryDc, primarySession, entry, onProgress, ms));
-			} else if (this.currentFileBytes < entry.size) {
-				// Parallel lane still delivering final tail chunks — defer finalization until contiguous completion!
-				this.pendingFileCompleteId = entry.file_id;
-			} else {
+			if (this.currentFileBytes < entry.size) return;
+			if (this.reorderMap.size) {
 				throw new Error(`Incomplete file "${entry.relative_path}" on FileComplete.`);
 			}
+		} else return;
+
+		const requested = this.pendingFileComplete.flags & FLAG_REQUEST_RECEIPT;
+		const result = await this.finishFile(entry, undefined, ms =>
+			this.finalizeCurrentFile(pc, primaryDc, primarySession, entry, onProgress, ms));
+		if (requested && !this.completedFileIds.has(entry.file_id)) {
+			await this.sendPrimaryControlJson(primaryDc, primarySession, { type: 'file_received', file_id: entry.file_id });
 		}
+		return result;
 	}
 
 	private async openSink(entry: FileManifestEntry): Promise<void> {
