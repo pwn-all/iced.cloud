@@ -358,7 +358,7 @@ afterEach(async () => {
 	if (app) await unmount(app);
 	app = null;
 	// The module keeps sockets that were opened early.
-	for (const socket of FakeSocket.relays) socket.close();
+	for (const socket of [...FakeSocket.relays, ...FakeSocket.all]) socket.close();
 	document.body.innerHTML = '';
 	vi.useRealTimers();
 	vi.restoreAllMocks();
@@ -2048,6 +2048,25 @@ describe('receiver resume', () => {
 		const dc = await connect(await handshake());
 		await dc.receive(manifestFrame());
 		expect(dc.log()).toEqual(['manifest_ready']);
+	});
+});
+
+describe('receiver that joins', () => {
+	it('connects while the PIN is typed and sends its first two messages together', async () => {
+		fetchMock.mockImplementation(async () => json(ADMISSION));
+		await open();
+		const field = document.querySelector<HTMLInputElement>('input[type=password]')!;
+		field.value = '4';
+		field.dispatchEvent(new Event('input', { bubbles: true }));
+		await tick();
+		expect(FakeSocket.all).toHaveLength(1);
+		expect(fetchMock).not.toHaveBeenCalled();
+		const ws = lastSocket();
+		ws.open();
+		expect(ws.sent).toEqual([]);
+		await submitPin();
+		expect(FakeSocket.all).toHaveLength(1);
+		expect(ws.types()).toEqual(['auth_peer', 'crypto_client_hello']);
 	});
 });
 

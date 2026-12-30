@@ -1,6 +1,6 @@
 <script lang="ts">
 	import { onDestroy, onMount } from 'svelte';
-	import { closeStalledSocket, openSignalingSocket, prepareReceiverSignaling } from '@lib/webrtc/receiverStartup';
+	import { closeStalledSocket, openSignalingSocket, preopenSignaling, prepareReceiverSignaling } from '@lib/webrtc/receiverStartup';
 	import { appPath } from '@lib/paths';
 	import {
 		apiRequest,
@@ -2849,6 +2849,28 @@
 				);
 				clearReceiverPingTimer();
 				receiverPingTimer = keepAlive(ws);
+				// The server reads one message after the other, so this need not wait for its answer.
+				receiverSignalQueue = receiverSignalQueue.then(startHandshake).catch(failed);
+			};
+			const startHandshake = async () => {
+				await releaseHandshake();
+				if (!current()) return;
+				hs = await crypto.receiverHandshakeStart(
+					adm.room_id,
+					adm.host_peer_id,
+					adm.peer_id,
+					receiverPin
+				);
+				if (!current()) return releaseHandshake();
+				ws.send(
+					JSON.stringify({
+						type: 'crypto_client_hello',
+						payload: hs.clientHelloJson
+					})
+				);
+			};
+			const failed = (err: unknown) => {
+				if (current()) errorMsg = err instanceof Error ? err.message : 'Signaling error.';
 			};
 
 			const disconnected = () => {
@@ -2889,21 +2911,6 @@
 						} else if (msg.type === 'authenticated') {
 							admitted = true;
 							frozenBanner = null;
-							await releaseHandshake();
-							if (!current()) return;
-							hs = await crypto.receiverHandshakeStart(
-								adm.room_id,
-								adm.host_peer_id,
-								adm.peer_id,
-								receiverPin
-							);
-							if (!current()) return releaseHandshake();
-							ws.send(
-								JSON.stringify({
-									type: 'crypto_client_hello',
-									payload: hs.clientHelloJson
-								})
-							);
 						} else if (msg.type === 'crypto_server_hello' && hs) {
 							try {
 								const finishRes = await hs.finish(String(msg.payload));
@@ -3105,9 +3112,7 @@
 							}
 						}
 					})
-					.catch((err) => {
-						if (current()) errorMsg = err instanceof Error ? err.message : 'Signaling error.';
-					});
+					.catch(failed);
 			};
 			// The upgrade can finish before admission or after the handlers are attached.
 			if (ws.readyState === WebSocket.OPEN) authenticate();
@@ -4193,6 +4198,7 @@
 						type="password"
 						class="field-input mono-id"
 						bind:value={receiverPin}
+						on:input={() => preopenSignaling(signalingUrl())}
 						placeholder="Enter PIN or password"
 						autocomplete="off"
 						required

@@ -57,6 +57,11 @@ async function instrument(page, receiver) {
 	const side = receiver ? 'peer' : 'host';
 	page.on('crash', () => note(`${side} page crashed`));
 	page.context().browser().on('disconnected', () => note(`${side} browser disconnected`));
+	// ICED_LAB_REQUESTS=1: every request with its start and duration, to find round trips nobody needs.
+	if (process.env.ICED_LAB_REQUESTS) page.on('requestfinished', (r) => {
+		const t = r.timing();
+		note(`${side} request ${Math.round(t.startTime)} +${Math.round(t.responseEnd)} ms (connect ${Math.round(t.connectEnd - t.connectStart)}) ${r.method()} ${new URL(r.url()).pathname.slice(-60)}`);
+	});
 	page.on('requestfailed', (r) => note(`${side} request failed: ${r.failure()?.errorText} ${r.url().slice(0, 90)}`));
 	page.on('console', (m) => { if (m.type() === 'error') note(`${side} console: ${m.text().slice(0, 200)}`); });
 	// Keep the real API and signaling. The local fixture serves assets via interception.

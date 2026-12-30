@@ -1,10 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { prepareReceiverSignaling } from './receiverStartup';
+import { preopenSignaling, prepareReceiverSignaling } from './receiverStartup';
 
 const sockets: TestSocket[] = [];
 const url = 'wss://example.test/api/v1/signaling';
 
 class TestSocket extends EventTarget {
+	static readonly OPEN = 1;
 	static readonly CLOSING = 2;
 	readyState = 0;
 	send = vi.fn();
@@ -38,6 +39,30 @@ describe('receiver signaling startup', () => {
 		expect(result.prepared).toBe('prepared');
 		expect(sockets[0].send).not.toHaveBeenCalled();
 		expect(sockets[0].close).not.toHaveBeenCalled();
+	});
+
+	it.each([[9_000, 1], [10_000, 2]])('uses a socket opened with the first key %i ms ago, or a new one', async (age, count) => {
+		let now = 0;
+		vi.spyOn(performance, 'now').mockImplementation(() => now);
+		preopenSignaling(url);
+		preopenSignaling(url);
+		expect(sockets).toHaveLength(1);
+		sockets[0].readyState = 1;
+		now = age;
+		const { ws } = await prepareReceiverSignaling(url, new AbortController().signal, async () => {});
+		expect(sockets).toHaveLength(count);
+		expect(ws).toBe(sockets.at(-1));
+		expect(sockets[0].close).toHaveBeenCalledTimes(count - 1);
+	});
+
+	it('replaces a typed socket whose time ran out during admission', async () => {
+		let now = 0;
+		vi.spyOn(performance, 'now').mockImplementation(() => now);
+		preopenSignaling(url);
+		sockets[0].readyState = 1;
+		now = 9_000;
+		const { ws } = await prepareReceiverSignaling(url, new AbortController().signal, async () => { now = 11_000; });
+		expect(ws).toBe(sockets[1]);
 	});
 
 	it('does not start a cancelled attempt', async () => {

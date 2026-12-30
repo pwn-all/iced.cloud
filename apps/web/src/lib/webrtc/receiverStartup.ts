@@ -17,6 +17,17 @@ export function openSignalingSocket(url: string): WebSocket {
 	return ws;
 }
 
+// The API requires authentication within 15 seconds of opening a socket.
+const MAX_AGE_MS = 10_000;
+let typing: { url: string; ws: WebSocket; at: number } | null = null;
+
+/** Called with every key of the PIN: a distant receiver then saves three round trips. */
+export function preopenSignaling(url: string): void {
+	if (typing?.url === url && typing.ws.readyState <= WebSocket.OPEN && performance.now() - typing.at < MAX_AGE_MS) return;
+	typing?.ws.close();
+	typing = { url, ws: openSignalingSocket(url), at: performance.now() };
+}
+
 // Called only after the receiver submits the PIN and accepts the save location.
 // Overlap the WebSocket upgrade with local crypto preparation and admission.
 // The caller owns authentication. This function sends no application messages.
@@ -26,19 +37,20 @@ export async function prepareReceiverSignaling<T>(
 	prepare: () => Promise<T>
 ): Promise<{ ws: WebSocket; prepared: T }> {
 	signal.throwIfAborted();
-	const ws = openSignalingSocket(url);
+	preopenSignaling(url);
+	const { ws, at } = typing!;
+	typing = null;
 	const close = () => ws.close();
 	signal.addEventListener('abort', close, { once: true });
-	// The API requires authentication within 15 seconds of opening a socket.
-	// A slow WASM load or admission can consume that window. Discard the
-	// speculative connection in that case, without repeating admission.
-	let openedAt: number | undefined;
+	// A slow WASM load or admission can consume the time for the authentication.
+	// Discard the speculative connection in that case, without repeating admission.
+	let openedAt = ws.readyState === WebSocket.OPEN ? at : undefined;
 	const markOpen = () => { openedAt = performance.now(); };
 	ws.addEventListener('open', markOpen, { once: true });
 	try {
 		const prepared = await prepare();
 		signal.throwIfAborted();
-		const expiring = openedAt !== undefined && performance.now() - openedAt >= 10_000;
+		const expiring = openedAt !== undefined && performance.now() - openedAt >= MAX_AGE_MS;
 		if (expiring || ws.readyState >= WebSocket.CLOSING) {
 			ws.close();
 			return { ws: openSignalingSocket(url), prepared };
