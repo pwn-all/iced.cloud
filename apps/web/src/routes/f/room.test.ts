@@ -1709,6 +1709,18 @@ describe('receiver resume', () => {
 		await finish(await connect(await handshake()));
 	});
 
+	it('recovers when the connection fails just before resume acceptance', async () => {
+		await interrupted();
+		const ws = await handshake();
+		const dc = await connect(ws);
+		lastRoom().connectionState = 'failed';
+		lastRoom().onconnectionstatechange!();
+		await dc.receive(accepted());
+		await vi.advanceTimersByTimeAsync(8_000);
+		expect(lastSocket()).not.toBe(ws);
+		await finish(await connect(await handshake()));
+	});
+
 	it('starts a new attempt when the channel closes right behind the answer of the host', async () => {
 		await interrupted();
 		const ws = await handshake();

@@ -2477,8 +2477,13 @@
 	function receiveFiles() {
 		clearReceiverReconnectTimers();
 		receiverStage = 'transferring';
-		// The channel may have closed right behind the frame that led here.
-		if (receiverPc && receiverPrimaryDc?.readyState !== 'open') handleReceiverChannelClosed(receiverPc);
+		// The connection may have failed while processing the frame that led here.
+		if (!receiverPc) return;
+		if (receiverPrimaryDc?.readyState !== 'open' ||
+			(!isRelayControl(receiverPrimaryDc) &&
+				(receiverPc.connectionState === 'failed' || receiverPc.connectionState === 'closed'))) {
+			handleReceiverChannelClosed(receiverPc);
+		}
 	}
 
 	async function triggerReceiverReconnect(failedPc: RTCPeerConnection) {
