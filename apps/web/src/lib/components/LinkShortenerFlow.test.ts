@@ -215,3 +215,31 @@ it('distinguishes public and private copies, warns before sharing the admin QR a
 	expect(text()).not.toContain('PRIVATE');
 	expect(document.querySelector<HTMLInputElement>('input[type=url]')!.value).toBe('');
 });
+
+it('never offers the private QR download under the public link if encoding fails', async () => {
+	await create();
+	await click('Show QR code for private analytics link');
+	const svg = () => [...document.querySelectorAll('dialog button')].find(b => b.textContent!.trim() === 'SVG') as HTMLButtonElement;
+	await vi.waitFor(() => expect(svg().disabled).toBe(false));
+	await click('Close QR dialog');
+	encode.mockRejectedValueOnce(new Error('encoding failed'));
+	await click('Show QR code for public link');
+	await vi.waitFor(() => expect(document.querySelector('dialog')?.textContent).toContain('Unable to generate'));
+	expect(document.querySelector('dialog code')?.textContent).toBe(created.public_url);
+	expect(svg().disabled).toBe(true);
+});
+
+it('ignores a private QR that finishes encoding after the public one', async () => {
+	await create();
+	const pending = Promise.withResolvers<string>();
+	encode.mockReturnValueOnce(pending.promise);
+	await click('Show QR code for private analytics link');
+	await vi.waitFor(() => expect(encode).toHaveBeenLastCalledWith(created.admin_url, expect.anything()));
+	await click('Close QR dialog');
+	await click('Show QR code for public link');
+	const image = () => decodeURIComponent(document.querySelector('dialog img')?.getAttribute('src') ?? '');
+	await vi.waitFor(() => expect(image()).toContain(created.public_url));
+	pending.resolve('<svg>' + created.admin_url + '</svg>');
+	await settle();
+	expect(image()).toContain('<svg>' + created.public_url + '</svg>');
+});

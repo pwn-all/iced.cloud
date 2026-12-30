@@ -14,12 +14,17 @@
 	let errorText = '';
 	let copied = false;
 
-	$: if (open && url) {
-		generateQr(url);
-	}
+	let generation = 0;
+	$: generateQr(open ? url : '');
 
 	async function generateQr(target: string) {
+		// A private QR must never be shown or downloaded under the public URL.
+		const request = ++generation;
+		svgMarkup = '';
+		qrDataUrl = '';
 		errorText = '';
+		copied = false;
+		if (!target) return;
 		try {
 			const { default: QRCode } = await import('qrcode');
 			const svg = await QRCode.toString(target, {
@@ -32,11 +37,12 @@
 					light: '#FFFFFF'
 				}
 			});
+			if (request !== generation) return;
 			svgMarkup = svg;
 			qrDataUrl = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
 		} catch {
+			if (request !== generation) return;
 			errorText = 'Unable to generate QR code.';
-			qrDataUrl = '';
 		}
 	}
 
