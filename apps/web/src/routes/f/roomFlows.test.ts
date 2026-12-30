@@ -562,3 +562,24 @@ describe('host lane scaling', () => {
 		expect(primary.main.readyState).toBe('open');
 	});
 });
+
+function clipboard() {
+	const writeText = vi.fn<(text: string) => Promise<void>>().mockResolvedValue(undefined);
+	vi.stubGlobal('navigator', { userAgent: 'Firefox', clipboard: { writeText } });
+	return writeText;
+}
+
+describe('clipboard permissions', () => {
+	it('provides a manual copy of the link even after a receiver joined and clears the error on retry', async () => {
+		const writeText = clipboard().mockRejectedValueOnce(new DOMException('Denied', 'NotAllowedError'));
+		const ws = await openHost();
+		await ws.receive(joined('p1'));
+		await click('Copy Link');
+		expect(alertText()).toContain('Clipboard access denied');
+		expect(alertText()).toContain(HOST.shareUrl);
+		await click('Copy Link');
+		expect(writeText).toHaveBeenLastCalledWith(HOST.shareUrl);
+		expect(alertText()).toBe('');
+		expect(button('Copied')).toBeDefined();
+	});
+});

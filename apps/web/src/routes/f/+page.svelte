@@ -181,6 +181,7 @@
 	let peers: PeerRow[] = [];
 	let frozenBanner: { title: string; message: string } | null = null;
 	let copiedShare = false;
+	let showManualLink = false;
 	let qrOpen = false;
 
 	const hostHandshakes = new Map<string, { hs: AsyncHostHandshake; epoch: number }>();
@@ -3918,10 +3919,12 @@
 		if (!hostData) return;
 		try {
 			await navigator.clipboard.writeText(hostData.shareUrl);
+			showManualLink = false;
 			copiedShare = true;
 			setTimeout(() => (copiedShare = false), 2000);
 		} catch {
-			errorMsg = 'Clipboard access denied. Copy the room link shown below manually.';
+			copiedShare = false;
+			showManualLink = true;
 		}
 	}
 </script>
@@ -4060,6 +4063,13 @@
 				</div>
 			{/if}
 		</header>
+
+		{#if showManualLink && !hostExplicitlyClosed}
+			<div class="alert alert-error" role="alert">
+				Clipboard access denied. Copy this room link manually.
+				<code class="mono-id share-inline">{hostData.shareUrl}</code>
+			</div>
+		{/if}
 
 		<QrModal
 			open={qrOpen}
