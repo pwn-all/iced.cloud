@@ -9,6 +9,14 @@ x-logging: &logging
     max-size: 10m
     max-file: "3"
 
+# New network namespaces inherit congestion control. Requiring BBR here would
+# prevent both services from starting on a host without the kernel module.
+x-relay-sysctls: &relay-sysctls
+  net.core.somaxconn: 8192
+  net.ipv4.tcp_max_syn_backlog: 8192
+  net.ipv4.tcp_rmem: 4096 131072 16777216
+  net.ipv4.tcp_wmem: 4096 16384 16777216
+
 services:
   postgres:
     image: postgres:19.0-alpine@sha256:6b82e2d3451fb17269ec8993e3aaad8e02f8d729c8c207a0a3cb83a3e938b6b8
@@ -84,6 +92,7 @@ services:
       context: .
       dockerfile: infrastructure/docker/Dockerfile.api
     restart: unless-stopped
+    sysctls: *relay-sysctls
     logging: *logging
     env_file:
       - .env
@@ -153,6 +162,7 @@ services:
   caddy:
     image: caddy:2.11.9-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0
     restart: unless-stopped
+    sysctls: *relay-sysctls
     logging: *logging
     ports:
       - "80:80"

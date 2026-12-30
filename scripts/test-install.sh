@@ -107,7 +107,21 @@ fresh() {
   mkdir "${APP}/crates"; cp /repo/scripts/update-geoip.sh "${APP}/scripts/"
 }
 
+relay_tuning() {
+  local host="${APP}/infrastructure/sysctl/99-iced-wss.conf" compose="${APP}/docker-compose.yml"
+  grep -qxF 'net.core.default_qdisc = fq' "${host}" || return 1
+  grep -qxF 'net.ipv4.tcp_congestion_control = bbr' "${host}" || return 1
+  for setting in 'tcp_rmem = 4096 131072 16777216' 'tcp_wmem = 4096 16384 16777216'; do
+    grep -qxF "net.ipv4.${setting}" "${host}" || return 1
+    grep -qxF "  net.ipv4.${setting/ =/:}" "${compose}" || return 1
+  done
+  for service in api caddy; do
+    sed -n "/^  ${service}:/,/^  [a-z]/p" "${compose}" | grep -qxF '    sysctls: *relay-sysctls' || return 1
+  done
+}
+
 fresh
+check "the host and both relay services have WAN TCP settings" relay_tuning
 check "first run succeeds" run --domain one.example --profile large
 check "mode and profile are recorded" has "ICED_RESOURCE_PROFILE=large"
 secret="$(value ICED_MASTER_KEK_HEX)"; pg="$(value POSTGRES_PASSWORD)"
