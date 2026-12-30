@@ -123,6 +123,25 @@ caddy_ports() {
   sed -n '/^  caddy:/,/^  [a-z]/p' "${APP}/docker-compose.yml" | grep -qxF '      net.ipv4.ip_local_port_range: 1024 65535'
 }
 
+relay_capacity() {
+  local profile
+  for profile in small medium large xl; do
+    run --domain one.example --profile "${profile}" || return 1
+    local pairs api proxy
+    pairs="$(value ICED_RELAY_MAX_PAIRS)"
+    api="$(value ICED_API_MEM_LIMIT)"
+    proxy="$(value ICED_CADDY_MEM_LIMIT)"
+    (( pairs > 0 && pairs * 4 <= ${proxy%M} / 2 && pairs * 4 <= ${api%M} / 2 )) || return 1
+  done
+  (( pairs > 192 )) || return 1
+  run --profile small && has ICED_RELAY_MAX_PAIRS=32 || return 1
+  sed -i 's/^ICED_RELAY_MAX_PAIRS=.*/ICED_RELAY_MAX_PAIRS=75/' "${APP}/.env"
+  run --profile medium && has ICED_RELAY_MAX_PAIRS=75 || return 1
+  ICED_RELAY_MAX_PAIRS=80 run --profile small && has ICED_RELAY_MAX_PAIRS=80
+}
+
+fresh
+check "relay pairs fit both budgets and preserve operator overrides" relay_capacity
 fresh
 check "the host and both relay services have WAN TCP settings" relay_tuning
 check "Caddy has an upstream port range for 40000 connections" caddy_ports
