@@ -397,9 +397,9 @@ export const lastRoom = () => FakePeerConnection.rooms.at(-1)!;
 export const alertText = () => document.querySelector('.alert-error')?.textContent ?? '';
 export const atForm = () => Boolean(button('Authenticate & Request Access'));
 
-export async function submitPin() {
+export async function submitPin(pin = HOST.pinOrPassword) {
 	const field = document.querySelector<HTMLInputElement>('input[type=password]')!;
-	field.value = HOST.pinOrPassword;
+	field.value = pin;
 	field.dispatchEvent(new Event('input', { bubbles: true }));
 	await tick();
 	document.querySelector('form')!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));

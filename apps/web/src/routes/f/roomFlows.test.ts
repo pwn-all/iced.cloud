@@ -1,7 +1,9 @@
 import { describe, expect, it, vi } from 'vitest';
+import { ReceiverFileSaver, setPendingHostRoom } from '@lib/webrtc/transferEngine';
 import {
 	ADMISSION, FakeSocket, HOST, alertText, atForm, button, click, fetchMock, json, lastSocket,
-	leaveRoom, open, openHost, submitPin, text
+	confirmed, crypto, engine, handshake, hello, join, joined, leaveRoom,
+	open, openHost, receiving, reloadHost, sending, settle, submitPin, submitResume, text
 } from './roomHelpers';
 
 describe('save folder', () => {
@@ -68,5 +70,165 @@ describe('room management', () => {
 		await leaveRoom();
 		await open();
 		expect(atForm()).toBe(true);
+	});
+});
+
+describe('starting a room', () => {
+	it('explains missing WebRTC before offering a PIN form', async () => {
+		vi.stubGlobal('RTCPeerConnection', undefined);
+		await open();
+		expect(text()).toContain('Unsupported Browser');
+		expect(text()).toContain('WebRTC DataChannel');
+		expect(atForm()).toBe(false);
+	});
+
+	it('rejects a malformed link before admission', async () => {
+		await open('abcdef');
+		expect(text()).toContain('Invalid or missing 7-character room identifier');
+		expect(atForm()).toBe(false);
+		expect(fetchMock).not.toHaveBeenCalled();
+	});
+
+	it('will not resume hosting an empty selection', async () => {
+		await reloadHost();
+		await submitResume(HOST.pinOrPassword, []);
+		expect(alertText()).toContain('Select the files you want to share');
+		expect(fetchMock).not.toHaveBeenCalled();
+		expect(FakeSocket.all).toHaveLength(0);
+	});
+
+	it('shows a worker startup failure before opening host signaling', async () => {
+		crypto.load.mockRejectedValueOnce(new Error('Cannot load transfer worker'));
+		setPendingHostRoom(HOST);
+		await open();
+		expect(alertText()).toBe('Cannot load transfer worker');
+		expect(FakeSocket.all).toHaveLength(0);
+	});
+
+	it('reports a failed confirmation once and never offers to send to that peer', async () => {
+		const ws = await openHost();
+		engine.hostHandshakeRespond.mockResolvedValueOnce({
+			serverHelloJson: '{}', finish: async () => { throw new Error('Bad confirmation'); }, free: async () => {}
+		});
+		await ws.receive(joined('p1'), hello('p1'));
+		expect(ws.last('crypto_server_hello')).toMatchObject({ to_peer_id: 'p1' });
+		await ws.receive(confirmed('p1'), confirmed('p1'));
+		expect(ws.sent.filter((m) => m.type === 'host_auth_outcome')).toEqual([
+			{ type: 'host_auth_outcome', peer_id: 'p1', authenticated: false, sas_code: null }
+		]);
+		expect(text()).toContain('rejected');
+		expect(button('Send files')).toBeUndefined();
+	});
+
+	it('leaves both connections running when the host declines to close during a transfer', async () => {
+		const { ws, dc } = await sending();
+		const confirm = vi.fn().mockReturnValueOnce(false).mockReturnValueOnce(true);
+		vi.stubGlobal('confirm', confirm);
+		await click('Close');
+		expect(confirm).toHaveBeenCalledWith(expect.stringContaining('transfer is in progress'));
+		expect(fetchMock).not.toHaveBeenCalled();
+		expect(ws.readyState).toBe(FakeSocket.OPEN);
+		expect(dc.readyState).toBe('open');
+
+		fetchMock.mockResolvedValueOnce(json({}));
+		await click('Close');
+		expect(confirm).toHaveBeenCalledTimes(2);
+		expect(dc.readyState).toBe('closed');
+		expect(ws.readyState).toBe(FakeSocket.CLOSED);
+	});
+});
+
+describe('receiver admission', () => {
+	it('rejects a short PIN before asking for a folder or admission', async () => {
+		const picker = vi.fn();
+		vi.stubGlobal('showDirectoryPicker', picker);
+		await open();
+		await submitPin('12345');
+		expect(alertText()).toContain('minimum 6 characters');
+		expect(picker).not.toHaveBeenCalled();
+		expect(fetchMock).not.toHaveBeenCalled();
+	});
+
+	it.each([
+		['ROOM_UNAVAILABLE', 404, 'Room expired.', 'Room Unavailable', 'Room expired.'],
+		['ROOM_FROZEN', 423, 'Locked.', 'Room temporarily frozen', 'New connections have been suspended']
+	] as const)('ends the join on %s without retrying', async (code, status, message, title, explanation) => {
+		fetchMock.mockResolvedValueOnce(json({ error: { code, message } }, status));
+		await open();
+		await submitPin();
+		await vi.advanceTimersByTimeAsync(60_000);
+		expect(text()).toContain(title);
+		expect(text()).toContain(explanation);
+		expect(atForm()).toBe(false);
+		expect(fetchMock).toHaveBeenCalledTimes(1);
+	});
+
+	it('shows the freeze notice while waiting and leaves the queue if admission is revoked', async () => {
+		const ws = await join();
+		await ws.receive({ type: 'room_frozen', title: 'Temporarily locked', message: 'Please wait.' });
+		expect(text()).toContain('Temporarily locked — Please wait.');
+		expect(text()).toContain('Session SAS');
+		await ws.receive({ type: 'error', code: 'ROOM_FROZEN' });
+		expect(text()).toContain('Room temporarily frozen');
+		expect(text()).not.toContain('Session SAS');
+		expect(atForm()).toBe(false);
+	});
+
+	it('waits half a second after a network error and uses the new admission', async () => {
+		fetchMock.mockRejectedValueOnce(new TypeError('Network changed')).mockResolvedValueOnce(json(ADMISSION));
+		await open();
+		await submitPin();
+		await vi.advanceTimersByTimeAsync(499);
+		expect(fetchMock).toHaveBeenCalledTimes(1);
+		await vi.advanceTimersByTimeAsync(1);
+		const ws = await handshake();
+		expect(fetchMock).toHaveBeenCalledTimes(2);
+		expect(ws.last('auth_peer')).toMatchObject({ admission_token: ADMISSION.admission_token });
+	});
+
+	it('gives up after two network failures and offers a manual retry', async () => {
+		fetchMock.mockRejectedValueOnce(new TypeError()).mockRejectedValueOnce(new TypeError());
+		await open();
+		await submitPin();
+		await vi.advanceTimersByTimeAsync(60_000);
+		expect(fetchMock).toHaveBeenCalledTimes(2);
+		expect(alertText()).toContain('Check your connection and retry');
+		expect(atForm()).toBe(true);
+	});
+
+	it.each(['authentication', 'approval'])('says which step was interrupted during %s', async (step) => {
+		fetchMock.mockResolvedValueOnce(json(ADMISSION));
+		await open();
+		await submitPin();
+		if (step === 'approval') await handshake();
+		else lastSocket().open();
+		lastSocket().close();
+		await settle();
+		expect(atForm()).toBe(true);
+		expect(alertText()).toContain(step === 'approval' ? 'before host approval' : 'during authentication');
+	});
+
+	it('gives an approved connection 15 seconds to start after a signaling error', async () => {
+		const ws = await join();
+		await ws.receive({ type: 'peer_approved', peer_id: 'me' }, { type: 'error', message: 'Host went offline.' });
+		await vi.advanceTimersByTimeAsync(14_999);
+		expect(atForm()).toBe(false);
+		await vi.advanceTimersByTimeAsync(1);
+		expect(atForm()).toBe(true);
+		expect(alertText()).toBe('Host went offline.');
+	});
+});
+
+describe('receiver checkpoint failures', () => {
+	it.each(['missing', 'failed'])('does not request another admission when the checkpoint is %s', async (result) => {
+		const { dc } = await receiving();
+		const suspend = vi.spyOn(ReceiverFileSaver.prototype, 'suspendForReconnect');
+		if (result === 'missing') suspend.mockResolvedValueOnce(null);
+		else suspend.mockRejectedValueOnce(new Error('Cannot flush the partial file.'));
+		dc.close();
+		await vi.advanceTimersByTimeAsync(60_000);
+		expect(atForm()).toBe(true);
+		expect(alertText()).toContain(result === 'missing' ? 'before transfer could be checkpointed' : 'Cannot flush');
+		expect(fetchMock).toHaveBeenCalledTimes(1);
 	});
 });
