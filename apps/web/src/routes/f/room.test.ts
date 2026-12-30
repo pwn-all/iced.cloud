@@ -1179,13 +1179,15 @@ describe('receiving over the relay', () => {
 		const { lane } = await receivingStream();
 		await overRelay(lane, rest);
 		expect(lane.controls.at(-1)).toMatchObject({ at: bytes.length, saved: 1 });
-		await vi.advanceTimersByTimeAsync(bye ? 1000 : 30000);
+		await vi.advanceTimersByTimeAsync(bye ? 1000 : 29999);
 		expect(lane.readyState).toBe(1);
 		if (bye) await overRelay(lane, { type: 'cancel' });
-		await vi.advanceTimersByTimeAsync(2000);
+		else await vi.advanceTimersByTimeAsync(1);
 		expect(lane.readyState).toBe(3);
 		expect(text()).toContain('Files 1/1');
 		await expectReleased();
+		await lastSocket().receive(approved, offer);
+		expect(text()).toContain('Files 1/1');
 	});
 });
 

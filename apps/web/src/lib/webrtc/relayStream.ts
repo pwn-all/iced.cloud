@@ -177,7 +177,7 @@ export class StreamReceiver extends Endpoint<ReceiveLane> {
 		onTicket: (ticket: string, roomId: string | null) => void;
 		onManifest: (m: FileManifest) => void;
 		onProgress: (t: TransferTelemetry) => void;
-		onCancelled: () => void;
+		onEnd: () => void;
 		onError: (err: Error) => void;
 	}) {
 		super();
@@ -186,8 +186,6 @@ export class StreamReceiver extends Endpoint<ReceiveLane> {
 	}
 
 	get started() { return this.active; }
-	/** Everything is saved, and the host knows it. */
-	finished = false;
 
 	attach(link: StreamLane) {
 		const lane = new ReceiveLane(link);
@@ -227,12 +225,10 @@ export class StreamReceiver extends Endpoint<ReceiveLane> {
 			const msg = JSON.parse(decoder.decode(bytes));
 			if (msg.type === 'cancel') {
 				this.close();
-				if (this.saver.streamManifest && this.saver.streamSaved === this.saver.streamManifest.total_files) {
-					this.finished = true;
-					return;
+				if (!this.saver.streamManifest || this.saver.streamSaved !== this.saver.streamManifest.total_files) {
+					void this.saver.abort();
 				}
-				void this.saver.abort();
-				this.options.onCancelled();
+				this.options.onEnd();
 				return;
 			}
 			if (msg.type === 'ticket' && typeof msg.ticket === 'string' && msg.ticket.length >= 32) {

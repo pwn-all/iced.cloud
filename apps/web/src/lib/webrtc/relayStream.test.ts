@@ -148,7 +148,7 @@ class Socket extends EventTarget {
 function receive(storage = disk()) {
 	const options = {
 		validateManifestJson: validate, onManifest: vi.fn(), onStart: vi.fn(), onTicket: vi.fn(),
-		onProgress: vi.fn(), onCancelled: vi.fn(), onError: vi.fn()
+		onProgress: vi.fn(), onEnd: vi.fn(), onError: vi.fn()
 	};
 	const receiver = new StreamReceiver(storage.saver, options);
 	const socket = new Socket();
@@ -166,6 +166,14 @@ beforeEach(() => { vi.useFakeTimers(); });
 afterEach(() => { vi.useRealTimers(); });
 
 describe('stream receiver', () => {
+	it('reports the host goodbye immediately after the final save', async () => {
+		const p = receive();
+		await p.push(0, prefix(selection(new Uint8Array())));
+		await p.push(0, encoder.encode('{"type":"cancel"}'), FRAME_CONTROL);
+		expect(p.onEnd).toHaveBeenCalledOnce();
+		expect(p.files.size).toBe(1);
+	});
+
 	it('stays quiet until data, reports held ranges on a new lane and drops exact repeats', async () => {
 		const { socket, receiver, push, onStart, onProgress, files } = receive();
 		await push(0, encoder.encode('{"type":"keepalive","next":2000}'), FRAME_CONTROL);
@@ -368,7 +376,7 @@ describe('stream sender', () => {
 			expect(socket.controls()).toContainEqual({ type: 'cancel' });
 			expect(socket.closed).toBe(true);
 		}
-		expect(p.onCancelled).toHaveBeenCalledTimes(side === 'sender' ? 1 : 0);
+		expect(p.onEnd).toHaveBeenCalledTimes(side === 'sender' ? 1 : 0);
 	});
 
 	it('rejects on a read error and tells the receiver', async () => {
@@ -378,7 +386,7 @@ describe('stream sender', () => {
 		p.attach(1);
 		await expect(p.sender.start(true)).rejects.toThrow('gone');
 		await vi.advanceTimersByTimeAsync(100);
-		expect(p.onCancelled).toHaveBeenCalledOnce();
+		expect(p.onEnd).toHaveBeenCalledOnce();
 	});
 
 	it('ends on a failed disk close without claiming success', async () => {

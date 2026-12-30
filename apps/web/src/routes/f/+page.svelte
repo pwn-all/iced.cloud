@@ -266,7 +266,12 @@
 	let receiverPc: RTCPeerConnection | null = null;
 	let receiverRttEcho: RttEcho | null = null;
 	let receiverPrimaryDc: RTCDataChannel | null = null;
-	let receiverRelay: { lanes: RelayLanes; stream: StreamReceiver } | null = null;
+	let receiverRelay: {
+		lanes: RelayLanes;
+		stream: StreamReceiver;
+		watch?: UnthrottledTimerHandle;
+		goodbye?: UnthrottledTimerHandle;
+	} | null = null;
 	let receiverActiveAttempt: number | null = null;
 	const receiverPendingIceByAttempt = new Map<number, RTCIceCandidateInit[]>();
 	// Receiver secondary parallel PQ lanes (laneId >= 1)
@@ -890,8 +895,11 @@
 	}
 
 	function closeReceiverRelay() {
-		receiverRelay?.lanes.close();
-		receiverRelay?.stream.close();
+		if (!receiverRelay) return;
+		unthrottledClearInterval(receiverRelay.watch);
+		unthrottledClearTimeout(receiverRelay.goodbye);
+		receiverRelay.lanes.close();
+		receiverRelay.stream.close();
 		receiverRelay = null;
 	}
 
@@ -2812,7 +2820,7 @@
 					.then(async () => {
 						if (!current()) return;
 						const msg = JSON.parse(raw);
-						if (msg.type === 'pong') {
+						if (msg.type === 'pong' || (receiverStage === 'completed' && msg.type !== 'room_closed')) {
 							return;
 						} else if (
 							receiverStage === 'reconnecting' && !receiverReconnectInFlight &&
@@ -3125,10 +3133,16 @@
 				if (!current()) return;
 				patience = RELAY_SILENCE_MS;
 				receiverTelemetry = t;
-				if (t.state === 'completed') transferCompleted();
+				if (t.state === 'completed') {
+					transferCompleted();
+					unthrottledClearInterval(relay.watch);
+					// A replacement lane can still deliver a lost final confirmation.
+					relay.goodbye = unthrottledSetTimeout(closeReceiverRelay, 30_000);
+				}
 			},
-			onCancelled: () => {
+			onEnd: () => {
 				if (!current()) return;
+				if (receiverStage === 'completed') return closeReceiverRelay();
 				const running = receiverStage === 'transferring';
 				endRejectedReceiver();
 				if (running) errorMsg = 'The host cancelled the transfer.';
@@ -3137,7 +3151,7 @@
 				if (current()) endReceiverAttempt(err.message);
 			}
 		});
-		const relay = {
+		const relay: NonNullable<typeof receiverRelay> = {
 			stream,
 			lanes: new RelayLanes(relayUrl(signalingUrl()), session, {
 				ticket: (name) => crypto.computeResumeProof(name, session.sessionIdHex),
@@ -3151,16 +3165,8 @@
 		receiverRelay = relay;
 
 		let downSince = 0;
-		let doneSince = 0;
-		const watch = unthrottledSetInterval(() => {
-			if (!current()) return unthrottledClearInterval(watch);
+		relay.watch = unthrottledSetInterval(() => {
 			const now = performance.now();
-			if (receiverStage === 'completed') {
-				// If the last confirmation got lost, the host is told on the next connection.
-				doneSince ||= now;
-				if (stream.finished || now - doneSince > 30_000) closeReceiverRelay();
-				return;
-			}
 			if (!stream.started) return;
 			if (stream.laneCount) {
 				downSince = 0;
