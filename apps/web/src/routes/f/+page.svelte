@@ -1325,7 +1325,7 @@
 					matchedEntry.peerId = fromPeer;
 					hostResumeTickets.set(matchedTicket, matchedEntry);
 					cleanupPeer(previous);
-					updatePeer(previous, { stage: 'disconnected', mayReturn: false });
+					updatePeer(previous, { stage: 'disconnected', mayReturn: false, telemetry: null, connError: null });
 					hostPeerResumeExpected.set(fromPeer, matchedEntry);
 					noticeMsg = 'Reconnected peer verified with fresh post-quantum keys — resuming from checkpoint.';
 					approveAndSendToPeer(fromPeer);

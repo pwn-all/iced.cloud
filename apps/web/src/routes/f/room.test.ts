@@ -1008,6 +1008,7 @@ describe('sending over the relay', () => {
 			expect(lane.data).toHaveLength(0);
 			await overRelay(lane, { type: 'ack', at: 512, win: 4096, rx: 0, saved: 0 });
 			expect(lane.data[0].at).toBe(512);
+			expect(document.querySelectorAll('.peer-row [role=progressbar]')).toHaveLength(1);
 		} else {
 			expect(ws.last('host_approve_peer')).toMatchObject({ peer_id: 'p1' });
 			await overRelay(lane, { type: 'ack', at: 512, win: 4096, rx: 0, saved: 0 });
