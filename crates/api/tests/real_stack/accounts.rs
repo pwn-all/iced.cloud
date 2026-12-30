@@ -253,3 +253,168 @@ pub(super) async fn register(client: &Client) -> Client {
         .await;
     client.signed_in(&registered, "iced_account_session", "Path=/api/v1")
 }
+
+#[tokio::test]
+async fn invalid_or_withdrawn_credentials_never_issue_a_session() {
+    let Some((_serial, pool, valkey)) = connect_real_stack().await else {
+        return;
+    };
+    let client = Client::new(assemble_state(pool.clone(), valkey.clone()));
+    let repo = PgAccountRepository::new(pool.clone());
+    let key = Passkey::new();
+    let handle = key.id.simple().to_string();
+    let user = json!({"handle":handle,"display_name":"a".repeat(65)});
+    for bad in ["Aa", "a!a", &"a".repeat(33)] {
+        let reply = client
+            .post("accounts/register/start", json!({"handle":bad}), 400)
+            .await;
+        assert_eq!(reply.body["error"]["code"], "BAD_REQUEST");
+    }
+    let start = client
+        .post("accounts/register/start", user.clone(), 200)
+        .await
+        .body;
+    assert_eq!(
+        start["public_key"]["publicKey"]["user"]["displayName"],
+        handle
+    );
+    let valid = key.registration(&start);
+    let mut invalid = valid.clone();
+    invalid["credential"]["response"]["attestationObject"] = json!(B64.encode([0]));
+    let failed = client.post("accounts/register/finish", invalid, 401).await;
+    assert!(failed.body["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("attestation"));
+    client.post("accounts/register/finish", valid, 401).await;
+    assert!(repo.get_user_by_handle(&handle).await.unwrap().is_none());
+
+    let start = client
+        .post("accounts/register/start", user.clone(), 200)
+        .await
+        .body;
+    let pending = client
+        .post("accounts/register/start", user.clone(), 200)
+        .await
+        .body;
+    let account = client
+        .post("accounts/register/finish", key.registration(&start), 201)
+        .await;
+    let id: Uuid = serde_json::from_value(account.body["user_id"].clone()).unwrap();
+    // Two tabs may start registration before either has completed it.
+    let collision = client
+        .post(
+            "accounts/register/finish",
+            Passkey::new().registration(&pending),
+            400,
+        )
+        .await;
+    assert_eq!(collision.body["error"]["code"], "BAD_REQUEST");
+    assert_eq!(
+        repo.get_user_by_handle(&handle).await.unwrap().unwrap().id,
+        id
+    );
+
+    let start = client
+        .post("accounts/login/start", user.clone(), 200)
+        .await
+        .body;
+    let valid = key.assertion(&start, 1);
+    let mut invalid = valid.clone();
+    invalid["credential"]["response"]["signature"] = json!(B64.encode([0; 64]));
+    let failed = client.post("accounts/login/finish", invalid, 401).await;
+    assert!(failed.body["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("verification failed"));
+    client.post("accounts/login/finish", valid, 401).await;
+    assert!(repo.list_passkeys(id).await.unwrap()[0]
+        .last_used_at
+        .is_none());
+
+    let start = client
+        .post("accounts/login/start", user.clone(), 200)
+        .await
+        .body;
+    sqlx::query("DELETE FROM passkey_credentials WHERE user_id = $1")
+        .bind(id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let failed = client
+        .post("accounts/login/finish", key.assertion(&start, 1), 401)
+        .await;
+    assert!(failed.body["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("no longer registered"));
+    client.post("accounts/login/start", user, 401).await;
+}
+
+#[tokio::test]
+async fn unreadable_challenges_and_account_sessions_fail_closed() {
+    use iced_storage::EphemeralStore;
+    let Some((_serial, pool, valkey)) = connect_real_stack().await else {
+        return;
+    };
+    let client = Client::new(assemble_state(pool, valkey.clone()));
+    let key = Passkey::new();
+    let user = json!({"handle":key.id.simple().to_string()});
+    let start = client
+        .post("accounts/register/start", user.clone(), 200)
+        .await
+        .body;
+    let state_id = start["state_id"].as_str().unwrap();
+    valkey
+        .set_ex(&format!("wa:reg:{state_id}"), "corrupt", 60)
+        .await
+        .unwrap();
+    let reply = client
+        .post("accounts/register/finish", key.registration(&start), 401)
+        .await;
+    assert_eq!(reply.body["error"]["message"], "Malformed challenge state.");
+    let start = client
+        .post("accounts/register/start", user.clone(), 200)
+        .await
+        .body;
+    let registered = client
+        .post("accounts/register/finish", key.registration(&start), 201)
+        .await;
+    let signed = client.signed_in(&registered, "iced_account_session", "Path=/api/v1");
+    let start = client.post("accounts/login/start", user, 200).await.body;
+    let state_id = start["state_id"].as_str().unwrap();
+    valkey
+        .set_ex(&format!("wa:auth:{state_id}"), "corrupt", 60)
+        .await
+        .unwrap();
+    let failed = client
+        .post("accounts/login/finish", key.assertion(&start, 1), 401)
+        .await;
+    assert_eq!(
+        failed.body["error"]["message"],
+        "Malformed challenge state."
+    );
+    let token = signed.cookie.split_once('=').unwrap().1;
+    let session = iced_security::session_store_key("acct", token);
+    valkey.set_ex(&session, "corrupt", 60).await.unwrap();
+    assert_eq!(
+        signed.get("accounts/me", 401).await["error"]["message"],
+        "Malformed account session."
+    );
+    valkey.del(&session).await.unwrap();
+    assert!(valkey
+        .mailbox_push(&session, "wrong type", 1, 60)
+        .await
+        .unwrap());
+    assert_eq!(
+        signed.get("accounts/me", 503).await["error"]["code"],
+        "SERVICE_UNAVAILABLE"
+    );
+    signed
+        .post(
+            "links/preview",
+            json!({"url":"https://example.org/doc"}),
+            503,
+        )
+        .await;
+}
