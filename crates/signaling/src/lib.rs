@@ -319,18 +319,21 @@ impl LocalHostHandle {
         self.receivers.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// The queue for `signal`, after noting who it says has come or gone.
-    fn tx_for(&self, signal: &ServerSignal) -> mpsc::Sender<ServerSignal> {
-        match signal {
+    fn enqueue(&self, slot: mpsc::Permit<'_, ServerSignal>, signal: ServerSignal) {
+        match &signal {
             ServerSignal::PeerJoined { peer_id, .. } => {
-                self.receivers().insert(peer_id.clone());
+                let mut receivers = self.receivers();
+                receivers.insert(peer_id.clone());
+                slot.send(signal);
             }
             ServerSignal::PeerDisconnected { peer_id } => {
-                self.receivers().remove(peer_id);
+                let mut receivers = self.receivers();
+                let id = peer_id.clone();
+                slot.send(signal);
+                receivers.remove(&id);
             }
-            _ => {}
+            _ => slot.send(signal),
         }
-        self.tx.clone()
     }
 }
 
@@ -341,7 +344,7 @@ struct LocalPeerHandle {
 
 #[derive(Default)]
 struct LocalRoomSockets {
-    host: Option<LocalHostHandle>,
+    host: Option<Arc<LocalHostHandle>>,
     peers: HashMap<String, LocalPeerHandle>,
     /// Monotonic local lifecycle watermarks to prevent stale out-of-order rotation/freeze events
     /// from rolling back newer state.
@@ -445,8 +448,15 @@ fn host_lease_lost(current: &Result<Option<HostLease>, ApiError>) -> ApiError {
 }
 
 async fn deliver_local(tx: &mpsc::Sender<ServerSignal>, msg: ServerSignal) -> Result<(), ApiError> {
-    match tokio::time::timeout(SIGNAL_SEND_TIMEOUT, tx.send(msg)).await {
-        Ok(Ok(())) => Ok(()),
+    reserve_local(tx).await?.send(msg);
+    Ok(())
+}
+
+async fn reserve_local(
+    tx: &mpsc::Sender<ServerSignal>,
+) -> Result<mpsc::Permit<'_, ServerSignal>, ApiError> {
+    match tokio::time::timeout(SIGNAL_SEND_TIMEOUT, tx.reserve()).await {
+        Ok(Ok(slot)) => Ok(slot),
         Ok(Err(_)) => Err(ApiError::new(
             ErrorCode::RoomUnavailable,
             "Target peer disconnected.",
@@ -752,16 +762,17 @@ impl SignalingHub {
                                 .map(|g| g == h.lease.generation)
                                 .unwrap_or(true)
                             {
-                                Some((h.tx_for(&signal), h.lease.clone()))
+                                Some(h.clone())
                             } else {
                                 None
                             }
                         })
                     })
                 };
-                if let Some((tx, lease)) = host {
-                    match tokio::time::timeout(CLUSTER_SEND_TIMEOUT, tx.send(signal)).await {
-                        Ok(Ok(())) => {
+                if let Some(host) = host {
+                    match tokio::time::timeout(CLUSTER_SEND_TIMEOUT, host.tx.reserve()).await {
+                        Ok(Ok(slot)) => {
+                            host.enqueue(slot, signal);
                             if let Some(ref id) = msg_id {
                                 self.dedup.mark_seen(id);
                             }
@@ -770,6 +781,7 @@ impl SignalingHub {
                         Err(_) => {
                             // Off the list at once, so it cannot hold up the listener again. The
                             // rest waits for the store.
+                            let lease = host.lease.clone();
                             self.remove_local_host(&room_uid, &lease).await;
                             let hub = Arc::clone(self);
                             tokio::spawn(
@@ -836,7 +848,7 @@ impl SignalingHub {
                     if let Some(room) = map.get_mut(&room_uid) {
                         if let Some(ref host) = room.host {
                             if host.lease.generation < new_generation {
-                                out = room.host.take().map(|h| h.tx);
+                                out = room.host.take().map(|h| h.tx.clone());
                             }
                         }
                         if room.host.is_none() && room.peers.is_empty() {
@@ -962,7 +974,7 @@ impl SignalingHub {
                                 .map(|h| h.lease == expected_lease)
                                 .unwrap_or(false)
                             {
-                                out = local.host.take().map(|x| x.tx);
+                                out = local.host.take().map(|x| x.tx.clone());
                             }
                             if local.host.is_none() && local.peers.is_empty() {
                                 map.remove(&uid);
@@ -1005,10 +1017,16 @@ impl SignalingHub {
                 if let Some(local) = map.get_mut(&uid) {
                     // Their replica crashed or their lease lapsed, so nobody told the host
                     if let Some(host) = &local.host {
+                        let mut receivers = host.receivers();
                         for peer_id in known_receivers.difference(&live_ids) {
-                            if host.receivers().remove(peer_id) {
-                                let peer_id = peer_id.clone();
-                                send_notice(&host.tx, ServerSignal::PeerDisconnected { peer_id });
+                            if receivers.contains(peer_id) {
+                                let Ok(slot) = host.tx.try_reserve() else {
+                                    break;
+                                };
+                                slot.send(ServerSignal::PeerDisconnected {
+                                    peer_id: peer_id.clone(),
+                                });
+                                receivers.remove(peer_id);
                             }
                         }
                     }
@@ -1041,17 +1059,18 @@ impl SignalingHub {
     ) -> Result<(), ApiError> {
         if lease.node_id == self.node_id {
             self.local_relays.fetch_add(1, Ordering::Relaxed);
-            let tx = {
+            let host = {
                 let map = self.local_rooms.read().await;
                 map.get(room_uid).and_then(|r| {
                     r.host
                         .as_ref()
                         .filter(|h| h.lease.generation == lease.generation)
-                        .map(|h| h.tx_for(&signal))
+                        .cloned()
                 })
             }
             .ok_or_else(|| ApiError::new(ErrorCode::RoomUnavailable, "Host offline."))?;
-            deliver_local(&tx, signal).await
+            host.enqueue(reserve_local(&host.tx).await?, signal);
+            Ok(())
         } else {
             let critical = is_critical_signal(&signal);
             let msg_id = self.next_outbox_msg_id();
@@ -1434,13 +1453,13 @@ impl SignalingHub {
             }
             entry.rotation_epoch = entry.rotation_epoch.max(room.rotation_epoch);
             entry.state_version = entry.state_version.max(room.version);
-            let prev_tx = entry.host.replace(LocalHostHandle {
+            let prev_tx = entry.host.replace(Arc::new(LocalHostHandle {
                 lease: lease.clone(),
                 active_room_id: active_room_id.clone(),
                 tx: tx.clone(),
                 receivers: std::sync::Mutex::default(),
-            });
-            prev_tx.map(|h| h.tx)
+            }));
+            prev_tx.map(|h| h.tx.clone())
         };
 
         // Recheck shared lease in Valkey to close out-of-order cross-replica registration windows.
@@ -3947,6 +3966,28 @@ mod tests {
         cluster.peer_hub.disconnect_peer(&room.uid, &unlucky).await;
         assert_eq!(cluster.strikes(&room).await, 0);
         while !is_farewell(&next(&mut room.host_rx).await, &unlucky) {}
+    }
+
+    #[tokio::test]
+    async fn a_congested_host_learns_of_a_departure_when_its_queue_drains() {
+        let cluster = TwoReplicas::start().await;
+        let mut room = cluster.host_room().await;
+        let hub = &cluster.host_hub;
+        let (peer, _rx) = cluster.join_on(hub, &room, "198.51.100.10", 1).await;
+        let tx = hub.local_rooms.read().await[&room.uid]
+            .host
+            .as_ref()
+            .unwrap()
+            .tx
+            .clone();
+        while tx.try_send(ServerSignal::Pong).is_ok() {}
+        hub.disconnect_peer(&room.uid, &peer).await;
+        hub.reconcile_local_rooms().await;
+        while room.host_rx.try_recv().is_ok() {}
+        hub.reconcile_local_rooms().await;
+        assert!(is_farewell(&room.host_rx.try_recv().unwrap(), &peer));
+        hub.reconcile_local_rooms().await;
+        assert!(room.host_rx.try_recv().is_err());
     }
 
     #[tokio::test]
