@@ -722,19 +722,42 @@ impl RoomService {
             .map_err(|_| ApiError::new(ErrorCode::ServiceUnavailable, "Room store unavailable."))
     }
 
-    /// Atomic fenced host disconnect: verifies `lease` ownership, deletes the host lease, AND sets
-    /// `reconnect_deadline` on `RoomRecord` inside ONE atomic Valkey Lua script (eliminating any
-    /// race where a new Host claims ownership between lease delete and deadline update).
     pub async fn release_host_lease(
         &self,
         room_uid: &str,
         lease: &HostLease,
     ) -> Result<bool, ApiError> {
+        self.release_host_lease_with_timeout(
+            room_uid,
+            lease,
+            self.config.room_host_reconnect_timeout_secs,
+        )
+        .await
+    }
+
+    pub async fn release_host_lease_on_shutdown(
+        &self,
+        room_uid: &str,
+        lease: &HostLease,
+    ) -> Result<bool, ApiError> {
+        let timeout = FIRST_CONNECT_SECS.max(self.config.room_host_reconnect_timeout_secs);
+        self.release_host_lease_with_timeout(room_uid, lease, timeout)
+            .await
+    }
+
+    /// Atomic fenced host disconnect: verifies `lease` ownership, deletes the host lease, AND sets
+    /// `reconnect_deadline` on `RoomRecord` inside ONE atomic Valkey Lua script (eliminating any
+    /// race where a new Host claims ownership between lease delete and deadline update).
+    async fn release_host_lease_with_timeout(
+        &self,
+        room_uid: &str,
+        lease: &HostLease,
+        reconnect_timeout: u64,
+    ) -> Result<bool, ApiError> {
         let expected_lease = serde_json::to_string(lease)
             .map_err(|_| ApiError::new(ErrorCode::InternalError, "Lease encode failed."))?;
         let lkey = room_host_lease_key(room_uid);
         let skey = room_state_key(room_uid);
-        let reconnect_timeout = self.config.room_host_reconnect_timeout_secs as i64;
 
         for _ in 0..CAS_MAX_RETRIES {
             let state_raw = self.ephemeral.get(&skey).await.map_err(|_| {
@@ -763,7 +786,7 @@ impl RoomService {
                         return Ok(res == FencedCasOutcome::Applied);
                     };
                     let now = self.clock.now();
-                    let deadline = now + Duration::seconds(reconnect_timeout);
+                    let deadline = now + Duration::seconds(reconnect_timeout as i64);
                     room.reconnect_deadline = Some(deadline.min(room.expires_at));
                     room.version = room.version.saturating_add(1);
                     let next_raw = serde_json::to_string(&room).map_err(|_| {

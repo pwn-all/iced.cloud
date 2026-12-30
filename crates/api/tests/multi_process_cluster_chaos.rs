@@ -744,8 +744,6 @@ async fn graceful_shutdown_drains_a_live_host_and_logs_enabled_providers_without
     assert_eq!(reply["type"], "authenticated");
     assert_eq!(reply["peer_id"], room["host_peer_id"]);
 
-    // A waiting peer should release its slot on shutdown, while a host must
-    // retain its lease so that other replicas can accept late ICE messages.
     use iced_storage::{EphemeralStore, ValkeyEphemeralStore};
     let store = ValkeyEphemeralStore::connect(&valkey).await.unwrap();
     let id = room["room_id"].as_str().unwrap();
@@ -791,14 +789,20 @@ async fn graceful_shutdown_drains_a_live_host_and_logs_enabled_providers_without
     })
     .await
     .expect("host and peer heartbeats");
-    let lease = store.get(&host_key).await.unwrap().unwrap();
+    assert!(store.get(&host_key).await.unwrap().is_some());
     assert!(store
         .get_live_peer(&peers, &data, peer_id)
         .await
         .unwrap()
         .is_some());
     let log = api.terminate().await;
-    assert_eq!(store.get(&host_key).await.unwrap(), Some(lease));
+    assert!(store.get(&host_key).await.unwrap().is_none());
+    for key in [
+        iced_rooms::room_alias_key(id),
+        iced_rooms::room_state_key(&uid),
+    ] {
+        assert!(store.ttl_secs(&key).await.unwrap().unwrap() > 120);
+    }
     assert!(store
         .get_live_peer(&peers, &data, peer_id)
         .await

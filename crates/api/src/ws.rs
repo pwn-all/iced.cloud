@@ -402,6 +402,9 @@ async fn handle_signaling_socket(
                 .shutdown_peer(&room_uid, &peer_id, connecting)
                 .await;
         }
+        WsRole::Host { room_uid, lease } if shutting_down => {
+            state.signaling.shutdown_host(&room_uid, &lease).await;
+        }
         WsRole::Host { room_uid, lease } => {
             state.signaling.disconnect_host(&room_uid, &lease).await;
         }

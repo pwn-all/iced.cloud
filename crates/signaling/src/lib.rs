@@ -2756,6 +2756,14 @@ impl SignalingHub {
             .await;
     }
 
+    pub async fn shutdown_host(&self, room_uid: &str, lease: &HostLease) {
+        self.remove_local_host(room_uid, lease).await;
+        let _ = self
+            .room_service
+            .release_host_lease_on_shutdown(room_uid, lease)
+            .await;
+    }
+
     /// Fenced Host disconnect: removes local handle only if generation matches AND calls
     /// fenced `release_host_lease` in Valkey so a superseded socket NEVER clears a newer Host!
     pub async fn disconnect_host(&self, room_uid: &str, lease: &HostLease) {

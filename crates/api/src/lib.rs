@@ -1063,7 +1063,10 @@ mod tests {
         assert!(live(&connecting_id).await.unwrap().is_some());
         assert!(state.rooms.get_host_lease(&uid).await.unwrap().is_none());
         let room = state.rooms.load_active_room_by_uid(&uid).await.unwrap();
-        assert!(room.reconnect_deadline.is_some());
+        assert_eq!(
+            room.reconnect_deadline,
+            Some(state.clock.now() + chrono::Duration::minutes(10))
+        );
 
         // A receiver on another replica can still be gathering candidates.
         let ice = iced_signaling::ClientSignal::RtcIceCandidate {
