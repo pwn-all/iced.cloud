@@ -119,6 +119,14 @@ relay_tuning() {
   sed -n '/^  caddy:/,/^  [a-z]/p' "${compose}" | grep -qxF '      <<: *relay-sysctls'
 }
 
+quic_buffers() {
+  local host="${APP}/infrastructure/sysctl/99-iced-wss.conf" setting limit
+  for setting in rmem_max wmem_max; do
+    limit="$(sed -n "s/^net.core.${setting} = //p" "${host}")"
+    (( limit >= 7 * 1024 * 1024 )) || return 1
+  done
+}
+
 caddy_ports() {
   sed -n '/^  caddy:/,/^  [a-z]/p' "${APP}/docker-compose.yml" | grep -qxF '      net.ipv4.ip_local_port_range: 1024 65535'
 }
@@ -162,6 +170,7 @@ fresh
 check "relay pairs fit both budgets and preserve operator overrides" relay_capacity
 fresh
 check "the host and both relay services have WAN TCP settings" relay_tuning
+check "Caddy can request both 7 MiB QUIC buffers" quic_buffers
 check "Caddy has an upstream port range for 40000 connections" caddy_ports
 check "first run succeeds" run --domain one.example --profile large
 check "mode and profile are recorded" has "ICED_RESOURCE_PROFILE=large"
