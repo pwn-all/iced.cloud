@@ -460,6 +460,7 @@ export class HostFileSender {
 	private pingSent = new Map<number, number>();
 	private pingTimer: UnthrottledTimerHandle | null = null;
 	private rttChannel: RTCDataChannel | null = null;
+	private retiredLaneIds = new Set<number>();
 	private directRecycles = 0;
 
 	private wakeAll(): void {
@@ -681,8 +682,8 @@ export class HostFileSender {
 		let any = false;
 		for (const [laneId, total] of totals) {
 			const lane = this.lanes.get(laneId);
-			// A count above what this incarnation sent belongs to an older one.
-			if (!lane || lane.closed || total > (lane.txBytes ?? 0)) continue;
+			// Unordered receipts have no incarnation. Even an exact byte count can be stale.
+			if (!lane || lane.closed || this.retiredLaneIds.has(laneId) || total > (lane.txBytes ?? 0)) continue;
 			lane.rxBytes = Math.max(lane.rxBytes ?? 0, total);
 			if (!lane.rxQueue) continue;
 			for (const [end, rec] of lane.rxQueue) {
@@ -1257,6 +1258,7 @@ export class HostFileSender {
 		lane.reservedWireBytes = 0;
 		lane.detachListeners?.();
 		this.lanes.delete(laneId);
+		if (lane.txBytes) this.retiredLaneIds.add(laneId);
 		const missing: OutstandingChunkRecord[] = [];
 		for (const rec of this.outstandingChunks.values()) {
 			if (rec.lastLaneId === laneId) {

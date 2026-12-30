@@ -200,6 +200,25 @@ describe('sender delivery watchdog', () => {
 		await check;
 	});
 
+	it('retries a stalled frame despite an equal byte total from the previous lane', () => {
+		const sender = new HostFileSender();
+		const attach = () => {
+			sender.attachLane(1, pc, channel() as unknown as RTCDataChannel, session);
+			return sender['lanes'].get(1)!;
+		};
+		const wire = new Uint8Array(16384);
+		sender['laneSend'](attach(), wire);
+		const delayed = new Map([[1, wire.length]]);
+		sender.detachLane(1);
+		const replacement = attach();
+		const rec = missingChunk(1);
+		sender['outstandingChunks'].set(rec.key, rec);
+		sender['laneSend'](replacement, wire, rec);
+		sender['onRxReceipt'](delayed);
+		sender['queueRetryChunk'](rec);
+		expect(sender['retryChunks']).toHaveLength(1);
+	});
+
 	it('counts direct delivery once when receipts go silent and the probe channel closes', async () => {
 		const sender = new HostFileSender();
 		const probe = channel();
