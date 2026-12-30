@@ -465,13 +465,21 @@ impl LinkRepository for PgLinkRepository {
             ResourceType::Link => "link",
             ResourceType::Room => "room",
         };
-        let res = sqlx::query(
-            "INSERT INTO issued_ids (id, resource_type) VALUES ($1, $2) ON CONFLICT (id) DO NOTHING",
-        )
-        .bind(id)
-        .bind(rt)
-        .execute(&self.pool)
+        // A client timeout alone leaves PostgreSQL waiting on the lock with a pool slot.
+        let res = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let mut tx = self.pool.begin_with("BEGIN; SET LOCAL statement_timeout = '3s'").await?;
+            let res = sqlx::query(
+                "INSERT INTO issued_ids (id, resource_type) VALUES ($1, $2) ON CONFLICT (id) DO NOTHING",
+            )
+            .bind(id)
+            .bind(rt)
+            .execute(&mut *tx)
+            .await?;
+            tx.commit().await?;
+            Ok::<_, sqlx::Error>(res)
+        })
         .await
+        .map_err(|_| StorageError::Database("ID reservation timed out".into()))?
         .map_err(|e| StorageError::Database(e.to_string()))?;
 
         if res.rows_affected() == 0 {
@@ -1870,4 +1878,19 @@ impl LinkRepository for MemoryLinkRepository {
     async fn health_check(&self) -> Result<(), StorageError> {
         Ok(())
     }
+}
+
+#[tokio::test]
+async fn a_stalled_database_cannot_hold_room_creation_open() {
+    use std::time::Duration;
+    let stalled = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let options = sqlx::postgres::PgConnectOptions::new()
+        .host("127.0.0.1")
+        .port(stalled.local_addr().unwrap().port());
+    let repo = PgLinkRepository::new(PgPool::connect_lazy_with(options));
+    let reservation = repo.reserve_issued_id("AbCd123", ResourceType::Room);
+    let result = tokio::time::timeout(Duration::from_secs(6), reservation)
+        .await
+        .expect("room creation must answer even if PostgreSQL never replies");
+    assert!(matches!(result, Err(StorageError::Database(_))));
 }
