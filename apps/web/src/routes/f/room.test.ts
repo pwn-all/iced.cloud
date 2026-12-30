@@ -755,11 +755,11 @@ describe('host choosing the relay', () => {
 		return { ...host, pc: FakePeerConnection.rooms[0] };
 	}
 
-	async function connected(pc: FakePeerConnection, ...ms: number[]) {
+	async function connected(pc: FakePeerConnection, ms: number[], candidateType = 'srflx') {
 		pc.getStats = async () => new Map<string, object>([
 			['t', { type: 'transport', selectedCandidatePairId: 'p' }],
 			['p', { id: 'p', type: 'candidate-pair', state: 'succeeded', currentRoundTripTime: (ms.length > 1 ? ms.shift()! : ms[0]) / 1000, localCandidateId: 'l', remoteCandidateId: 'r' }],
-			['l', { candidateType: 'srflx', protocol: 'udp' }], ['r', { candidateType: 'srflx' }]
+			['l', { candidateType, protocol: 'udp', relayProtocol: 'udp' }], ['r', { candidateType: 'srflx' }]
 		]);
 		pc.iceConnectionState = 'connected';
 		pc.oniceconnectionstatechange!();
@@ -811,14 +811,39 @@ describe('host choosing the relay', () => {
 
 	it('switches on a long ICE check before the direct channel opens', async () => {
 		const { pc, lane } = await offer();
-		await connected(pc, 150);
+		await connected(pc, [150]);
 		expect(pc.connectionState).toBe('closed');
 		expect(lane.data[0].at).toBe(0);
 	});
 
+	it.each([[1024, 0], [1024, 1], [4 * MiB, 0], [4 * MiB, 1]])(
+		'chooses immediately between short TURN UDP and the relay for %i bytes with %i lanes', async (size, count) => {
+			const { pc, lane } = await offer(size, count);
+			await connected(pc, [20], 'relay');
+			pc.main.open();
+			await settle();
+			if (count) {
+				expect(lane.data[0]?.at).toBe(0);
+				expect(pc.main.log()).toEqual([]);
+			} else expect(pc.main.log()).toContain('manifest');
+		}
+	);
+
+	it.each([1024, 4 * MiB])('checks an unknown round trip again when the channel opens for %i bytes', async (size) => {
+		const { pc, lane } = await offer(size);
+		const readings = [0];
+		await connected(pc, readings);
+		await vi.advanceTimersByTimeAsync(120);
+		readings[0] = 100;
+		pc.main.open();
+		await settle();
+		expect(lane.data[0]?.at).toBe(0);
+		expect(pc.main.log()).toEqual([]);
+	});
+
 	it.each([20, 90])('uses the lowest of the first checks for a large file, last %i ms', async (last) => {
 		const { pc, lane } = await offer(65 * MiB);
-		await connected(pc, 130, 100, last);
+		await connected(pc, [130, 100, last]);
 		await vi.advanceTimersByTimeAsync(119);
 		expect(lane.controls).toHaveLength(0);
 		await vi.advanceTimersByTimeAsync(1);
@@ -870,7 +895,7 @@ describe('host choosing the relay', () => {
 
 	it.each([true, false])('waits up to two seconds on a long direct route, paired in time %s', async (paired) => {
 		const { pc, lane } = await offer(4 * MiB, 0);
-		await connected(pc, 100);
+		await connected(pc, [100]);
 		pc.main.open();
 		await vi.advanceTimersByTimeAsync(1999);
 		expect(pc.main.log()).toEqual([]);
@@ -887,7 +912,7 @@ describe('host choosing the relay', () => {
 	it('waits for a new pair if the prepared lanes died before a long direct route opened', async () => {
 		const { pc, lane, lanes } = await offer(4 * MiB);
 		lane.close();
-		await connected(pc, 100);
+		await connected(pc, [100]);
 		pc.main.open();
 		await vi.advanceTimersByTimeAsync(300);
 		expect(pc.main.log()).toEqual([]);
