@@ -1091,12 +1091,20 @@
 		}, Math.min(15_000, 1500 * hostReconnectAttempts));
 	}
 
-	/** The server ended the room or gave it to another tab. Transfers run without it. */
+	/** The server ended the room or gave it to another tab. Direct transfers run without it. */
 	function handleHostRoomEnded(reason: string, roomExists = false) {
 		hostExplicitlyClosed = true;
 		clearHostReconnectTimer();
 		// A reload must not offer to resume a room that is gone.
-		if (!roomExists) clearPendingHostRoom(roomId);
+		if (!roomExists) {
+			clearPendingHostRoom(roomId);
+			// The server ends all pairs with the room.
+			for (const peerId of hostRelays.keys()) {
+				revokeHostTicketsForPeer(peerId);
+				closeHostRelay(peerId);
+				updatePeer(peerId, { telemetry: null, connError: null });
+			}
+		}
 		if (peers.some((p) => hostTransferRunning(p.peerId))) {
 			// Nobody can be let in any more. Running transfers stay.
 			for (const { peerId } of peers) void handleHostServerSignal({ type: 'peer_disconnected', peer_id: peerId });
@@ -2954,14 +2962,14 @@
 							showRoomFrozen(msg.title, msg.message);
 						} else if (msg.type === 'room_closed') {
 							const reason = String(msg.reason || 'Room closed by Host.');
-							if (receiverStage === 'transferring') {
+							if (receiverStage === 'completed') {
+								closeReceiverRelay();
+							} else if (receiverStage === 'transferring' && !receiverRelay) {
 								receiverRoomEnded = reason;
 								noticeMsg = `${reason} The running transfer continues over the peer connection.`;
-							} else if (receiverStage !== 'completed') {
-								clearReceiverReconnectTimers();
-								closeReceiverPc();
+							} else {
+								endReceiverAttempt(reason);
 								mode = 'closed';
-								errorMsg = reason;
 							}
 						} else if (msg.type === 'error') {
 							const reason = String(msg.message || 'Signaling error');
@@ -3160,11 +3168,7 @@
 				return;
 			}
 			downSince ||= now;
-			if (receiverRoomEnded) {
-				closeReceiverPc();
-				mode = 'closed';
-				errorMsg = receiverRoomEnded;
-			} else if (now - downSince > RELAY_GIVE_UP_MS) {
+			if (now - downSince > RELAY_GIVE_UP_MS) {
 				endReceiverAttempt('The connection did not come back within ten minutes. Please restart the transfer.');
 			} else if (relay.lanes.alone >= 2 && receiverResumeTicket && !receiverUnavailable()) {
 				// The server answers, but the host is not there: its page may have been reloaded.

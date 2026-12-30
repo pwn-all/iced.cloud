@@ -997,6 +997,14 @@ describe('sending over the relay', () => {
 		expect(lanes[3].controls[0]).toEqual({ type: 'ticket', ticket, room_id });
 	});
 
+	it('ends a running relay transfer with its room', async () => {
+		const { ws } = await sendingStream();
+		await ws.receive({ type: 'room_closed', reason: 'Expired' });
+		expect(text()).toContain('Expired');
+		expect(button('Pause')).toBeUndefined();
+		await expectReleased();
+	});
+
 	it.each(['reject', 'leave', 'room closed'])('gives back waiting lanes on %s', async (end) => {
 		const { ws } = await relayHost();
 		if (end === 'reject') await click('Reject');
@@ -1125,9 +1133,7 @@ describe('receiving over the relay', () => {
 			expect(alertText()).toContain('past stream end');
 		} else {
 			await ws.receive({ type: 'room_closed', reason: 'Room expired' });
-			expect(lane.readyState).toBe(1);
-			lane.close();
-			await vi.advanceTimersByTimeAsync(1000);
+			expect(lane.readyState).toBe(3);
 			expect(text()).toContain('Room expired');
 		}
 		await expectReleased();
