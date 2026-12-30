@@ -68,8 +68,8 @@ it('returns the next nonce on timeout and never rolls over at exhaustion', () =>
 	const reply = vi.spyOn(self, 'postMessage').mockImplementation(() => {});
 	vi.spyOn(performance, 'now').mockReturnValueOnce(0).mockReturnValue(50);
 	try {
-		self.onmessage!(new MessageEvent('message', { data: { challenge, startNonce: 4095, maxMs: 10 } }));
-		expect(reply).toHaveBeenCalledWith({ ok: false, error: 'POW_TIMEOUT', nextNonce: 4096 });
+		self.onmessage!(new MessageEvent('message', { data: { challenge, startNonce: 8191, maxMs: 10 } }));
+		expect(reply).toHaveBeenCalledWith({ ok: false, error: 'POW_TIMEOUT', nextNonce: 8192 });
 		expect(solvePowSync(challenge, 10, Number.MAX_SAFE_INTEGER)).toMatchObject({ ok: false, error: 'POW_EXHAUSTED' });
 	} finally {
 		vi.restoreAllMocks();

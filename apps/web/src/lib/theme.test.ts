@@ -5,7 +5,7 @@ afterEach(() => {
 	vi.restoreAllMocks();
 	vi.unstubAllGlobals();
 	localStorage.clear();
-	document.documentElement.removeAttribute("data-theme");
+	document.documentElement.removeAttribute('data-theme');
 });
 
 it('applies a theme when the browser blocks storage', () => {
@@ -22,6 +22,7 @@ it('keeps the system preference across changes in the browser color scheme', () 
 	expect(loadThemeMode()).toBe('system');
 	vi.stubGlobal('matchMedia', (q: string) => ({ matches: q === '(prefers-color-scheme: light)' }));
 	applyThemeMode('system');
+	expect(localStorage.getItem('iced_theme_mode')).toBe('system');
 	expect(document.documentElement.dataset.theme).toBe('light');
 	vi.stubGlobal('matchMedia', () => ({ matches: false }));
 	applyThemeMode(loadThemeMode());

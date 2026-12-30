@@ -370,7 +370,14 @@ describe('public destination checks', () => {
 		if (suspicious) expect(text()).toContain('Unusual domain');
 		expect(document.querySelector('code')?.textContent).toBe(destination_url);
 		expect(document.querySelector('a[rel="noopener noreferrer"]')?.getAttribute('href')).toBe(destination_url);
+	});
+
+	it('honors an explicit warning even on HTTPS without automatically following the destination', async () => {
+		const destination_url = 'https://iced.test/l?campaign=summer#hijkmnp';
+		await (await resolve()).reply({ destination_url, warning_suspicious: true });
+		expect(text()).toContain('Potentially Risky Destination');
 		expect(location.hash).toBe('#abcdefg');
+		expect(requests.filter(r => r.path.endsWith('/challenge'))).toHaveLength(1);
 	});
 
 	it('redirects a clean HTTPS link and shows a retryable service failure on network loss', async () => {
@@ -395,6 +402,7 @@ describe('private management access', () => {
 		vi.stubGlobal('navigator', { clipboard: { writeText } });
 		await open('/l#abcdefg!' + secret);
 		const session = pending('/manage/session');
+		expect(requests.filter(r => r.path.endsWith('/manage/session'))).toHaveLength(1);
 		expect(session.init.method).toBe('POST');
 		expect(JSON.parse(String(session.init.body))).toEqual({ id: 'abcdefg', admin_secret: secret });
 		await session.reply({ csrf_token: 'csrf-token' });

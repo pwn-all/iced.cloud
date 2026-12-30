@@ -28,6 +28,7 @@ const preview = (cleaned_url: string) =>
 
 beforeEach(() => {
 	requests = [];
+	encode.mockReset();
 	vi.stubGlobal('matchMedia', () => ({ matches: true }));
 	HTMLDialogElement.prototype.showModal ??= () => {};
 	Element.prototype.animate ??= vi.fn(() => ({ cancel() {}, finished: Promise.resolve() })) as never;
@@ -139,7 +140,9 @@ it('binds the proof to the creation session and submits reviewed access and scan
 	vi.stubGlobal('Worker', class {
 		onmessage!: (e: { data: unknown }) => void;
 		terminate() {}
-		postMessage() { this.onmessage({ data: { ok: true, solution: pow } }); }
+		postMessage(message: { challenge: unknown }) {
+			this.onmessage({ data: { ok: true, solution: { challenge: message.challenge, nonce: 42 } } });
+		}
 	});
 	await click('Freeze Link');
 	expect(requests[1].path).toBe('/api/v1/links/create-challenge');
@@ -238,7 +241,7 @@ it('ignores a private QR that finishes encoding after the public one', async () 
 	await click('Close QR dialog');
 	await click('Show QR code for public link');
 	const image = () => decodeURIComponent(document.querySelector('dialog img')?.getAttribute('src') ?? '');
-	await vi.waitFor(() => expect(image()).toContain(created.public_url));
+	await vi.waitFor(() => expect(image()).toContain('<svg>' + created.public_url + '</svg>'));
 	pending.resolve('<svg>' + created.admin_url + '</svg>');
 	await settle();
 	expect(image()).toContain('<svg>' + created.public_url + '</svg>');

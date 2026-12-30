@@ -12,19 +12,24 @@ afterEach(() => {
 
 it('keeps secrets and files in the live handoff and only restores room metadata on reload', () => {
 	const server = { urls: 'turn:example.org', username: 'name', credential: 'secret' };
+	const file = new File(['a'], 'private.txt');
 	const room = {
 		roomId: 'room', hostToken: 'token', hostPeerId: 'peer', shareUrl: '/f#room', apiBase: 'https://example.org',
 		pinOrPassword: '12345678', connectionMode: 'direct', fallbackEnabled: true, hostedRelay: false,
-		iceServers: [server], customIce: [server], files: collectFileList([new File(['a'], 'private.txt')])
+		iceServers: [server], customIce: [server], files: collectFileList([file])
 	};
 	setPendingHostRoom(room);
 	clearPendingHostRoom('elsewhere');
 	expect(getPendingHostRoom('elsewhere')).toBeNull();
-	expect(getPendingHostRoom('room')).toMatchObject(room);
+	const live = getPendingHostRoom('room')!;
+	expect(live.pinOrPassword).toBe('12345678');
+	expect(live.files[0].file).toBe(file);
+	expect(live.iceServers).toEqual([{ urls: 'turn:example.org', username: 'name', credential: 'secret' }]);
+	expect(live.customIce).toEqual(live.iceServers);
 	expect(getSessionHostRoomMeta('room')).toEqual({
 		roomId: 'room', hostToken: 'token', hostPeerId: 'peer', shareUrl: '/f#room', apiBase: 'https://example.org',
 		connectionMode: 'direct', fallbackEnabled: true, hostedRelay: false,
-		iceServers: [{ urls: server.urls }], customIce: [{ urls: server.urls }]
+		iceServers: [{ urls: 'turn:example.org' }], customIce: [{ urls: 'turn:example.org' }]
 	});
 	clearPendingHostRoom('room');
 	expect(getPendingHostRoom('room')).toBeNull();

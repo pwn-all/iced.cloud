@@ -840,9 +840,9 @@ it('changes the lane budget only for confirmed route changes', () => {
 	ctrl.updateConnectionType('Secure Relay');
 	expect(ctrl.getLimits().hardMaxLanes).toBe(8);
 	expect(ctrl.getSoftMaxLanes()).toBe(8);
-	ctrl.updateConnectionType('Unknown');
-	expect(ctrl.getSoftMaxLanes()).toBe(8);
 	ctrl.updateConnectionType('Local network');
+	expect(ctrl.getSoftMaxLanes()).toBe(2);
+	ctrl.updateConnectionType('Unknown');
 	expect(ctrl.getSoftMaxLanes()).toBe(2);
 });
 
