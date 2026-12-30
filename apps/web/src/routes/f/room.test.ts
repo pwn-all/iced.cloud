@@ -1446,6 +1446,19 @@ describe('receiver resume', () => {
 });
 
 describe('receiver that hears nothing', () => {
+	it('returns to the form and aborts a first admission that never finishes', async () => {
+		fetchMock.mockImplementationOnce(() => new Promise<Response>(() => {}));
+		await open();
+		await submitPin();
+		const signal = fetchMock.mock.calls[0][1]!.signal!;
+		expect(atForm()).toBe(false);
+		await vi.advanceTimersByTimeAsync(30_000);
+		expect(atForm()).toBe(true);
+		expect(alertText()).not.toBe('');
+		expect(signal.aborted).toBe(true);
+		expect(lastSocket().readyState).toBe(FakeSocket.CLOSED);
+	});
+
 	it('returns to the form when the handshake is never answered', async () => {
 		fetchMock.mockImplementation(async () => json(ADMISSION));
 		await open();

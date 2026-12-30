@@ -2490,6 +2490,7 @@
 			// Best-effort local-only prewarm after folder picker user activation
 			void prewarmLocalNetworkAccess();
 			receiverStage = 'authenticating';
+			expectReceiverProgress(30_000, 'Joining the room timed out. Please try again.');
 		} else {
 			// The server may still list a host whose connection is dead.
 			expectReceiverProgress(15_000, '');
