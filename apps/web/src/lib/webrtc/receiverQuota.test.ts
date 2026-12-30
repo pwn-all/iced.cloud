@@ -81,6 +81,23 @@ afterEach(() => {
 });
 
 describe('Receiver OPFS storage quota', () => {
+	it('closes a finished file while the worker is still freeing its hasher', async () => {
+		vi.useFakeTimers();
+		const rx = setup('directory');
+		rx.root.getFileHandle.mockRejectedValueOnce(new DOMException('', 'NotFoundError'));
+		await rx.manifest(10);
+		await rx.chunk(10);
+		let release!: () => void;
+		const free = vi.fn(() => new Promise<void>(resolve => { release = resolve; }));
+		rx.saver['fileHasher'] = { free, update: async () => {}, snapshotHex: async () => '' };
+		const done = rx.finish();
+		await vi.advanceTimersByTimeAsync(0);
+		expect(free).toHaveBeenCalledOnce();
+		expect(rx.writer.close).toHaveBeenCalledOnce();
+		release();
+		await done;
+	});
+
 	const quotaError = new DOMException('Disk full', 'QuotaExceededError');
 	const temporaryFile = expect.stringMatching(/^iced_rx_/);
 

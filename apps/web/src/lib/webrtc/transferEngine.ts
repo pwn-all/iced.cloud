@@ -5549,13 +5549,11 @@ export class ReceiverFileSaver {
 			}
 		}
 
-		// 3. Free hasher cleanly now that verification is complete
-		if (this.fileHasher) {
-			await this.fileHasher.free().catch(() => {});
-			this.fileHasher = null;
-		}
+		const hasher = this.fileHasher;
+		this.fileHasher = null;
+		void hasher?.free().catch(() => {});
 
-		// 4. Commit and present file to user
+		// 3. Commit and present file to user
 		const t2 = performance.now();
 		let t3 = t2;
 		if (this.currentWriter && this.currentOpfsName && this.opfsRoot) {
