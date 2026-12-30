@@ -1358,7 +1358,7 @@ impl SignalingHub {
             ClientSignal::RtcOffer {
                 lane_id: None | Some(0),
                 ..
-            }
+            } | ClientSignal::HostRejectPeer { .. }
         );
         // A first read can succeed after waiting for the shared connection to reconnect.
         let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
@@ -3917,6 +3917,36 @@ mod tests {
                 assert_eq!(result.unwrap_err().code, ErrorCode::ServiceUnavailable);
             } else {
                 assert_eq!(Some(result.unwrap()), lease);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn reject_survives_a_store_timeout_but_not_a_host_takeover() {
+        let cluster = TwoReplicas::start().await;
+        let room = cluster.host_room().await;
+        let reject = ClientSignal::HostRejectPeer {
+            peer_id: "peer".into(),
+        };
+        for takeover in [false, true] {
+            let first = std::cell::Cell::new(true);
+            let result = SignalingHub::verify_host_generation(&reject, room.generation, || async {
+                if first.replace(false) {
+                    return Err(ApiError::new(ErrorCode::ServiceUnavailable, "timeout"));
+                }
+                if takeover {
+                    cluster
+                        .rooms
+                        .claim_host_lease(&room.uid, "host", "node-peer")
+                        .await?;
+                }
+                cluster.rooms.get_host_lease(&room.uid).await
+            })
+            .await;
+            if takeover {
+                assert!(is_takeover(&result.unwrap_err()));
+            } else {
+                assert_eq!(result.unwrap().generation, room.generation);
             }
         }
     }
