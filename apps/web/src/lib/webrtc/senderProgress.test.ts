@@ -643,6 +643,25 @@ describe('receiver limits', () => {
 		expect(sealFrameBatch.mock.calls[0][0]).toHaveLength(16);
 	});
 
+	it('does not resend a relay control file behind its own completion marker', async () => {
+		const sender = new HostFileSender();
+		sender.useRelayRoute();
+		const dc = channel();
+		await feedback(sender, { type: 'manifest_ready', max_chunk_payload_bytes: 65472,
+			max_reorder_bytes: 8 * 1024 * 1024 });
+		const size = 4 * 1024 * 1024;
+		const done = sender.sendFiles(pc, dc as unknown as RTCDataChannel, session, items([size, size]),
+			() => {}, { dedicatedControlLane: true });
+		await vi.advanceTimersByTimeAsync(5000);
+		expect(sent(dc, FRAME_FILE_COMPLETE)).toBe(1);
+		expect(sent(dc, FRAME_FILE_CHUNK)).toBe(65);
+		await feedback(sender, { type: 'file_complete_ack', file_id: 1 });
+		await vi.advanceTimersByTimeAsync(100);
+		await feedback(sender, { type: 'file_complete_ack', file_id: 2 });
+		await feedback(sender, { type: 'transfer_complete_ack', files: 2, bytes: 2 * size });
+		await done;
+	});
+
 	it('uses relay control immediately after the last bulk lane drops', () => {
 		const sender = new HostFileSender();
 		sender.useRelayRoute();

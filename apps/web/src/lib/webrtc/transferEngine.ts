@@ -2444,6 +2444,8 @@ export class HostFileSender {
 			for (const rec of this.outstandingChunks.values()) {
 				if (rec.fileId !== currentFileId) continue;
 				if (this.retryKeys.has(rec.key)) continue;
+				// FileComplete must wait behind every original on the same TCP stream.
+				if (atEof && this.controlOnRelay && rec.lastLaneId === 0) continue;
 				const owner = this.lanes.get(rec.lastLaneId);
 				if (owner?.health === 'suspect' && rec.chunkIndex >= this.receiverContiguousChunkIndex + 4) continue;
 				if (owner && !owner.closed && owner.health === 'healthy' &&
