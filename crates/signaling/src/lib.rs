@@ -37,6 +37,8 @@ const OUTBOX_CLAIM_BATCH_SIZE: usize = 64;
 const DEDUP_TTL: Duration = Duration::from_secs(60);
 const DEDUP_MAX_ENTRIES: usize = 16_384;
 const RECONCILE_INTERVAL: Duration = Duration::from_secs(15);
+/// How long a joining receiver waits for a host that is not connected.
+const HOST_RETURN_WAIT: Duration = Duration::from_secs(10);
 const RECONCILE_CONCURRENCY: usize = 16;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1678,12 +1680,24 @@ impl SignalingHub {
             collection_ttl_secs: col_ttl,
         };
 
-        let outcome = self
-            .room_service
-            .ephemeral()
-            .atomic_admit_peer(&keys, &params)
-            .await
-            .map_err(|_| ApiError::new(ErrorCode::ServiceUnavailable, "Room store unavailable."))?;
+        // The page of a distant host shows the link before its own connection stands, and a host
+        // that changes its network is back in a moment. The admission is not used up meanwhile.
+        let give_up = tokio::time::Instant::now() + HOST_RETURN_WAIT;
+        let outcome = loop {
+            let outcome = self
+                .room_service
+                .ephemeral()
+                .atomic_admit_peer(&keys, &params)
+                .await
+                .map_err(|_| {
+                    ApiError::new(ErrorCode::ServiceUnavailable, "Room store unavailable.")
+                })?;
+            if outcome != AtomicAdmitOutcome::HostOffline || tokio::time::Instant::now() >= give_up
+            {
+                break outcome;
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        };
 
         let (admit_json, host_lease_json) = match outcome {
             AtomicAdmitOutcome::Admitted {
@@ -2607,7 +2621,7 @@ mod tests {
     use iced_rooms::{CreateRoomRequest, HOST_LEASE_TTL_SECS};
     use iced_storage::{EphemeralStore, MemoryEphemeralStore, MemoryLinkRepository, RateLimiter};
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn sdp_and_ice_strictly_blocked_before_auth_and_host_approval() {
         let config = Arc::new(AppConfig::for_testing());
         let clock = Arc::new(FixedClock::new(Utc::now()));
@@ -4824,6 +4838,48 @@ mod tests {
         hub.shutdown_peer(&room.uid, &admit.peer_id, false).await;
         assert!(matches!(join(ip).await,Err(e) if e.code==ErrorCode::AuthenticationFailed));
         assert_eq!(hub.metrics_snapshot().await.active_local_peers, 15);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_receiver_that_is_faster_than_its_host_waits_for_it() {
+        let c = TwoReplicas::start().await;
+        let ip = "198.51.100.90".parse().unwrap();
+        let req = CreateRoomRequest {
+            connection_mode: ConnectionMode::AutomaticDirect,
+            explicit_relay_consent: false,
+            ttl_seconds: Some(3600),
+        };
+        let room = c.rooms.create_room(req, ip).await.unwrap();
+        let admit = c
+            .rooms
+            .request_admission(&room.room_id, ip, "Firefox".into(), "Linux".into())
+            .await
+            .unwrap();
+        let join = async || {
+            let (tx, _rx) = mpsc::channel(4);
+            let start = tokio::time::Instant::now();
+            let joined = c
+                .peer_hub
+                .register_peer(&room.room_id, &admit.admission_token, ip, tx)
+                .await;
+            (joined, start.elapsed())
+        };
+        // Nobody comes
+        let (joined, waited) = join().await;
+        assert!(matches!(joined, Err(e) if e.code == ErrorCode::RoomUnavailable));
+        assert!(waited >= HOST_RETURN_WAIT && waited < HOST_RETURN_WAIT + Duration::from_secs(1));
+        // The host is there three seconds later
+        let (host_tx, _host_rx) = mpsc::channel(64);
+        let host = async {
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            c.host_hub
+                .register_host(&room.room_id, &room.host_token, host_tx)
+                .await
+                .unwrap()
+        };
+        let ((joined, waited), _host) = tokio::join!(join(), host);
+        assert_eq!(joined.unwrap().peer_id, admit.peer_id);
+        assert!(waited < Duration::from_secs(4));
     }
 
     #[tokio::test]

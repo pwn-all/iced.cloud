@@ -78,7 +78,7 @@ Both WebSocket endpoints check the origin and separately limit open sockets to 1
 
 #### Signaling
 
-Send `auth_host` with `room_id` and `host_token`, or `auth_peer` with `room_id` and `admission_token`, as the first JSON text message within 15 s. The server allows 50,000 sockets per process, 32 KiB per message and 50 incoming messages per second after a burst of 1,024. It slows down faster senders.
+Send `auth_host` with `room_id` and `host_token`, or `auth_peer` with `room_id` and `admission_token`, as the first JSON text message within 15 s. A receiver whose host is not connected waits up to 10 s for it before the server answers `ROOM_UNAVAILABLE`. Its admission stays valid. The server allows 50,000 sockets per process, 32 KiB per message and 50 incoming messages per second after a burst of 1,024. It slows down faster senders.
 
 A signaling error carries `type: "error"`, `code` and `message`. A wrong host token or takeover by a newer host connection returns `UNAUTHORIZED`. The host page immediately stops accepting joins and reconnecting. Running transfers can continue. On an unexpected socket close the page reconnects. A temporary store failure returns `SERVICE_UNAVAILABLE`.
 
