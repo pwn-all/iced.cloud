@@ -1467,6 +1467,24 @@ impl SignalingHub {
         host_token: &str,
         tx: mpsc::Sender<ServerSignal>,
     ) -> Result<RegisteredHost, ApiError> {
+        let (host, replay) = self.begin_host(room_id, host_token, tx).await?;
+        replay.await?;
+        Ok(host)
+    }
+
+    /// The socket must drain its queue while awaiting the roster, before reading host commands.
+    pub async fn begin_host(
+        &self,
+        room_id: &str,
+        host_token: &str,
+        tx: mpsc::Sender<ServerSignal>,
+    ) -> Result<
+        (
+            RegisteredHost,
+            impl std::future::Future<Output = Result<(), ApiError>> + '_,
+        ),
+        ApiError,
+    > {
         let room = self.room_service.verify_host(room_id, host_token).await?;
         let room_uid = room.room_uid.clone();
 
@@ -1500,31 +1518,38 @@ impl SignalingHub {
             prev_tx.map(|h| h.tx.clone())
         };
 
+        let replay = self.replay_host(
+            room_uid.clone(),
+            lease.clone(),
+            tx,
+            evicted_local_tx,
+            prev_lease,
+        );
+        Ok((
+            RegisteredHost {
+                room_uid,
+                host_peer_id: room.host_peer_id,
+                generation: lease.generation,
+                lease,
+                active_room_id,
+            },
+            replay,
+        ))
+    }
+
+    async fn replay_host(
+        &self,
+        room_uid: String,
+        lease: HostLease,
+        tx: mpsc::Sender<ServerSignal>,
+        evicted_local_tx: Option<mpsc::Sender<ServerSignal>>,
+        prev_lease: Option<HostLease>,
+    ) -> Result<(), ApiError> {
         // Recheck shared lease in Valkey to close out-of-order cross-replica registration windows.
         match self.room_service.get_host_lease(&room_uid).await {
             Ok(Some(cur)) if cur == lease => {}
             other => {
-                // Remove our exact handle only if still installed, and perform fenced release.
-                {
-                    let mut map = self.local_rooms.write().await;
-                    if let Some(entry) = map.get_mut(&room_uid) {
-                        if entry
-                            .host
-                            .as_ref()
-                            .map(|h| h.lease == lease)
-                            .unwrap_or(false)
-                        {
-                            entry.host = None;
-                        }
-                        if entry.host.is_none() && entry.peers.is_empty() {
-                            map.remove(&room_uid);
-                        }
-                    }
-                }
-                let _ = self
-                    .room_service
-                    .release_host_lease(&room_uid, &lease)
-                    .await;
+                self.disconnect_host(&room_uid, &lease).await;
                 return Err(host_lease_lost(&other));
             }
         }
@@ -1606,13 +1631,7 @@ impl SignalingHub {
             }
         }
 
-        Ok(RegisteredHost {
-            room_uid,
-            host_peer_id: room.host_peer_id,
-            generation: lease.generation,
-            lease,
-            active_room_id,
-        })
+        Ok(())
     }
 
     /// Renew this Host's Valkey presence lease via room-state-guarded fenced `PEXPIRE` ONLY.
@@ -3758,6 +3777,63 @@ mod tests {
         let (visitor, _rx) = cluster.join(&room, "198.51.100.12", 8).await;
         cluster.peer_hub.disconnect_peer(&room.uid, &visitor).await;
         assert_eq!(cluster.strikes(&room).await, 1);
+    }
+
+    #[tokio::test]
+    async fn a_busy_room_can_replay_its_roster_during_a_host_reconnect() {
+        let cluster = TwoReplicas::start().await;
+        let mut room = cluster.host_room().await;
+        let (id, _peer_rx) = cluster.join(&room, "198.51.100.10", 8).await;
+        cluster
+            .host_sends(&room, auth_outcome(&id, true))
+            .await
+            .unwrap();
+        let approve = ClientSignal::HostApprovePeer {
+            peer_id: id.clone(),
+        };
+        cluster.host_sends(&room, approve).await.unwrap();
+        let hub = &cluster.host_hub;
+        let old = hub.local_rooms.read().await[&room.uid]
+            .host
+            .clone()
+            .unwrap();
+        while old.tx.try_send(ServerSignal::Pong).is_ok() {}
+
+        let (tx, mut rx) = mpsc::channel(64);
+        let (_, replay) = hub
+            .begin_host(&room.room_id, &room.host_token, tx)
+            .await
+            .unwrap();
+        let burst = async {
+            for _ in 0..65 {
+                cluster
+                    .peer_hub
+                    .handle_peer_signal(&room.uid, &id, candidate("host"))
+                    .await
+                    .unwrap();
+            }
+        };
+        let writer = async {
+            for _ in 0..65 {
+                assert!(matches!(
+                    next(&mut rx).await,
+                    ServerSignal::RtcIceCandidate { .. }
+                ));
+            }
+            // Only now can the superseded socket take its farewell and unblock replay.
+            room.host_rx.recv().await.unwrap();
+            assert!(matches!(
+                next(&mut rx).await,
+                ServerSignal::PeerJoined { peer_id, .. } if peer_id == id
+            ));
+        };
+        let (result, (), ()) = tokio::time::timeout(Duration::from_secs(1), async {
+            tokio::join!(replay, burst, writer)
+        })
+        .await
+        .expect("replay must not wait for its own writer");
+        result.unwrap();
+        assert_eq!(hub.metrics_snapshot().await.active_local_hosts, 1);
     }
 
     #[tokio::test]

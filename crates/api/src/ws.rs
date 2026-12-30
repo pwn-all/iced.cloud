@@ -123,16 +123,18 @@ async fn handle_signaling_socket(
         return;
     }
     let registered = Instant::now();
+    let mut roster = None;
     let role = match first_msg {
         ClientSignal::AuthHost {
             room_id,
             host_token,
         } => match state
             .signaling
-            .register_host(&room_id, &host_token, out_tx.clone())
+            .begin_host(&room_id, &host_token, out_tx.clone())
             .await
         {
-            Ok(reg) => {
+            Ok((reg, replay)) => {
+                roster = Some(replay);
                 state.metrics.record_ws_host_connected();
                 let _ = send_signal(
                     &mut ws_tx,
@@ -282,6 +284,17 @@ async fn handle_signaling_socket(
             }
         }
     });
+
+    // The host treats our first Pong as the end of the roster.
+    if let Some(replay) = roster {
+        if let Err(e) = replay.await {
+            let _ = out_tx.try_send(ServerSignal::Error {
+                code: e.code,
+                message: e.message,
+            });
+            return;
+        }
+    }
 
     // Inbound loop with writer supervision, idle timeout, & per-message size enforcement
     let mut writer_finished = false;
