@@ -1,4 +1,3 @@
-import type { RequestHandler } from '@sveltejs/kit';
 import { expect, it } from 'vitest';
 import { GET as robots } from './robots.txt/+server';
 import { GET as sitemap } from './sitemap.xml/+server';
@@ -6,8 +5,8 @@ import { GET as summary } from './llms.txt/+server';
 import { GET as manual } from './llms-full.txt/+server';
 
 const origin = 'https://mirror.test:8443';
-async function read(get: RequestHandler, age: number, type = 'text/plain') {
-	const response = await get({ url: new URL(origin) } as Parameters<RequestHandler>[0]);
+async function read<E extends { url: URL }>(get: (event: E) => Response | Promise<Response>, age: number, type = 'text/plain') {
+	const response = await get({ url: new URL(origin) } as E);
 	expect(response.status).toBe(200);
 	expect(response.headers.get('Content-Type')).toBe(`${type}; charset=utf-8`);
 	expect(response.headers.get('Cache-Control')).toBe(`public, max-age=${age}`);
