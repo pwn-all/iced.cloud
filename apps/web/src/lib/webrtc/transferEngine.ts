@@ -2594,6 +2594,10 @@ export class HostFileSender {
 			let wire: Uint8Array;
 			try {
 				await this.maybeRekeyLane(targetLane, retryHighWater, lowWater);
+				if (this.cancelled || targetLane.closed || targetLane.dc.readyState !== 'open') {
+					this.queueRetryChunk(item);
+					break;
+				}
 				wire = await targetLane.session.sealFrame(
 					FRAME_FILE_CHUNK,
 					item.fileId,
@@ -3103,7 +3107,9 @@ export class HostFileSender {
 			lane.session.getTxControlSeq() >= REKEY_TRIGGER_SEQ
 		) {
 			await this.waitForLaneBackpressure(lane, highWater, lowWater);
+			if (this.cancelled || lane.closed || lane.dc.readyState !== 'open') return;
 			const rekeyWire = await lane.session.sealRekeyAndRatchet();
+			if (this.cancelled || lane.closed || lane.dc.readyState !== 'open') return;
 			if (lane.laneId > 0) this.laneSend(lane, rekeyWire);
 			else lane.dc.send(rekeyWire as unknown as ArrayBufferView<ArrayBuffer>);
 		}
@@ -3978,8 +3984,8 @@ export class HostFileSender {
 				let wires: Uint8Array[];
 				try {
 					await this.maybeRekeyLane(lane, lane.highWater, Math.floor(lane.highWater / 2));
-					wires =
-						batch.length === 1
+					wires = this.cancelled || lane.closed || lane.dc.readyState !== 'open' ? []
+						: batch.length === 1
 							? [
 									await lane.session.sealFrame(
 										FRAME_FILE_CHUNK,

@@ -226,6 +226,32 @@ describe('sender delivery watchdog', () => {
 		await check;
 	});
 
+	it('keeps a retry for another lane if its session closes before or during rekey', async () => {
+		for (const duringSeal of [false, true]) {
+			const sender = new HostFileSender();
+			const dc = channel();
+			const sealFrame = vi.fn(session.sealFrame);
+			const sealRekeyAndRatchet = vi.fn(async () => {
+				sender.detachLane(1);
+				return Uint8Array.of(0);
+			});
+			sender.attachLane(1, pc, dc as unknown as RTCDataChannel, {
+				...session, getTxDataSeq: () => 16_000_000n, sealRekeyAndRatchet, sealFrame
+			});
+			const rec = missingChunk(-1);
+			sender['outstandingChunks'].set(rec.key, rec);
+			sender['queueRetryChunk'](rec);
+			const lane = sender['lanes'].get(1)!;
+			const sending = sender['drainRetriesOnLane'](lane, 65536, 32768);
+			if (!duringSeal) sender.detachLane(1);
+			await sending;
+			expect(sealRekeyAndRatchet).toHaveBeenCalledTimes(duringSeal ? 1 : 0);
+			expect(dc.send).not.toHaveBeenCalled();
+			expect(sealFrame).not.toHaveBeenCalled();
+			expect(sender['retryChunks']).toHaveLength(1);
+		}
+	});
+
 	it('retries a stalled frame despite an equal byte total from the previous lane', () => {
 		const sender = new HostFileSender();
 		const attach = () => {
