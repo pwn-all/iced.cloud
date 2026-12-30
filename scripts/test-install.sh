@@ -125,6 +125,14 @@ nginx_buffers() {
   ! grep -qw proxy_busy_buffers_size "${site}"
 }
 
+nginx_headers() {
+  local site="${APP}/infrastructure/nginx/iced.cloud.conf" header
+  for header in Strict-Transport-Security X-Content-Type-Options Referrer-Policy X-Frame-Options Permissions-Policy; do
+    grep -q "^    add_header ${header} .* always;" "${site}" || return 1
+    grep -qxF "    proxy_hide_header ${header};" "${site}" || return 1
+  done
+}
+
 quic_buffers() {
   local host="${APP}/infrastructure/sysctl/99-iced-wss.conf" setting limit
   for setting in rmem_max wmem_max; do
@@ -178,6 +186,7 @@ check "relay pairs fit both budgets and preserve operator overrides" relay_capac
 fresh
 check "the host and both relay services have WAN TCP settings" relay_tuning
 check "Nginx keeps slow web responses off disk and streams relay frames" nginx_buffers
+check "Nginx sends one copy of each shared API header" nginx_headers
 check "Caddy can request both 7 MiB QUIC buffers" quic_buffers
 check "Caddy can reuse upstream ports across the Docker bridge" caddy_ports
 check "first run succeeds" run --domain one.example --profile large
