@@ -120,6 +120,8 @@
 	/** Farther apart than this, a transfer up to this size starts over the relay at once. A larger one
 	 * waits for ICE: the start matters less, and a colleague behind a VPN only looks distant. */
 	const RELAY_START_MAX_BYTES = 64 * 1024 * 1024;
+	/** The largest file that the engine sends over the control lane in a row with others. */
+	const DOCUMENT_BYTES = 3 * 1024 * 1024;
 	/** Enough for a small one: a direct route needs six round trips before its first data. */
 	const RELAY_START_GAP_MS = 25;
 	/** Before the server ends an unused pair after five minutes, so that a click never meets a dying one. */
@@ -2053,7 +2055,7 @@
 							await new Promise((r) => setTimeout(r, 60));
 						}
 					})();
-					if (mayLeaveDirect) void detectConnectionDetails(pc).then((path) => {
+					if (small || documents) void detectConnectionDetails(pc).then((path) => {
 						if (relaySuitsRoute(path)) void useRelayControl?.();
 					});
 					// P1 fix: ICE already succeeded! Never kill it mid-DTLS/SCTP — give a dedicated 6s DTLS grace window
@@ -2110,10 +2112,10 @@
 
 			const relayAllowed = bulkRelayUsable(pc) && hostData.hostedRelay !== false;
 			// Only a small transfer leaves a working direct route. A large one keeps its control lane
-			// there, where a restart of the server does not end it. The receiver of a resumed one
-			// speaks first, on the channel that opens, so that takes the relay only without UDP.
-			const resumes = hostPeerResumeExpected.has(peerId) || hostPeerResumeUnknown.has(peerId);
-			const mayLeaveDirect = totalBytes < ADAPTIVE_STRIPE_MIN_BYTES && !resumes;
+			// there, where a restart of the server does not end it. The exception are documents: each
+			// one waits for a confirmation, unless the control lane is fast enough to carry them all.
+			const small = totalBytes < ADAPTIVE_STRIPE_MIN_BYTES;
+			const documents = hostData.files.filter((f) => f.size <= DOCUMENT_BYTES).length * 32 * 1024 * 1024 > totalBytes;
 			let relayAlive: ReturnType<typeof unthrottledSetInterval> | null = null;
 			let relayControl: Promise<RelayChannel | null> = Promise.resolve(null);
 			if (hostData.hostedRelay !== false && !includeTcpTurn) {
@@ -2126,8 +2128,8 @@
 					.then((channel) => {
 						pairedRelay = channel;
 						// Two people this far apart have no short route that would be worth waiting for.
-						farApart = !resumes && (channel.rttGapMs > LOSSY_DIRECT_RTT_MS ? totalBytes <= RELAY_START_MAX_BYTES
-							: channel.rttGapMs > RELAY_START_GAP_MS && totalBytes < ADAPTIVE_STRIPE_MIN_BYTES);
+						farApart = channel.rttGapMs > LOSSY_DIRECT_RTT_MS ? documents || totalBytes <= RELAY_START_MAX_BYTES
+							: channel.rttGapMs > RELAY_START_GAP_MS && (small || (documents && totalBytes <= RELAY_START_MAX_BYTES));
 						if (farApart && offered) void useRelayControl?.();
 						return channel;
 					}, () => null);
@@ -2371,7 +2373,7 @@
 			dc.onopen = () => void beginTransfer();
 			// A small transfer need not wait until ICE knows how far away the peer is or that
 			// UDP is blocked. A large one does, because the route decides where its bulk data goes.
-			if (mayLeaveDirect) pc.addEventListener('signalingstatechange', () => {
+			if (small) pc.addEventListener('signalingstatechange', () => {
 				if (pc.signalingState !== 'stable') return;
 				setTimeout(() => {
 					if (!opened && pc.iceConnectionState !== 'connected' && pc.iceConnectionState !== 'completed') void useRelayControl?.();
@@ -2941,7 +2943,7 @@
 										payload: finishRes.clientConfirmJson
 									})
 								);
-								if (!isReconnect && receiverRelayAllowed) {
+								if (receiverRelayAllowed) {
 									dropEarlyRelay();
 									// The server keeps an unpaired socket for twelve seconds.
 									receiverEarlyRelay = openReceiverRelay(crypto, receiverSession.sessionIdHex, 1, 13_000);

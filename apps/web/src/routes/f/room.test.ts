@@ -1303,8 +1303,8 @@ describe('control lane over the relay', () => {
 	});
 
 	/** The receiver stands at the relay while the host compares the code. */
-	async function waitingReceiver(rtt_gap_ms: number | undefined, size = 4) {
-		const ws = await openHost({ files: [{ ...HOST.files[0], size }] });
+	async function waitingReceiver(rtt_gap_ms: number | undefined, size: number | PendingHostRoomHandoff['files'] = 4) {
+		const ws = await openHost({ files: typeof size === 'number' ? [{ ...HOST.files[0], size }] : size });
 		await authenticate(ws);
 		const relay = relaySocket();
 		relay.open();
@@ -1329,6 +1329,28 @@ describe('control lane over the relay', () => {
 		await click('Send files');
 		expect(relay.frames).toEqual(expect.arrayContaining(['manifest', 'relay_offer']));
 		expect(laneOffers(ws)).toEqual([]);
+	});
+
+	const documents = (count: number, size: number) =>
+		Array.from({ length: count }, (_, i) => ({ ...HOST.files[0], fileId: i + 1, relativePath: `d${i}`, size }));
+
+	it.each([[33, 40, 200 * 1024], [86, 100, 2 * 1024 * 1024]])('takes the relay for documents that would wait for each other: gap %i ms, %i files', async (gap, count, size) => {
+		const { relay } = await waitingReceiver(gap, documents(count, size));
+		await click('Send files');
+		expect(relay.frames).toContain('manifest');
+	});
+
+	it('leaves a long direct route for many documents, but only once it is known to be long', async () => {
+		const { ws, relay } = await waitingReceiver(33, documents(100, 2 * 1024 * 1024));
+		await click('Send files');
+		const pc = lastRoom();
+		await ws.receive({ type: 'rtc_answer', from_peer_id: 'p1', sdp: 'v=0' });
+		pc.dispatchEvent(new Event('signalingstatechange'));
+		await vi.advanceTimersByTimeAsync(1_000);
+		expect(relay.frames).toEqual([]);
+		Object.assign(pc, { getStats: route(0.24) });
+		await connected(pc);
+		expect(relay.frames).toContain('manifest');
 	});
 
 	it.each([[20, 4], [undefined, 4], [33, 32 * 1024 * 1024], [86, 65 * 1024 * 1024]])('lets ICE decide with a gap of %s ms and %i bytes', async (gap, size) => {
@@ -1383,6 +1405,22 @@ describe('control lane over the relay', () => {
 		await submitPin();
 		await handshake();
 		expect(FakeSocket.relays).toHaveLength(sockets);
+	});
+
+	it('resumes over the relay at once when the two are far apart', async () => {
+		const send = vi.spyOn(HostFileSender.prototype, 'sendFiles');
+		const { ws, relay } = await waitingReceiver(86);
+		await click('Send files');
+		const { resumeTicket } = send.mock.calls[0][5]!;
+		relay.close();
+		await settle();
+		await authenticate(ws, 'p2');
+		const again = FakeSocket.relays.at(-1)!;
+		again.open();
+		await again.receive({ paired: true, rtt_gap_ms: 86 });
+		await ws.receive({ type: 'crypto_resume_proof', from_peer_id: 'p2', proof: `${resumeTicket}/x` });
+		await settle();
+		expect(again.frames).toEqual(['resume_ticket']);
 	});
 
 	it('resumes over the relay where only the relay gets through', async () => {
@@ -1441,7 +1479,7 @@ describe('control lane over the relay', () => {
 		expect(relay.frames).toContain('manifest');
 	});
 
-	it('stays on the channel where the receiver of an unknown partial transfer speaks first', async () => {
+	it('restarts a partial transfer that this page cannot verify over the relay as well', async () => {
 		const ws = await openHost();
 		await authenticate(ws);
 		await ws.receive({ type: 'crypto_resume_proof', from_peer_id: 'p1', proof: 'unknown/x' });
@@ -1451,7 +1489,7 @@ describe('control lane over the relay', () => {
 		relay.open();
 		await relay.receive({ paired: true });
 		await connected(pc);
-		expect(relay.frames).toEqual([]);
+		expect(relay.frames.slice(0, 3)).toEqual(['resume_ticket', 'resume_rejected', 'manifest']);
 	});
 
 	it.each([undefined, 86])('does not send over the relay when the offer could not leave, gap %s', async (rtt_gap_ms) => {
