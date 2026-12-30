@@ -2415,7 +2415,9 @@ export class HostFileSender {
 				// unless that queue is far behind the fastest relay lane.
 				const orderedHealthy = !ownerImpaired && owner?.relayWs === true &&
 					ageMs < Math.max(2_000, 3 * relayAckBestMs);
-				if (ownerImpaired || (atEof && !orderedHealthy)) {
+				// Repeating speculative copies fills a slow receiver's queue and keeps
+				// resetting the send time used to detect a stalled lane.
+				if (ownerImpaired || (atEof && !orderedHealthy && rec.attempts === 1)) {
 					const cooldown = ownerImpaired
 						? rescueCooldownMs
 						: Math.max(1_000, Math.min(3_500, rtt * 4 + ownerDrainMs * 0.8));
@@ -2577,6 +2579,7 @@ export class HostFileSender {
 		highWater: number,
 		lowWater: number
 	): Promise<void> {
+		let nextHealthCheckAt = 0;
 		while (!this.completedFileAckSet.has(fileId) && !this.cancelled) {
 			if (primaryDc.readyState !== 'open') {
 				throw new Error('Primary DataChannel closed while confirming file completion.');
@@ -2585,8 +2588,10 @@ export class HostFileSender {
 			if (this.receiverProgressTimedOut(now)) {
 				throw new Error('Timed out waiting for receiver file confirmation (no progress).');
 			}
-			// Keep lane health & missing-chunk recovery active all the way through EOF!
-			if (!this.paused) this.evaluateLaneHealthAndRecovery(now, fileId, 0, true);
+			if (!this.paused && now >= nextHealthCheckAt) {
+				nextHealthCheckAt = now + 200;
+				this.evaluateLaneHealthAndRecovery(now, fileId, 0, true);
+			}
 			if (!this.paused && this.retryChunks.length > 0) {
 				const retryHw = Math.max(highWater, 256 * 1024);
 				// Prefer healthy bulk lanes first; fall back to L0 ONLY if no bulk lane is healthy & open
@@ -2596,8 +2601,16 @@ export class HostFileSender {
 					true,
 					this.negotiatedPayloadBytes + FRAME_WIRE_OVERHEAD_BYTES
 				);
-				if (retryLane) {
-					await this.drainRetriesOnLane(retryLane, retryHw, Math.floor(retryHw / 2));
+				if (retryLane && await this.drainRetriesOnLane(retryLane, retryHw, Math.floor(retryHw / 2))) continue;
+				if (this.retryChunks.length && !this.completedFileAckSet.has(fileId)) {
+					let waitMs = 50;
+					for (const lane of this.lanes.values()) {
+						if (lane.nextSendAllowedAt > now) {
+							waitMs = Math.min(waitMs, Math.ceil(lane.nextSendAllowedAt - now));
+						}
+					}
+					await this.waitForWake(primaryDc, waitMs);
+					continue;
 				}
 			}
 			if (this.completedFileAckSet.has(fileId) || this.cancelled) break;

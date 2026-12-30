@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { AsyncTransferSession } from '@lib/crypto/cryptoWorkerClient';
 import { DEFAULT_HOST_CTRL_MAX_FRAMES } from './admissionGuards';
-import { encodeReceivedBitmap, HASH_SLICE_BYTES } from './protocolFrames';
+import { CHUNK_PAYLOAD_BYTES, encodeReceivedBitmap, HASH_SLICE_BYTES } from './protocolFrames';
 import { FRAME_CONTROL, FRAME_FILE_CHUNK, FRAME_FILE_COMPLETE, HostFileSender } from './transferEngine';
 
 const pc = { connectionState: 'connected', getStats: async () => new Map() } as unknown as RTCPeerConnection;
@@ -119,6 +119,31 @@ describe('sender delivery watchdog', () => {
 		await feedback(sender, { type: 'file_complete_ack', file_id: 1 });
 		await vi.advanceTimersByTimeAsync(5_000);
 		await check;
+		expect(vi.getTimerCount()).toBe(0);
+	});
+
+	it('resends missing chunks at lane pace while awaiting the file ACK', async () => {
+		const sender = new HostFileSender();
+		const bulk = channel();
+		sender.attachLane(1, pc, bulk as unknown as RTCDataChannel, session);
+		sender['fileIds'].add(1);
+		await feedback(sender, { type: 'manifest_ready' });
+		for (let i = 0; i < 4; i++) {
+			const rec = { ...missingChunk(-1), key: `1:${i}`, chunkIndex: i,
+				bytes: new Uint8Array(CHUNK_PAYLOAD_BYTES), isFinal: i === 3 };
+			sender['outstandingChunks'].set(rec.key, rec);
+			sender['queueRetryChunk'](rec);
+		}
+		const pending = sender['waitForFileCompleteAck'](channel() as unknown as RTCDataChannel, 1, 65536, 32768);
+		await vi.advanceTimersByTimeAsync(10);
+		expect(bulk.send).toHaveBeenCalledOnce();
+		await vi.advanceTimersByTimeAsync(100);
+		expect(bulk.send).toHaveBeenCalledTimes(4);
+		// A busy disk can hold up feedback even when all four copies arrived.
+		await vi.advanceTimersByTimeAsync(2_000);
+		expect(bulk.send).toHaveBeenCalledTimes(4);
+		await feedback(sender, { type: 'file_complete_ack', file_id: 1 });
+		await pending;
 		expect(vi.getTimerCount()).toBe(0);
 	});
 
