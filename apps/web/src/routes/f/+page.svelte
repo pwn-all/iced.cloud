@@ -198,7 +198,7 @@
 	const hostActiveAttempt = new Map<string, number>();
 	const hostPeerQueues = new Map<string, Promise<void>>();
 	const RESUME_TICKET_TTL_MS = 600_000; // A resume ticket lasts 10 minutes from the end of its connection
-	const RECEIVER_RECONNECT_GRACE_MS = 180_000; // 3 minutes without a connection until the partial file is dropped
+	const RECEIVER_RECONNECT_GRACE_MS = RESUME_TICKET_TTL_MS;
 	const hostResumeTickets = new Map<string, { ticket: string; peerId: string; expiresAt: number }>();
 	const hostPeerResumeExpected = new Set<string>();
 	// Receivers that hold a checkpoint this page cannot verify, for example after a reload.
@@ -573,7 +573,7 @@
 	function runReconnectWindow(ms: number) {
 		receiverGraceLeftMs = null;
 		receiverGraceEndsAt = performance.now() + ms;
-		endReconnectAfter(ms, 'Reconnect window expired (3 minutes). Partial data was discarded — please restart the transfer.');
+		endReconnectAfter(ms, 'Reconnect window expired (10 minutes). Partial data was discarded — please restart the transfer.');
 	}
 
 	/** To resume, the host first reads and hashes its copy of the partial file. That is no lost connection. */

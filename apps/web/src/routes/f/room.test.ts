@@ -1424,7 +1424,14 @@ describe('receiver resume', () => {
 		await finish(await connect(await handshake()));
 	});
 
-	it('waits more than three minutes while the host checks a large partial file', async () => {
+	it('resumes after four minutes without a connection', async () => {
+		await interrupted();
+		await vi.advanceTimersByTimeAsync(240_000);
+		expect(text()).toContain('Connection interrupted');
+		await finish(await connectAfter(0));
+	});
+
+	it('waits while the host checks a large partial file', async () => {
 		await interrupted();
 		const dc = await connectAfter(0);
 		expect(text()).toContain('the host is checking');
@@ -1432,9 +1439,9 @@ describe('receiver resume', () => {
 		await finish(dc);
 	});
 
-	it('goes on with the rest of the three minutes when that connection fails too', async () => {
+	it('goes on with the rest of the ten minutes when that connection fails too', async () => {
 		await interrupted();
-		const dc = await connectAfter(100_000);
+		const dc = await connectAfter(520_000);
 		await vi.advanceTimersByTimeAsync(300_000);
 		dc.close();
 		await vi.advanceTimersByTimeAsync(60_000);
@@ -1444,9 +1451,9 @@ describe('receiver resume', () => {
 		expect(alertText()).toContain('Reconnect window expired');
 	});
 
-	it('keeps the rest of the three minutes when the host changes the route during its check', async () => {
+	it('keeps the rest of the ten minutes when the host changes the route during its check', async () => {
 		await interrupted();
-		await connectAfter(100_000);
+		await connectAfter(520_000);
 		await vi.advanceTimersByTimeAsync(300_000);
 		const dc = await connect(lastSocket(), 2);
 		await vi.advanceTimersByTimeAsync(300_000);
