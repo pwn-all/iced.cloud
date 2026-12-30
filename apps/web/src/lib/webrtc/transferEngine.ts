@@ -7,7 +7,7 @@
 // - Streaming `file.stream()`, File System Access API / OPFS disk writes, and verified SHA-256 resume
 
 import type { AsyncSha256Handle, AsyncTransferSession } from '@lib/crypto/cryptoWorkerClient';
-import { DEFAULT_HOST_CTRL_MAX_FRAMES } from './admissionGuards';
+import { type createBoundedSerialQueue, DEFAULT_HOST_CTRL_MAX_FRAMES } from './admissionGuards';
 import { isValidPublicId } from '@lib/crypto/p2pCrypto';
 import { delayedRelayLimit, relayPressure, updateRelayWindow, type RelayWindowState } from './relayWindow';
 import { isRelayOffer, type RelayOffer } from './relayLane';
@@ -353,6 +353,7 @@ interface ActiveLane {
  * - Clean retransmission on healthy lanes if a secondary lane drops
  */
 export class HostFileSender {
+	controlQueue?: ReturnType<typeof createBoundedSerialQueue>;
 	private paused = false;
 	private interruptRead?: (error?: Error) => void;
 	private cancelled = false;
@@ -1691,7 +1692,7 @@ export class HostFileSender {
 		wire: Uint8Array
 	): Promise<void> {
 		const opened = await session.openFrame(wire);
-		if (opened.header.frame_type !== FRAME_CONTROL) return;
+		if (this.cancelled || opened.header.frame_type !== FRAME_CONTROL) return;
 		const msg = JSON.parse(new TextDecoder().decode(opened.plaintext)) as {
 			type?: string;
 			max_chunk_payload_bytes?: number;
@@ -2523,7 +2524,7 @@ export class HostFileSender {
 				else resolve();
 			};
 			const onWake = () => done();
-			const onClose = () => done(new Error('Primary DataChannel closed during transfer.'));
+			const onClose = () => done(this.fileTransitionActive ? undefined : new Error('Primary DataChannel closed during transfer.'));
 			const tmr = unthrottledSetTimeout(() => done(), timeoutMs);
 			this.wakeResolvers.push(onWake);
 			primaryDc.addEventListener('close', onClose);
@@ -2628,6 +2629,8 @@ export class HostFileSender {
 		let nextHealthCheckAt = 0;
 		while (!this.completedFileAckSet.has(fileId) && !this.cancelled) {
 			if (primaryDc.readyState !== 'open') {
+				await this.controlQueue?.drain();
+				if (this.completedFileAckSet.has(fileId) || this.cancelled) return;
 				throw new Error('Primary DataChannel closed while confirming file completion.');
 			}
 			const now = performance.now();
@@ -2679,7 +2682,7 @@ export class HostFileSender {
 					else resolve();
 				};
 				const onAck = () => finish();
-				const onClose = () => finish(new Error('DataChannel closed before file confirmation.'));
+				const onClose = () => finish();
 				const tmr = unthrottledSetTimeout(() => finish(), 200);
 				const list = this.fileAckWaiters.get(fileId) ?? [];
 				list.push(onAck);
@@ -2739,7 +2742,8 @@ export class HostFileSender {
 				}
 			}, 1000);
 
-			const onClose = () => {
+			const onClose = async () => {
+				await this.controlQueue?.drain();
 				if (!this.receivedAck) {
 					finish(undefined, new Error('DataChannel closed before receiver confirmed file receipt.'));
 				}

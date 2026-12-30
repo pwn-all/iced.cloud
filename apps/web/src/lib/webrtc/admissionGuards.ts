@@ -10,6 +10,8 @@
  * - `createBoundedSerialQueue`: bounds queued frames & bytes for serialized host control handlers.
  */
 
+import { unthrottledClearTimeout, unthrottledSetTimeout } from './unthrottledTimer';
+
 export const MAX_HOST_PAKE_ATTEMPTS = 12;
 export const DEFAULT_DC_MAX_FRAME_BYTES = 256 * 1024;
 export const DEFAULT_DC_STAGING_MAX_BYTES = 2 * 1024 * 1024;
@@ -234,7 +236,7 @@ export function createBoundedSerialQueue(
 		maxQueuedFrames?: number;
 		onError: (err: Error) => void;
 	}
-): (bytes: Uint8Array) => void {
+) {
 	const maxFrameBytes = options.maxFrameBytes ?? DEFAULT_DC_MAX_FRAME_BYTES;
 	const maxQueuedBytes = options.maxQueuedBytes ?? DEFAULT_HOST_CTRL_MAX_BYTES;
 	const maxQueuedFrames = options.maxQueuedFrames ?? DEFAULT_HOST_CTRL_MAX_FRAMES;
@@ -252,8 +254,9 @@ export function createBoundedSerialQueue(
 		options.onError(err instanceof Error ? err : new Error(String(err)));
 	};
 
-	return (bytes: Uint8Array) => {
-		if (failed) return;
+	let draining: Promise<void> | undefined;
+	const enqueue = (bytes: Uint8Array) => {
+		if (failed || draining) return;
 		const size = bytes.byteLength;
 		if (size > maxFrameBytes) {
 			fail(new Error(`Control frame (${size} B) exceeds maximum (${maxFrameBytes} B).`));
@@ -283,4 +286,14 @@ export function createBoundedSerialQueue(
 			}
 		});
 	};
+
+	// Close and the completion waiters share one deadline even if a worker hangs.
+	const drain = () => draining ??= new Promise<void>((resolve) => {
+		const timer = unthrottledSetTimeout(resolve, 2_000);
+		void tail.then(() => {
+			unthrottledClearTimeout(timer);
+			resolve();
+		});
+	});
+	return Object.assign(enqueue, { drain, pending: () => queuedFrames > 0 });
 }

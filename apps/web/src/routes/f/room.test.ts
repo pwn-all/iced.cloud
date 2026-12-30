@@ -688,6 +688,18 @@ describe('host connection to the server', () => {
 		expect(FakeSocket.all).toEqual([]);
 	});
 
+	it('counts both completion ACKs queued just before the receiver closes', async () => {
+		const { dc } = await sending();
+		const queued = dc.receive(
+			control({ type: 'file_complete_ack', file_id: 1 }),
+			control({ type: 'transfer_complete_ack', files: 1, bytes: 4 })
+		);
+		await Promise.resolve();
+		dc.close();
+		await queued;
+		expect(text()).toContain('100.0%');
+	});
+
 	it('lets a running transfer finish when the room ends', async () => {
 		const { ws, dc } = await sending();
 		await ws.receive({ type: 'room_closed', reason: 'Room expired.' });

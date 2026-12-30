@@ -1073,7 +1073,8 @@
 
 	function hostTransferRunning(peerId: string): boolean {
 		const state = peers.find((p) => p.peerId === peerId)?.telemetry?.state;
-		return hostDcs.get(peerId)?.readyState === 'open' && state !== 'completed' && state !== 'cancelled';
+		return state !== 'completed' && state !== 'cancelled' &&
+			(hostDcs.get(peerId)?.readyState === 'open' || !!hostSenders.get(peerId)?.controlQueue?.pending());
 	}
 
 	async function handleHostServerSignal(msg: Record<string, unknown>) {
@@ -1929,7 +1930,8 @@
 					initialRttMs: path.rttMs, isAndroid: androidPair, isIos: iosPair, totalBytes
 				}).initialLanes);
 			};
-			const loseControlPath = () => {
+			const loseControlPath = async () => {
+				await enqueueHostCtrl.drain();
 				if (hostPcs.get(peerId) !== pc || hostActiveAttempt.get(peerId) !== attemptId) return;
 				// Stop the scaler and in-flight lane setup even if SCTP never
 				// fires close. Keep the resume ticket for a fresh handshake.
@@ -1995,6 +1997,7 @@
 				},
 				{ onError: abortHostCtrl }
 			);
+			sender.controlQueue = enqueueHostCtrl;
 			const dispatchHostCtrl = createOrderedDcMessageQueue(
 				(bytes) => {
 					if (hostPcs.get(peerId) !== pc) return;
@@ -2244,7 +2247,7 @@
 					if (hostDcs.get(peerId) === dc) {
 						errorMsg =
 							err instanceof Error ? err.message : 'Transfer interrupted — awaiting peer reconnect.';
-						loseControlPath();
+						await loseControlPath();
 					}
 				} finally {
 					// The relay ends the idle pair, and a finished receiver ignores that.
