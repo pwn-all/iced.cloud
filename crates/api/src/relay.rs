@@ -136,7 +136,17 @@ struct Registry {
     waiting: usize,
     pairs_per_room: HashMap<String, RoomPairs>,
     /// Dropping the sender ends the pair that was made with this ticket.
-    by_ticket: HashMap<[u8; 32], (u64, watch::Sender<()>)>,
+    by_ticket: HashMap<[u8; 32], (u64, watch::Sender<AtomicBool>)>,
+}
+
+impl Registry {
+    fn start_pair(&mut self, max_pairs: usize) {
+        self.running += 1;
+        if self.running == max_pairs {
+            self.by_ticket
+                .retain(|_, (_, running)| running.borrow().load(Ordering::Relaxed));
+        }
+    }
 }
 
 static REGISTRY: LazyLock<Mutex<Registry>> = LazyLock::new(|| Mutex::new(Registry::default()));
@@ -178,24 +188,23 @@ struct PairGuard {
     key: [u8; 32],
     room: RelayRoom,
     closed: watch::Receiver<()>,
-    /// One side has dialled again.
-    replaced: watch::Receiver<()>,
-    running: AtomicBool,
+    /// Holds the running flag until a redial or a full relay ends the pair.
+    replaced: watch::Receiver<AtomicBool>,
 }
 
 impl PairGuard {
     /// The first files turn a waiting pair into a running one, if there is room.
     fn run(&self, max_pairs: usize) -> bool {
         let mut reg = registry();
-        if self.running.load(Ordering::Relaxed) {
+        if self.replaced.borrow().load(Ordering::Relaxed) {
             return true;
         }
-        if reg.running >= max_pairs {
+        if reg.running >= max_pairs || self.replaced.has_changed().is_err() {
             return false;
         }
-        reg.running += 1;
         reg.waiting -= 1;
-        self.running.store(true, Ordering::Relaxed);
+        self.replaced.borrow().store(true, Ordering::Relaxed);
+        reg.start_pair(max_pairs);
         true
     }
 
@@ -220,7 +229,7 @@ impl PairGuard {
 impl Drop for PairGuard {
     fn drop(&mut self) {
         let mut reg = registry();
-        if *self.running.get_mut() {
+        if self.replaced.borrow().load(Ordering::Relaxed) {
             reg.running -= 1;
         } else {
             reg.waiting -= 1;
@@ -502,13 +511,13 @@ fn join(
         if 4 * reg.running + reg.waiting >= free || in_room >= RELAY_MAX_PAIRS_PER_ROOM {
             return refuse(other.tx, "relay_busy");
         }
+        let (replace, replaced) = watch::channel(AtomicBool::new(!room.early));
+        reg.by_ticket.insert(key, (other.id, replace));
         if room.early {
             reg.waiting += 1;
         } else {
-            reg.running += 1;
+            reg.start_pair(max_pairs);
         }
-        let (replace, replaced) = watch::channel(());
-        reg.by_ticket.insert(key, (other.id, replace));
         let pairs = reg
             .pairs_per_room
             .entry(room.uid.clone())
@@ -521,7 +530,6 @@ fn join(
         let guard = PairGuard {
             id: other.id,
             key,
-            running: AtomicBool::new(!room.early),
             room,
             closed,
             replaced,
@@ -598,6 +606,9 @@ async fn pipe(
     max_pairs: usize,
     metrics: &AppMetrics,
 ) {
+    if pair.replaced.has_changed().is_err() {
+        return;
+    }
     let mut open = metrics.open_relay_pair();
     let paired = paired_message(
         host.n.max(peer.n),
@@ -890,9 +901,23 @@ mod tests {
         assert!(waiting[0].run(max_pairs), "only once");
         assert!(!waiting[1].run(max_pairs));
         assert!(pair(135, false).is_none());
+        assert!(waiting[0].replaced.has_changed().is_ok());
+        assert!(running.replaced.has_changed().is_ok());
+        for pair in &waiting[1..] {
+            assert!(pair.replaced.has_changed().is_err());
+        }
         waiting.remove(0);
-        assert!(waiting[0].run(max_pairs));
+        assert!(!waiting[0].run(max_pairs), "already evicted");
         drop((waiting, running));
+
+        let waiting = pair(135, true).unwrap();
+        let first = pair(136, false).unwrap();
+        assert!(waiting.replaced.has_changed().is_ok());
+        let last = pair(137, false).unwrap();
+        assert!(waiting.replaced.has_changed().is_err());
+        assert!(first.replaced.has_changed().is_ok());
+        assert!(last.replaced.has_changed().is_ok());
+        drop((waiting, first, last));
         let left = registry();
         assert_eq!((left.running, left.waiting), (0, 0));
     }
