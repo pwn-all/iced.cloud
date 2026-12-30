@@ -1177,8 +1177,16 @@ deploy_binary() {
   configure_local_services
   mkdir -p "${INSTALL_DIR}/bin" "${INSTALL_DIR}/web"
   install -m 0755 "${NEW_RELEASE}/bin/iced-api" "${INSTALL_DIR}/bin/iced-api"
-  rm -rf "${INSTALL_DIR}/web/build" "${INSTALL_DIR}/web/node_modules"
-  cp -a "${NEW_RELEASE}/web/." "${INSTALL_DIR}/web/"
+  # Keep the backup outside .new-release so the EXIT trap cannot erase it on failure.
+  local old_web
+  old_web="$(mktemp -d "${INSTALL_DIR}/.old-web.XXXXXX")"
+  mv -T "${INSTALL_DIR}/web" "${old_web}"
+  if ! mv -T "${NEW_RELEASE}/web" "${INSTALL_DIR}/web"; then
+    mv -T "${old_web}" "${INSTALL_DIR}/web"
+    err "Could not install the staged web release."
+  fi
+  find "${old_web}" -mindepth 1 -maxdepth 1 ! -name build ! -name node_modules ! -name package.json \
+    -exec mv -t "${INSTALL_DIR}/web" -- {} +
   ok "Installed ${INSTALLED} (${SOURCE}) into ${INSTALL_DIR}/bin/iced-api and ${INSTALL_DIR}/web"
 
   local api_cpu_quota_pct
@@ -1256,6 +1264,7 @@ UNIT
   systemctl daemon-reload
   systemctl enable --now iced-api.service iced-web.service caddy.service
   systemctl restart iced-api.service iced-web.service caddy.service
+  rm -rf "${old_web}"
   ok "Started hardened systemd units (iced-api, iced-web, caddy) with adaptive profile '${DETECTED_PROFILE}'"
 }
 

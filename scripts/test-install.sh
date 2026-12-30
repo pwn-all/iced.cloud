@@ -361,7 +361,15 @@ check "it reports success" says "is LIVE"
 for unit in iced-api iced-web; do
   check "${unit} does not run as root" grep -qx "DynamicUser=yes" "/etc/systemd/system/${unit}.service"
 done
+touch "${APP}/web/.local" "${APP}/web/build/stale"
+stub tar '
+/bin/tar "$@" || exit 1
+if [[ "${!#}" == */.new-release/web ]]; then stat -c %i "${!#}/build" > /tmp/staged-inode; fi'
 check "a native install stays native" run --profile small
+check "the staged web tree moves into place without copying or losing local files" eval '
+  [[ "$(stat -c %i "${APP}/web/build")" == "$(cat /tmp/staged-inode)" &&
+     -f "${APP}/web/.local" && ! -e "${APP}/web/build/stale" ]]'
+rm "${STUBS}/tar"
 check "its database address stays local" grep -q "@127.0.0.1:5432/" "${APP}/.env"
 check "an unchanged store keeps running" eval '! called "restart redis-server"'
 NO_RELEASE=1 check "a missing download is an error" fails
