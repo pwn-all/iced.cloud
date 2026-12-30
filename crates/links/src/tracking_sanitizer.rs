@@ -376,4 +376,43 @@ mod tests {
             assert_eq!(removed(url), names, "{url}");
         }
     }
+
+    #[test]
+    fn appended_attribution_preserves_existing_encoding_and_enforces_field_limits() {
+        let custom = [(" Campaign_1 ".into(), " page.v2 ".into())];
+        for (raw, expected) in [
+            (
+                "https://example.org/#top",
+                "https://example.org/?Campaign_1=page.v2#top",
+            ),
+            (
+                "https://example.org/?a=%20&b=+",
+                "https://example.org/?a=%20&b=+&Campaign_1=page.v2",
+            ),
+        ] {
+            let url = Url::parse(raw).unwrap();
+            let result = sanitize_tracking_parameters(&url, true, &custom).unwrap();
+            assert_eq!(result.cleaned_url.as_str(), expected);
+        }
+        let url = Url::parse("https://example.org/").unwrap();
+        let boundary = [("x".repeat(32), "y".repeat(64))];
+        let result = sanitize_tracking_parameters(&url, true, &boundary).unwrap();
+        assert_eq!(
+            result.cleaned_url.query().unwrap(),
+            format!("{}={}", "x".repeat(32), "y".repeat(64))
+        );
+        for pair in [
+            ("x".repeat(33), "y".into()),
+            ("x".into(), "y".repeat(65)),
+            ("x".into(), "a&b".into()),
+            (" ".into(), "v".into()),
+        ] {
+            assert_eq!(
+                sanitize_tracking_parameters(&url, true, &[pair])
+                    .unwrap_err()
+                    .code,
+                ErrorCode::BadRequest
+            );
+        }
+    }
 }

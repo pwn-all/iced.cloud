@@ -678,4 +678,64 @@ mod tests {
         let public_v6: IpAddr = "2606:2800:220:1:248:1893:25c8:1946".parse().unwrap();
         assert!(is_public_ip(public_v6));
     }
+
+    #[test]
+    fn rejects_internal_and_ambiguous_authorities_and_limits_the_input_length() {
+        let base = "https://files.example/";
+        let max = format!("{base}{}", "a".repeat(2048 - base.len()));
+        assert_eq!(
+            validate_destination_url(&max, "iced.cloud")
+                .unwrap()
+                .url
+                .as_str(),
+            max
+        );
+        for raw in [
+            " ",
+            "https://[",
+            "https://host/",
+            "http://localhost./",
+            "https://printer.local/",
+            "https://service.internal/",
+            "https://home.arpa/",
+            r"https://site.example\@other.example/",
+            &(max + "x"),
+        ] {
+            assert_eq!(
+                validate_destination_url(raw, "iced.cloud")
+                    .unwrap_err()
+                    .code,
+                ErrorCode::InvalidUrl,
+                "{raw}"
+            );
+        }
+        assert_eq!(
+            validate_destination_url("https://gοogle.example/", "iced.cloud")
+                .unwrap_err()
+                .code,
+            ErrorCode::UnsafeDestination
+        );
+        let greek = validate_destination_url("https://δοκιμή.example/", "iced.cloud").unwrap();
+        assert!(greek.warnings.iter().any(|w| w.contains("Punycode")));
+    }
+
+    #[tokio::test]
+    async fn literal_addresses_are_rejected_before_public_dns_resolution() {
+        for raw in ["https://93.184.215.14/", "https://[::1]/"] {
+            let url = Url::parse(raw).unwrap();
+            assert_eq!(
+                verify_dns_resolves_public(&url).await.unwrap_err().code,
+                ErrorCode::InvalidUrl
+            );
+        }
+        for ip in [
+            "64:ff9b::1",
+            "64:ff9b:1::1",
+            "::ffff:10.1.2.3",
+            "::127.0.0.1",
+        ] {
+            assert!(!is_public_ip(ip.parse().unwrap()), "{ip}");
+        }
+        assert!(is_public_ip("8.8.8.8".parse().unwrap()));
+    }
 }

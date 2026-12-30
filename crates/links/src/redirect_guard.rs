@@ -282,6 +282,12 @@ mod tests {
                     let head = match path.strip_prefix("/r/").and_then(|n| n.parse::<u32>().ok()) {
                         Some(n) if n > 0 => format!("302 Found\r\nLocation: /r/{}", n - 1),
                         Some(_) => "200 OK".into(),
+                        None if path == "/private" => "307 Temporary Redirect\r\nLocation: https://files.example/get?token=hidden".into(),
+                        None if path == "/malformed" => "302 Found\r\nLocation: http://[".into(),
+                        None if path == "/unsafe" => "302 Found\r\nLocation: file:///tmp/a".into(),
+                        None if path == "/missing" => "302 Found".into(),
+                        None if path == "/fallback" && request.starts_with("HEAD") => "501 Not Implemented".into(),
+                        None if path == "/fallback" && request.starts_with("GET") && request.to_ascii_lowercase().contains("\r\nrange: bytes=0-0\r\n") => "206 Partial Content\r\nContent-Type: application/x-msdownload".into(),
                         None if path == "/self" => "302 Found\r\nLocation: /self".into(),
                         None if path == "/start" => "302 Found\r\nLocation: /page".into(),
                         None if path == "/page" => "302 Found\r\nLocation: /check".into(),
@@ -442,5 +448,44 @@ mod tests {
             HeaderValue::from_static(r#"inline; filename="report.pdf""#),
         );
         assert!(check_response_headers_for_malware(&ok).is_ok());
+    }
+
+    #[tokio::test]
+    async fn redirects_revalidate_locations_and_stop_before_probing_sensitive_targets() {
+        let addr = redirect_server().await;
+        for path in ["/private", "/malformed", "/unsafe", "/missing", "/fallback"] {
+            let url = Url::parse(&format!("http://hop.example{path}")).unwrap();
+            let result =
+                follow_redirects(&url, "iced.cloud", 3, Duration::from_secs(3), |requested| {
+                    assert_eq!(requested, url, "no second lookup for {path}");
+                    async move { Ok(vec![addr]) }
+                })
+                .await;
+            match path {
+                "/private" => {
+                    let result = result.unwrap();
+                    assert!(result.crossed_host);
+                    assert_eq!(result.hop_count, 1);
+                    assert_eq!(
+                        result.destinations[0].as_str(),
+                        "https://files.example/get?token=hidden"
+                    );
+                }
+                "/missing" => assert_eq!(result.unwrap().destinations, [url]),
+                _ => assert_eq!(
+                    result.unwrap_err().code,
+                    ErrorCode::UnsafeDestination,
+                    "{path}"
+                ),
+            }
+        }
+        let invalid = Url::parse("file:///tmp/no-host").unwrap();
+        assert_eq!(
+            inspect_redirect_chain(&invalid, "iced.cloud", 1)
+                .await
+                .unwrap_err()
+                .code,
+            ErrorCode::UnsafeDestination
+        );
     }
 }
