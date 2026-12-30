@@ -330,7 +330,7 @@ interface ActiveLane {
 	/** Wire bytes sent on this lane and, per frame, where it ends (for receiver receipts). */
 	txBytes?: number;
 	rxBytes?: number;
-	rxQueue?: Array<{ end: number; stamp: DirectSendStamp; bytes: number; first: boolean }>;
+	rxQueue?: Map<number, OutstandingChunkRecord>;
 	/** Smoothed share of health checks with a full browser queue (SCTP window-limited). */
 	backlogEwma?: number;
 	crippledSince?: number;
@@ -460,8 +460,6 @@ export class HostFileSender {
 	private pingSent = new Map<number, number>();
 	private pingTimer: UnthrottledTimerHandle | null = null;
 	private rttChannel: RTCDataChannel | null = null;
-	/** The receiver reports raw deliveries; authenticated feedback no longer drives the controller. */
-	private fastReceipts = false;
 	private directRecycles = 0;
 
 	private wakeAll(): void {
@@ -568,17 +566,12 @@ export class HostFileSender {
 	}
 
 	private directInflightBytes(): number {
-		if (this.fastReceipts) {
-			// Sent but not yet seen by the receiver, from the receipt path. The
-			// authenticated path lags by the receiver's crypto and feedback.
-			let bytes = 0;
-			for (const l of this.lanes.values()) {
-				if (l.closed || l.health === 'quarantined' || !this.isDirectCcLane(l) || !l.rxQueue?.length) continue;
-				for (const f of l.rxQueue) bytes += f.bytes;
-			}
-			return bytes;
+		let bytes = 0;
+		for (const l of this.lanes.values()) {
+			if (l.closed || l.health === 'quarantined' || !this.isDirectCcLane(l) || !l.rxQueue?.size) continue;
+			for (const rec of l.rxQueue.values()) bytes += rec.bytes.byteLength;
 		}
-		return this.directOutstandingFrames() * this.negotiatedPayloadBytes;
+		return bytes;
 	}
 
 	/** Unconfirmed data that has left the browser queue. */
@@ -672,10 +665,13 @@ export class HostFileSender {
 		lane.dc.send(wire as unknown as ArrayBufferView<ArrayBuffer>);
 		lane.txBytes = (lane.txBytes ?? 0) + wire.byteLength;
 		if (rec) rec.wireEnd = lane.txBytes;
-		if (rec?.stamp) {
-			(lane.rxQueue ??= []).push({ end: lane.txBytes, stamp: rec.stamp, bytes: rec.bytes.byteLength, first: rec.attempts === 1 });
-			if (lane.rxQueue.length > 4096) lane.rxQueue.shift();
-		}
+		if (rec?.stamp) (lane.rxQueue ??= new Map()).set(lane.txBytes, rec);
+	}
+
+	// Either the optional receipt or authenticated feedback can arrive first.
+	private removePendingDelivery(rec: OutstandingChunkRecord): boolean {
+		return rec.wireEnd !== undefined &&
+			this.lanes.get(rec.lastLaneId)?.rxQueue?.delete(rec.wireEnd) === true;
 	}
 
 	// Receiver receipts: cumulative wire bytes per lane, before decryption.
@@ -688,15 +684,15 @@ export class HostFileSender {
 			// A count above what this incarnation sent belongs to an older one.
 			if (!lane || lane.closed || total > (lane.txBytes ?? 0)) continue;
 			lane.rxBytes = Math.max(lane.rxBytes ?? 0, total);
-			const q = lane.rxQueue ?? [];
-			while (q.length && q[0].end <= total) {
-				const f = q.shift()!;
-				this.directCc.onDelivered(f.stamp, f.bytes, now, f.first);
+			if (!lane.rxQueue) continue;
+			for (const [end, rec] of lane.rxQueue) {
+				if (end > total) break;
+				lane.rxQueue.delete(end);
+				this.directCc.onDelivered(rec.stamp!, rec.bytes.byteLength, now, rec.attempts === 1);
 				any = true;
 			}
 		}
 		if (!any) return;
-		this.fastReceipts = true;
 		this.directCc.onAckBatchEnd(now, this.directNetInflightBytes());
 		this.syncDirectLanes();
 	}
@@ -1850,7 +1846,7 @@ export class HostFileSender {
 					const confirmedSack =
 						sackBytes !== null && isBitmapBitSet(sackBytes, rec.chunkIndex - sackBase);
 					if (confirmedContig || confirmedSack) {
-						if (rec.stamp && !this.fastReceipts) {
+						if (rec.stamp && this.removePendingDelivery(rec)) {
 							this.directCc.onDelivered(rec.stamp, rec.bytes.byteLength, now, rec.attempts === 1);
 							directAcked = true;
 						}
@@ -1884,6 +1880,7 @@ export class HostFileSender {
 			this.lastContiguousAt = now;
 			for (const [k, rec] of this.outstandingChunks.entries()) {
 				if (rec.fileId === msg.file_id) {
+					this.removePendingDelivery(rec);
 					this.outstandingChunks.delete(k);
 					this.retryKeys.delete(k);
 				}
@@ -2604,6 +2601,7 @@ export class HostFileSender {
 			const existing = this.outstandingChunks.get(key);
 			if (existing) {
 				existing.lastSentAt = now;
+				this.removePendingDelivery(existing);
 				this.outstandingChunks.move(existing, targetLane.laneId);
 				existing.attempts += 1;
 				existing.stamp = this.isDirectCcLane(targetLane)

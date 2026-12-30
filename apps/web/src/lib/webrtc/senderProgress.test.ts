@@ -200,6 +200,39 @@ describe('sender delivery watchdog', () => {
 		await check;
 	});
 
+	it('counts direct delivery once when receipts go silent and the probe channel closes', async () => {
+		const sender = new HostFileSender();
+		const probe = channel();
+		sender.attachLane(1, pc, channel() as unknown as RTCDataChannel, session);
+		sender['directCcEnabled'] = true;
+		sender['currentCachedConn'].connectionType = 'Direct P2P';
+		sender['startRttPings'](probe as unknown as RTCDataChannel);
+		const lane = sender['lanes'].get(1)!;
+		const delivered = vi.spyOn(sender['directCc'], 'onDelivered');
+		const send = (i: number) => {
+			const rec = { ...missingChunk(1), key: '1:' + i, chunkIndex: i, stamp: sender['directCc'].onSend(performance.now(), 0) };
+			sender['outstandingChunks'].set(rec.key, rec);
+			sender['laneSend'](lane, rec.bytes, rec);
+		};
+		const confirm = (n: number) => feedback(sender, {
+			type: 'progress', current_file_id: 1, contiguous_chunk_index: n, authenticated_total: n
+		});
+		send(0);
+		sender['onRxReceipt'](new Map([[1, 1]]));
+		send(1);
+		await vi.advanceTimersByTimeAsync(2000);
+		await confirm(2);
+		expect(sender['directInflightBytes']()).toBe(0);
+		sender['onRxReceipt'](new Map([[1, 2]]));
+		send(2);
+		probe.readyState = 'closed';
+		probe.dispatchEvent(new Event('close'));
+		await confirm(3);
+		expect(sender['directInflightBytes']()).toBe(0);
+		expect(delivered).toHaveBeenCalledTimes(3);
+		sender['stopRttPings']();
+	});
+
 	it('gives an idle direct lane a full stall interval from its oldest unarrived frame', async () => {
 		const sender = new HostFileSender();
 		for (const id of [1, 2]) sender.attachLane(id, pc, channel() as unknown as RTCDataChannel, session);
