@@ -844,6 +844,244 @@ describe('host choosing the relay', () => {
 	});
 });
 
+async function expectReleased() {
+	const count = FakeSocket.relays.length;
+	await vi.advanceTimersByTimeAsync(15000);
+	expect(FakeSocket.relays).toHaveLength(count);
+	expect(FakeSocket.relays.every((l) => l.readyState === FakeSocket.CLOSED)).toBe(true);
+}
+
+describe('sending over the relay', () => {
+	async function sendingStream() {
+		const host = await relayHost(3);
+		await click('Send files');
+		return { ...host, ticket: host.lane.controls[0].ticket };
+	}
+
+	const proof = (ticket: unknown) => ({ type: 'crypto_resume_proof', from_peer_id: 'p2', proof: ticket + '/session' });
+
+	it('pauses and resumes the stream', async () => {
+		const { lane } = await sendingStream();
+		await click('Pause');
+		expect(lane.controls.at(-1)).toEqual({ type: 'keepalive', next: 20000 });
+		await click('Resume');
+		expect(button('Pause')).toBeDefined();
+	});
+
+	it.each(['complete', 'receiver cancel', 'host cancel'])('releases the places and revokes the ticket on %s', async (end) => {
+		const { ws, lane, ticket } = await sendingStream();
+		if (end === 'complete') {
+			const at = lane.data[0].bytes.length;
+			await overRelay(lane, { type: 'ack', at, win: at + 1024, rx: 1, saved: 1 });
+			expect(text()).toContain('Files 1/1');
+		} else if (end === 'receiver cancel') {
+			await overRelay(lane, { type: 'cancel' });
+			expect(text()).toContain('The receiver cancelled');
+		} else {
+			await click('Cancel & Disconnect');
+			expect(ws.types()).toContain('host_reject_peer');
+		}
+		if (end !== 'receiver cancel') expect(lane.controls.at(-1)).toEqual({ type: 'cancel' });
+		await expectReleased();
+		await authenticate(ws, 'p2');
+		await ws.receive(proof(ticket));
+		expect(text()).toContain('cannot verify');
+		expect(ws.types().filter((t) => t === 'host_approve_peer')).toHaveLength(1);
+	});
+
+	it('repeats an unconfirmed approval without starting another stream', async () => {
+		const { ws, lane } = await relayHost();
+		ws.confirmApprovals = false;
+		await click('Send files');
+		await vi.advanceTimersByTimeAsync(10000);
+		expect(ws.types().filter((t) => t === 'host_approve_peer')).toHaveLength(2);
+		expect(ws.types()).not.toContain('rtc_offer');
+		expect(lane.controls.filter((c) => c.type === 'ticket')).toHaveLength(1);
+	});
+
+	it('shows a sustained outage, clears it on recovery and ends after ten minutes offline', async () => {
+		const { lanes } = await sendingStream();
+		for (const l of lanes) l.close();
+		await vi.advanceTimersByTimeAsync(3000);
+		expect(text()).not.toContain('Connection lost');
+		await vi.advanceTimersByTimeAsync(2000);
+		expect(text()).toContain('Connection lost');
+		const back = await pair(lanes.find((l) => !l.readyState)!);
+		await vi.advanceTimersByTimeAsync(1000);
+		expect(text()).not.toContain('Connection lost');
+		expect(back.data[0].at).toBe(0);
+		back.close();
+		await vi.advanceTimersByTimeAsync(599000);
+		expect(button('Pause')).toBeDefined();
+		await vi.advanceTimersByTimeAsync(4000);
+		expect(text()).toContain('did not come back in time');
+		await expectReleased();
+	});
+
+	it.each([true, false])('waits for the position only with a verified proof, verified %s', async (valid) => {
+		const { ws, lanes, ticket } = await sendingStream();
+		await authenticate(ws, 'p2');
+		const lane = await pair(lanes[3]);
+		await ws.receive(proof(valid ? ticket : 'unknown'));
+		if (valid) {
+			expect(ws.last('host_approve_peer')).toMatchObject({ peer_id: 'p2' });
+			expect(lane.data).toHaveLength(0);
+			await overRelay(lane, { type: 'ack', at: 512, win: 4096, rx: 0, saved: 0 });
+			expect(lane.data[0].at).toBe(512);
+		} else {
+			expect(ws.last('host_approve_peer')).toMatchObject({ peer_id: 'p1' });
+			await overRelay(lane, { type: 'ack', at: 512, win: 4096, rx: 0, saved: 0 });
+			await click('Send files');
+			expect(lane.data[0].at).toBe(0);
+		}
+	});
+
+	it('sends a rotation over every lane and uses the new ID for replacements', async () => {
+		const { lanes, ticket } = await sendingStream();
+		const room_id = 'hijkmnp';
+		fetchMock.mockResolvedValue(json({ new_room_id: room_id, new_share_url: 'https://one.example/f#hijkmnp' }));
+		await click(/^ ?Rotate/);
+		for (const l of lanes) expect(l.controls.at(-1)).toEqual({ type: 'ticket', ticket, room_id });
+		lanes[1].close();
+		await vi.advanceTimersByTimeAsync(300);
+		await pair(lanes[3]);
+		expect(lanes[3].sent[0]).toMatchObject({ room_id, early: false });
+		expect(lanes[3].controls[0]).toEqual({ type: 'ticket', ticket, room_id });
+	});
+
+	it.each(['reject', 'leave', 'room closed'])('gives back waiting lanes on %s', async (end) => {
+		const { ws } = await relayHost();
+		if (end === 'reject') await click('Reject');
+		else if (end === 'leave') await leaveRoom();
+		else await ws.receive({ type: 'room_closed' });
+		await expectReleased();
+	});
+});
+
+describe('receiving over the relay', () => {
+	const bytes = streamBytes();
+	const first = streamFrame(0, bytes.slice(0, 512));
+	const rest = streamFrame(512, bytes.slice(512));
+	const ticket = { type: 'ticket', ticket: TICKET, room_id: 'hijkmnp' };
+	const approved = { type: 'peer_approved', peer_id: 'me' };
+	const offer = { type: 'rtc_offer', lane_id: 0, attempt_id: 1, stage: 'auto', sdp: 'v=0' };
+
+	async function receivingStream() {
+		const r = await relayReceiver();
+		await overRelay(r.lane, ticket, first);
+		expect(text()).toContain('a.bin');
+		return r;
+	}
+
+	it('accepts files before approval without an offer and ignores late signaling', async () => {
+		const { ws, lane } = await receivingStream();
+		expect(lane.controls.at(-1)).toMatchObject({ type: 'ack', at: 512 });
+		await ws.receive(approved, offer);
+		expect(ws.types()).not.toContain('rtc_answer');
+		expect(text()).toContain('a.bin');
+		await overRelay(lane, rest);
+		expect(text()).toContain('Files 1/1');
+		await vi.advanceTimersByTimeAsync(61000);
+		expect(text()).toContain('Files 1/1');
+	});
+
+	it('releases the lanes with the first direct frame and keeps saving', async () => {
+		const { ws, lane } = await relayReceiver();
+		const dc = await connect(ws, 1, false);
+		expect(lane.readyState).toBe(1);
+		await dc.receive(manifestFrame(), chunkFrame(0));
+		await expectReleased();
+		await dc.receive(chunkFrame(1, true), encodeFrame(FRAME_FILE_COMPLETE, new Uint8Array(), 1));
+		expect(dc.log()).toContain('transfer_complete_ack');
+	});
+
+	it.each([true, false])('redials silent sockets with increasing patience, hidden phone %s', async (hidden) => {
+		const { lane } = await receivingStream();
+		if (hidden) {
+			vi.spyOn(navigator, 'userAgent', 'get').mockReturnValue('Android');
+			vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('hidden');
+		}
+		await vi.advanceTimersByTimeAsync(4000);
+		expect(lane.readyState).toBe(1);
+		await vi.advanceTimersByTimeAsync(1000);
+		expect(lane.readyState).toBe(3);
+		const next = await pair(FakeSocket.relays[3]);
+		await vi.advanceTimersByTimeAsync(8000);
+		expect(next.readyState).toBe(1);
+		await vi.advanceTimersByTimeAsync(1000);
+		expect(next.readyState).toBe(3);
+	});
+
+	it('warns during an outage and ends after ten minutes without a lane', async () => {
+		const { lane } = await receivingStream();
+		lane.close();
+		await vi.advanceTimersByTimeAsync(3000);
+		expect(text()).toContain('Connection interrupted');
+		await vi.advanceTimersByTimeAsync(596000);
+		expect(atForm()).toBe(false);
+		await vi.advanceTimersByTimeAsync(4000);
+		expect(alertText()).toContain('ten minutes');
+		await expectReleased();
+	});
+
+	it('rejoins with the delivered ticket when only the server answers and saves the rest', async () => {
+		const { lane } = await receivingStream();
+		lane.close();
+		for (let i = 0; i < 2; i++) {
+			await vi.advanceTimersByTimeAsync(1000);
+			const attempts = FakeSocket.relays.filter((l) => l.readyState === 0);
+			for (const attempt of attempts) attempt.open();
+			const next = attempts.find((l) => l.sent[0].ticket === lane.sent[0].ticket)!;
+			await vi.advanceTimersByTimeAsync(12000);
+			await next.receive({ error: 'pair_timeout' });
+		}
+		await vi.advanceTimersByTimeAsync(1001);
+		expect(FakeSocket.all).toHaveLength(2);
+		expect(fetchMock.mock.calls.at(-1)![1]?.body).toContain('hijkmnp');
+		const ws = await handshake();
+		expect(ws.last('crypto_resume_proof')?.proof).toMatch(new RegExp('^' + TICKET + '/'));
+		const next = await pair(FakeSocket.relays.at(-1)!);
+		expect(next.controls[0]).toMatchObject({ at: 512 });
+		await overRelay(next, { type: 'keepalive', next: 2000 }, rest);
+		expect(text()).toContain('Files 1/1');
+	});
+
+	it.each(['reject', 'cancel', 'room closed', 'leave', 'error'])('releases lanes on %s', async (end) => {
+		const { lane, ws } = await receivingStream();
+		if (end === 'reject') {
+			await ws.receive({ type: 'peer_rejected' });
+			expect(text()).toContain('declined by the Host');
+		} else if (end === 'cancel') {
+			await overRelay(lane, { type: 'cancel' });
+			expect(alertText()).toContain('The host cancelled');
+		} else if (end === 'leave') await leaveRoom();
+		else if (end === 'error') {
+			await overRelay(lane, streamFrame(bytes.length, Uint8Array.of(1)));
+			expect(alertText()).toContain('past stream end');
+		} else {
+			await ws.receive({ type: 'room_closed', reason: 'Room expired' });
+			expect(lane.readyState).toBe(1);
+			lane.close();
+			await vi.advanceTimersByTimeAsync(1000);
+			expect(text()).toContain('Room expired');
+		}
+		await expectReleased();
+	});
+
+	it.each([true, false])('keeps completed lanes until goodbye or thirty seconds, goodbye %s', async (bye) => {
+		const { lane } = await receivingStream();
+		await overRelay(lane, rest);
+		expect(lane.controls.at(-1)).toMatchObject({ at: bytes.length, saved: 1 });
+		await vi.advanceTimersByTimeAsync(bye ? 1000 : 30000);
+		expect(lane.readyState).toBe(1);
+		if (bye) await overRelay(lane, { type: 'cancel' });
+		await vi.advanceTimersByTimeAsync(2000);
+		expect(lane.readyState).toBe(3);
+		expect(text()).toContain('Files 1/1');
+		await expectReleased();
+	});
+});
+
 describe('relay permission', () => {
 	it.each([[true, 1], [false, 0]])('pairs while the host decides if the room says so without TURN: %s', async (hosted_relay, sockets) => {
 		fetchMock.mockImplementationOnce(async () => json({ ...ADMISSION, ice_servers: [{ urls: 'stun:stun.example' }], hosted_relay }));
