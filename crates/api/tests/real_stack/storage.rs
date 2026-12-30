@@ -1,0 +1,173 @@
+use super::*;
+use chrono::{Duration, Utc};
+use iced_common::ReputationVerdict;
+use iced_storage::{
+    AtomicHostClaim, AtomicHostClaimOutcome, DomainReputationRecord, DomainReputationStore,
+    EphemeralError, EphemeralStore, FencedCasOutcome, MemoryEphemeralStore,
+    PgDomainReputationStore,
+};
+use std::sync::Arc;
+
+async fn check_host_fencing(store: &dyn EphemeralStore) {
+    let prefix = format!("test:{{{}}}", Uuid::new_v4());
+    let mut claim = AtomicHostClaim {
+        state_key: format!("{prefix}:room"),
+        gen_key: format!("{prefix}:gen"),
+        lease_key: format!("{prefix}:lease"),
+        expected_state: "created".into(),
+        next_state: Some(("online".into(), 60)),
+        node_id: "bad node".into(),
+        host_peer_id: "host".into(),
+        lease_ttl_secs: 120,
+        gen_ttl_secs: 300,
+    };
+    let state = claim.state_key.as_str();
+    let lease = claim.lease_key.as_str();
+    assert!(matches!(
+        store.atomic_claim_host_lease(&claim).await,
+        Err(EphemeralError::InvalidInput(_))
+    ));
+    claim.node_id = "node-a".into();
+    assert_eq!(
+        store.atomic_claim_host_lease(&claim).await.unwrap(),
+        AtomicHostClaimOutcome::RoomMissing
+    );
+    store.set_ex(state, "created", 90).await.unwrap();
+    let AtomicHostClaimOutcome::Claimed {
+        generation,
+        lease_json,
+        previous_lease_json,
+    } = store.atomic_claim_host_lease(&claim).await.unwrap()
+    else {
+        panic!("host not admitted")
+    };
+    assert_eq!(generation, 1);
+    assert_eq!(previous_lease_json, None);
+    assert_eq!(
+        store.atomic_claim_host_lease(&claim).await.unwrap(),
+        AtomicHostClaimOutcome::StateConflict
+    );
+    let ttl = store.ttl_secs(lease).await.unwrap().unwrap();
+    assert!((55..=60).contains(&ttl));
+    for (token, current, result) in [
+        ("other", "online", FencedCasOutcome::FencedOut),
+        (
+            lease_json.as_str(),
+            "created",
+            FencedCasOutcome::StateConflict,
+        ),
+    ] {
+        assert_eq!(
+            store
+                .atomic_fenced_cas_while_holding_lease(lease, state, token, current, "closed", 60)
+                .await
+                .unwrap(),
+            result
+        );
+        assert_eq!(
+            store
+                .atomic_fenced_release_and_cas(
+                    lease,
+                    state,
+                    token,
+                    Some(current),
+                    Some(("closed", 60))
+                )
+                .await
+                .unwrap(),
+            result
+        );
+        assert_eq!(store.get(state).await.unwrap().as_deref(), Some("online"));
+        assert_eq!(store.get(lease).await.unwrap().as_ref(), Some(&lease_json));
+    }
+    assert_eq!(
+        store
+            .atomic_fenced_cas_while_holding_lease(lease, state, &lease_json, "online", "live", 60)
+            .await
+            .unwrap(),
+        FencedCasOutcome::Applied
+    );
+    assert_eq!(
+        store
+            .atomic_fenced_release_and_cas(
+                lease,
+                state,
+                &lease_json,
+                Some("live"),
+                Some(("offline", 60))
+            )
+            .await
+            .unwrap(),
+        FencedCasOutcome::Applied
+    );
+    assert_eq!(store.get(lease).await.unwrap(), None);
+    assert_eq!(store.get(state).await.unwrap().as_deref(), Some("offline"));
+    assert_eq!(
+        store
+            .del_many(&[state, lease, &claim.gen_key])
+            .await
+            .unwrap(),
+        2
+    );
+}
+
+#[tokio::test]
+async fn stale_host_or_state_cannot_release_or_edit_a_live_room_in_memory() {
+    check_host_fencing(&MemoryEphemeralStore::new(Arc::new(iced_core::SystemClock))).await;
+}
+
+#[tokio::test]
+async fn stale_host_or_state_cannot_release_or_edit_a_live_room_in_valkey() {
+    let Some((_serial, _, store)) = connect_real_stack().await else {
+        return;
+    };
+    check_host_fencing(store.as_ref()).await;
+}
+
+#[tokio::test]
+async fn domain_rescan_updates_threats_preserves_known_age_and_expires_after_cutoff() {
+    let Some((_serial, pool, _)) = connect_real_stack().await else {
+        return;
+    };
+    let store = PgDomainReputationStore::new(pool);
+    let now = chrono::DateTime::from_timestamp(Utc::now().timestamp(), 0).unwrap();
+    let mut scan = DomainReputationRecord {
+        host: format!("{}.example.org", Uuid::new_v4()),
+        registrable_domain: "example.org".into(),
+        verdict: ReputationVerdict::Suspicious,
+        reasons: vec!["recent".into()],
+        registered_at: Some(now - Duration::days(105)),
+        domain_age_days: Some(5),
+        vt_malicious: Some(0),
+        vt_suspicious: Some(1),
+        gsb_flagged: false,
+        quad9_blocked: true,
+        cf_malware_blocked: false,
+        last_scanned_at: now - Duration::days(100),
+    };
+    store.upsert_domain(&scan).await.unwrap();
+    let old = store.get_domain(&scan.host).await.unwrap().unwrap();
+    assert_eq!(old.verdict, ReputationVerdict::Suspicious);
+    assert_eq!(old.reasons, ["recent"]);
+    scan.verdict = ReputationVerdict::Unknown;
+    scan.reasons.clear();
+    scan.registered_at = None;
+    scan.domain_age_days = None;
+    scan.quad9_blocked = false;
+    scan.vt_suspicious = None;
+    scan.last_scanned_at += Duration::days(1);
+    store.upsert_domain(&scan).await.unwrap();
+    store.purge_older_than(scan.last_scanned_at).await.unwrap();
+    let saved = store.get_domain(&scan.host).await.unwrap().unwrap();
+    assert_eq!(saved.verdict, ReputationVerdict::Unknown);
+    assert_eq!(saved.registered_at, Some(now - Duration::days(105)));
+    assert_eq!(saved.domain_age_days, Some(5));
+    assert!(!saved.quad9_blocked);
+    assert!(saved.reasons.is_empty());
+    assert_eq!(saved.vt_suspicious, None);
+    store
+        .purge_older_than(scan.last_scanned_at + Duration::microseconds(1))
+        .await
+        .unwrap();
+    assert!(store.get_domain(&scan.host).await.unwrap().is_none());
+}

@@ -10,6 +10,7 @@ mod accounts;
 mod admin;
 mod links;
 mod rooms;
+mod storage;
 
 #[derive(Clone)]
 struct Client {
