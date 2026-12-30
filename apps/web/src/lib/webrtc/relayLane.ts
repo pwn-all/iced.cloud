@@ -257,7 +257,6 @@ export function deriveDirectLane(session: AsyncTransferSession, id: number, n: n
 	return session.deriveLane(id, DIRECT_BASE + n);
 }
 
-
 const STREAM_LANES = 3;
 /** From the start of one attempt to the next, for a server that refuses at once. */
 const REDIAL_MS = [0, 300, 1_000, 3_000, 5_000];

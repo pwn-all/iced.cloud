@@ -2670,6 +2670,7 @@
 		receiverConnStage = null;
 		receiverFailedStages = [];
 		receiverConnectedStage = null;
+
 		if (receiverPin.length < 6) {
 			errorMsg = 'Enter the PIN or password (minimum 6 characters).';
 			return;
@@ -3441,11 +3442,7 @@
 		const rtcCfg = buildRtcConfiguration(allIceServers, receiverTurnAvailable, includeTcpTurn);
 		const pc = new RTCPeerConnection(rtcCfg);
 		receiverPc = pc;
-		// Echo the sender's round-trip probes and report raw lane deliveries
-		// (see openRttEcho).
-		receiverRttEcho = openRttEcho(pc, (totals) => {
-			if (receiverPc === pc) activeReceiverSaver?.sendRelayReceipt(totals);
-		});
+		receiverRttEcho = openRttEcho(pc);
 		pc.addEventListener('icecandidateerror', (ev) => {
 			if (receiverPc !== pc) return;
 			const errEv = ev as RTCPeerConnectionIceErrorEvent;
