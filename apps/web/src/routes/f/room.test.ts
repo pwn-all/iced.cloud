@@ -1624,6 +1624,21 @@ describe('receiving over the relay', () => {
 		else expect(alertText()).toContain('before host approval');
 	});
 
+	it('waits longer for the files while the phone has no network at all', async () => {
+		const { ws } = await relayReceiver();
+		const online = vi.spyOn(navigator, 'onLine', 'get').mockReturnValue(false);
+		window.dispatchEvent(new Event('offline'));
+		ws.close();
+		await vi.advanceTimersByTimeAsync(25_000);
+		expect(atForm()).toBe(false);
+		online.mockReturnValue(true);
+		const before = FakeSocket.relays.length;
+		window.dispatchEvent(new Event('online'));
+		await vi.advanceTimersByTimeAsync(100);
+		await overRelay(await pair(FakeSocket.relays.slice(before).find((l) => !l.readyState)!), ticket, first);
+		expect(text()).toContain('a.bin');
+	});
+
 	it.each(['online', 'signaling'])('replaces prepared lanes that only look open after a change of network, noticed by %s', async (by) => {
 		const { ws } = await relayReceiver();
 		await ws.receive(approved, offer);

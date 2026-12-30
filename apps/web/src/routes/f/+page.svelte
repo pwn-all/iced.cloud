@@ -2871,7 +2871,8 @@
 						// The host may have pressed Send meanwhile. Then its files come over new lanes, without a notice.
 						if (receiverRelay?.lanes.works) {
 							receiverRelay.lanes.redial();
-							expectReceiverProgress(RELAY_RETURN_MS, reason);
+							// The host waits a minute for a receiver without a network.
+							expectReceiverProgress(navigator.onLine === false ? 60_000 : RELAY_RETURN_MS, reason);
 						} else endReceiverAttempt(reason);
 					}
 					// No offer can come any more, but a connection that is being set up can still succeed.
