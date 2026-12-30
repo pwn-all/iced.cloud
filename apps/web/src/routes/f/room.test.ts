@@ -812,9 +812,10 @@ describe('host choosing the relay', () => {
 		expect(lanes).toHaveLength(3);
 	});
 
-	it('switches on a long ICE check before the direct channel opens', async () => {
+	it.each([0, 60])('switches on a long ICE check after %i ms before the direct channel opens', async (delay) => {
 		const { pc, lane } = await offer();
-		await connected(pc, [150]);
+		await connected(pc, delay ? [0, 150] : [150]);
+		await vi.advanceTimersByTimeAsync(delay);
 		expect(pc.connectionState).toBe('closed');
 		expect(lane.data[0].at).toBe(0);
 	});
