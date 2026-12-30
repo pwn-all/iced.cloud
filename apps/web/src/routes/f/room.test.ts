@@ -721,6 +721,28 @@ describe('receiver during a transfer', () => {
 	});
 });
 
+describe('host bulk lanes', () => {
+	it('keeps its lanes when the receiver has lost the server and could not answer an offer', async () => {
+		const send = vi.spyOn(HostFileSender.prototype, 'sendFiles');
+		const ws = await openHost({ files: [{ ...HOST.files[0], size: 64 * 1024 * 1024 }], hostedRelay: false });
+		await authenticate(ws);
+		await click('Send files');
+		const dc = lastRoom().main;
+		dc.open();
+		await settle();
+		const lanes = () => ws.sent.filter((m) => m.type === 'rtc_offer' && m.lane_id).length;
+		await vi.advanceTimersByTimeAsync(500);
+		const offered = lanes();
+		expect(offered).toBeGreaterThan(0);
+		await ws.receive({ type: 'peer_disconnected', peer_id: 'p1' });
+		const replace = send.mock.calls[0][5]!.onRequestLaneReplacement!;
+		await vi.advanceTimersByTimeAsync(20_000);
+		expect(replace(1, 'direct_recycle')).toBe(false);
+		await settle();
+		expect(lanes()).toBe(offered);
+	});
+});
+
 describe('host choosing the relay', () => {
 	const MiB = 1024 * 1024;
 	const near = [100, 110];
