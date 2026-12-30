@@ -53,6 +53,10 @@ async function received(file) {
 }
 
 async function instrument(page, receiver) {
+	// The page shows people a short message. Keep the cause.
+	const side = receiver ? 'peer' : 'host';
+	page.on('requestfailed', (r) => note(`${side} request failed: ${r.failure()?.errorText} ${r.url().slice(0, 90)}`));
+	page.on('console', (m) => { if (m.type() === 'error') note(`${side} console: ${m.text().slice(0, 200)}`); });
 	// Keep the real API and signaling. The local fixture serves assets via interception.
 	if (loopback) await page.context().grantPermissions(['local-network-access'], { origin });
 	if (build) await page.route(origin + '/**', (route) => {

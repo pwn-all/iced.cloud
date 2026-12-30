@@ -5566,18 +5566,12 @@ export class ReceiverFileSaver {
 
 			const fh = await root.getFileHandle(tmpName, { create: false });
 			const diskFile = await fh.getFile();
-			const a = document.createElement('a');
 			const url = URL.createObjectURL(diskFile);
 			try {
-				a.href = url;
-				a.download = entry.relative_path.split('/').pop() || 'download';
-				document.body.appendChild(a);
-				a.click();
+				await saveAsDownload(url, entry.relative_path);
 			} catch (err) {
 				URL.revokeObjectURL(url);
 				throw err;
-			} finally {
-				a.remove();
 			}
 			// Only successful exports can make room for a later file.
 			const release = this.releaseOpfsFile;
@@ -5609,16 +5603,38 @@ export class ReceiverFileSaver {
 			this.memoryParts = [];
 			this.memoryChunkBytes = 0;
 			const url = URL.createObjectURL(blob);
-			const a = document.createElement('a');
-			a.href = url;
-			a.download = entry.relative_path.split('/').pop() || 'download';
-			document.body.appendChild(a);
-			a.click();
-			a.remove();
+			await saveAsDownload(url, entry.relative_path);
 			setTimeout(() => URL.revokeObjectURL(url), 5000);
 		}
 		const t4 = performance.now();
 		this.finalizeSteps = [t1 - t0, t2 - t1, t3 - t2, t4 - t3].map(Math.round).join('/');
+	}
+}
+
+/**
+ * Chromium drops every programmatic download after the tenth within a second and tells
+ * nobody (LocalFrame::ShouldThrottleDownload). A folder of small files then ended as
+ * complete on both sides with most of them missing.
+ */
+const DOWNLOAD_BURST = 10;
+const DOWNLOAD_BURST_MS = 1_100;
+let burstStart = 0;
+let burstCount = 0;
+async function saveAsDownload(url: string, path: string): Promise<void> {
+	if (burstCount >= DOWNLOAD_BURST) {
+		const wait = Math.min(DOWNLOAD_BURST_MS, burstStart + DOWNLOAD_BURST_MS - performance.now());
+		if (wait > 0) await new Promise<void>((resolve) => unthrottledSetTimeout(resolve, wait));
+		burstCount = 0;
+	}
+	if (burstCount++ === 0) burstStart = performance.now();
+	const a = document.createElement('a');
+	a.href = url;
+	a.download = path.split('/').pop() || 'download';
+	document.body.appendChild(a);
+	try {
+		a.click();
+	} finally {
+		a.remove();
 	}
 }
 

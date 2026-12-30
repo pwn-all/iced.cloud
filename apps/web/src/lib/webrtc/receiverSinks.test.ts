@@ -350,6 +350,22 @@ describe('temporary files in browser storage', () => {
 		expect(opfs.files.size).toBe(0);
 	});
 
+	it('starts no more downloads within a second than Chromium keeps', async () => {
+		const at: number[] = [];
+		vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => { at.push(performance.now()); });
+		vi.useFakeTimers();
+		const rx = receiver(null, Object.fromEntries(Array.from({ length: 25 }, (_, i) => [`${i}.txt`, 'x'])));
+		const all = (async () => {
+			await rx.start();
+			for (let id = 1; id <= 25; id++) await Promise.all([rx.chunk(id), rx.finish(id)]);
+		})();
+		await vi.advanceTimersByTimeAsync(5_000);
+		await all;
+		expect(at).toHaveLength(25);
+		for (let i = 10; i < 25; i++) expect(at[i] - at[i - 10]).toBeGreaterThan(1_000);
+		await vi.advanceTimersByTimeAsync(60_000);
+	});
+
 	it('does nothing without Web Locks, because it could not tell a live file from a leftover', async () => {
 		vi.stubGlobal('navigator', { storage: { getDirectory: async () => opfs } });
 		opfs.files.set('iced_rx_1_1', 'maybe live');
