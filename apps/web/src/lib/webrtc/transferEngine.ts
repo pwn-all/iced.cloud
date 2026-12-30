@@ -1374,7 +1374,7 @@ export class HostFileSender {
 		// outstanding window while keeping file offsets stable across lanes.
 		// Every receiver that can pair L0 over the relay supports 64 KiB frames.
 		return (this.manifestReady ? this.peerSupportsDirectFrames : this.controlOnRelay) &&
-			totalBytes >= DIRECT_FRAME_MIN_BYTES &&
+			totalBytes >= (this.controlOnRelay ? ADAPTIVE_STRIPE_MIN_BYTES : DIRECT_FRAME_MIN_BYTES) &&
 			(this.usedRelayWs || ((route.connectionType === 'Local network' || route.connectionType === 'Direct P2P') &&
 				Number.isFinite(route.rttMs) && route.rttMs !== null && route.rttMs > 15)) &&
 			this.canUseDirectFrames();
@@ -3338,10 +3338,11 @@ export class HostFileSender {
 			// The ticket, resume rejection and manifest may still be queued when the first files arrive.
 			const firstBatch = Math.max(MAX_UNACKED_FRAMES, 1 + Math.ceil(SMALL_FILE_BYTES / chunkPayloadBytes));
 			const fitsQueue = Number(mIdx) + 2 + firstBatch <= MAX_QUEUED_RECEIVER_FRAMES;
-			earlyRelay = this.controlOnRelay && fitsQueue && (this.dedicatedControlLane || totalBytes >= DIRECT_FRAME_MIN_BYTES) &&
+			const needsLimits = this.dedicatedControlLane || totalBytes >= DIRECT_FRAME_MIN_BYTES ||
+				(totalBytes >= ADAPTIVE_STRIPE_MIN_BYTES && (this.controlOnRelay || !fitsQueue || files.some(f => f.size > SMALL_FILE_BYTES)));
+			earlyRelay = this.controlOnRelay && fitsQueue && needsLimits &&
 				!options?.expectResumeRequest && !options?.rejectResume;
-			if (!earlyRelay && (this.dedicatedControlLane || totalBytes >= DIRECT_FRAME_MIN_BYTES ||
-				(totalBytes >= ADAPTIVE_STRIPE_MIN_BYTES && (!fitsQueue || files.some(f => f.size > SMALL_FILE_BYTES))))) {
+			if (!earlyRelay && needsLimits) {
 				await this.waitForManifestReady(dc);
 			}
 			if (this.cancelled) return;

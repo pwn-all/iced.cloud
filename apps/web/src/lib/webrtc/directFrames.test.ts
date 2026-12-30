@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import type { AsyncTransferSession } from '@lib/crypto/cryptoWorkerClient';
+import { ADAPTIVE_STRIPE_MIN_BYTES } from './adaptiveLanes';
 import { HostFileSender, ReceiverFileSaver } from './transferEngine';
 import { CHUNK_PAYLOAD_BYTES, FRAME_CONTROL, FRAME_FILE_CHUNK, DIRECT_COLD_PACING_BPS, type ConnectionDetails } from './protocolFrames';
 
@@ -53,7 +54,8 @@ describe('direct file frame negotiation', () => {
 			return sender['shouldUseDirectFrames'](unknown, bytes);
 		};
 		expect(await choose(payload, size)).toBe(true);
-		expect(await choose(payload, size - 1)).toBe(false);
+		expect(await choose(payload, ADAPTIVE_STRIPE_MIN_BYTES)).toBe(true);
+		expect(await choose(payload, ADAPTIVE_STRIPE_MIN_BYTES - 1)).toBe(false);
 		expect(await choose(0, size)).toBe(false);
 	});
 

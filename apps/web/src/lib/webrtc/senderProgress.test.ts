@@ -624,6 +624,25 @@ describe('receiver limits', () => {
 		await done;
 	});
 
+	it.each([false, true])('bounds small relay files before mobile credit arrives (rejectResume=%s)', async rejectResume => {
+		const sender = new HostFileSender();
+		sender.useRelayRoute();
+		const dc = channel();
+		const done = sender.sendFiles(pc, dc as unknown as RTCDataChannel, session,
+			items(Array(120).fill(65472)), () => {}, { rejectResume });
+		await vi.advanceTimersByTimeAsync(100);
+		expect(sent(dc, FRAME_FILE_CHUNK)).toBe(rejectResume ? 0 : 64);
+		await feedback(sender, { type: 'manifest_ready', initial_credit_bytes: 6 * 1024 * 1024,
+			max_chunk_payload_bytes: 65472, max_reorder_bytes: 4 * 1024 * 1024 });
+		await vi.advanceTimersByTimeAsync(100);
+		expect(sent(dc, FRAME_FILE_CHUNK)).toBe(96);
+		await feedback(sender, { type: 'credit', bytes: 24 * 65472 });
+		await vi.advanceTimersByTimeAsync(100);
+		expect(sent(dc, FRAME_FILE_COMPLETE)).toBe(120);
+		await feedback(sender, { type: 'transfer_complete_ack', files: 120, bytes: 120 * 65472 });
+		await done;
+	});
+
 	it('charges the early relay prefix against negotiated credit and keeps bulk behind manifest_ready', async () => {
 		const sender = new HostFileSender();
 		sender.useRelayRoute();
@@ -635,11 +654,13 @@ describe('receiver limits', () => {
 		await vi.advanceTimersByTimeAsync(500);
 		const prefix = sent(dc, FRAME_FILE_CHUNK);
 		expect(prefix).toBeGreaterThan(0);
-		expect(prefix * CHUNK_PAYLOAD_BYTES).toBeLessThanOrEqual(1024 * 1024);
+		const credit = 4608 * 1024;
+		expect(prefix * 65472).toBeLessThanOrEqual(4 * 1024 * 1024);
 		expect(sent(bulk, FRAME_FILE_CHUNK)).toBe(0);
-		await feedback(sender, { type: 'manifest_ready', initial_credit_bytes: 2 * 1024 * 1024 });
+		await feedback(sender, { type: 'manifest_ready', initial_credit_bytes: credit,
+			max_chunk_payload_bytes: 65472, max_reorder_bytes: 8 * 1024 * 1024 });
 		await vi.advanceTimersByTimeAsync(500);
-		expect(sent(bulk, FRAME_FILE_CHUNK)).toBe(Math.floor(2 * 1024 * 1024 / CHUNK_PAYLOAD_BYTES) - prefix);
+		expect(sent(bulk, FRAME_FILE_CHUNK)).toBe(Math.floor(credit / 65472) - prefix);
 		sender.cancel();
 		await stopped;
 	});
@@ -882,8 +903,9 @@ describe('receiver limits', () => {
 	});
 
 	it.each([
-		{ relay: true, size: 65537, count: 64, window: 42 },
-		{ relay: true, size: 1024 * 1024, count: 5, window: 3 },
+		{ relay: true, size: 65537, count: 90, window: 84 },
+		{ relay: true, size: 1024 * 1024, count: 5, window: 5 },
+		{ relay: true, size: 2 * 1024 * 1024, count: 3, window: 3 },
 		{ relay: true, size: 3 * 1024 * 1024, count: 5, window: 5 },
 		{ relay: false, size: 320 * 1024, count: 16, window: 11 }
 	])('pipelines $size-byte files within the ACK budget (relay=$relay)', async ({ relay, size, count, window }) => {
