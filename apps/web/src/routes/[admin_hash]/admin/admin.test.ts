@@ -128,7 +128,7 @@ it('keeps moderation data behind sign-in and warns about incomplete revocation o
 	expect(request.mock.calls[2][0]).toBe(base + '/login');
 	expect(request.mock.calls[2][1].method).toBe('POST');
 	expect(JSON.parse(request.mock.calls[2][1].body)).toEqual({ password: ' secret with spaces ' });
-	expect(text()).toContain('1 resources · 2 reports');
+	expect(text()).toContain('1 resource · 2 reports');
 	expect(text()).toContain('/l#ahJ2bG3');
 	expect(text()).toContain('Verdict: suspicious');
 	await click('Sign Out');
@@ -380,3 +380,12 @@ it.each([
 	expect(text()).not.toContain('ahJ2bG3');
 	expect(button('Sign In')).toBeDefined();
 });
+
+it.each([[1, 1, '1 resource · 1 report'], [3, 7, '3 resources · 7 reports']] as const)(
+	'shows overall totals for %i resources and %i reports independently of filtered results', async (total, raw, expected) => {
+		reply(session, { ...queue, groups: [], total: 0, counts: { ...queue.counts, total, total_raw_reports: raw } }, settings);
+		await open();
+		expect(text()).toContain('Grouped by URL / Room (' + expected + ')');
+		expect(text()).toContain('0 matching resources');
+	}
+);

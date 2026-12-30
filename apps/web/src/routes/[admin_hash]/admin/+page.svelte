@@ -808,7 +808,7 @@
 					<h1 class="page-title">Abuse Reports Console</h1>
 				</div>
 				<p class="page-sub">
-					<span>Grouped by URL / Room ({counts.total} resources · {counts.total_raw_reports} reports)</span>
+					<span>Grouped by URL / Room ({counts.total} resource{counts.total === 1 ? '' : 's'} · {counts.total_raw_reports} report{counts.total_raw_reports === 1 ? '' : 's'})</span>
 					<span class="sub-sep">·</span>
 					<span>Hard-sanitized plain text</span>
 				</p>
