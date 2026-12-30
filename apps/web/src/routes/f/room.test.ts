@@ -881,6 +881,7 @@ describe('sending over the relay', () => {
 			await click('Cancel & Disconnect');
 			expect(ws.types()).toContain('host_reject_peer');
 		}
+		expect(button('Pause')).toBeUndefined();
 		if (end !== 'receiver cancel') expect(lane.controls.at(-1)).toEqual({ type: 'cancel' });
 		await expectReleased();
 		await authenticate(ws, 'p2');

@@ -2314,7 +2314,7 @@
 			hostWs.send(JSON.stringify({ type: 'host_reject_peer', peer_id: peerId }));
 		}
 		cleanupPeer(peerId);
-		updatePeer(peerId, { stage: 'rejected', mayReturn: false });
+		updatePeer(peerId, { stage: 'rejected', mayReturn: false, telemetry: null, connError: null });
 	}
 
 	async function unlockRoom() {
