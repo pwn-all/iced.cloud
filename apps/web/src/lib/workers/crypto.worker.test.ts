@@ -1,4 +1,5 @@
 // @vitest-environment node
+import { createHash } from 'node:crypto';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { AsyncCryptoEngine, AsyncTransferSession } from '@lib/crypto/cryptoWorkerClient';
 import type { WasmTransferSessionInstance } from '@lib/crypto/p2pCrypto';
@@ -274,5 +275,116 @@ describe('independent data seals', () => {
 		await seal(a);
 		expect(a.getTxDataSeq()).toBe(11n);
 		expect(requests.mock.calls[1][0].op).toBe('session_seal_frame');
+	});
+});
+
+describe.each([true, false])('WASM bridge (worker = %s)', (worker) => {
+	async function start(bindings: object) {
+		loadWasm.mockResolvedValue(bindings);
+		if (worker) await installLoopbackWorker();
+		else vi.stubGlobal('Worker', undefined);
+		const { loadAsyncCryptoEngine } = await import('@lib/crypto/cryptoWorkerClient');
+		engine = await loadAsyncCryptoEngine();
+		expect(engine.isWorkerBacked).toBe(worker);
+		return engine;
+	}
+
+	it('propagates manifest errors and binds resume verification to the requested session', async () => {
+		const crypto = await start({
+			wasm_validate_manifest_json(json: string) {
+				if (json === '[]') throw new Error('Empty manifest');
+			},
+			wasm_compute_resume_proof: (ticket: string, session: string) => [ticket, session].join('/'),
+			wasm_verify_resume_proof: (ticket: string, session: string, candidate: string) =>
+				ticket === 'ticket' && session === 'aa' && candidate === 'ticket/aa'
+		});
+		await expect(crypto.validateManifestJson('[]')).rejects.toThrow('Empty manifest');
+		await expect(crypto.validateManifestJson('[{}]')).resolves.toBeUndefined();
+		const proof = await crypto.computeResumeProof('ticket', 'aa');
+		expect(proof).toBe('ticket/aa');
+		expect(await crypto.verifyResumeProof('ticket', 'aa', proof)).toBe(true);
+		expect(await crypto.verifyResumeProof('ticket', 'bb', proof)).toBe(false);
+	});
+
+	it('hashes only the submitted slice, keeps snapshots independent and releases each handle once', async () => {
+		const release = vi.fn();
+		const crypto = await start({
+			WasmSha256: class {
+				hash = createHash('sha256');
+				update(bytes: Uint8Array) { this.hash.update(bytes); }
+				snapshot_hex() { return this.hash.copy().digest('hex'); }
+				free = release;
+			}
+		});
+		const a = await crypto.createSha256(), b = await crypto.createSha256();
+		const data = Uint8Array.of(9, 97, 98, 99);
+		await a.update(data.subarray(1, 3));
+		await b.update(data.subarray(3));
+		expect(await a.snapshotHex()).toBe(createHash('sha256').update('ab').digest('hex'));
+		await a.update(data.subarray(3));
+		expect(await a.snapshotHex()).toBe(createHash('sha256').update('abc').digest('hex'));
+		await a.free();
+		await a.free();
+		expect(release).toHaveBeenCalledOnce();
+		expect(await b.snapshotHex()).toBe(createHash('sha256').update('c').digest('hex'));
+		await b.free();
+		expect(release).toHaveBeenCalledTimes(2);
+	});
+
+	it('delivers the receiver confirmation and session, releasing cancelled and failed attempts', async () => {
+		const release = vi.fn(), releaseResult = vi.fn(), releaseSession = vi.fn();
+		const crypto = await start({
+			WasmReceiverHandshake: class {
+				constructor(...args: string[]) {
+					if (args.join('/') !== 'room/host/peer/123456') throw new Error('wrong context');
+				}
+				client_hello_json() { return 'hello'; }
+				finish(reply: string) {
+					if (reply !== 'server') throw new Error('Invalid hello');
+					return {
+						client_confirm_json: () => 'confirmed',
+						take_session: () => ({ sas_code: () => '1234', session_id_hex: () => 'abcd', free: releaseSession }),
+						free: releaseResult
+					};
+				}
+				free = release;
+			}
+		});
+		const begin = () => crypto.receiverHandshakeStart('room', 'host', 'peer', '123456');
+		const cancelled = await begin();
+		await cancelled.free();
+		await cancelled.free();
+		expect(release).toHaveBeenCalledOnce();
+		const failed = await begin();
+		await expect(failed.finish('invalid')).rejects.toThrow('Invalid hello');
+		await failed.free();
+		expect(release).toHaveBeenCalledTimes(2);
+		const receiver = await begin();
+		expect(receiver.clientHelloJson).toBe('hello');
+		const result = await receiver.finish('server');
+		expect(result).toMatchObject({ clientConfirmJson: 'confirmed', session: { sasCode: '1234', sessionIdHex: 'abcd' } });
+		await receiver.free();
+		expect(release).toHaveBeenCalledTimes(3);
+		expect(releaseResult).toHaveBeenCalledOnce();
+		await result.session.free();
+		expect(releaseSession).toHaveBeenCalledOnce();
+	});
+
+	it('frees host handshakes once on cancellation and invalid confirmation', async () => {
+		const free = vi.fn();
+		const crypto = await start({
+			WasmHostHandshake: { respond: () => ({
+				server_hello_json: () => 'reply', finish: () => { throw new Error('Invalid confirmation'); }, free
+			}) }
+		});
+		const begin = () => crypto.hostHandshakeRespond('room', 'host', 'peer', '123456', 'hello');
+		const abandoned = await begin();
+		await abandoned.free();
+		expect(free).toHaveBeenCalledOnce();
+		const attempt = await begin();
+		expect(attempt.serverHelloJson).toBe('reply');
+		await expect(attempt.finish('invalid')).rejects.toThrow('Invalid confirmation');
+		await attempt.free();
+		expect(free).toHaveBeenCalledTimes(2);
 	});
 });
