@@ -3067,4 +3067,328 @@ mod tests {
         assert_eq!(stored.geo_allow_countries, ["DE"]);
         assert!(stored.geo_block_countries.is_empty());
     }
+    #[tokio::test]
+    async fn preview_and_creation_apply_the_same_account_permissions_and_live_lifetime() {
+        let f = build_fixture();
+        let svc = &f.service;
+        let ip = "198.51.100.1".parse().unwrap();
+        let mut settings = svc.pow_settings.snapshot();
+        settings.anonymous_link_lifetime_days = 1;
+        settings.registered_link_lifetime_days = 7;
+        svc.pow_settings.update(settings);
+        let preview = PreviewUrlRequest {
+            url: "http://files.example/page?token=test&utm_source=News".into(),
+            allow_tracking_params: true,
+            custom_attribution_params: vec![("ref".into(), "Spring".into())],
+        };
+        for (owner, days, url, removed, keys) in [
+            (
+                None,
+                1,
+                "http://files.example/page?token=test",
+                vec!["utm_source"],
+                vec!["source"],
+            ),
+            (
+                Some(Uuid::new_v4()),
+                7,
+                "http://files.example/page?token=test&utm_source=News&ref=Spring",
+                vec![],
+                vec!["campaign", "source"],
+            ),
+        ] {
+            let view = svc.preview_url(&preview, owner.is_some()).unwrap();
+            assert!(view.is_http && view.has_sensitive_params);
+            assert_eq!(view.max_lifetime_days, days);
+            assert_eq!(view.cleaned_url, url);
+            assert_eq!(view.removed_tracking_params, removed);
+            let mut req = default_create_req(&preview.url);
+            req.allow_tracking_params = true;
+            req.custom_attribution_params = preview.custom_attribution_params.clone();
+            req.allowed_attribution_keys = vec!["Campaign".into(), "not valid".into()];
+            let limit = f.clock.now() + Duration::days(days.into());
+            req.expires_at = Some(limit + Duration::seconds(1));
+            assert_eq!(
+                svc.create_link(req.clone(), owner, ip)
+                    .await
+                    .unwrap_err()
+                    .code,
+                ErrorCode::PolicyConflict
+            );
+            req.expires_at = Some(limit);
+            let link = svc.create_link(req, owner, ip).await.unwrap();
+            assert_eq!(link.cleaned_url, url);
+            assert_eq!(link.removed_tracking_params, removed);
+            assert_eq!(link.expires_at, limit);
+            let row = svc.get_link_raw(&link.id).await.unwrap().unwrap();
+            assert_eq!(row.allowed_attribution_keys, keys);
+            assert_eq!(row.allow_tracking_params, owner.is_some());
+        }
+    }
+
+    #[tokio::test]
+    async fn invalid_creation_policies_and_oversized_final_urls_leave_no_links() {
+        let f = build_fixture();
+        let owner = Uuid::new_v4();
+        let ip = "198.51.100.1".parse().unwrap();
+        let create = |req| f.service.create_link(req, Some(owner), ip);
+        let mut req = default_create_req("https://files.example/page");
+        req.allowed_os = Some(vec![]);
+        assert_eq!(
+            create(req.clone()).await.unwrap_err().code,
+            ErrorCode::PolicyConflict
+        );
+        req.allowed_os = None;
+        req.expires_at = Some(f.clock.now() + Duration::seconds(59));
+        assert_eq!(
+            create(req.clone()).await.unwrap_err().code,
+            ErrorCode::BadRequest
+        );
+        req.expires_at = None;
+        for max in [0, 10_000_001] {
+            req.max_opens = Some(max);
+            assert_eq!(
+                create(req.clone()).await.unwrap_err().code,
+                ErrorCode::BadRequest
+            );
+        }
+        req.max_opens = Some(10_000_000);
+        req.url
+            .push_str(&"a".repeat(MAX_URL_LENGTH - req.url.len()));
+        req.allow_tracking_params = true;
+        req.custom_attribution_params
+            .push(("campaign".into(), "new".into()));
+        let view = PreviewUrlRequest {
+            url: req.url.clone(),
+            allow_tracking_params: true,
+            custom_attribution_params: req.custom_attribution_params.clone(),
+        };
+        assert_eq!(
+            f.service.preview_url(&view, true).unwrap_err().code,
+            ErrorCode::InvalidUrl
+        );
+        assert_eq!(create(req).await.unwrap_err().code, ErrorCode::InvalidUrl);
+        f.feeds.add_blocked_domain("danger.example");
+        assert_eq!(
+            create(default_create_req("https://danger.example/"))
+                .await
+                .unwrap_err()
+                .code,
+            ErrorCode::UnsafeDestination
+        );
+        assert!(f.service.list_user_links(owner).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn enabling_creation_pow_requires_a_session_bound_single_use_solution() {
+        let f = build_fixture();
+        let svc = &f.service;
+        let ip = "198.51.100.1".parse().unwrap();
+        let issue = |session| svc.issue_create_link_pow_challenge(session, ip);
+        let disabled = issue("user").await.unwrap();
+        assert!(!disabled.required && disabled.challenge.is_none());
+        let mut settings = svc.pow_settings.snapshot();
+        settings.create_link_pow_enabled = true;
+        svc.pow_settings.update(settings);
+        let too_long = "a".repeat(65);
+        for bad in ["", "with spaces", &too_long] {
+            assert_eq!(issue(bad).await.unwrap_err().code, ErrorCode::BadRequest);
+        }
+        let session = "x".repeat(64);
+        let issued = issue(&session).await.unwrap();
+        assert!(issued.required);
+        let mut req = default_create_req("https://files.example/page");
+        let owner = Uuid::new_v4();
+        let create = |req| svc.create_link(req, Some(owner), ip);
+        assert_eq!(
+            create(req.clone()).await.unwrap_err().code,
+            ErrorCode::PowInvalid
+        );
+        req.client_session = Some("other".into());
+        assert_eq!(
+            create(req.clone()).await.unwrap_err().code,
+            ErrorCode::PowInvalid
+        );
+        req.pow = Some(solve_pow(&issued.challenge.unwrap()));
+        assert_eq!(
+            create(req.clone()).await.unwrap_err().code,
+            ErrorCode::PowInvalid
+        );
+        req.client_session = Some(session);
+        let made = create(req.clone()).await.unwrap();
+        assert_eq!(create(req).await.unwrap_err().code, ErrorCode::PowInvalid);
+        let links = svc.list_user_links(owner).await.unwrap();
+        assert_eq!(links.len(), 1);
+        assert_eq!(links[0].id, made.id);
+    }
+
+    #[tokio::test]
+    async fn management_is_bound_to_the_link_csrf_and_current_existence() {
+        let f = build_fixture();
+        let svc = &f.service;
+        let ip = "198.51.100.1".parse().unwrap();
+        let owner = Uuid::new_v4();
+        let req = default_create_req("https://example.org/");
+        let one = svc.create_link(req.clone(), Some(owner), ip).await.unwrap();
+        let two = svc
+            .create_link(req, Some(Uuid::new_v4()), ip)
+            .await
+            .unwrap();
+        let mine = svc.list_user_links(owner).await.unwrap();
+        assert_eq!(mine.len(), 1);
+        assert_eq!(mine[0].id, one.id);
+        let session = svc
+            .authorize_management(&one.id, &one.admin_secret, ip)
+            .await
+            .unwrap();
+        let check =
+            |id, csrf| svc.validate_management_session(&session.session_token, id, Some(csrf));
+        assert_eq!(
+            check(&two.id, &session.csrf_token).await.unwrap_err().code,
+            ErrorCode::Forbidden
+        );
+        assert_eq!(
+            check(&one.id, "different").await.unwrap_err().code,
+            ErrorCode::Forbidden
+        );
+        assert_eq!(
+            check(&one.id, &session.csrf_token).await.unwrap().id,
+            one.id
+        );
+        svc.delete_link(&one.id).await.unwrap();
+        assert!(svc.list_user_links(owner).await.unwrap().is_empty());
+        assert_eq!(
+            check(&one.id, &session.csrf_token).await.unwrap_err().code,
+            ErrorCode::LinkUnavailable
+        );
+        assert_eq!(
+            svc.delete_link(&one.id).await.unwrap_err().code,
+            ErrorCode::LinkUnavailable
+        );
+        assert!(svc.get_link_raw(&two.id).await.unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn invalid_edits_do_not_change_limits_and_expired_links_stay_wiped() {
+        use serde_json::json;
+        let f = build_fixture();
+        let svc = &f.service;
+        let ip = "198.51.100.1".parse().unwrap();
+        let mut req = default_create_req("https://example.org/");
+        req.max_opens = Some(3);
+        req.expires_at = Some(f.clock.now() + Duration::minutes(2));
+        let link = svc.create_link(req, None, ip).await.unwrap();
+        let row = svc.get_link_raw(&link.id).await.unwrap().unwrap();
+        let patch = |body| serde_json::from_value::<UpdateLinkPolicyRequest>(body).unwrap();
+        for (input, code) in [
+            (json!({"allowed_os":[]}), ErrorCode::PolicyConflict),
+            (
+                json!({"geo_block_countries":["USA"]}),
+                ErrorCode::BadRequest,
+            ),
+            (json!({"max_opens":0}), ErrorCode::BadRequest),
+            (json!({"max_opens":10000001}), ErrorCode::BadRequest),
+            (json!({"status":"deleted"}), ErrorCode::BadRequest),
+            (
+                json!({"expires_at":row.max_expires_at+Duration::seconds(1)}),
+                ErrorCode::PolicyConflict,
+            ),
+        ] {
+            assert_eq!(
+                svc.update_policies(&row, patch(input.clone()))
+                    .await
+                    .unwrap_err()
+                    .code,
+                code,
+                "{input}"
+            );
+        }
+        let edit = patch(
+            json!({"geo_allow_countries":["de","DE"],"allowed_attribution_keys":["News","bad key"]}),
+        );
+        let updated = svc.update_policies(&row, edit).await.unwrap();
+        assert_eq!(updated.remaining_opens, Some(3));
+        assert_eq!(updated.geo_allow_countries, ["DE"]);
+        assert_eq!(updated.allowed_attribution_keys, ["news"]);
+        f.clock.advance(Duration::minutes(2));
+        assert_eq!(svc.run_cleanup().await.unwrap(), (1, 0));
+        let expired = svc.get_link_raw(&link.id).await.unwrap().unwrap();
+        assert_eq!(expired.status, LinkStatus::Expired);
+        assert!(expired.envelope.is_none());
+        let activate = patch(json!({"status":"active"}));
+        assert_eq!(
+            svc.update_policies(&expired, activate.clone())
+                .await
+                .unwrap_err()
+                .code,
+            ErrorCode::PolicyConflict
+        );
+        f.clock.advance(link.max_expires_at - f.clock.now());
+        assert_eq!(svc.run_cleanup().await.unwrap(), (0, 1));
+        assert!(svc.get_link_raw(&link.id).await.unwrap().is_none());
+        assert_eq!(
+            svc.update_policies(&row, activate).await.unwrap_err().code,
+            ErrorCode::LinkUnavailable
+        );
+    }
+
+    #[tokio::test]
+    async fn unavailable_policy_sources_and_unknown_countries_preserve_the_last_open() {
+        let f = build_fixture();
+        let svc = &f.service;
+        let ip = "198.51.100.1".parse().unwrap();
+        let mut req = default_create_req("https://example.org/files");
+        req.geo_block_countries = vec!["de".into()];
+        req.block_vpn = true;
+        req.block_tor = true;
+        req.max_opens = Some(1);
+        let link = svc.create_link(req, None, ip).await.unwrap();
+        let headers = || RequestHeadersContext {
+            client_ip: ip,
+            user_agent: Some("Firefox/123 (Linux)"),
+            sec_ch_ua_platform: None,
+            sec_ch_ua_mobile: None,
+        };
+        let resolve = || async {
+            let ch = svc
+                .issue_pow_challenge(&link.id, "visitor", headers())
+                .await
+                .unwrap();
+            let req = ResolveLinkRequest {
+                id: link.id.clone(),
+                pow: solve_pow(&ch),
+                client_session: "visitor".into(),
+                referrer: None,
+                attribution: BTreeMap::new(),
+                platform_hint: None,
+            };
+            svc.resolve_link(req, headers()).await
+        };
+        *f.geoip.available.write().unwrap() = false;
+        assert_eq!(
+            resolve().await.unwrap_err().code,
+            ErrorCode::ServiceUnavailable
+        );
+        *f.geoip.available.write().unwrap() = true;
+        assert_eq!(resolve().await.unwrap_err().code, ErrorCode::GeoBlocked);
+        f.geoip.insert(ip, "DE");
+        assert_eq!(resolve().await.unwrap_err().code, ErrorCode::GeoBlocked);
+        f.geoip.insert(ip, "US");
+        for source in [&f.ip_intel.tor_available, &f.ip_intel.vpn_available] {
+            *source.write().unwrap() = false;
+            assert_eq!(
+                resolve().await.unwrap_err().code,
+                ErrorCode::ServiceUnavailable
+            );
+            *source.write().unwrap() = true;
+        }
+        assert_eq!(
+            resolve().await.unwrap().destination_url,
+            "https://example.org/files"
+        );
+        assert_eq!(
+            resolve().await.unwrap_err().code,
+            ErrorCode::LinkUnavailable
+        );
+    }
 }
