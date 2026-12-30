@@ -229,7 +229,6 @@
 	let receiverStageDeadlineMs: number | null = null;
 	let receiverTurnAvailable = false;
 	let receiverTurnAttemptCount = 0;
-	let receiverConnError = '';
 	let receiverManifest: FileManifest | null = null;
 	let receiverRenamed: Array<{ original: string; saved: string }> = [];
 	let receiverTelemetry: TransferTelemetry | null = null;
@@ -594,7 +593,7 @@
 		receiverProgressTimer = setTimeout(() => {
 			receiverProgressTimer = null;
 			if (receiverStage === 'reconnecting') void retryReceiverReconnect();
-			else endReceiverAttempt(receiverConnError || message);
+			else endReceiverAttempt(message);
 		}, ms);
 	}
 
@@ -2456,7 +2455,6 @@
 			receiverResumeCheckpoint = null;
 			errorMsg = '';
 		}
-		receiverConnError = '';
 		receiverConnStage = null;
 		receiverFailedStages = [];
 		receiverConnectedStage = null;
@@ -2663,7 +2661,6 @@
 							receiverFailedStages = [];
 							receiverConnectedStage = null;
 							receiverTurnAttemptCount = 0;
-							receiverConnError = '';
 							expectReceiverProgress(60_000, 'The host did not start the transfer in time. Please try again.');
 						} else if (msg.type === 'peer_rejected') {
 							if (receiverStage === 'completed') return;
@@ -3209,7 +3206,6 @@
 		receiverConnStage = includeTcpTurn ? 'turn' : 'lan';
 		receiverConnectedStage = null;
 		receiverStageDeadlineMs = Date.now() + stageTimeoutMs;
-		receiverConnError = '';
 		continueReconnectWindow();
 		expectReceiverProgress(60_000, 'The host did not start the transfer in time. Please try again.');
 		// A TCP retry means no UDP path: the host will offer relay lanes as soon
@@ -3273,16 +3269,25 @@
 
 		const isFinalAttempt =
 			includeTcpTurn || !receiverTurnAvailable || !hasTcpOrTlsTurnServer(allIceServers);
+		// A host with private TURN credentials can still offer TCP after our direct ICE fails.
+		let canEndAttempt = includeTcpTurn;
+		const failFinalAttempt = () => {
+			if (!canEndAttempt || receiverPc !== pc || receiverPrimaryDc) return;
+			if (isResumingTransfer) void retryReceiverReconnect();
+			else endReceiverAttempt(receiverTurnAvailable
+				? 'Unable to connect via LAN, Direct P2P, or STUN/TURN relay.'
+				: 'Direct (LAN) and Direct P2P could not traverse NAT/firewall. Ask Host to enable STUN/TURN fallback.');
+		};
 		if (isFinalAttempt) {
+			pc.oniceconnectionstatechange = () => {
+				if (pc.iceConnectionState === 'failed') failFinalAttempt();
+			};
 			receiverStallTimer = setTimeout(() => {
-				if (receiverPc === pc && !receiverConnectedStage) {
-					receiverFailedStages = receiverTurnAvailable ? ['lan', 'p2p', 'turn'] : ['lan', 'p2p'];
-					receiverConnStage = null;
-					receiverStageDeadlineMs = null;
-					receiverConnError = receiverTurnAvailable
-						? 'Unable to connect via LAN, Direct P2P, or STUN/TURN relay.'
-						: 'Direct (LAN) and Direct P2P could not traverse NAT/firewall. Ask Host to enable STUN/TURN fallback.';
-				}
+				canEndAttempt = true;
+				// ICE may have won just before the deadline, with DTLS still negotiating.
+				if (pc.connectionState === 'failed' || pc.connectionState === 'closed' ||
+					(pc.iceConnectionState !== 'connected' && pc.iceConnectionState !== 'completed' &&
+						pc.connectionState !== 'connected')) failFinalAttempt();
 			}, stageTimeoutMs + 1500);
 		}
 
@@ -3316,9 +3321,9 @@
 		pc.onconnectionstatechange = () => {
 			// Not every lost connection closes its channel. Without a channel yet, the
 			// host may still offer another route.
-			if ((pc.connectionState === 'failed' || pc.connectionState === 'closed') && receiverPrimaryDc) {
-				handleReceiverChannelClosed(pc);
-			}
+			if (pc.connectionState !== 'failed' && pc.connectionState !== 'closed') return;
+			if (receiverPrimaryDc) handleReceiverChannelClosed(pc);
+			else failFinalAttempt();
 		};
 
 		let acceptedPrimaryDc = false;
@@ -3350,7 +3355,6 @@
 				receiverConnStage = winnerStage;
 				receiverFailedStages = failedStagesForWinner(winnerStage);
 				receiverStageDeadlineMs = null;
-				receiverConnError = '';
 				if (saver.isSuspended() && receiverSession) {
 					await saver.sendResumeRequest(dc, receiverSession);
 				}
@@ -3853,21 +3857,17 @@
 				stageDeadlineMs={receiverStageDeadlineMs}
 				turnEnabled={receiverTurnAvailable}
 			/>
-			{#if receiverConnError}
-				<div class="alert alert-error">{receiverConnError}</div>
-			{:else}
-				<p class="muted">
-					{#if receiverConnStage === 'lan'}
-						Trying Direct (LAN) local connection...
-					{:else if receiverConnStage === 'p2p'}
-						Direct (LAN) unavailable — trying Direct P2P via STUN...
-					{:else if receiverConnStage === 'turn'}
-						Direct P2P unavailable — connecting via encrypted STUN/TURN relay...
-					{:else}
-						Approved by Host. Negotiating encrypted WebRTC DataChannel...
-					{/if}
-				</p>
-			{/if}
+			<p class="muted">
+				{#if receiverConnStage === 'lan'}
+					Trying Direct (LAN) local connection...
+				{:else if receiverConnStage === 'p2p'}
+					Direct (LAN) unavailable — trying Direct P2P via STUN...
+				{:else if receiverConnStage === 'turn'}
+					Direct P2P unavailable — connecting via encrypted STUN/TURN relay...
+				{:else}
+					Approved by Host. Negotiating encrypted WebRTC DataChannel...
+				{/if}
+			</p>
 		{:else if receiverStage === 'reconnecting'}
 			<div class="alert alert-warning" role="status">
 				{#if receiverGraceLeftMs !== null}

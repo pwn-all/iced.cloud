@@ -1188,6 +1188,34 @@ describe('receiver resume', () => {
 		expect(JSON.parse(String(fetchMock.mock.calls.at(-1)![1]!.body))).toEqual({ room_id: HOST.roomId });
 	});
 
+	it('retries a failed final ICE attempt before the channel opens but lets DTLS finish', async () => {
+		await interrupted();
+		const offer = { type: 'rtc_offer', from_peer_id: HOST.hostPeerId, sdp: 'v=0', stage: 'auto', attempt_id: 1 };
+		const ws = await handshake();
+		await ws.receive({ type: 'peer_approved', peer_id: 'me' }, offer);
+		lastRoom().connectionState = 'failed';
+		lastRoom().onconnectionstatechange!();
+		await vi.advanceTimersByTimeAsync(12_000);
+		expect(ws.readyState).toBe(FakeSocket.OPEN);
+		// The host can have custom TURN even when admission only returned STUN.
+		await ws.receive({ ...offer, stage: 'turn_tls', attempt_id: 2 });
+		expect(ws.last('rtc_answer')).toMatchObject({ attempt_id: 2 });
+		lastRoom().iceConnectionState = 'connected';
+		await vi.advanceTimersByTimeAsync(16_000);
+		expect(ws.readyState).toBe(FakeSocket.OPEN);
+		lastRoom().connectionState = 'failed';
+		lastRoom().onconnectionstatechange!();
+		await vi.advanceTimersByTimeAsync(3_000);
+		expect(ws.readyState).toBe(FakeSocket.CLOSED);
+		expect(lastSocket().url).toBe(ws.url);
+
+		const stalled = await handshake();
+		await stalled.receive({ type: 'peer_approved', peer_id: 'me' }, offer);
+		await vi.advanceTimersByTimeAsync(18_000);
+		expect(lastSocket()).not.toBe(stalled);
+		await finish(await connect(await handshake()));
+	});
+
 	it('starts a new attempt when nobody answers', async () => {
 		await interrupted();
 		const silent = lastSocket();
