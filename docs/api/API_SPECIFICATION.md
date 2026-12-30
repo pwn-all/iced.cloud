@@ -66,7 +66,7 @@ For raw API requests, omitting both fields selects `automatic_direct` with `expl
 | Method | Path | Auth | Purpose |
 |---|---|---|---|
 | `POST` | `/api/v1/rooms` | Public | Create room; returns `{ room_id, share_url, host_token, host_peer_id, expires_at, connection_mode, ice_servers }`. The host must connect within 10 minutes, or the room ends; 20 per minute and client address |
-| `POST` | `/api/v1/rooms/admission` | Public | Issue single-use admission attempt token & ephemeral `peer_id` for a Receiver (blocked if room frozen or IP banned) |
+| `POST` | `/api/v1/rooms/admission` | Public | Issue single-use admission attempt token & ephemeral `peer_id` for a Receiver, with `ice_servers` and `hosted_relay` (whether the host allows the hosted relays) (blocked if room frozen or IP banned) |
 | `POST` | `/api/v1/rooms/close` | `host_token` | Immediately destroy room state, disconnect peers, clear ephemeral metadata |
 | `POST` | `/api/v1/rooms/unlock` | `host_token` | Unfreeze room after 3-strike freeze (does **not** clear attacker IP ban) |
 | `POST` | `/api/v1/rooms/rotate` | `host_token` | Issue new 7-char room invitation ID, revoking old ID for new joins while keeping active approved transfers intact. Receivers connected at that moment get the new ID over the encrypted channel; 20 per minute and client address |

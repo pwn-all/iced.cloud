@@ -25,7 +25,9 @@ class FakeSocket extends EventTarget {
 	static readonly OPEN = 1;
 	static readonly CLOSING = 2;
 	static readonly CLOSED = 3;
+	/** Signaling sockets. Relay sockets are kept apart. */
 	static all: FakeSocket[] = [];
+	static relays: FakeSocket[] = [];
 	readyState = 0;
 	bufferedAmount = 0;
 	/** Like after a network change that nobody told the browser about. */
@@ -38,7 +40,7 @@ class FakeSocket extends EventTarget {
 
 	constructor(readonly url: string) {
 		super();
-		FakeSocket.all.push(this);
+		(url.endsWith('/relay') ? FakeSocket.relays : FakeSocket.all).push(this);
 	}
 	/** Names of the control messages and manifests sent through a relay socket. */
 	frames: string[] = [];
@@ -333,6 +335,7 @@ beforeEach(() => {
 	fetchMock.mockClear();
 	vi.stubGlobal('fetch', fetchMock);
 	FakeSocket.all = [];
+	FakeSocket.relays = [];
 	resetApiBaseUrl();
 	clearPendingHostRoom();
 	window.sessionStorage.clear();
@@ -691,7 +694,7 @@ describe('host connection to the server', () => {
 		expect(text()).toContain('Room expired.');
 		expect(text()).toContain('File Room');
 		await vi.advanceTimersByTimeAsync(5_000);
-		expect(FakeSocket.all.filter((socket) => !socket.url.endsWith('/relay')).length).toBe(1);
+		expect(FakeSocket.all.length).toBe(1);
 	});
 
 	it('does not look live any more when the room ended during a transfer', async () => {
@@ -1065,11 +1068,11 @@ describe('host bulk lanes', () => {
 		lastRoom().connectionState = 'failed';
 		lastRoom().onconnectionstatechange!();
 		// The control channel over the relay never pairs here, so TURN is next.
-		await vi.advanceTimersByTimeAsync(1_000);
+		await vi.advanceTimersByTimeAsync(2_000);
 		const dc = lastRoom().main;
 		dc.open();
 		await settle();
-		const relays = FakeSocket.all.filter((socket) => socket.url.endsWith('/relay')).slice(-2);
+		const relays = FakeSocket.relays.slice(-2);
 		for (const relay of relays) {
 			relay.open();
 			await relay.receive({ paired: true });
@@ -1082,10 +1085,10 @@ describe('host bulk lanes', () => {
 		await authenticate(ws);
 		await click('Send files');
 		expect(lastRoom().main.readyState).not.toBe('open');
-		expect(FakeSocket.all.filter((socket) => socket.url.endsWith('/relay'))).toHaveLength(sockets);
+		expect(FakeSocket.relays).toHaveLength(sockets);
 		// Unused ones close by themselves.
 		await vi.advanceTimersByTimeAsync(8_000);
-		expect(FakeSocket.all.filter((socket) => socket.url.endsWith('/relay') && socket.readyState !== FakeSocket.CLOSED)).toHaveLength(0);
+		expect(FakeSocket.relays.filter((socket) => socket.readyState !== FakeSocket.CLOSED)).toHaveLength(0);
 	});
 
 	it('replaces a closed relay lane while its sibling keeps carrying data', async () => {
@@ -1096,7 +1099,7 @@ describe('host bulk lanes', () => {
 		await settle();
 		expect(offers()).toHaveLength(3);
 		expect(offers().at(-1)!.body).toMatchObject({ lane: 2, incarnation: Number(first.incarnation) + 1 });
-		const replacement = lastSocket();
+		const replacement = FakeSocket.relays.at(-1)!;
 		replacement.open();
 		await replacement.receive({ paired: true });
 		replacement.close();
@@ -1106,7 +1109,7 @@ describe('host bulk lanes', () => {
 		expect(offers()).toHaveLength(4);
 		expect(relays[0].readyState).toBe(FakeSocket.OPEN);
 
-		const late = lastSocket();
+		const late = FakeSocket.relays.at(-1)!;
 		vi.spyOn(relays[0], 'send').mockImplementation(() => {});
 		await dc.receive(control({ type: 'manifest_ready', relay_ws: 1 }));
 		await dc.receive(
@@ -1127,11 +1130,11 @@ describe('host bulk lanes', () => {
 		relays[1].close();
 		relays[0].close();
 		await settle();
-		const pairing = lastSocket();
+		const pairing = FakeSocket.relays.at(-1)!;
 		await vi.advanceTimersByTimeAsync(3_000);
 		replace(1, 'all_bulk_lanes_lost');
 		await settle();
-		expect(lastSocket()).toBe(pairing);
+		expect(FakeSocket.relays.at(-1)!).toBe(pairing);
 		await vi.advanceTimersByTimeAsync(5_000);
 		expect(ws.last('rtc_offer')).toMatchObject({ attempt_id: 2, lane_id: 1 });
 		const offer = ws.last('rtc_offer');
@@ -1143,7 +1146,7 @@ describe('host bulk lanes', () => {
 });
 
 describe('control lane over the relay', () => {
-	const relaySocket = () => FakeSocket.all.find((socket) => socket.url.endsWith('/relay'))!;
+	const relaySocket = () => FakeSocket.relays[0];
 	const route = (seconds: number) => async () => new Map<string, object>([
 		['t', { type: 'transport', selectedCandidatePairId: 'p' }],
 		['p', { id: 'p', type: 'candidate-pair', state: 'succeeded', currentRoundTripTime: seconds, localCandidateId: 'l', remoteCandidateId: 'r' }],
@@ -1206,10 +1209,29 @@ describe('control lane over the relay', () => {
 		expect(ws.sent.filter((m) => m.type === 'rtc_offer')).toHaveLength(1);
 	});
 
+	it('does not wait for blocked UDP with a small file', async () => {
+		const { ws, pc, relay } = await approved(0.2);
+		await relay.receive({ paired: true });
+		await ws.receive({ type: 'rtc_answer', from_peer_id: 'p1', sdp: 'v=0' });
+		pc.dispatchEvent(new Event('signalingstatechange'));
+		await vi.advanceTimersByTimeAsync(349);
+		expect(relay.frames).toEqual([]);
+		await vi.advanceTimersByTimeAsync(1);
+		expect(relay.frames).toContain('manifest');
+	});
+
+	it.each([[true, 1], [false, 0], [undefined, 0]])('pairs while the host decides if the room says so without TURN: %s', async (hosted_relay, sockets) => {
+		fetchMock.mockImplementationOnce(async () => json({ ...ADMISSION, ice_servers: [{ urls: 'stun:stun.example' }], hosted_relay }));
+		await open();
+		await submitPin();
+		await handshake();
+		expect(FakeSocket.relays).toHaveLength(sockets);
+	});
+
 	it('goes on to TURN when an older receiver does not pair', async () => {
 		const { ws, pc } = await approved(0.2);
 		await lose(pc);
-		await vi.advanceTimersByTimeAsync(1_000);
+		await vi.advanceTimersByTimeAsync(2_000);
 		expect(ws.last('rtc_offer')).toMatchObject({ stage: 'turn_tls', attempt_id: 2 });
 	});
 
@@ -1249,7 +1271,7 @@ describe('receiver lanes', () => {
 	it('drops late frames of a relay lane that a WebRTC lane replaced', async () => {
 		const { ws, dc } = await receiving();
 		await dc.receive(control({ type: 'relay_offer', lane: 1, incarnation: 1, ticket: 'ab'.repeat(32) }));
-		const relay = lastSocket();
+		const relay = FakeSocket.relays.at(-1)!;
 		expect(relay.url).toContain('/relay');
 		relay.open();
 		relay.dispatchEvent(new MessageEvent('message', { data: '{"paired":true}' }));

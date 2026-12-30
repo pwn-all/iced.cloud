@@ -111,7 +111,10 @@
 	// (eliminates 20+ seconds of sequential 4-PC teardown delays & NAT-mapping resets).
 	// TLS/TCP TURN (5349) is only tried as an explicit fallback if UDP fails completely.
 	const SIMULTANEOUS_ICE_TIMEOUT_MS = 12_000;
-	const RELAY_CONTROL_GRACE_MS = 1_000;
+	/** After the offer. A distant receiver needs about a second to pair, an old one never does. */
+	const RELAY_CONTROL_GRACE_MS = 2_000;
+	/** Neighbours have connected this long after the answer. */
+	const NEARBY_ICE_MS = 350;
 	const RELAY_KEEPALIVE_MS = 25_000;
 	const DTLS_HANDSHAKE_GRACE_MS = 6_000;
 	const TURN_TLS_FALLBACK_TIMEOUT_MS = 10_000;
@@ -238,6 +241,7 @@
 	let receiverConnectedStage: ConnectionStage | null = null;
 	let receiverStageDeadlineMs: number | null = null;
 	let receiverTurnAvailable = false;
+	let receiverRelayAllowed = false;
 	let receiverTurnAttemptCount = 0;
 	let receiverManifest: FileManifest | null = null;
 	let receiverRenamed: Array<{ original: string; saved: string }> = [];
@@ -249,6 +253,14 @@
 	let receiverPrimaryDc: RTCDataChannel | null = null;
 	let receiverRelayControl: RelayChannel | null = null;
 	const isRelayControl = (dc: RTCDataChannel) => (dc as unknown) === receiverRelayControl;
+	/** Opened while the host decides. Its handshakes cost a distant receiver three round trips. */
+	let receiverEarlyRelay: Promise<RelayChannel> | null = null;
+	const openReceiverRelay = async (engine: AsyncCryptoEngine, sessionIdHex: string, attempt: number, timeoutMs?: number) =>
+		openRelay(relayUrl(signalingUrl()), { role: 'peer', ticket: await relayControlTicket(engine, sessionIdHex, attempt) }, 0, timeoutMs);
+	const dropEarlyRelay = () => {
+		void receiverEarlyRelay?.then((channel) => channel.close(), () => {});
+		receiverEarlyRelay = null;
+	};
 	let receiverActiveAttempt: number | null = null;
 	const receiverPendingIceByAttempt = new Map<number, RTCIceCandidateInit[]>();
 	// Receiver secondary parallel PQ lanes (laneId >= 1)
@@ -860,6 +872,7 @@
 		}
 		receiverRelayControl?.close();
 		receiverRelayControl = null;
+		dropEarlyRelay();
 		if (activeReceiverSaver && !preserveSaver) {
 			void activeReceiverSaver.abort();
 			activeReceiverSaver = null;
@@ -1189,6 +1202,7 @@
 					// Fresh PQ parent session -> reset monotonic lane incarnation counter safely
 					hostLaneIncarnations.delete(fromPeer);
 					updatePeer(fromPeer, { stage: 'awaiting_host_approval', sasCode: session.sasCode });
+					if (relayUsable() && hostData.hostedRelay !== false) preconnectRelay(relayUrl(signalingUrl()), 1);
 					// Both sides compute the code. The server has no use for it.
 					hostWs.send(
 						JSON.stringify({
@@ -1705,14 +1719,17 @@
 		let opened = false;
 		let escalated = false;
 		let useRelayControl: ((waitMs?: number) => Promise<boolean>) | null = null;
+		let offeredAt = performance.now();
+		let relayPaired = false;
 
 		const escalateOrFail = () => {
 			if (opened || escalated || hostActiveAttempt.get(peerId) !== attemptId) return;
-			if (useRelayControl) {
-				// No UDP route. The relay needs no TURN and may be paired already.
+			const graceMs = RELAY_CONTROL_GRACE_MS + offeredAt - performance.now();
+			if (useRelayControl && (relayPaired || graceMs > 0)) {
+				// No UDP route. The relay needs no TURN.
 				const relay = useRelayControl;
 				useRelayControl = null;
-				void relay(RELAY_CONTROL_GRACE_MS).then((up) => up || escalateOrFail());
+				void relay(graceMs).then((up) => up || escalateOrFail());
 				return;
 			}
 			escalated = true;
@@ -1981,10 +1998,13 @@
 				relayControl = ensureCrypto()
 					.then((engine) => relayControlTicket(engine, session.sessionIdHex, attemptId))
 					.then((ticket) => openRelay(relayUrl(signalingUrl()), { role: 'host', room_id: roomId, host_token: hostToken, ticket }, 0))
-					.catch(() => null);
+					.then((channel) => {
+						relayPaired = true;
+						return channel;
+					}, () => null);
 				useRelayControl = async (waitMs) => {
 					const channel = await (waitMs === undefined ? relayControl
-						: Promise.race([relayControl, new Promise<null>((r) => setTimeout(() => r(null), waitMs))]));
+						: Promise.race([relayControl, new Promise<null>((r) => setTimeout(() => r(null), Math.max(0, waitMs)))]));
 					if (!channel || channel.readyState !== 'open' || opened || escalated ||
 						hostPcs.get(peerId) !== pc || hostActiveAttempt.get(peerId) !== attemptId) return opened;
 					dc.onopen = dc.onmessage = dc.onclose = dc.onerror = null;
@@ -2191,11 +2211,20 @@
 			};
 
 			dc.onopen = () => void beginTransfer();
+			// A small transfer need not wait until ICE knows how far away the peer is or that
+			// UDP is blocked. A large one does, because the route decides where its bulk data goes.
+			if (!useDedicatedControlPlane) pc.addEventListener('signalingstatechange', () => {
+				if (pc.signalingState !== 'stable') return;
+				setTimeout(() => {
+					if (!opened && pc.iceConnectionState !== 'connected' && pc.iceConnectionState !== 'completed') void useRelayControl?.();
+				}, Math.max(NEARBY_ICE_MS, performance.now() - offeredAt));
+			});
 
 			const offer = await pc.createOffer();
 			await pc.setLocalDescription(offer);
 			if (hostPcs.get(peerId) !== pc || hostActiveAttempt.get(peerId) !== attemptId) return;
 
+			offeredAt = performance.now();
 			hostWs.send(
 				JSON.stringify({
 					type: 'rtc_offer',
@@ -2580,6 +2609,7 @@
 				peer_name: string;
 				host_peer_id: string;
 				ice_servers: RTCIceServer[];
+				hosted_relay?: boolean;
 			}>('/api/v1/rooms/admission', {
 				base: roomApiBase,
 				method: 'POST',
@@ -2606,6 +2636,7 @@
 			let iceReceivedAt = iceReceiptTime();
 			receiverPeerName = adm.peer_name;
 			receiverTurnAvailable = hasTurnServer(adm.ice_servers);
+			receiverRelayAllowed = adm.hosted_relay ?? receiverTurnAvailable;
 
 			clearReceiverPingTimer();
 			receiverWs?.close();
@@ -2730,6 +2761,12 @@
 						) {
 							// The host answered. Its user may take any time to approve.
 							clearReceiverProgressTimer();
+							if (!isReconnect && receiverRelayAllowed && receiverSession) {
+								dropEarlyRelay();
+								// The server keeps an unpaired socket for twelve seconds.
+								receiverEarlyRelay = openReceiverRelay(crypto, receiverSession.sessionIdHex, 1, 13_000);
+								receiverEarlyRelay.catch(() => {});
+							}
 							if (isReconnect && receiverResumeTicket && receiverSession) {
 								const proof = await crypto.computeResumeProof(
 									receiverResumeTicket,
@@ -3078,7 +3115,7 @@
 		if ((receiverLaneIncarnations.get(laneId) ?? 0) >= laneIncarnation) return;
 		receiverLaneIncarnations.set(laneId, laneIncarnation);
 		// A lane offer before the control lane opens announces a large transfer.
-		if (receiverTurnAvailable && !receiverPrimaryDc) preconnectRelay(relayUrl(signalingUrl()));
+		if (receiverRelayAllowed && !receiverPrimaryDc) preconnectRelay(relayUrl(signalingUrl()));
 		const myGen = receiverSessionGen;
 		const mySaver = activeReceiverSaver;
 		const myPrimarySession = receiverSession;
@@ -3300,6 +3337,8 @@
 			? TURN_TLS_FALLBACK_TIMEOUT_MS
 			: SIMULTANEOUS_ICE_TIMEOUT_MS;
 		const isResumingTransfer = Boolean(activeReceiverSaver?.isSuspended());
+		const early = attemptId === 1 ? receiverEarlyRelay : null;
+		if (early) receiverEarlyRelay = null;
 		closeReceiverPc(attemptId, isResumingTransfer);
 		receiverLaneIncarnations.clear();
 		receiverActiveAttempt = attemptId;
@@ -3529,10 +3568,10 @@
 			};
 		};
 
-		if (!includeTcpTurn && !isResumingTransfer && receiverTurnAvailable && receiverSession) {
+		if (!includeTcpTurn && !isResumingTransfer && receiverRelayAllowed && receiverSession) {
 			const { sessionIdHex } = receiverSession;
-			void relayControlTicket(crypto, sessionIdHex, attemptId)
-				.then((ticket) => openRelay(relayUrl(signalingUrl()), { role: 'peer', ticket }, 0))
+			const open = () => openReceiverRelay(crypto, sessionIdHex, attemptId);
+			void (early?.catch(open) ?? open())
 				.then((relay) => {
 					if (receiverPc !== pc) return relay.close();
 					receiverRelayControl = relay;

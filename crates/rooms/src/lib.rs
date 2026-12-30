@@ -118,6 +118,8 @@ pub struct RequestAdmissionResponse {
     pub host_peer_id: String,
     pub connection_mode: ConnectionMode,
     pub ice_servers: Vec<IceServerConfig>,
+    /// The host allows the hosted relays, also where no TURN server is configured.
+    pub hosted_relay: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -511,6 +513,7 @@ impl RoomService {
             host_peer_id: room.host_peer_id,
             connection_mode: room.connection_mode,
             ice_servers,
+            hosted_relay: room.explicit_relay_consent,
         })
     }
 
@@ -1636,6 +1639,25 @@ mod tests {
             ttl_seconds: None,
         };
         svc.create_room(req, ip.parse().unwrap()).await
+    }
+
+    #[tokio::test]
+    async fn an_admission_says_whether_the_host_allows_the_relays() {
+        let (svc, _) = service();
+        let ip = "198.51.100.7".parse().unwrap();
+        for consent in [true, false] {
+            let req = CreateRoomRequest {
+                connection_mode: ConnectionMode::AutomaticDirect,
+                explicit_relay_consent: consent,
+                ttl_seconds: None,
+            };
+            let room_id = svc.create_room(req, ip).await.unwrap().room_id;
+            let admission = svc
+                .request_admission(&room_id, ip, "Chrome".into(), "Linux".into())
+                .await
+                .unwrap();
+            assert_eq!(admission.hosted_relay, consent);
+        }
     }
 
     /// Anybody can create rooms, so what one leaves in the store must not outlive its host for long.
