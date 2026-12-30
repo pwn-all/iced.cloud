@@ -134,6 +134,24 @@ describe('stream saver', () => {
 		expect(p.saver.streamSaved).toBe(0);
 	});
 
+	it('writes the next files while an earlier one is still closing', async () => {
+		const p = receive();
+		const first = Promise.withResolvers<void>();
+		p.close.mockImplementationOnce(() => first.promise);
+		const list = prefix(selection(...Array.from({ length: 3 }, () => new Uint8Array(20))));
+		await p.push(0, list);
+		for (let i = 0; i < 3; i++) await p.push(list.length + 20 * i, new Uint8Array(20).fill(i));
+		expect([...p.files.keys()]).toEqual(['file-1', 'file-2']);
+		expect(p.receiver.complete).toBe(true);
+		expect(p.socket.controls().at(-1)).toMatchObject({ saved: 0 });
+		expect(p.onProgress.mock.lastCall![0].state).toBe('transferring');
+		first.resolve();
+		await vi.advanceTimersByTimeAsync(0);
+		expect(await p.files.get('file-0')!.bytes()).toEqual(new Uint8Array(20));
+		expect(p.socket.controls().at(-1)).toMatchObject({ saved: 3 });
+		expect(p.onProgress.mock.lastCall![0].state).toBe('completed');
+	});
+
 	it('bounds concurrent closes and reports only the saved prefix', async () => {
 		const p = receive();
 		const first = Promise.withResolvers<void>();
@@ -779,19 +797,20 @@ describe('relay recovery', () => {
 	});
 
 	it('never exceeds the disk window, keeps idle lanes alive and waits 30 s for close', async () => {
-		const items = selection(Uint8Array.of(1), new Uint8Array(18 * MiB));
+		// Four files may wait for their close. The fourth one stops the writing.
+		const items = selection(...Array.from({ length: 4 }, () => Uint8Array.of(1)), new Uint8Array(18 * MiB));
 		const p = pair(items);
 		p.close.mockImplementationOnce(() => new Promise((resolve) => setTimeout(resolve, 30000)));
 		const { host, peer } = p.attach(1);
 		const result = p.sender.start(true);
 		await vi.advanceTimersByTimeAsync(29800);
 		expect(payload(host)).toBeGreaterThan(15 * MiB);
-		expect(payload(host)).toBeLessThanOrEqual(16 * MiB + prefix(items).length + 1);
+		expect(payload(host)).toBeLessThanOrEqual(16 * MiB + prefix(items).length + 4);
 		expect(peer.controls().at(-1).saved).toBe(0);
 		expect(host.controls().at(-1)).toEqual({ type: 'keepalive', next: 2000 });
 		expect(p.receiver.silence()).toBeLessThan(0);
 		await vi.advanceTimersByTimeAsync(3000);
-		expect(p.files.size).toBe(2);
+		expect(p.files.size).toBe(5);
 		expect(await result).toBe('completed');
 	});
 });
@@ -867,15 +886,15 @@ describe('stream boundaries', () => {
 		const p = receive();
 		const gate = Promise.withResolvers<void>();
 		p.close.mockImplementationOnce(() => gate.promise);
-		const list = prefix(selection(Uint8Array.of(1), Uint8Array.of(2)));
+		// The fourth file waits for the close of the first one.
+		const list = prefix(selection(...Array.from({ length: 5 }, () => new Uint8Array(1))));
 		await p.push(0, list);
-		await p.push(list.length, Uint8Array.of(1));
-		await p.push(list.length + 1, Uint8Array.of(2));
+		for (let i = 0; i < 5; i++) await p.push(list.length + i, Uint8Array.of(i));
 		const saved = p.saver.suspendForReconnect();
 		gate.resolve();
-		expect(await saved).toMatchObject({ transferredBytes: 1 });
+		expect(await saved).toMatchObject({ transferredBytes: 4 });
 		await vi.advanceTimersByTimeAsync(0);
-		expect(p.files.size).toBe(1);
+		expect(p.files.size).toBe(4);
 		expect(p.saver.isSuspended()).toBe(true);
 	});
 

@@ -4350,6 +4350,7 @@ export class ReceiverFileSaver {
 		try {
 			await Promise.all(Array.from(this.laneDecryptQueues.values())).catch(() => {});
 			await this.sinkQueue.catch(() => {});
+			await this.closing.at(-1);
 			await this.controlSendQueue.catch(() => {});
 			if (this.aborted) return null;
 			this.reorderMap.clear();
@@ -4407,7 +4408,9 @@ export class ReceiverFileSaver {
 	}
 
 	async resetForFreshTransfer(): Promise<void> {
-		if (this.closing.length) await this.sinkQueue;
+		await Promise.allSettled(this.closing);
+		this.closing = [];
+		this.closingBytes = 0;
 		await this.abortActiveWriter();
 		this.manifest = null;
 		this.entryById.clear();
@@ -4813,7 +4816,7 @@ export class ReceiverFileSaver {
 		this.reorderBytes = 0;
 	}
 
-	private async finishFile(entry: FileManifestEntry, onSaved?: () => void): Promise<number> {
+	private async finishFile(entry: FileManifestEntry, onSaved?: (err?: Error) => void): Promise<number> {
 		const t0 = performance.now();
 		const t1 = await this.verifySink(entry);
 		if (this.aborted) return 0;
@@ -4826,7 +4829,7 @@ export class ReceiverFileSaver {
 		});
 		this.closing.push(closed);
 		this.closingBytes += entry.size;
-		closed.catch(() => {});
+		closed.catch((err) => onSaved?.(this.opfsRoot && isQuotaExceeded(err) ? opfsQuotaError(err) : err));
 		this.currentFileId = 0;
 		this.currentFileBytes = 0;
 		this.expectedChunkIndex = 0;
@@ -4845,9 +4848,10 @@ export class ReceiverFileSaver {
 	get streamSaved(): number { return this.completedFileIds.size; }
 	get streamBytes(): number { return this.transferredBytes; }
 
+	/** `onSaved` comes for each file in the order of the list, also after the last byte, or once with the reason why one could not be saved. */
 	acceptStream(
 		bytes: Uint8Array, validateManifestJson: (json: string) => Promise<void>,
-		onManifest: (m: FileManifest) => void, onSaved?: () => void
+		onManifest: (m: FileManifest) => void, onSaved?: (err?: Error) => void
 	): Promise<void> {
 		if (this.aborted || this.suspending) return Promise.resolve();
 		this.sinkQueue = this.consumeStream(bytes, validateManifestJson, onManifest, onSaved).catch(async (err) => {
@@ -4859,7 +4863,7 @@ export class ReceiverFileSaver {
 
 	private async consumeStream(
 		bytes: Uint8Array, validateManifestJson: (json: string) => Promise<void>,
-		onManifest: (m: FileManifest) => void, onSaved = () => {}
+		onManifest: (m: FileManifest) => void, onSaved: (err?: Error) => void = () => {}
 	): Promise<void> {
 		let offset = 0;
 		if (this.suspended) {
@@ -4890,10 +4894,10 @@ export class ReceiverFileSaver {
 		if (bytes.length - offset > total_bytes - this.transferredBytes) {
 			throw new Error('Stream exceeded declared manifest size.');
 		}
-		for (let i = this.streamSaved; !this.aborted && i < entries.length; i++) {
+		for (let i = this.streamSaved + this.closing.length; !this.aborted && i < entries.length; i++) {
 			const entry = entries[i];
 			if (!this.currentFileId) {
-				if (entry.size && offset === bytes.length) break;
+				if (entry.size && offset === bytes.length) return;
 				await this.beginFile(entry);
 				if (this.aborted) return;
 			}
@@ -4902,11 +4906,9 @@ export class ReceiverFileSaver {
 				await this.writeContiguousChunk(entry, count === bytes.length ? bytes : bytes.subarray(offset, offset + count));
 				offset += count;
 			}
-			if (this.currentFileBytes < entry.size || this.aborted) break;
+			if (this.currentFileBytes < entry.size || this.aborted) return;
 			await this.finishFile(entry, onSaved);
 		}
-		// This frame is the last chance to report a disk error if the host pauses.
-		await this.closing.at(-1);
 	}
 
 	private async writeContiguousChunk(entry: FileManifestEntry, chunk: Uint8Array): Promise<void> {

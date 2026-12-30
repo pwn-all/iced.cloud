@@ -271,7 +271,7 @@ export class StreamReceiver extends Endpoint<ReceiveLane> {
 					this.begin(m.total_bytes);
 					this.start();
 					void this.saver.acceptStream(new Uint8Array(), this.options.validateManifestJson,
-						this.options.onManifest, () => this.report(true)).catch((err) => this.fail(err));
+						this.options.onManifest, this.saved).catch((err) => this.fail(err));
 				}
 			}
 			return;
@@ -343,7 +343,7 @@ export class StreamReceiver extends Endpoint<ReceiveLane> {
 		if (!this.stopped) this.options.onManifest(m);
 	};
 
-	private saved = () => this.report(true);
+	private saved = (err?: Error) => err ? this.fail(err) : this.report(true);
 
 	private async drain() {
 		this.writing = true;
