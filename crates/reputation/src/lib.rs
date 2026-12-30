@@ -1891,4 +1891,105 @@ mod tests {
             .unwrap()
             .is_some());
     }
+
+    #[test]
+    fn canonical_forms_sort_repeated_keys_and_keep_nondefault_ports() {
+        let page =
+            Url::parse("https://FiLes.Example.:8443/a?b=two+words&a=2&a=1&empty=#secret").unwrap();
+        assert_eq!(canonical_origin(&page), "https://files.example:8443");
+        assert_eq!(
+            canonicalize_url_without_query(&page),
+            "https://files.example:8443/a"
+        );
+        assert_eq!(
+            canonicalize_url(&page),
+            "https://files.example:8443/a?a=1&a=2&b=two%20words&empty"
+        );
+    }
+
+    #[test]
+    fn private_scan_targets_include_capabilities_in_paths_queries_and_fragments() {
+        let jwt = "eyJaaaaaaaa.bbbbbbbbbbbb.cccccccccc";
+        let opaque = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
+        for tail in [
+            "Callback/finish".into(),
+            format!("view/{jwt}"),
+            format!("?item={jwt}"),
+            format!("#{jwt}"),
+            format!("?item={opaque}"),
+            format!("get/{opaque}"),
+            format!("#{opaque}"),
+            "#Access_Token=x".into(),
+        ] {
+            let url = Url::parse(&format!("https://files.example/{tail}")).unwrap();
+            assert!(
+                UrlCheckTarget::from_url(&url, false).contains_sensitive_params,
+                "{tail}"
+            );
+        }
+        for tail in [
+            "9b6845ea-e310-4433-b4d6-95c3917794cc",
+            "#chapter-two",
+            "?item=eyJaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "guide/reset-passwords",
+        ] {
+            assert!(
+                !has_sensitive_query_or_path(
+                    &Url::parse(&format!("https://files.example/{tail}")).unwrap()
+                ),
+                "{tail}"
+            );
+        }
+    }
+
+    #[test]
+    fn redirects_and_downloads_accumulate_risk_across_categories_only_up_to_the_caps() {
+        use ReputationVerdict::{Malicious, Safe, Suspicious};
+        for (url, score, verdict) in [
+            (
+                "https://news.example/?next=https://login.news.example/",
+                0,
+                Safe,
+            ),
+            (
+                "https://news.example/?next=https%253A%252F%252Fother.example",
+                40,
+                Suspicious,
+            ),
+            ("https://news.example/?next=file:///tmp/path", 80, Malicious),
+            (
+                "https://news.example/?download=update%252Eexe",
+                50,
+                Suspicious,
+            ),
+            (
+                "https://raw.githubusercontent.com/user/repo/file.pdf.zip",
+                65,
+                Suspicious,
+            ),
+            (
+                "https://news.example/file.pdf.zip?name=install.exe",
+                65,
+                Suspicious,
+            ),
+            (
+                "https://news.example/file.pdf.zip?next=https://other.example/",
+                90,
+                Malicious,
+            ),
+            (
+                "https://a.b.c.d.one-two-three-four-five.example/abcdefghijklmnopqrstuvwxyz012345",
+                40,
+                Suspicious,
+            ),
+        ] {
+            let report = evaluate_url_heuristics(&Url::parse(url).unwrap());
+            assert_eq!(
+                (report.score, report.verdict),
+                (score, verdict),
+                "{url} {:?}",
+                report.reasons
+            );
+        }
+    }
 }

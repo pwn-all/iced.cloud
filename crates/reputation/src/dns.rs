@@ -530,4 +530,112 @@ mod tests {
         let public_v6: IpAddr = "2606:2800:220:1:248:1893:25c8:1946".parse().unwrap();
         assert!(is_public_ip(public_v6));
     }
+
+    #[tokio::test]
+    async fn resolver_combines_ipv4_and_ipv6_answers_for_the_requested_name() {
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = socket.local_addr().unwrap().to_string();
+        let v6: Ipv6Addr = "2606:4700:4700::1111".parse().unwrap();
+        let serve = async {
+            for _ in 0..2 {
+                let mut buf = [0; 512];
+                let (n, from) = socket.recv_from(&mut buf).await.unwrap();
+                assert_eq!(&buf[12..n - 4], b"\x05files\x07example\0");
+                let mut reply = buf[..n].to_vec();
+                reply[2] = 0x81;
+                reply[3] = 0x80;
+                reply[7] = 1;
+                reply.extend([0xc0, 12]);
+                reply.extend(&buf[n - 4..n]);
+                reply.extend([0, 0, 0, 30]);
+                match buf[n - 4..n] {
+                    [0, 1, 0, 1] => reply.extend([0, 4, 1, 1, 1, 1]),
+                    [0, 28, 0, 1] => {
+                        reply.extend([0, 16]);
+                        reply.extend(v6.octets());
+                    }
+                    _ => panic!("expected an IN A or AAAA question"),
+                }
+                socket.send_to(&reply, from).await.unwrap();
+            }
+        };
+        let (answer, ()) = tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::join!(
+                query_a_and_aaaa(&addr, "files.example.", Duration::from_secs(1)),
+                serve
+            )
+        })
+        .await
+        .unwrap();
+        let answer = answer.unwrap();
+        assert_eq!(answer.rcode, RCODE_NOERROR);
+        assert_eq!(answer.ips, [IpAddr::from([1, 1, 1, 1]), IpAddr::V6(v6)]);
+    }
+
+    #[test]
+    fn incomplete_or_unrelated_dns_packets_are_errors_instead_of_empty_answers() {
+        let mut reply = build_dns_query(7, "files.example", QTYPE_A).unwrap();
+        assert_eq!(
+            parse_dns_response(&reply, 7).unwrap_err(),
+            "packet is not a DNS response"
+        );
+        reply[2] = 0x81;
+        reply[7] = 1;
+        assert_eq!(
+            parse_dns_response(&reply, 8).unwrap_err(),
+            "DNS transaction ID mismatch"
+        );
+        let question = reply.len();
+        reply.extend([0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 1, 0, 4, 1, 1, 1, 1]);
+        for (len, error) in [
+            (11, "truncated DNS header"),
+            (12, "DNS name out of bounds"),
+            (question - 1, "truncated DNS question"),
+            (question + 1, "truncated DNS pointer"),
+            (question + 11, "truncated DNS answer header"),
+            (reply.len() - 1, "truncated DNS rdata"),
+        ] {
+            assert_eq!(parse_dns_response(&reply[..len], 7).unwrap_err(), error);
+        }
+        reply[12] = 0x80;
+        assert_eq!(
+            parse_dns_response(&reply, 7).unwrap_err(),
+            "invalid DNS label flags"
+        );
+    }
+
+    #[tokio::test]
+    async fn invalid_names_fail_before_any_resolver_request() {
+        for name in ["", "localhost."] {
+            assert!(matches!(
+                check_domain_dns_dual(name).await,
+                DnsLivenessOutcome::Inactive { .. }
+            ));
+        }
+        for name in ["bad..example".into(), format!("{}.example", "a".repeat(64))] {
+            let error = query_a_and_aaaa("127.0.0.1:53", &name, Duration::from_secs(1))
+                .await
+                .unwrap_err();
+            assert_eq!(error, "invalid DNS label length");
+        }
+    }
+
+    #[test]
+    fn mapped_addresses_respect_the_ipv4_public_range_boundaries() {
+        for (address, public) in [
+            ("100.63.255.255", true),
+            ("100.64.0.0", false),
+            ("100.127.255.255", false),
+            ("100.128.0.0", true),
+            ("198.18.0.1", false),
+            ("198.19.255.255", false),
+            ("198.20.0.1", true),
+            ("127.0.0.1", false),
+        ] {
+            for prefix in ["", "::ffff:", "::"] {
+                let ip = format!("{prefix}{address}").parse().unwrap();
+                assert_eq!(is_public_ip(ip), public, "{ip}");
+            }
+        }
+    }
 }
