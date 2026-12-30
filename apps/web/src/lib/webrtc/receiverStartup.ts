@@ -1,3 +1,5 @@
+import { unthrottledClearTimeout, unthrottledSetTimeout } from './unthrottledTimer';
+
 // Chromium can take another minute to report close on a dead path.
 export function closeStalledSocket(ws: WebSocket) {
 	const disconnected = ws.onclose;
@@ -8,10 +10,10 @@ export function closeStalledSocket(ws: WebSocket) {
 
 export function openSignalingSocket(url: string): WebSocket {
 	const ws = new WebSocket(url);
-	const timer = setTimeout(() => {
+	const timer = unthrottledSetTimeout(() => {
 		if (ws.readyState === WebSocket.CONNECTING) closeStalledSocket(ws);
 	}, 10_000);
-	const clear = () => clearTimeout(timer);
+	const clear = () => unthrottledClearTimeout(timer);
 	ws.addEventListener('open', clear, { once: true });
 	ws.addEventListener('close', clear, { once: true });
 	return ws;

@@ -267,6 +267,17 @@ describe('host connection to the server', () => {
 		expect(FakeSocket.all).toHaveLength(3);
 	});
 
+	it('notices within seconds after a change of network that the connection is dead', async () => {
+		const ws = await openHost();
+		window.dispatchEvent(new Event('online'));
+		await vi.advanceTimersByTimeAsync(5_000);
+		expect(ws.readyState).toBe(FakeSocket.OPEN);
+		ws.dead = true;
+		window.dispatchEvent(new Event('online'));
+		await vi.advanceTimersByTimeAsync(5_000);
+		expect(ws.readyState).toBe(FakeSocket.CLOSED);
+	});
+
 	it('notices a connection that died silently', async () => {
 		const ws = await openHost();
 		await vi.advanceTimersByTimeAsync(120_000);
@@ -1209,6 +1220,8 @@ describe('control lane over the relay', () => {
 		next.open();
 		await next.receive({ type: 'authenticated', role: 'host' }, joined('p1', 'awaiting_host_approval'));
 		await click('Send files');
+		// The receiver still holds its end of the first pair and opens a new one only for another number.
+		expect(next.last('rtc_offer')).toMatchObject({ attempt_id: 2 });
 		const fresh = FakeSocket.relays.at(-1)!;
 		expect(fresh).not.toBe(relay);
 		fresh.open();
@@ -1216,7 +1229,7 @@ describe('control lane over the relay', () => {
 		expect(fresh.frames).toContain('manifest');
 	});
 
-	it('goes on to TURN when an older receiver does not pair', async () => {
+	it('goes on to TURN when the receiver does not pair at the relay', async () => {
 		const { ws, pc, relay } = await approved(0.2);
 		await lose(pc);
 		await vi.advanceTimersByTimeAsync(2_000);
@@ -1394,7 +1407,7 @@ describe('control lane over the relay', () => {
 		const second = lastSocket();
 		expect(second).not.toBe(first);
 		second.open();
-		await vi.advanceTimersByTimeAsync(1_500);
+		await settle();
 		expect(relay.readyState).toBe(FakeSocket.CLOSED);
 		expect(text()).toContain('Connection interrupted');
 		// The return goes over the connection that has just come up.
@@ -1422,7 +1435,7 @@ describe('control lane over the relay', () => {
 		await vi.advanceTimersByTimeAsync(8_000);
 		const next = lastSocket();
 		next.open();
-		await vi.advanceTimersByTimeAsync(1_500);
+		await settle();
 		expect(relay.readyState).toBe(FakeSocket.CLOSED);
 		expect(next.types()).toContain('auth_peer');
 	});
@@ -1927,6 +1940,44 @@ describe('receiver that joins', () => {
 	});
 });
 
+describe('receiver that types the PIN', () => {
+	async function type(pin: string) {
+		const field = document.querySelector<HTMLInputElement>('input[type=password]')!;
+		field.value = pin;
+		field.dispatchEvent(new Event('input', { bubbles: true }));
+		await settle();
+	}
+	const asked = () => fetchMock.mock.calls.length;
+
+	it('gets its admission meanwhile and uses it once', async () => {
+		fetchMock.mockImplementation(async () => json(ADMISSION));
+		await open();
+		await type('48205');
+		expect(asked()).toBe(0);
+		await type('482059');
+		await type(HOST.pinOrPassword);
+		expect(asked()).toBe(1);
+		await submitPin();
+		expect(asked()).toBe(1);
+		await handshake();
+		lastSocket().close();
+		await settle();
+		expect(atForm()).toBe(true);
+		await submitPin();
+		expect(asked()).toBe(2);
+	});
+
+	it('does not use an admission that the server is about to forget', async () => {
+		fetchMock.mockImplementation(async () => json(ADMISSION));
+		await open();
+		await type(HOST.pinOrPassword);
+		await vi.advanceTimersByTimeAsync(101_000);
+		document.querySelector('form')!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+		await settle();
+		expect(asked()).toBe(2);
+	});
+});
+
 describe('receiver whose attempt ends', () => {
 	it('returns to the form when the server is lost between the approval and the offer', async () => {
 		const ws = await join();
@@ -1979,10 +2030,10 @@ describe('receiver that hears nothing', () => {
 	});
 
 	it('returns to the form and aborts a first admission that never finishes', async () => {
-		fetchMock.mockImplementationOnce(() => new Promise<Response>(() => {}));
+		fetchMock.mockRejectedValueOnce(new TypeError()).mockImplementationOnce(() => new Promise<Response>(() => {}));
 		await open();
 		await submitPin();
-		const signal = fetchMock.mock.calls[0][1]!.signal!;
+		const signal = fetchMock.mock.calls[1][1]!.signal!;
 		expect(atForm()).toBe(false);
 		await vi.advanceTimersByTimeAsync(30_000);
 		expect(atForm()).toBe(true);

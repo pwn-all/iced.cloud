@@ -236,8 +236,10 @@
 	const hellosBeforeJoin = new Map<string, Record<string, unknown>>();
 	/** Receivers that lost the server during their transfer. They get no offers any more. */
 	const hostPeerUnreachable = new Set<string>();
-	let hostPingTimer: ReturnType<typeof setInterval> | null = null;
-	let hostReconnectTimer: ReturnType<typeof setTimeout> | null = null;
+	// A tab that was hidden for five minutes runs its own timers once a minute, and the server
+	// closes a room two minutes after its host.
+	let hostPingTimer: UnthrottledTimerHandle | null = null;
+	let hostReconnectTimer: UnthrottledTimerHandle | null = null;
 	let hostReconnectAttempts = 0;
 	let hostRefusedUntil = 0;
 	let hostRotationUnconfirmed = false;
@@ -275,7 +277,7 @@
 	let receiverRenamed: Array<{ original: string; saved: string }> = [];
 	let receiverTelemetry: TransferTelemetry | null = null;
 	let receiverWs: WebSocket | null = null;
-	let receiverPingTimer: ReturnType<typeof setInterval> | null = null;
+	let receiverPingTimer: UnthrottledTimerHandle | null = null;
 	let receiverPc: RTCPeerConnection | null = null;
 	let receiverRttEcho: RttEcho | null = null;
 	let receiverPrimaryDc: RTCDataChannel | null = null;
@@ -331,6 +333,10 @@
 	let receiverRoomEnded = '';
 	let receiverRejectedUntil = 0;
 	let receiverJoin: AbortController | null = null;
+	/** Asked for as soon as the PIN is long enough. A distant receiver saves a round trip. */
+	let earlyAdmission: { answer: ReturnType<typeof askAdmission>; at: number } | null = null;
+	/** The server forgets an unused admission after two minutes. */
+	const ADMISSION_MAX_AGE_MS = 100_000;
 	let receiverIceDiag: IceDiagSummary | null = null;
 
 	// From the approval until the transfer ends or no route works.
@@ -582,24 +588,18 @@
 	}
 
 	function clearHostPingTimer() {
-		if (hostPingTimer) {
-			clearInterval(hostPingTimer);
-			hostPingTimer = null;
-		}
+		unthrottledClearInterval(hostPingTimer);
+		hostPingTimer = null;
 	}
 
 	function clearHostReconnectTimer() {
-		if (hostReconnectTimer) {
-			clearTimeout(hostReconnectTimer);
-			hostReconnectTimer = null;
-		}
+		unthrottledClearTimeout(hostReconnectTimer);
+		hostReconnectTimer = null;
 	}
 
 	function clearReceiverPingTimer() {
-		if (receiverPingTimer) {
-			clearInterval(receiverPingTimer);
-			receiverPingTimer = null;
-		}
+		unthrottledClearInterval(receiverPingTimer);
+		receiverPingTimer = null;
 	}
 
 	function clearReceiverStallTimer() {
@@ -682,6 +682,15 @@
 		if (hostReconnectTimer && hostData && navigator.onLine !== false) {
 			clearHostReconnectTimer();
 			void startHostSignaling(hostData);
+		} else if (hostWs?.readyState === WebSocket.OPEN && document.visibilityState === 'visible') {
+			// The connection can have died with the old network. Do not wait for two regular pings.
+			const ws = hostWs;
+			let heard = false;
+			ws.addEventListener('message', () => (heard = true), { once: true });
+			ws.send(JSON.stringify({ type: 'ping' }));
+			setTimeout(() => {
+				if (!heard && ws.readyState === WebSocket.OPEN) closeStalledSocket(ws);
+			}, 5_000);
 		}
 		if (mode === 'receiver') attemptReceiverReconnect();
 	}
@@ -991,7 +1000,7 @@
 	function keepAlive(ws: WebSocket) {
 		let heard = true;
 		ws.addEventListener('message', () => (heard = true));
-		return setInterval(() => {
+		return unthrottledSetInterval(() => {
 			if (ws.readyState !== WebSocket.OPEN) return;
 			if (!heard) {
 				closeStalledSocket(ws);
@@ -1096,6 +1105,8 @@
 			for (const [pid, early] of hostRelayControl) {
 				if (hostActiveAttempt.has(pid)) continue;
 				hostRelayControl.delete(pid);
+				// The receiver keeps its end of the pair. The next number makes it open a new one.
+				hostAttemptSeq.set(pid, 1);
 				void early.then((channel) => channel?.close());
 			}
 			scheduleHostReconnect();
@@ -1109,7 +1120,7 @@
 		hostReconnectAttempts += 1;
 		noticeMsg = 'Signaling disconnected — reconnecting... Active P2P transfers continue uninterrupted.';
 		clearHostReconnectTimer();
-		hostReconnectTimer = setTimeout(() => {
+		hostReconnectTimer = unthrottledSetTimeout(() => {
 			hostReconnectTimer = null;
 			if (hostData) void startHostSignaling(hostData);
 		}, Math.min(15_000, 1500 * hostReconnectAttempts));
@@ -2064,15 +2075,16 @@
 					void warmSelectedRelay();
 					// A long route is for the relay, which can start now instead of after DTLS and SCTP.
 					firstChecks ??= (async () => {
-						await readRoute();
-						for (let i = 0; i < 2 && lowestRtt > LOSSY_DIRECT_RTT_MS; i++) {
+						let route = await readRoute();
+						// A small transfer can afford to believe the first answer.
+						for (let i = 0; i < 2 && lowestRtt > (small ? Number.MAX_VALUE : LOSSY_DIRECT_RTT_MS); i++) {
 							await new Promise<void>((r) => unthrottledSetTimeout(r, 60));
-							await readRoute();
+							route = await readRoute();
 						}
+						return route;
 					})();
-					// A small transfer can afford to believe the first answer.
-					void (small ? detectConnectionDetails(pc) : firstChecks.then(readRoute)).then((path) => {
-						if (relaySuitsRoute(path)) void useRelayControl?.();
+					void firstChecks.then((route) => {
+						if (relaySuitsRoute(route)) void useRelayControl?.();
 					});
 					// P1 fix: ICE already succeeded! Never kill it mid-DTLS/SCTP — give a dedicated 6s DTLS grace window
 					clearHostStageTimer(peerId);
@@ -2190,7 +2202,7 @@
 				lowestRtt = Math.min(lowestRtt, route.rttMs ?? Infinity);
 				return Number.isFinite(lowestRtt) ? { ...route, rttMs: lowestRtt } : route;
 			};
-			let firstChecks: Promise<void> | null = null;
+			let firstChecks: ReturnType<typeof readRoute> | null = null;
 			const beginTransfer = async () => {
 				if (hostPcs.get(peerId) !== pc) return;
 				opened = true;
@@ -2370,8 +2382,8 @@
 			dc.onopen = () => {
 				if (small || !relayAllowed) return void beginTransfer();
 				// A long route is worth a moment of waiting until the relay is ready.
-				void (firstChecks ?? Promise.resolve()).then(readRoute).then(async (path) => {
-					if (relaySuitsRoute(path)) await useRelayControl?.(offeredAt + RELAY_CONTROL_GRACE_MS - performance.now());
+				void (firstChecks ?? readRoute()).then(async (route) => {
+					if (relaySuitsRoute(route)) await useRelayControl?.(offeredAt + RELAY_CONTROL_GRACE_MS - performance.now());
 					if (!opened) void beginTransfer();
 				});
 			};
@@ -2734,6 +2746,27 @@
 		void joinRoomAsReceiver(true);
 	}
 
+	async function askAdmission(signal: AbortSignal) {
+		const adm = await apiRequest<{
+			room_id: string;
+			admission_token: string;
+			peer_id: string;
+			peer_name: string;
+			host_peer_id: string;
+			ice_servers: RTCIceServer[];
+			hosted_relay?: boolean;
+		}>('/api/v1/rooms/admission', { base: roomApiBase, method: 'POST', body: { room_id: roomId }, signal });
+		return { ...adm, receivedAt: iceReceiptTime() };
+	}
+
+	function prepareToJoin() {
+		preopenSignaling(signalingUrl());
+		if (receiverPin.length < 6 || (earlyAdmission && performance.now() - earlyAdmission.at < ADMISSION_MAX_AGE_MS)) return;
+		earlyAdmission = { answer: askAdmission(AbortSignal.timeout(30_000)), at: performance.now() };
+		// Joining asks again and reports what is wrong.
+		earlyAdmission.answer.catch(() => {});
+	}
+
 	async function joinRoomAsReceiver(isReconnect = false, retriedAdmission = false) {
 		if (!isReconnect) {
 			receiverUserCancelled = false;
@@ -2788,20 +2821,6 @@
 		}
 
 		try {
-			const askAdmission = (signal: AbortSignal) => apiRequest<{
-				room_id: string;
-				admission_token: string;
-				peer_id: string;
-				peer_name: string;
-				host_peer_id: string;
-				ice_servers: RTCIceServer[];
-				hosted_relay?: boolean;
-			}>('/api/v1/rooms/admission', {
-				base: roomApiBase,
-				method: 'POST',
-				body: { room_id: roomId },
-				signal
-			});
 			// A change of network aborts requests that are under way. Ask once more before giving up.
 			const requestAdmission = (signal: AbortSignal) => askAdmission(signal).catch(async (err) => {
 				if (err instanceof ApiClientError || signal.aborted) throw err;
@@ -2809,9 +2828,14 @@
 				signal.throwIfAborted();
 				return askAdmission(signal);
 			});
+			const early = !isReconnect && earlyAdmission && performance.now() - earlyAdmission.at < ADMISSION_MAX_AGE_MS
+				? earlyAdmission.answer : null;
+			earlyAdmission = null;
 			const { ws, prepared } = await prepareReceiverSignaling(signalingUrl(), signal, async () => {
 				signal.throwIfAborted();
-				const [crypto, adm] = await Promise.all([ensureCrypto(), requestAdmission(signal)]);
+				const [crypto, adm] = await Promise.all([
+					ensureCrypto(), early?.catch(() => requestAdmission(signal)) ?? requestAdmission(signal)
+				]);
 				return { crypto, adm };
 			});
 			if (signal.aborted) {
@@ -2819,7 +2843,6 @@
 				return;
 			}
 			const { crypto, adm } = prepared;
-			let iceReceivedAt = iceReceiptTime();
 			receiverPeerName = adm.peer_name;
 			receiverTurnAvailable = hasTurnServer(adm.ice_servers);
 			receiverRelayAllowed = adm.hosted_relay ?? receiverTurnAvailable;
@@ -2838,13 +2861,10 @@
 			// Only an admission gives a receiver a TURN login, and the approval or a new lane can
 			// come after its end. The rest of the new admission stays unused and expires.
 			const iceServers = async () => {
-				if (turnLoginEnds(adm.ice_servers, iceReceivedAt)) {
+				if (turnLoginEnds(adm.ice_servers, adm.receivedAt)) {
 					try {
-						const { ice_servers } = await requestAdmission(AbortSignal.timeout(5_000));
-						if (Array.isArray(ice_servers) && ice_servers.length > 0) {
-							adm.ice_servers = ice_servers;
-							iceReceivedAt = iceReceiptTime();
-						}
+						const { ice_servers, receivedAt } = await requestAdmission(AbortSignal.timeout(5_000));
+						if (Array.isArray(ice_servers) && ice_servers.length > 0) Object.assign(adm, { ice_servers, receivedAt });
 					} catch {
 						// The other routes may still work.
 					}
@@ -3815,14 +3835,19 @@
 							clearReceiverStallTimer();
 							receiverConnectedStage = receiverConnStage = 'turn';
 							receiverStageDeadlineMs = null;
-							const watch = unthrottledSetInterval(() => {
-								if (receiverPc !== pc || receiverPrimaryDc !== dc || receiverStage === 'completed') return unthrottledClearInterval(watch);
+							const check = () => {
+								if (receiverPc !== pc || receiverPrimaryDc !== dc || receiverStage === 'completed') {
+									unthrottledClearInterval(watch);
+									watch = null;
+								}
+								if (!watch) return;
 								// On a very slow link the frames themselves come seconds apart.
 								const quiet = Math.min(RELAY_SILENCE_MS, Math.max(RELAY_QUIET_MS, 3 * longestGap));
 								const silent = () => performance.now() - heardAt;
 								if ((receiverStage !== 'transferring' && receiverStage !== 'reconnecting') || silent() < quiet) return;
 								const leave = (delayMs?: number) => {
 									unthrottledClearInterval(watch);
+									watch = null;
 									if (receiverStage === 'reconnecting') void retryReceiverReconnect(delayMs);
 									else handleReceiverChannelClosed(pc, delayMs);
 								};
@@ -3833,8 +3858,12 @@
 								}
 								// After an outage TCP tries again only after up to twice its length. If the server
 								// answers on a new connection, the transfer goes on there. A hidden phone could not join.
-								if (!receiverUnavailable() && preopenSignaling(signalingUrl()).readyState === WebSocket.OPEN) leave(0);
-							}, 1_500);
+								if (receiverUnavailable()) return;
+								const next = preopenSignaling(signalingUrl());
+								if (next.readyState === WebSocket.OPEN) leave(0);
+								else next.addEventListener('open', check, { once: true });
+							};
+							let watch: UnthrottledTimerHandle | null = unthrottledSetInterval(check, 1_500);
 							if (saver.isSuspended()) pauseReconnectWindow();
 							else expectReceiverProgress(60_000, fileListLate);
 							nameCheckpoint(dc);
@@ -4273,8 +4302,8 @@
 						type="password"
 						class="field-input mono-id"
 						bind:value={receiverPin}
-						on:focus={() => preopenSignaling(signalingUrl())}
-						on:input={() => preopenSignaling(signalingUrl())}
+						on:focus={prepareToJoin}
+						on:input={prepareToJoin}
 						placeholder="Enter PIN or password"
 						autocomplete="off"
 						required

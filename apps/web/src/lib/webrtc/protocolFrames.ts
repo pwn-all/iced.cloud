@@ -573,8 +573,8 @@ export async function readConnectionPath(pc: RTCPeerConnection): Promise<Connect
 		return unknownPath('Disconnected');
 	}
 	// The nominated pair can be ready while DTLS/SCTP is still connecting.
-	if (pc.connectionState === 'new' || (pc.connectionState === 'connecting' &&
-		pc.iceConnectionState !== 'connected' && pc.iceConnectionState !== 'completed')) {
+	if (['new', 'connecting'].includes(pc.connectionState) &&
+		pc.iceConnectionState !== 'connected' && pc.iceConnectionState !== 'completed') {
 		return unknownPath('Connecting');
 	}
 	try {

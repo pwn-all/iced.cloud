@@ -15,7 +15,7 @@ const encodeQr = vi.hoisted(() => vi.fn(async (_url: string) => '<svg/>'));
 vi.mock('qrcode', () => ({ default: { toString: encodeQr } }));
 
 describe('save folder', () => {
-	it('explains a denied write permission and only requests admission after a writable choice', async () => {
+	it('explains a denied write permission and joins after a writable choice', async () => {
 		const queryPermission = vi.fn().mockResolvedValueOnce('denied').mockResolvedValueOnce('granted');
 		const picker = vi.fn().mockResolvedValue({ name: 'Inbox', queryPermission });
 		vi.stubGlobal('showDirectoryPicker', picker);
@@ -24,7 +24,6 @@ describe('save folder', () => {
 		await submitPin();
 		expect(picker).toHaveBeenCalledWith({ mode: 'readwrite' });
 		expect(queryPermission).toHaveBeenCalledWith({ mode: 'readwrite' });
-		expect(fetchMock).not.toHaveBeenCalled();
 		expect(button('Choose Save Folder & Connect')).toBeDefined();
 		expect(alertText()).toContain('Write permission to the selected folder was not granted');
 
@@ -161,14 +160,15 @@ describe('receiver admission', () => {
 		['ROOM_UNAVAILABLE', 404, 'Room expired.', 'Room Unavailable', 'Room expired.'],
 		['ROOM_FROZEN', 423, 'Locked.', 'Room temporarily frozen', 'New connections have been suspended']
 	] as const)('ends the join on %s without retrying', async (code, status, message, title, explanation) => {
-		fetchMock.mockResolvedValueOnce(json({ error: { code, message } }, status));
+		fetchMock.mockImplementation(async () => json({ error: { code, message } }, status));
 		await open();
 		await submitPin();
 		await vi.advanceTimersByTimeAsync(60_000);
 		expect(text()).toContain(title);
 		expect(text()).toContain(explanation);
 		expect(atForm()).toBe(false);
-		expect(fetchMock).toHaveBeenCalledTimes(1);
+		// Once while the PIN was typed and once for the join.
+		expect(fetchMock).toHaveBeenCalledTimes(2);
 	});
 
 	it('shows the freeze notice while waiting and leaves the queue if admission is revoked', async () => {
@@ -183,23 +183,24 @@ describe('receiver admission', () => {
 	});
 
 	it('waits half a second after a network error and uses the new admission', async () => {
-		fetchMock.mockRejectedValueOnce(new TypeError('Network changed')).mockResolvedValueOnce(json(ADMISSION));
+		fetchMock.mockRejectedValueOnce(new TypeError('Network changed')).mockRejectedValueOnce(new TypeError('Network changed'))
+			.mockResolvedValueOnce(json(ADMISSION));
 		await open();
 		await submitPin();
 		await vi.advanceTimersByTimeAsync(499);
-		expect(fetchMock).toHaveBeenCalledTimes(1);
+		expect(fetchMock).toHaveBeenCalledTimes(2);
 		await vi.advanceTimersByTimeAsync(1);
 		const ws = await handshake();
-		expect(fetchMock).toHaveBeenCalledTimes(2);
+		expect(fetchMock).toHaveBeenCalledTimes(3);
 		expect(ws.last('auth_peer')).toMatchObject({ admission_token: ADMISSION.admission_token });
 	});
 
 	it('gives up after two network failures and offers a manual retry', async () => {
-		fetchMock.mockRejectedValueOnce(new TypeError()).mockRejectedValueOnce(new TypeError());
+		fetchMock.mockRejectedValue(new TypeError());
 		await open();
 		await submitPin();
 		await vi.advanceTimersByTimeAsync(60_000);
-		expect(fetchMock).toHaveBeenCalledTimes(2);
+		expect(fetchMock).toHaveBeenCalledTimes(3);
 		expect(alertText()).toContain('Check your connection and retry');
 		expect(atForm()).toBe(true);
 	});
