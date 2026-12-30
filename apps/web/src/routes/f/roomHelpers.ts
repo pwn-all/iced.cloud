@@ -461,3 +461,7 @@ export async function interrupted() {
 	expect(FakeSocket.all.length).toBe(before + 1);
 	return { ws, dc };
 }
+
+export const overRelay = (relay: FakeSocket, ...frames: Uint8Array[]) => {
+	for (const frame of frames) relay.dispatchEvent(new MessageEvent('message', { data: frame.slice().buffer }));
+};

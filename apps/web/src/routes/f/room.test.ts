@@ -17,7 +17,7 @@ import {
 	settle, text, source, HOST, open, openHost, joined, hello, confirmed, authenticate, button, click,
 	reloadHost, submitResume, json, fetchMock, leaveRoom, sending, ADMISSION, FILE_SIZE, manifestFrame,
 	chunkFrame, TICKET, lastSocket, lastRoom, alertText, atForm, submitPin, handshake, connect, join,
-	receiving, interrupted
+	receiving, interrupted, overRelay
 } from './roomHelpers';
 
 describe('backend of a room', () => {
@@ -1235,10 +1235,6 @@ describe('control lane over the relay', () => {
 		await relay.receive({ paired: true });
 		return { ws, relay };
 	}
-	const overRelay = (relay: FakeSocket, ...frames: Uint8Array[]) => {
-		for (const frame of frames) relay.dispatchEvent(new MessageEvent('message', { data: frame.slice().buffer }));
-	};
-
 	const offer = { type: 'rtc_offer', from_peer_id: HOST.hostPeerId, sdp: 'v=0', stage: 'auto', attempt_id: 1, lane_id: 0 };
 
 	it('notices that the early channel closed before the offer came', async () => {

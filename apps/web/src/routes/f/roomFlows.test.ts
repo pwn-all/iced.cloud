@@ -1,9 +1,9 @@
 import { describe, expect, it, vi } from 'vitest';
-import { ReceiverFileSaver, setPendingHostRoom } from '@lib/webrtc/transferEngine';
+import { FRAME_FILE_CHUNK, FRAME_FILE_COMPLETE, ReceiverFileSaver, setPendingHostRoom } from '@lib/webrtc/transferEngine';
 import {
-	ADMISSION, FakeSocket, HOST, alertText, atForm, button, click, fetchMock, json, lastRoom, lastSocket,
-	FILE_SIZE, chunkFrame, confirmed, connect, control, crypto, engine, handshake, hello, interrupted, join, joined, leaveRoom,
-	manifestFrame, open, openHost, receiving, reloadHost, sending, settle, submitPin, submitResume, text
+	ADMISSION, FakeChannel, FakePeerConnection, FakeSocket, HOST, alertText, atForm, button, click, fetchMock, json, lastRoom, lastSocket,
+	FILE_SIZE, chunkFrame, confirmed, connect, control, crypto, encodeFrame, engine, handshake, hello, interrupted, join, joined, leaveRoom,
+	manifestFrame, open, openHost, overRelay, receiving, reloadHost, sending, settle, submitPin, submitResume, text
 } from './roomHelpers';
 
 describe('save folder', () => {
@@ -283,5 +283,142 @@ describe('receiver ICE', () => {
 		first.onconnectionstatechange!();
 		await ws.receive(offer(1, 2), { ...ice(2, 1), lane_incarnation: undefined });
 		expect(lastRoom().candidates).toEqual([candidate(1), candidate(2)]);
+	});
+
+	it('buffers only the first 256 candidates for the selected attempt and accepts live ICE after the offer', async () => {
+		const ws = await join();
+		const early = Array.from({ length: 257 }, (_, i) => ice(i, 0, 1, 2));
+		await ws.receive({ type: 'peer_approved', peer_id: 'me' }, ice(400, 0), ...early, offer(0, 1, 2));
+		const pc = lastRoom();
+		await ws.receive(ice(401, 0), ice(402, 0, 1, 2));
+		expect(pc.candidates).toEqual([...early.slice(0, 256).map((m) => m.candidate), candidate(402)]);
+	});
+
+	it('bounds queued lane ICE independently of the primary and ignores other attempts', async () => {
+		const { ws } = await receiving();
+		const primary = lastRoom();
+		const early = Array.from({ length: 129 }, (_, i) => ice(i, 1));
+		await ws.receive(offer(1, 1, 2), ice(400, 1, 1, 2), ...early, offer(1));
+		expect(ws.sent.filter((m) => m.type === 'rtc_answer' && m.lane_id === 1)).toHaveLength(1);
+		expect(lastRoom().candidates).toEqual(early.slice(0, 128).map((m) => m.candidate));
+		expect(primary.candidates).toEqual([]);
+	});
+
+	it('signals just the first TCP relay candidate on each connection, with its own lane and attempt', async () => {
+		const ws = await join();
+		await ws.receive({ type: 'peer_approved', peer_id: 'me' }, offer(0, 1, 2, 'turn_tls'));
+		expect(text()).toContain('connecting via encrypted STUN/TURN relay');
+		emitIce(lastRoom(), 1, 'relay');
+		emitIce(lastRoom(), 2, 'relay');
+		await ws.receive(offer(1, 3, 2, 'turn_tls'));
+		emitIce(lastRoom(), 3, 'relay');
+		emitIce(lastRoom(), 4, 'relay');
+		const common = { type: 'rtc_ice_candidate', to_peer_id: HOST.hostPeerId, attempt_id: 2 };
+		expect(ws.sent.filter((m) => m.type === common.type)).toEqual([
+			{ ...common, lane_id: 0, candidate: candidate(1, 'relay') },
+			{ ...common, lane_id: 1, lane_incarnation: 3, candidate: candidate(3, 'relay') }
+		]);
+	});
+
+	it('returns to the form when even the final TURN connection fails', async () => {
+		const ws = await join();
+		await ws.receive({ type: 'peer_approved', peer_id: 'me' }, offer(0, 1, 2, 'turn_tls'));
+		const pc = lastRoom();
+		pc.iceConnectionState = 'failed';
+		pc.oniceconnectionstatechange!();
+		await settle();
+		expect(atForm()).toBe(true);
+		expect(alertText()).toContain('Unable to connect via LAN, Direct P2P, or STUN/TURN relay');
+		expect(pc.connectionState).toBe('closed');
+	});
+});
+
+function emitIce(pc: FakePeerConnection, id: number, type: string) {
+	const value = candidate(id, type);
+	pc.onicecandidate!({ candidate: { ...value, toJSON: () => value } });
+}
+
+function acceptChannel(pc: FakePeerConnection, label: string) {
+	const channel = new FakeChannel(label);
+	pc.ondatachannel!({ channel });
+	if (channel.readyState === 'connecting') channel.open();
+	return channel;
+}
+
+async function pairRelay(dc: FakeChannel, incarnation: number) {
+	await dc.receive(control({ type: 'relay_offer', lane: 1, incarnation, ticket: 'ab'.repeat(32) }));
+	const relay = FakeSocket.relays.at(-1)!;
+	relay.open();
+	await relay.receive({ paired: true });
+	return relay;
+}
+
+describe('receiver bulk lanes', () => {
+	const complete = () => encodeFrame(FRAME_FILE_COMPLETE, new Uint8Array(), 1);
+	const invalid = () => encodeFrame(FRAME_FILE_CHUNK, new Uint8Array(4), 9, 0);
+
+	it('refuses duplicate channels but acknowledges a late final chunk on the original lane', async () => {
+		const { ws, dc } = await receiving();
+		expect(acceptChannel(lastRoom(), dc.label).readyState).toBe('closed');
+		await ws.receive(offer(1));
+		const pc = lastRoom();
+		const lane = acceptChannel(pc, 'iced-pq-lane-1');
+		expect(acceptChannel(pc, lane.label).readyState).toBe('closed');
+		await dc.receive(complete());
+		expect(dc.log()).not.toContain('transfer_complete_ack');
+		await lane.receive(chunkFrame(1, true));
+		expect(dc.log()).toContain('transfer_complete_ack');
+		expect(text()).toContain('Files 1/1');
+		expect(pc.connectionState).toBe('closed');
+	});
+
+	it('finishes over a replacement relay and ignores frames from the displaced WebRTC and relay lanes', async () => {
+		const { ws, dc } = await receiving();
+		await ws.receive(offer(1));
+		const pc = lastRoom();
+		const lane = acceptChannel(pc, 'iced-pq-lane-1');
+		const first = await pairRelay(dc, 2);
+		expect(pc.connectionState).toBe('closed');
+		const second = await pairRelay(dc, 3);
+		expect(first.readyState).toBe(FakeSocket.CLOSED);
+		await lane.receive(invalid());
+		overRelay(first, invalid());
+		await dc.receive(complete());
+		expect(dc.log()).not.toContain('transfer_complete_ack');
+		overRelay(second, chunkFrame(1, true));
+		await settle();
+		expect(dc.log()).toContain('transfer_complete_ack');
+		expect(text()).toContain('Files 1/1');
+		expect(second.readyState).toBe(FakeSocket.CLOSED);
+	});
+
+	it.each(['WebRTC', 'relay'])('aborts on an unknown file on the active %s lane', async (transport) => {
+		const { ws, dc } = await receiving();
+		if (transport === 'relay') {
+			overRelay(await pairRelay(dc, 1), invalid());
+			await settle();
+		} else {
+			await ws.receive(offer(1));
+			await acceptChannel(lastRoom(), 'iced-pq-lane-1').receive(invalid());
+		}
+		expect(alertText()).toContain('Unknown file_id 9');
+		expect(atForm()).toBe(true);
+		expect(dc.readyState).toBe('closed');
+		expect(dc.log()).not.toContain('transfer_complete_ack');
+	});
+
+	it('keeps the primary usable as individual bulk channels close', async () => {
+		const { ws, dc } = await receiving();
+		const relay = await pairRelay(dc, 1);
+		relay.close();
+		await settle();
+		await ws.receive(offer(1, 2));
+		const pc = lastRoom();
+		acceptChannel(pc, 'iced-pq-lane-1').close();
+		await settle();
+		expect(pc.connectionState).toBe('closed');
+		await dc.receive(chunkFrame(1, true), complete());
+		expect(dc.log()).toContain('transfer_complete_ack');
+		expect(text()).toContain('Files 1/1');
 	});
 });
