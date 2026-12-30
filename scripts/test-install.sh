@@ -119,6 +119,12 @@ relay_tuning() {
   sed -n '/^  caddy:/,/^  [a-z]/p' "${compose}" | grep -qxF '      <<: *relay-sysctls'
 }
 
+nginx_buffers() {
+  local site="${APP}/infrastructure/nginx/iced.cloud.conf"
+  sed -n '/proxy_pass http:\/\/iced_web;/,/^    }/p' "${site}" | grep -qw 'proxy_max_temp_file_size 0;' || return 1
+  ! grep -qw proxy_busy_buffers_size "${site}"
+}
+
 quic_buffers() {
   local host="${APP}/infrastructure/sysctl/99-iced-wss.conf" setting limit
   for setting in rmem_max wmem_max; do
@@ -171,6 +177,7 @@ fresh
 check "relay pairs fit both budgets and preserve operator overrides" relay_capacity
 fresh
 check "the host and both relay services have WAN TCP settings" relay_tuning
+check "Nginx keeps slow web responses off disk and streams relay frames" nginx_buffers
 check "Caddy can request both 7 MiB QUIC buffers" quic_buffers
 check "Caddy can reuse upstream ports across the Docker bridge" caddy_ports
 check "first run succeeds" run --domain one.example --profile large
