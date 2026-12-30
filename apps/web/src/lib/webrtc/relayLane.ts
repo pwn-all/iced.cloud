@@ -123,7 +123,8 @@ export class RelayChannel extends EventTarget {
 	private lowTimer: ReturnType<typeof unthrottledSetInterval> | null = null;
 	private closedFired = false;
 
-	constructor(private readonly ws: WebSocket, laneId: number) {
+	/** `rttGapMs`: the direct route takes at least this long. Zero if the server does not know. */
+	constructor(private readonly ws: WebSocket, laneId: number, readonly rttGapMs = 0) {
 		super();
 		this.label = `iced-relay-lane-${laneId}`;
 		ws.binaryType = 'arraybuffer';
@@ -167,6 +168,11 @@ export class RelayChannel extends EventTarget {
 		const out = new MessageEvent('message', { data });
 		this.handler?.(out);
 		this.dispatchEvent(out);
+	}
+
+	/** Whether frames arrived that nobody has read yet. */
+	get hasFrames(): boolean {
+		return this.early.length > 0;
 	}
 
 	get readyState(): RTCDataChannelState {
@@ -238,7 +244,7 @@ export function openRelay(url: string, hello: RelayHello, laneId: number,
 		}
 		ws.binaryType = 'arraybuffer';
 		let done = false;
-		const finish = (err: Error | null) => {
+		const finish = (err: Error | null, rttGapMs?: number) => {
 			if (done) return;
 			done = true;
 			clearTimeout(timer);
@@ -251,18 +257,18 @@ export function openRelay(url: string, hello: RelayHello, laneId: number,
 				}
 				reject(err);
 			} else {
-				resolve(new RelayChannel(ws, laneId));
+				resolve(new RelayChannel(ws, laneId, rttGapMs));
 			}
 		};
 		const onMessage = (ev: MessageEvent) => {
 			if (typeof ev.data !== 'string') return finish(new Error('Relay sent data before pairing.'));
-			let msg: { paired?: boolean; error?: string } = {};
+			let msg: { paired?: boolean; rtt_gap_ms?: number; error?: string } = {};
 			try {
 				msg = JSON.parse(ev.data);
 			} catch {
 				// fall through
 			}
-			finish(msg.paired === true ? null : new Error(`Relay refused: ${msg.error ?? 'unknown'}`));
+			finish(msg.paired === true ? null : new Error(`Relay refused: ${msg.error ?? 'unknown'}`), msg.rtt_gap_ms);
 		};
 		const timer = setTimeout(() => finish(new Error('Relay pairing timed out.')), timeoutMs);
 		if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(hello));

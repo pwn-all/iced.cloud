@@ -1130,8 +1130,8 @@ describe('host bulk lanes', () => {
 		await click('Send files');
 		expect(lastRoom().main.readyState).not.toBe('open');
 		expect(FakeSocket.relays).toHaveLength(sockets);
-		// Unused ones close by themselves.
-		await vi.advanceTimersByTimeAsync(8_000);
+		// Unused ones close by themselves, the control channel after a second try.
+		await vi.advanceTimersByTimeAsync(21_000);
 		expect(FakeSocket.relays.filter((socket) => socket.readyState !== FakeSocket.CLOSED)).toHaveLength(0);
 	});
 
@@ -1299,6 +1299,60 @@ describe('control lane over the relay', () => {
 		await lose(lastRoom());
 		expect(next.frames).toContain('manifest');
 		expect(next.frames).toContain('relay_offer');
+	});
+
+	/** The receiver stands at the relay while the host compares the code. */
+	async function waitingReceiver(rtt_gap_ms: number | undefined, size = 4) {
+		const ws = await openHost({ files: [{ ...HOST.files[0], size }] });
+		await authenticate(ws);
+		const relay = relaySocket();
+		relay.open();
+		expect(relay.sent[0]).toMatchObject({ role: 'host', ticket: expect.stringContaining('relay-control:1') });
+		await relay.receive({ paired: true, rtt_gap_ms });
+		await vi.advanceTimersByTimeAsync(20_000);
+		expect(relay.frames).toEqual([]);
+		return { ws, relay };
+	}
+	const laneOffers = (ws: FakeSocket) => ws.sent.filter((m) => m.type === 'rtc_offer' && m.lane_id);
+
+	it('starts with the click when the two are far apart', async () => {
+		const { ws, relay } = await waitingReceiver(86);
+		await click('Send files');
+		expect(ws.last('rtc_offer')).toMatchObject({ attempt_id: 1, lane_id: 0 });
+		expect(relay.frames).toEqual(['resume_ticket', 'manifest', 'data', 'data']);
+		expect(relaySocket()).toBe(relay);
+	});
+
+	it('takes the relay for the control and the data of a mid-sized transfer', async () => {
+		const { ws, relay } = await waitingReceiver(86, 32 * 1024 * 1024);
+		await click('Send files');
+		expect(relay.frames).toEqual(expect.arrayContaining(['manifest', 'relay_offer']));
+		expect(laneOffers(ws)).toEqual([]);
+	});
+
+	it.each([[20, 4], [undefined, 4], [86, 65 * 1024 * 1024]])('lets ICE decide with a gap of %s ms and %i bytes', async (gap, size) => {
+		const { relay } = await waitingReceiver(gap, size);
+		await click('Send files');
+		expect(lastRoom().main).toBeDefined();
+		expect(relay.frames).toEqual([]);
+	});
+
+	it('pairs again when the host took longer than a pair may wait', async () => {
+		const { relay } = await waitingReceiver(86);
+		await vi.advanceTimersByTimeAsync(220_000);
+		expect(relay.readyState).toBe(FakeSocket.CLOSED);
+		await click('Send files');
+		const next = FakeSocket.relays.at(-1)!;
+		expect(next).not.toBe(relay);
+		next.open();
+		await next.receive({ paired: true, rtt_gap_ms: 86 });
+		expect(next.frames).toContain('manifest');
+	});
+
+	it('gives up the channel of a receiver that was turned away', async () => {
+		const { relay } = await waitingReceiver(86);
+		await click('Reject');
+		expect(relay.readyState).toBe(FakeSocket.CLOSED);
 	});
 
 	it('replaces the TURN attempt when there is no UDP route', async () => {
@@ -1474,6 +1528,19 @@ describe('control lane over the relay', () => {
 		await vi.advanceTimersByTimeAsync(5_000);
 		expect(atForm()).toBe(true);
 		expect(alertText()).toContain('Connection lost');
+	});
+
+	it('opens another channel when the early one ended unused', async () => {
+		const { ws, relay } = await waitingWithRelay();
+		relay.close();
+		await ws.receive({ type: 'peer_approved', peer_id: 'me' }, offer);
+		const next = FakeSocket.relays.at(-1)!;
+		expect(next).not.toBe(relay);
+		next.open();
+		await next.receive({ paired: true });
+		overRelay(next, control({ type: 'resume_ticket', ticket: TICKET }), manifestFrame(), chunkFrame(0));
+		await settle();
+		expect(next.frames).toContain('manifest_ready');
 	});
 
 	/** The receiver of a broken transfer is back and has the offer. The host has chosen no channel yet. */

@@ -81,7 +81,8 @@
 		LANE_OPEN_TIMEOUT_MS,
 		earlyBulkLaneCount,
 		ANDROID_RELAY_WARMUP_BYTES,
-		ADAPTIVE_STRIPE_MIN_BYTES
+		ADAPTIVE_STRIPE_MIN_BYTES,
+		LOSSY_DIRECT_RTT_MS
 	} from '@lib/webrtc/adaptiveLanes';
 	import {
 		RELAY_LANES,
@@ -116,6 +117,11 @@
 	const RELAY_CONTROL_GRACE_MS = 2_000;
 	/** Neighbours have connected this long after the answer. */
 	const NEARBY_ICE_MS = 350;
+	/** Farther apart than this, a transfer up to this size starts over the relay at once. A larger one
+	 * waits for ICE: the start matters less, and a colleague behind a VPN only looks distant. */
+	const RELAY_START_MAX_BYTES = 64 * 1024 * 1024;
+	/** Before the server ends an unused pair after five minutes, so that a click never meets a dying one. */
+	const EARLY_RELAY_MAX_AGE_MS = 240_000;
 	const RELAY_KEEPALIVE_MS = 25_000;
 	/** TCP can take a quarter of an hour to notice a dead network. The host sends something every 25 s. */
 	const RELAY_SILENCE_MS = 60_000;
@@ -268,6 +274,13 @@
 	const dropEarlyRelay = () => {
 		void receiverEarlyRelay?.then((channel) => channel.close(), () => {});
 		receiverEarlyRelay = null;
+	};
+	/** The host's side of the same channels, one per waiting receiver. */
+	const hostEarlyRelay = new Map<string, Promise<RelayChannel>>();
+	const openHostRelay = async (session: AsyncTransferSession, attempt: number, timeoutMs?: number) => {
+		const { roomId, hostToken } = hostData!;
+		const ticket = await relayControlTicket(await ensureCrypto(), session.sessionIdHex, attempt);
+		return openRelay(relayUrl(signalingUrl()), { role: 'host', room_id: roomId, host_token: hostToken, ticket }, 0, timeoutMs);
 	};
 	let receiverActiveAttempt: number | null = null;
 	const receiverPendingIceByAttempt = new Map<number, RTCIceCandidateInit[]>();
@@ -835,6 +848,8 @@
 	}
 
 	function cleanupPeer(peerId: string) {
+		void hostEarlyRelay.get(peerId)?.then((channel) => channel.close(), () => {});
+		hostEarlyRelay.delete(peerId);
 		pendingHostAuth.delete(peerId);
 		approvalIce.delete(peerId);
 		hostSenders.get(peerId)?.cancel();
@@ -1230,7 +1245,14 @@
 					// Fresh PQ parent session -> reset monotonic lane incarnation counter safely
 					hostLaneIncarnations.delete(fromPeer);
 					updatePeer(fromPeer, { stage: 'awaiting_host_approval', sasCode: session.sasCode });
-					if (hostData.hostedRelay !== false) preconnectRelay(relayUrl(signalingUrl()), 1);
+					if (hostData.hostedRelay !== false) {
+						// The receiver needs up to five round trips until it stands at the relay, too.
+						const early = openHostRelay(session, 1, 13_000);
+						hostEarlyRelay.set(fromPeer, early);
+						early.then((channel) => setTimeout(() => {
+							if (hostEarlyRelay.get(fromPeer) === early) channel.close();
+						}, EARLY_RELAY_MAX_AGE_MS), () => {});
+					}
 					pendingHostAuth.add(fromPeer);
 					sendHostAuthOutcome(fromPeer);
 				} catch {
@@ -1781,6 +1803,7 @@
 		let offeredAt = performance.now();
 		let relayPaired = false;
 		let awaitingRelay = false;
+		let farApart = false;
 		let offered = false;
 		/** Whether giving up on UDP leads anywhere. An old receiver never pairs. */
 		const canLeaveUdp = () => canFallbackTcpTurn || relayPaired;
@@ -2074,20 +2097,23 @@
 			// Only a small transfer leaves a working direct route. A large one keeps its control lane
 			// there, where a restart of the server does not end it. The receiver of a resumed one
 			// speaks first, on the channel that opens, so that takes the relay only without UDP.
-			const mayLeaveDirect = totalBytes < ADAPTIVE_STRIPE_MIN_BYTES &&
-				!hostPeerResumeExpected.has(peerId) && !hostPeerResumeUnknown.has(peerId);
+			const resumes = hostPeerResumeExpected.has(peerId) || hostPeerResumeUnknown.has(peerId);
+			const mayLeaveDirect = totalBytes < ADAPTIVE_STRIPE_MIN_BYTES && !resumes;
 			let relayAlive: ReturnType<typeof unthrottledSetInterval> | null = null;
 			let relayControl: Promise<RelayChannel | null> = Promise.resolve(null);
 			if (hostData.hostedRelay !== false && !includeTcpTurn) {
-				const { roomId, hostToken } = hostData;
 				// The route is known only after ICE. Overlap the handshakes with it: the control
 				// channel first, then the bulk lanes. Unused sockets close by themselves.
-				preconnectRelay(relayUrl(signalingUrl()), useDedicatedControlPlane && relayAllowed ? 1 + RELAY_LANES : 1);
-				relayControl = ensureCrypto()
-					.then((engine) => relayControlTicket(engine, session.sessionIdHex, attemptId))
-					.then((ticket) => openRelay(relayUrl(signalingUrl()), { role: 'host', room_id: roomId, host_token: hostToken, ticket }, 0))
+				const early = attemptId === 1 ? hostEarlyRelay.get(peerId) : undefined;
+				hostEarlyRelay.delete(peerId);
+				preconnectRelay(relayUrl(signalingUrl()), (early ? 0 : 1) + (useDedicatedControlPlane && relayAllowed ? RELAY_LANES : 0));
+				const open = () => openHostRelay(session, attemptId);
+				relayControl = (early?.then((channel) => channel.readyState === 'open' ? channel : open(), open) ?? open())
 					.then((channel) => {
 						relayPaired = true;
+						// Two people this far apart have no short route that would be worth waiting for.
+						farApart = !resumes && totalBytes < RELAY_START_MAX_BYTES && channel.rttGapMs > LOSSY_DIRECT_RTT_MS;
+						if (farApart && offered) void useRelayControl?.();
 						return channel;
 					}, () => null);
 				useRelayControl = async (waitMs) => {
@@ -2353,10 +2379,12 @@
 				})
 			);
 
+			if (farApart) void useRelayControl?.();
+
 			// L0 must be offered first. The manifest still gates all file data.
 			// On a forced TCP retry the relay replaces WebRTC bulk lanes.
 			if (useDedicatedControlPlane && relayAllowed && !useRelayControl) preconnectRelay(relayUrl(signalingUrl()));
-			if (useDedicatedControlPlane && !(relayAllowed && includeTcpTurn)) {
+			if (useDedicatedControlPlane && !farApart && !(relayAllowed && includeTcpTurn)) {
 				prewarm(earlyBulkLaneCount(totalBytes, hostPeerResumeExpected.has(peerId), includeTcpTurn, androidPair));
 			}
 
@@ -3715,7 +3743,8 @@
 		if (!includeTcpTurn && receiverRelayAllowed && receiverSession) {
 			const { sessionIdHex } = receiverSession;
 			const open = () => openReceiverRelay(crypto, sessionIdHex, attemptId);
-			void (early?.catch(open) ?? open())
+			// It may have ended while the host took its time. Frames in it are the start of the transfer.
+			void (early?.then((channel) => channel.readyState === 'open' || channel.hasFrames ? channel : open(), open) ?? open())
 				.then((relay) => {
 					if (receiverPc !== pc) return relay.close();
 					receiverRelayControl = relay;
