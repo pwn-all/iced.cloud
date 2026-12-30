@@ -1251,6 +1251,26 @@ describe('control lane over the relay', () => {
 		expect(relay.readyState).toBe(FakeSocket.CLOSED);
 	});
 
+	it('pairs the next receiver over the relay after a bulk upgrade fails', async () => {
+		const { ws, pc, relay } = await approved(0.2, 64 * 1024 * 1024);
+		await relay.receive({ paired: true });
+		await lose(pc);
+		await vi.advanceTimersByTimeAsync(200);
+		expect(relay.frames).toContain('relay_offer');
+		FakeSocket.relays[1].dispatchEvent(new Event('error'));
+		await settle();
+		const count = FakeSocket.relays.length;
+		await authenticate(ws, 'p2');
+		await click('Send files to Name p2');
+		const next = FakeSocket.relays[count];
+		expect(next).toBeDefined();
+		next.open();
+		await next.receive({ paired: true });
+		await lose(lastRoom());
+		expect(next.frames).toContain('manifest');
+		expect(next.frames).toContain('relay_offer');
+	});
+
 	it('replaces the TURN attempt when there is no UDP route', async () => {
 		const { ws, pc, relay } = await approved(0.2);
 		await relay.receive({ paired: true });

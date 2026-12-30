@@ -182,10 +182,10 @@
 	const hostLaneControllers = new Map<string, AdaptiveLaneController>();
 	// Bulk lanes over the server's WebSocket relay on TCP-only paths (relayLane.ts).
 	const hostRelayLanes = new Map<string, Map<number, RelayChannel>>();
-	// A failed relay connection pauses relay plans for a minute, so a server
-	// without the endpoint costs one attempt rather than one per transfer.
-	let relayPausedUntil = 0;
-	const relayUsable = () => Date.now() >= relayPausedUntil;
+	// A bulk upgrade can fail even while the control relay works.
+	let bulkRelayPausedUntil = 0;
+	const bulkRelayUsable = (pc: RTCPeerConnection) =>
+		Date.now() >= bulkRelayPausedUntil || relayControlled.has(pc) || relayProven.has(pc);
 	// Attempts whose control lane runs over the relay. Their WebRTC connection only told the
 	// route, and it may fail without ending the transfer.
 	const relayControlled = new WeakSet<RTCPeerConnection>();
@@ -1208,7 +1208,7 @@
 					// Fresh PQ parent session -> reset monotonic lane incarnation counter safely
 					hostLaneIncarnations.delete(fromPeer);
 					updatePeer(fromPeer, { stage: 'awaiting_host_approval', sasCode: session.sasCode });
-					if (relayUsable() && hostData.hostedRelay !== false) preconnectRelay(relayUrl(signalingUrl()), 1);
+					if (hostData.hostedRelay !== false) preconnectRelay(relayUrl(signalingUrl()), 1);
 					// Both sides compute the code. The server has no use for it.
 					hostWs.send(
 						JSON.stringify({
@@ -1474,13 +1474,13 @@
 	// same derivation as a WebRTC lane, and the relay only forwards sealed
 	// frames.
 	async function startHostRelayLane(peerId: string, laneId: number, primaryAttemptId: number): Promise<boolean> {
-		if (!hostData || !relayUsable() || hostActiveAttempt.get(peerId) !== primaryAttemptId) return false;
+		if (!hostData || hostActiveAttempt.get(peerId) !== primaryAttemptId) return false;
 		const room = hostData;
 		const primarySession = hostSessions.get(peerId);
 		const sender = hostSenders.get(peerId);
 		const primary = hostPcs.get(peerId);
 		if (!primarySession || !sender || !primary || controlState(primary) !== 'ready' ||
-			sender.wasTransportLost() || sender.bulkDeliveryComplete()) return false;
+			sender.wasTransportLost() || sender.bulkDeliveryComplete() || !bulkRelayUsable(primary)) return false;
 		let incMap = hostLaneIncarnations.get(peerId);
 		if (!incMap) {
 			incMap = new Map();
@@ -1532,7 +1532,7 @@
 			channel?.close();
 			// A server without the relay answers the upgrade with an error.
 			if (!relayProven.has(primary) && err instanceof Error && /Relay connection failed|refused: bad_hello/.test(err.message)) {
-				relayPausedUntil = Date.now() + 60_000;
+				bulkRelayPausedUntil = Date.now() + 60_000;
 			}
 			return false;
 		}
@@ -1731,7 +1731,6 @@
 		let relayPaired = false;
 		let awaitingRelay = false;
 		let offered = false;
-		const relayAllowed = relayUsable() && hostData.hostedRelay !== false;
 		/** Whether giving up on UDP leads anywhere. An old receiver never pairs. */
 		const canLeaveUdp = () => canFallbackTcpTurn || relayPaired;
 
@@ -1782,7 +1781,7 @@
 			hostPcs.set(peerId, pc);
 			hostPendingIce.set(peerId, []);
 			// Count from the answer so signaling delays do not eat into the LAN check.
-			if (canFallbackTcpTurn || (relayAllowed && !includeTcpTurn)) {
+			if (canFallbackTcpTurn || (hostData.hostedRelay !== false && !includeTcpTurn)) {
 				pc.addEventListener('signalingstatechange', () => {
 					if (hostPcs.get(peerId) !== pc || opened || escalated ||
 						pc.signalingState !== 'stable' || pc.remoteDescription?.type !== 'answer') return;
@@ -1924,7 +1923,7 @@
 				const path = await detectConnectionDetails(pc);
 				if (opened || escalated || hostPcs.get(peerId) !== pc || hostActiveAttempt.get(peerId) !== attemptId ||
 					controlState(pc) !== 'ready' || path.transportDetail !== 'TURN TCP/TLS' ||
-					(relayUsable() && hostData?.hostedRelay !== false)) return;
+					(bulkRelayUsable(pc) && hostData?.hostedRelay !== false)) return;
 				// Overlap the connection setup already budgeted for this route
 				// with the L0 handshake. Data still waits for manifest_ready.
 				prewarm(computeAdaptiveLaneLimits({
@@ -2017,17 +2016,18 @@
 			};
 			bindControl();
 
+			const relayAllowed = bulkRelayUsable(pc) && hostData.hostedRelay !== false;
 			// Only a small transfer leaves a working direct route. A large one keeps its control lane
 			// there, where a restart of the server does not end it. The receiver of a resumed one
 			// speaks first, on the channel that opens, so that takes the relay only without UDP.
 			const mayLeaveDirect = totalBytes < ADAPTIVE_STRIPE_MIN_BYTES && !hostPeerResumeExpected.has(peerId);
 			let relayAlive: ReturnType<typeof unthrottledSetInterval> | null = null;
 			let relayControl: Promise<RelayChannel | null> = Promise.resolve(null);
-			if (relayAllowed && !includeTcpTurn) {
+			if (hostData.hostedRelay !== false && !includeTcpTurn) {
 				const { roomId, hostToken } = hostData;
 				// The route is known only after ICE. Overlap the handshakes with it: the control
 				// channel first, then the bulk lanes. Unused sockets close by themselves.
-				preconnectRelay(relayUrl(signalingUrl()), useDedicatedControlPlane ? 1 + RELAY_LANES : 1);
+				preconnectRelay(relayUrl(signalingUrl()), useDedicatedControlPlane && relayAllowed ? 1 + RELAY_LANES : 1);
 				relayControl = ensureCrypto()
 					.then((engine) => relayControlTicket(engine, session.sessionIdHex, attemptId))
 					.then((ticket) => openRelay(relayUrl(signalingUrl()), { role: 'host', room_id: roomId, host_token: hostToken, ticket }, 0))
@@ -2092,7 +2092,7 @@
 				// slow (see relaySuitsRoute). The control lane stays on its route.
 				// A host that chose its own TURN or direct-only never sends data
 				// through iced.cloud; the server enforces the same consent.
-				const relayPlanned = useDedicatedControlPlane && relayUsable() && hostData?.hostedRelay !== false &&
+				const relayPlanned = useDedicatedControlPlane && bulkRelayUsable(pc) && hostData?.hostedRelay !== false &&
 					(includeTcpTurn || viaRelay || relaySuitsRoute(details));
 				let startWebRtcLanes: (() => void) | null = null;
 				let relayCarriesBulk = false;
@@ -2225,7 +2225,7 @@
 								openingLanes.add(laneId);
 								closeSingleHostLane(peerId, laneId);
 								openingLanes.delete(laneId);
-								if (wasRelay && relayUsable()) {
+								if (wasRelay && bulkRelayUsable(pc)) {
 									void openRelayLane(laneId).then((ok) => {
 										if (ok) return;
 										openWebRtcLane(laneId);
