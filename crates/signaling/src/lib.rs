@@ -432,6 +432,13 @@ impl DeduplicationCache {
     }
 }
 
+#[derive(PartialEq)]
+enum HostCheckRetry {
+    Never,
+    AfterFirstRead,
+    Bounded,
+}
+
 /// The answer to a host whose lease is not in the store. Only a takeover is final: a host page that
 /// is told `UNAUTHORIZED` drops the room and the selected files, otherwise it connects again.
 fn host_lease_lost(current: &Result<Option<HostLease>, ApiError>) -> ApiError {
@@ -499,6 +506,8 @@ pub struct SignalingHub {
     room_rotations: AtomicU64,
     room_closures: AtomicU64,
     bus_resyncs: AtomicU64,
+    #[cfg(test)]
+    fail_next_peer_read: std::sync::atomic::AtomicBool,
 }
 
 impl SignalingHub {
@@ -537,6 +546,8 @@ impl SignalingHub {
             room_rotations: AtomicU64::new(0),
             room_closures: AtomicU64::new(0),
             bus_resyncs: AtomicU64::new(0),
+            #[cfg(test)]
+            fail_next_peer_read: Default::default(),
         }
     }
 
@@ -1344,40 +1355,68 @@ impl SignalingHub {
         }
     }
 
-    async fn verify_host_generation<F>(
-        signal: &ClientSignal,
-        expected_generation: u64,
-        mut read: impl FnMut() -> F,
-    ) -> Result<HostLease, ApiError>
-    where
-        F: std::future::Future<Output = Result<Option<HostLease>, ApiError>>,
-    {
+    fn retry_host_checks(signal: &ClientSignal) -> HostCheckRetry {
         // The host sends these once. After dispatch a failed write may already have reached the peer.
-        let retry = matches!(
-            signal,
+        match signal {
             ClientSignal::RtcOffer {
                 lane_id: None | Some(0),
                 ..
-            } | ClientSignal::HostRejectPeer { .. }
-        );
-        // A first read can succeed after waiting for the shared connection to reconnect.
+            } => HostCheckRetry::Bounded,
+            ClientSignal::HostRejectPeer { .. } => HostCheckRetry::AfterFirstRead,
+            _ => HostCheckRetry::Never,
+        }
+    }
+
+    async fn verify_host_generation<F, P, T>(
+        retry: HostCheckRetry,
+        expected_generation: u64,
+        mut read: impl FnMut() -> F,
+        mut prepare: impl FnMut(String) -> P,
+    ) -> Result<(HostLease, T), ApiError>
+    where
+        F: std::future::Future<Output = Result<Option<HostLease>, ApiError>>,
+        P: std::future::Future<Output = Result<T, ApiError>>,
+    {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
-        let mut current = read().await;
-        while let Err(e) = current {
-            if !retry || e.code != ErrorCode::ServiceUnavailable {
-                return Err(e);
+        // A rejection can still succeed after waiting for the shared connection to reconnect.
+        let mut first = if retry == HostCheckRetry::AfterFirstRead {
+            Some(read().await)
+        } else {
+            None
+        };
+        let check = async {
+            loop {
+                let current = match first.take() {
+                    Some(result) => result,
+                    None => read().await,
+                };
+                let result = match current {
+                    Ok(Some(lease)) if lease.generation == expected_generation => {
+                        let lease_json = serde_json::to_string(&lease).map_err(|_| {
+                            ApiError::new(ErrorCode::InternalError, "Lease encode failed.")
+                        })?;
+                        prepare(lease_json).await.map(|value| (lease, value))
+                    }
+                    Err(e) => Err(e),
+                    other => return Err(host_lease_lost(&other)),
+                };
+                match result {
+                    Err(e)
+                        if retry != HostCheckRetry::Never
+                            && e.code == ErrorCode::ServiceUnavailable =>
+                    {
+                        tokio::time::sleep(Duration::from_millis(250)).await;
+                    }
+                    result => return result,
+                }
             }
-            current = tokio::time::timeout_at(deadline, async {
-                tokio::time::sleep(Duration::from_millis(250)).await;
-                read().await
-            })
+        };
+        if retry == HostCheckRetry::Never {
+            return check.await;
+        }
+        tokio::time::timeout_at(deadline, check)
             .await
-            .map_err(|_| e)?;
-        }
-        match current {
-            Ok(Some(lease)) if lease.generation == expected_generation => Ok(lease),
-            other => Err(host_lease_lost(&other)),
-        }
+            .map_err(|_| ApiError::new(ErrorCode::ServiceUnavailable, "Room store unavailable."))?
     }
 
     async fn load_live_peer(
@@ -1385,6 +1424,10 @@ impl SignalingHub {
         room_uid: &str,
         peer_id: &str,
     ) -> Result<(String, DistributedPeerRecord), ApiError> {
+        #[cfg(test)]
+        if self.fail_next_peer_read.swap(false, Ordering::Relaxed) {
+            return Err(ApiError::new(ErrorCode::ServiceUnavailable, "timeout"));
+        }
         let Some(raw) = self
             .room_service
             .ephemeral()
@@ -1905,14 +1948,60 @@ impl SignalingHub {
         signal: ClientSignal,
     ) -> Result<(), ApiError> {
         // Verify authoritative room state is still active (R7) AND host generation matches.
-        let lease = Self::verify_host_generation(&signal, host_generation, || async {
+        let retry = Self::retry_host_checks(&signal);
+        let read = || async {
             self.room_service.load_active_room_by_uid(room_uid).await?;
             self.room_service.get_host_lease(room_uid).await
-        })
-        .await?;
+        };
+        if let ClientSignal::RtcOffer {
+            to_peer_id,
+            sdp,
+            stage,
+            attempt_id,
+            lane_id,
+            lane_incarnation,
+        } = signal
+        {
+            let (lease, peer) =
+                Self::verify_host_generation(retry, host_generation, read, |_| async {
+                    if let Some(ref s) = stage {
+                        if !matches!(s.as_str(), "lan" | "p2p" | "turn" | "auto" | "turn_tls") {
+                            return Err(ApiError::new(
+                                ErrorCode::BadRequest,
+                                "Invalid connection stage.",
+                            ));
+                        }
+                    }
+                    if let Some(lid) = lane_id {
+                        if lid > MAX_PARALLEL_LANE_ID {
+                            return Err(ApiError::new(
+                                ErrorCode::BadRequest,
+                                "Invalid parallel lane identifier.",
+                            ));
+                        }
+                    }
+                    self.verify_approved_peer(room_uid, &to_peer_id).await
+                })
+                .await?;
+            return self
+                .route_to_peer(
+                    room_uid,
+                    &peer,
+                    ServerSignal::RtcOffer {
+                        from_peer_id: lease.host_peer_id,
+                        sdp,
+                        stage,
+                        attempt_id,
+                        lane_id,
+                        lane_incarnation,
+                    },
+                )
+                .await;
+        }
+        let (lease, lease_json) =
+            Self::verify_host_generation(retry, host_generation, read, |json| async { Ok(json) })
+                .await?;
         let lease_key = room_host_lease_key(room_uid);
-        let lease_json = serde_json::to_string(&lease)
-            .map_err(|_| ApiError::new(ErrorCode::InternalError, "Lease encode failed."))?;
         let host_fence = Some((lease_key.as_str(), lease_json.as_str()));
 
         match signal {
@@ -2081,45 +2170,6 @@ impl SignalingHub {
                 }
                 self.remove_local_peer(room_uid, &peer_id).await;
                 Ok(())
-            }
-            ClientSignal::RtcOffer {
-                to_peer_id,
-                sdp,
-                stage,
-                attempt_id,
-                lane_id,
-                lane_incarnation,
-            } => {
-                if let Some(ref s) = stage {
-                    if !matches!(s.as_str(), "lan" | "p2p" | "turn" | "auto" | "turn_tls") {
-                        return Err(ApiError::new(
-                            ErrorCode::BadRequest,
-                            "Invalid connection stage.",
-                        ));
-                    }
-                }
-                if let Some(lid) = lane_id {
-                    if lid > MAX_PARALLEL_LANE_ID {
-                        return Err(ApiError::new(
-                            ErrorCode::BadRequest,
-                            "Invalid parallel lane identifier.",
-                        ));
-                    }
-                }
-                let peer = self.verify_approved_peer(room_uid, &to_peer_id).await?;
-                self.route_to_peer(
-                    room_uid,
-                    &peer,
-                    ServerSignal::RtcOffer {
-                        from_peer_id: lease.host_peer_id,
-                        sdp,
-                        stage,
-                        attempt_id,
-                        lane_id,
-                        lane_incarnation,
-                    },
-                )
-                .await
             }
             ClientSignal::RtcAnswer {
                 to_peer_id,
@@ -3999,16 +4049,46 @@ mod tests {
                 Ok(lease.clone()),
             ]
             .into_iter();
-            let result = SignalingHub::verify_host_generation(&offer, room.generation, || {
-                std::future::ready(reads.next().unwrap())
-            })
+            let result = SignalingHub::verify_host_generation(
+                SignalingHub::retry_host_checks(&offer),
+                room.generation,
+                || std::future::ready(reads.next().unwrap()),
+                |_| async { Ok(()) },
+            )
             .await;
             if lane_id == Some(1) {
                 assert_eq!(result.unwrap_err().code, ErrorCode::ServiceUnavailable);
             } else {
-                assert_eq!(Some(result.unwrap()), lease);
+                assert_eq!(Some(result.unwrap().0), lease);
             }
         }
+    }
+
+    #[tokio::test]
+    async fn primary_offer_retries_the_approved_peer_lookup() {
+        let c = TwoReplicas::start().await;
+        let room = c.host_room().await;
+        let (peer, mut rx) = c.join_on(&c.host_hub, &room, "198.51.100.11", 8).await;
+        c.host_sends(&room, auth_outcome(&peer, true))
+            .await
+            .unwrap();
+        c.host_sends(
+            &room,
+            ClientSignal::HostApprovePeer {
+                peer_id: peer.clone(),
+            },
+        )
+        .await
+        .unwrap();
+        while !matches!(next(&mut rx).await, ServerSignal::PeerApproved { .. }) {}
+        c.host_hub
+            .fail_next_peer_read
+            .store(true, Ordering::Relaxed);
+        c.host_sends(&room, lane_signals(&peer, 0)[0].clone())
+            .await
+            .unwrap();
+        assert!(matches!(next(&mut rx).await, ServerSignal::RtcOffer { .. }));
+        assert!(rx.try_recv().is_err());
     }
 
     #[tokio::test]
@@ -4020,23 +4100,28 @@ mod tests {
         };
         for takeover in [false, true] {
             let first = std::cell::Cell::new(true);
-            let result = SignalingHub::verify_host_generation(&reject, room.generation, || async {
-                if first.replace(false) {
-                    return Err(ApiError::new(ErrorCode::ServiceUnavailable, "timeout"));
-                }
-                if takeover {
-                    cluster
-                        .rooms
-                        .claim_host_lease(&room.uid, "host", "node-peer")
-                        .await?;
-                }
-                cluster.rooms.get_host_lease(&room.uid).await
-            })
+            let result = SignalingHub::verify_host_generation(
+                SignalingHub::retry_host_checks(&reject),
+                room.generation,
+                || async {
+                    if first.replace(false) {
+                        return Err(ApiError::new(ErrorCode::ServiceUnavailable, "timeout"));
+                    }
+                    if takeover {
+                        cluster
+                            .rooms
+                            .claim_host_lease(&room.uid, "host", "node-peer")
+                            .await?;
+                    }
+                    cluster.rooms.get_host_lease(&room.uid).await
+                },
+                |_| async { Ok(()) },
+            )
             .await;
             if takeover {
                 assert!(is_takeover(&result.unwrap_err()));
             } else {
-                assert_eq!(result.unwrap().generation, room.generation);
+                assert_eq!(result.unwrap().0.generation, room.generation);
             }
         }
     }
