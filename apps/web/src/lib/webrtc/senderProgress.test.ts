@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { AsyncTransferSession } from '@lib/crypto/cryptoWorkerClient';
+import { DEFAULT_HOST_CTRL_MAX_FRAMES } from './admissionGuards';
 import { encodeReceivedBitmap, HASH_SLICE_BYTES } from './protocolFrames';
 import { FRAME_CONTROL, FRAME_FILE_CHUNK, FRAME_FILE_COMPLETE, HostFileSender } from './transferEngine';
 
@@ -295,7 +296,8 @@ describe('receiver limits', () => {
 		// MAX_QUEUED_RECEIVER_FRAMES in the receiver
 		expect(dc.send.mock.calls.length).toBeLessThan(4096);
 		const first = sent(dc, FRAME_FILE_COMPLETE);
-		expect(first).toBeGreaterThan(500);
+		expect(first).toBeGreaterThan(1);
+		expect(first).toBeLessThan(DEFAULT_HOST_CTRL_MAX_FRAMES);
 		// One acknowledgment makes room for one file, without waiting for the rest.
 		await feedback(sender, { type: 'file_complete_ack', file_id: 1 });
 		await vi.advanceTimersByTimeAsync(10);

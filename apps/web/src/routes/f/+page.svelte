@@ -1827,6 +1827,9 @@
 			};
 			const sender = new HostFileSender();
 			const totalBytes = hostData.files.reduce((acc, f) => acc + f.size, 0);
+			// Only the ordered primary channel can pipeline files without an ACK between them.
+			const useDedicatedControlPlane = totalBytes >= ADAPTIVE_STRIPE_MIN_BYTES &&
+				hostData.files.some((f) => f.size > 64 * 1024);
 			const openingEarly = new Set<number>();
 			const prewarm = (count: number) => {
 				for (let lid = 1; lid <= count; lid++) {
@@ -1838,7 +1841,7 @@
 			};
 			let checkedIcePair = false;
 			const warmSelectedRelay = async () => {
-				if (checkedIcePair || !androidPair || totalBytes < ANDROID_RELAY_WARMUP_BYTES ||
+				if (!useDedicatedControlPlane || checkedIcePair || !androidPair || totalBytes < ANDROID_RELAY_WARMUP_BYTES ||
 					hostPeerResumeExpected.has(peerId)) return;
 				checkedIcePair = true;
 				const path = await detectConnectionDetails(pc);
@@ -1940,9 +1943,6 @@
 					connError: null
 				});
 
-				// Universal self-regulating parallel PQ lane architecture:
-				// For transfers >= 4 MiB, PC0 (L0) is a dedicated Control Plane while L1..LN are disposable bulk data lanes.
-				const useDedicatedControlPlane = totalBytes >= ADAPTIVE_STRIPE_MIN_BYTES;
 				const lastLaneReplacedAt = new Map<number, number>();
 				// Carry bulk data over the server's WebSocket relay where WebRTC is
 				// slow (see relaySuitsRoute). The control lane stays on its route.
@@ -2111,7 +2111,7 @@
 
 			// L0 must be offered first. The manifest still gates all file data.
 			// On a forced TCP retry the relay replaces WebRTC bulk lanes.
-			if (!(relayUsable() && hostData?.hostedRelay !== false && includeTcpTurn && totalBytes >= ADAPTIVE_STRIPE_MIN_BYTES)) {
+			if (useDedicatedControlPlane && !(relayUsable() && hostData?.hostedRelay !== false && includeTcpTurn)) {
 				prewarm(earlyBulkLaneCount(totalBytes, hostPeerResumeExpected.has(peerId), includeTcpTurn, androidPair));
 			}
 

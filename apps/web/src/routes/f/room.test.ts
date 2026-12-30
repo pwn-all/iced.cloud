@@ -196,6 +196,8 @@ function fakeSession(open = async (wire: Uint8Array) => decodeFrame(wire)): Asyn
 		deriveLane: async () => fakeSession((wire) => openLaneFrame(wire)),
 		sealFrame: async (type: number, file: number, chunk: bigint, flags: number, plaintext: Uint8Array) =>
 			encodeFrame(type, plaintext, file, Number(chunk), flags),
+		sealFrameBatch: async (items: Parameters<AsyncTransferSession['sealFrameBatch']>[0]) =>
+			items.map((f) => encodeFrame(f.frameType, f.plaintext, f.fileId, Number(f.chunkIndex), f.flags)),
 		openFrame: async (wire: Uint8Array) => {
 			if (freed) throw new Error('Session handle not found.');
 			return open(wire);
@@ -448,6 +450,30 @@ async function sending() {
 	expect(dc.log()).toContain('manifest');
 	return { ws, dc };
 }
+
+it.each([65536, 512])('pipelines a 4 MiB folder of small files with %i-byte SCTP messages', async (maxMessageSize) => {
+	const file = source('a'.repeat(32 * 1024));
+	const files = Array.from({ length: 128 }, (_, i) => ({
+		fileId: i + 1, relativePath: `f${i}`, file, size: file.size, mimeType: ''
+	}));
+	const ws = await openHost({ files });
+	await authenticate(ws);
+	await click('Send files');
+	const pc = FakePeerConnection.rooms[0];
+	Object.assign(pc, { sctp: { maxMessageSize } });
+	const dc = pc.main;
+	dc.open();
+	await settle();
+	await dc.receive(control({ type: 'manifest_ready' }));
+	const completed = () => dc.frames.filter((f) => f.type === FRAME_FILE_COMPLETE).length;
+	const first = completed();
+	expect(first).toBeGreaterThan(1);
+	expect(first).toBeLessThan(files.length);
+	expect(dc.frames.length).toBeLessThan(4096);
+	expect(FakePeerConnection.all.flatMap((pc) => pc.channels).some((c) => c.label.startsWith('iced-pq-lane-'))).toBe(false);
+	await dc.receive(control({ type: 'file_complete_ack', file_id: 1 }));
+	expect(completed()).toBe(first + 1);
+});
 
 describe('host connection to the server', () => {
 	const alive = () => FakeSocket.all.at(-1)!;

@@ -7,6 +7,7 @@
 // - Streaming `file.stream()`, File System Access API / OPFS disk writes, and verified SHA-256 resume
 
 import type { AsyncSha256Handle, AsyncTransferSession } from '@lib/crypto/cryptoWorkerClient';
+import { DEFAULT_HOST_CTRL_MAX_FRAMES } from './admissionGuards';
 import { isValidPublicId } from '@lib/crypto/p2pCrypto';
 import { delayedRelayLimit, relayPressure, updateRelayWindow, type RelayWindowState } from './relayWindow';
 import { isRelayOffer, type RelayOffer } from './relayLane';
@@ -195,7 +196,9 @@ const MAX_WIRE_FRAME_BYTES = 256 * 1024; // Hard receiver cap per incoming wire 
 const MAX_QUEUED_RECEIVER_FRAMES = 4096; // Hard receiver cap on total queued encrypted/pending frames
 const QUEUED_WIRE_HEADROOM_BYTES = 512 * 1024; // Extra headroom over two credit windows
 
-const MAX_UNACKED_FILES = 1024; // Empty files cost no credit, but two frames each in the receiver's queue
+// Each ordered chunk can return credit, each file an ACK. Leave room for a
+// trailing credit after its file ACK and the final transfer ACK.
+const MAX_UNACKED_FRAMES = DEFAULT_HOST_CTRL_MAX_FRAMES - 2;
 const NO_PROGRESS_WATCHDOG_MS = 45_000; // Adaptive completion watchdog (never kills slow transfers making progress)
 const TELEMETRY_INTERVAL_MS = 250;
 const SPEED_WINDOW_MS = 3000; // 3-second smoothed goodput window for low/medium RTT links
@@ -3964,8 +3967,7 @@ export class HostFileSender {
 				const trackOutstanding =
 					lane.laneId > 0 ||
 					this.getActiveLaneCount() > 1 ||
-					this.dedicatedControlLane ||
-					totalBytes >= 4 * 1024 * 1024;
+					this.dedicatedControlLane;
 				const sendNow = performance.now();
 				lane.lastSentAt = sendNow;
 				const directLane = this.isDirectCcLane(lane);
@@ -3999,7 +4001,8 @@ export class HostFileSender {
 				return true;
 			};
 
-			const unackedFiles: number[] = [];
+			const unackedFiles: { fileId: number; frames: number }[] = [];
+			let unackedFrames = 0;
 			for (const item of files) {
 				if (this.cancelled) break;
 				if (resumePlan?.completedSet.has(item.fileId)) {
@@ -4011,6 +4014,13 @@ export class HostFileSender {
 				const startOffset = isResumedFile && resumePlan ? resumePlan.resumeByteOffset : 0;
 				let chunkIndex = isResumedFile && resumePlan ? resumePlan.resumeChunkIndex : 0;
 				let bytesRemaining = Math.max(0, item.size - startOffset);
+				const frames = 1 + Math.max(1, Math.ceil(bytesRemaining / chunkPayloadBytes));
+				while (unackedFiles.length && unackedFrames + frames > MAX_UNACKED_FRAMES) {
+					const oldest = unackedFiles.shift()!;
+					await this.waitForFileCompleteAck(dc, oldest.fileId, watermarks.high, watermarks.low);
+					unackedFrames -= oldest.frames;
+				}
+				if (this.cancelled) break;
 				this.receiverContiguousFileId = item.fileId;
 				this.receiverContiguousChunkIndex = chunkIndex;
 				this.currentSendingFileId = item.fileId;
@@ -4251,8 +4261,9 @@ export class HostFileSender {
 						this.outstandingChunks.size > 0
 					) {
 						await this.waitForFileCompleteAck(dc, item.fileId, watermarks.high, watermarks.low);
-					} else if (unackedFiles.push(item.fileId) >= MAX_UNACKED_FILES) {
-						await this.waitForFileCompleteAck(dc, unackedFiles.shift()!, watermarks.high, watermarks.low);
+					} else {
+						unackedFiles.push({ fileId: item.fileId, frames });
+						unackedFrames += frames;
 					}
 					this.fileTransitionActive = false;
 					filesCompleted += 1;
