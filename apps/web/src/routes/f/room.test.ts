@@ -362,24 +362,13 @@ describe('host connection to the server', () => {
 		expect(text()).toContain('This room has expired.');
 	});
 
-	it('tries once more when the server refuses the host, because a short outage can look like this', async () => {
-		const taken = 'Superseded by a newer Host connection.';
+	it('leaves a replacement host in charge after a takeover', async () => {
 		await openHost();
-		alive().close();
-		await vi.advanceTimersByTimeAsync(1500);
-		await refused('UNAUTHORIZED', taken);
-		expect(text()).toContain('File Room');
-		await vi.advanceTimersByTimeAsync(3_000);
-		expect(FakeSocket.all.length).toBe(3);
-		alive().open();
-		await alive().receive({ type: 'authenticated', role: 'host', room_id: HOST.roomId, peer_id: HOST.hostPeerId });
-		expect(text()).toContain('File Room');
-
-		await refused('UNAUTHORIZED', taken);
-		await vi.advanceTimersByTimeAsync(120_000);
-		expect(FakeSocket.all.length).toBe(3);
-		expect(text()).toContain(taken);
-		expect(text()).not.toContain('File Room');
+		await vi.advanceTimersByTimeAsync(1000);
+		await refused('UNAUTHORIZED', 'Superseded by a newer Host connection.');
+		await vi.advanceTimersByTimeAsync(120000);
+		expect(FakeSocket.all).toHaveLength(1);
+		expect(text()).toContain('Superseded');
 	});
 
 	it('opens no connection after the page was left during startup', async () => {
@@ -629,15 +618,11 @@ describe('receiver during a transfer', () => {
 		expect(text()).not.toContain('Session SAS');
 	});
 
-	it('goes on when only the server ended its place in the room, and can still resume later', async () => {
+	it('ends an open direct channel on host rejection', async () => {
 		const { ws, dc } = await receiving();
 		await ws.receive({ type: 'peer_rejected', peer_id: 'me' });
-		ws.close();
-		await vi.advanceTimersByTimeAsync(10_000);
-		expect(dc.readyState).toBe('open');
-		dc.close();
-		await settle();
-		expect(text()).toContain('Connection interrupted');
+		expect(dc.readyState).toBe('closed');
+		expect(text()).toContain('declined by the Host');
 	});
 
 	it.each([['before', true], ['after', false]])(

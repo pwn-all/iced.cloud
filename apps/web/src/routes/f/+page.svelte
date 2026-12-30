@@ -227,7 +227,6 @@
 	let hostPingTimer: UnthrottledTimerHandle | null = null;
 	let hostReconnectTimer: UnthrottledTimerHandle | null = null;
 	let hostReconnectAttempts = 0;
-	let hostRefusedUntil = 0;
 	let hostRotationUnconfirmed = false;
 	let hostAuthenticated = false;
 	let hostExplicitlyClosed = false;
@@ -298,7 +297,6 @@
 	let receiverProgressTimer: ReturnType<typeof setTimeout> | null = null;
 	// The room ended while files were still arriving over the data channel.
 	let receiverRoomEnded = '';
-	let receiverRejectedUntil = 0;
 	let receiverJoin: AbortController | null = null;
 	/** Asked for as soon as the PIN is long enough. A distant receiver saves a round trip. */
 	let earlyAdmission: { answer: ReturnType<typeof askAdmission>; at: number } | null = null;
@@ -1427,10 +1425,7 @@
 				const reason = String(msg.message || 'Signaling error');
 				// Before the server accepts the host, an unavailable room is gone for good.
 				// Later the same code can mean a single receiver, and the reconnect decides.
-				if (msg.code === 'UNAUTHORIZED' && performance.now() > hostRefusedUntil) {
-					// Some servers answer a short outage like a takeover. Try once more after they hang up.
-					hostRefusedUntil = performance.now() + 60_000;
-				} else if (msg.code === 'UNAUTHORIZED' || (msg.code === 'ROOM_UNAVAILABLE' && !hostAuthenticated)) {
+				if (msg.code === 'UNAUTHORIZED' || (msg.code === 'ROOM_UNAVAILABLE' && !hostAuthenticated)) {
 					// The room may have a new ID although the answer to the rotation got lost.
 					// The server repeats that answer when it is asked with the old ID.
 					if (msg.code === 'ROOM_UNAVAILABLE' && hostRotationUnconfirmed && (await rotateInvitation())) break;
@@ -2462,11 +2457,8 @@
 	}
 
 	function endRejectedReceiver() {
-		clearReceiverReconnectTimers();
-		closeReceiverPc();
+		endReceiverAttempt('The host rejected your connection request.');
 		receiverStage = 'rejected';
-		errorMsg = 'The host rejected your connection request.';
-		receiverWs?.close();
 	}
 
 	/** The transfer channel closed. Before the first file the host may still offer another route. */
@@ -2499,14 +2491,6 @@
 			closeReceiverPc();
 			mode = 'closed';
 			errorMsg = receiverRoomEnded;
-			return;
-		}
-		if (
-			performance.now() < receiverRejectedUntil &&
-			receiverPc === failedPc &&
-			receiverStage === 'transferring'
-		) {
-			endRejectedReceiver();
 			return;
 		}
 		if (
@@ -2881,12 +2865,6 @@
 							expectReceiverProgress(60_000, 'The host did not start the transfer in time. Please try again.');
 						} else if (msg.type === 'peer_rejected') {
 							if (receiverStage === 'completed') return;
-							if (receiverStage === 'transferring' && !receiverRelay) {
-								// A host that cancels closes the channel, too. Some servers also
-								// send this when only their record of this receiver ran out.
-								receiverRejectedUntil = performance.now() + 5_000;
-								return;
-							}
 							endRejectedReceiver();
 						} else if (msg.type === 'rtc_offer') {
 							const laneId = msg.lane_id;
