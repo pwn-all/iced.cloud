@@ -836,7 +836,7 @@ describe('host choosing the relay', () => {
 		const { pc, lane } = await offer(size);
 		const readings = [0];
 		await connected(pc, readings);
-		await vi.advanceTimersByTimeAsync(120);
+		if (size === 4 * MiB) await vi.advanceTimersByTimeAsync(120);
 		readings[0] = 100;
 		pc.main.open();
 		await settle();
