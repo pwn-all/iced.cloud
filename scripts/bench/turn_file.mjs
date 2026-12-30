@@ -337,6 +337,11 @@ try {
 	// ICED_LAB_HOVER: how long before the click the pointer reaches the button.
 	const send = host.getByRole('button', { name: /Send files to/i });
 	const hover = Number(process.env.ICED_LAB_HOVER || 0);
+	// ICED_LAB_HOST_RATE, ICED_LAB_RECV_RATE: bytes per second of that browser's line from here on. WebRTC is not throttled.
+	for (const [page, rate] of [[host, process.env.ICED_LAB_HOST_RATE], [peer, process.env.ICED_LAB_RECV_RATE]]) if (rate) {
+		await (await page.context().newCDPSession(page)).send('Network.emulateNetworkConditions',
+			{ offline: false, latency: 0, downloadThroughput: Number(rate), uploadThroughput: Number(rate) });
+	}
 	const approved = Date.now();
 	note('approved ' + (approved - start) + ' ms');
 	const samples = [];

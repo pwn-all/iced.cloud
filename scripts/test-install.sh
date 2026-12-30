@@ -378,8 +378,10 @@ check "another profile succeeds" run --profile large
 check "and restarts the store" called "restart redis-server"
 
 mkdir -p "${APP}/apps/web"; touch "${APP}/apps/web/package.json" "${APP}/scripts/build-web-crypto.sh"
-stub cargo 'mkdir -p target/release && touch target/release/iced-api'
-for name in rustup wasm-bindgen; do stub "${name}" 'exit 0'; done
+printf 'name = "wasm-bindgen"\nversion = "9.9.9"\n' > "${APP}/Cargo.lock"
+stub cargo 'echo "cargo $*" >> /tmp/calls.log; mkdir -p target/release && touch target/release/iced-api'
+stub rustup 'exit 0'
+stub wasm-bindgen 'echo "wasm-bindgen 0.0.1"'
 stub pnpm '
 case "$*" in
   install*) mkdir -p node_modules/qrcode node_modules/vite ;;
@@ -387,6 +389,7 @@ case "$*" in
   "prune --prod") rm -r node_modules/vite ;;
 esac'
 OLD_LIBC=1 check "a native build from source succeeds" run --build
+check "with the binding tool of its own sources" called "cargo install --locked wasm-bindgen-cli --version 9.9.9"
 check "with the packages that the web service loads" test -f "${APP}/web/build/index.js" -a -d "${APP}/web/node_modules/qrcode"
 check "and without the build tools" test ! -e "${APP}/web/node_modules/vite"
 

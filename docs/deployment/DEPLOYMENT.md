@@ -75,9 +75,10 @@ openssl rand -hex 32   # ICED_TOKEN_SIGNING_KEY_HEX
 openssl rand -hex 32   # ICED_ADMIN_SETUP_TOKEN
 ```
 
-Populate `ICED_DOMAIN`, `ICED_PUBLIC_BASE_URL`, `ICED_ALLOWED_ORIGINS`, `ICED_WEBAUTHN_RP_ID` (the domain), `ICED_WEBAUTHN_RP_ORIGIN` (the web address), `POSTGRES_PASSWORD`, `DATABASE_URL`, `VALKEY_PASSWORD`, `VALKEY_URL`, and the 5 hex keys in `.env`. The first administrator can only be created with `ICED_ADMIN_SETUP_TOKEN`. Keep `ICED_MASTER_KEK_HEX`: without it the destinations of existing links cannot be decrypted, and replacing it is not supported. Then fetch initial feeds and start the stack:
+Populate `ICED_DOMAIN`, `ICED_PUBLIC_BASE_URL`, `ICED_ALLOWED_ORIGINS`, `ICED_WEBAUTHN_RP_ID` (the domain), `ICED_WEBAUTHN_RP_ORIGIN` (the web address), `POSTGRES_PASSWORD`, `DATABASE_URL`, `VALKEY_PASSWORD`, `VALKEY_URL`, and the 5 hex keys in `.env`. The first administrator can only be created with `ICED_ADMIN_SETUP_TOKEN`. Keep `ICED_MASTER_KEK_HEX`: without it the destinations of existing links cannot be decrypted, and replacing it is not supported. Then set the kernel's defaults for long routes (BBR, larger buffers), fetch initial feeds and start the stack:
 
 ```bash
+sudo cp infrastructure/sysctl/99-iced-wss.conf /etc/sysctl.d/ && sudo sysctl --system
 MAXMIND_ACCOUNT_ID=... MAXMIND_LICENSE_KEY=... ./scripts/update-geoip.sh ./data/geoip
 ICED_REPUTATION_FEED_DIR=./data/reputation ./infrastructure/reputation/update-feeds.sh
 docker compose up -d --build

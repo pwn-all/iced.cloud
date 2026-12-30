@@ -144,7 +144,7 @@ Wire Frame:
 
 The header is authenticated but not encrypted. On WebRTC DataChannels, `file_id`, `chunk_index` and `flags` mark individual files and final chunks. Over the WebSocket relay, the host encodes a single byte stream (4-byte big-endian length, JSON file list, then all files one after the other) using only `FileChunk` (`0x03`) frames for stream data and `Control` (`0x02`) frames for acknowledgements, keepalives, resume tickets and cancellation. On the relay, `file_id` and `flags` are always `0`, and `chunk_index` holds the byte offset in the stream (or `0` for control frames). The relay therefore sees `frame_type`, `direction`, `seq`, stream offset, total volume and timing, but not file names, file contents, individual file sizes or the number of files.
 
-A separate data channel (ID 77, unordered, unreliable) measures round trips and carries no file data. It is outside this format: the receiver echoes probes of 8 bytes and reports received bytes as `u32_be(0x69637278) || u8 count`, then `u8 lane_id || f64_be bytes` per lane.
+A separate data channel (ID 77, unordered, unreliable) carries no file data. It is outside this format: the receiver reports received bytes as `u32_be(0x69637278) || u8 count`, then `u8 lane_id || f64_be bytes` per lane.
 
 ### Strict Verification Rules
 - Receiver tracks `expected_seq` (or strict monotonic check `seq == last_seq + 1` on ordered reliable DataChannel). Any out-of-order, replayed, or skipped `seq` aborts the transfer.

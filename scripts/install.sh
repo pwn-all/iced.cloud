@@ -1130,16 +1130,17 @@ stage_local_build() {
   log "Compiling iced.cloud Rust API + WASM + SvelteKit locally from source..."
   DEBIAN_FRONTEND=noninteractive apt-get install -y -qq build-essential pkg-config libssl-dev
 
+  # sudo leaves the tools of an earlier build out of the PATH
+  PATH="${HOME}/.cargo/bin:${PATH}"
   if ! command -v cargo >/dev/null 2>&1; then
     curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
-    # shellcheck disable=SC1091
-    source "${HOME}/.cargo/env"
   fi
   rustup target add wasm32-unknown-unknown
-  if ! command -v wasm-bindgen >/dev/null 2>&1; then
-    # The tool must match the library in the sources that are built, which may be an older release
-    cargo install --locked wasm-bindgen-cli \
-      --version "$(awk '/^name = "wasm-bindgen"$/ { getline; gsub(/[^0-9.]/, ""); print }' "${INSTALL_DIR}/Cargo.lock")"
+  # The tool must match the library in the sources that are built
+  local bindgen
+  bindgen="$(awk '/^name = "wasm-bindgen"$/ { getline; gsub(/[^0-9.]/, ""); print }' "${INSTALL_DIR}/Cargo.lock")"
+  if [[ "$(wasm-bindgen --version 2>/dev/null)" != "wasm-bindgen ${bindgen}" ]]; then
+    cargo install --locked wasm-bindgen-cli --version "${bindgen}"
   fi
   if ! command -v pnpm >/dev/null 2>&1; then
     corepack enable || npm install -g pnpm

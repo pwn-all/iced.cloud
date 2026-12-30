@@ -1609,7 +1609,7 @@
 		const watch = unthrottledSetInterval(() => {
 			const down = relay.lanes.outageMs;
 			// A receiver that left while its approval was on the way has nothing to come back for.
-			const gone = !relay.stream.heard && hostPeerUnreachable.has(peerId);
+			const gone = !resume && !relay.stream.heard && hostPeerUnreachable.has(peerId);
 			if (down >= (gone ? 3_000 : RELAY_GIVE_UP_MS)) closeHostRelay(peerId);
 			else if (down >= 3_000) {
 				updatePeer(peerId, { connError: 'Connection lost. The transfer goes on as soon as both devices are online again.' });
@@ -1860,11 +1860,16 @@
 		const escalateOrFail = () => {
 			// ICE and the connection report the same failure one after the other.
 			if (opened || escalated || awaitingRelay || hostActiveAttempt.get(peerId) !== attemptId) return;
+			if (relay && hostWs?.readyState !== WebSocket.OPEN) {
+				// The host itself is offline. Give the relay its time once the network is back.
+				offeredAt = performance.now();
+				updatePeer(peerId, { connError: 'No connection to the server. The transfer starts as soon as it is back.' });
+			}
 			const graceMs = RELAY_GRACE_MS + offeredAt - performance.now();
-			if (relay && (relayReady() || graceMs > 0 || hostWs?.readyState !== WebSocket.OPEN)) {
-				// The relay needs no TURN. Without a network of its own the host only has to wait.
+			if (relay && (relayReady() || graceMs > 0)) {
+				// The relay needs no TURN.
 				awaitingRelay = true;
-				void takeRelay(Math.max(1_000, graceMs)).then(() => {
+				void takeRelay(graceMs).then(() => {
 					awaitingRelay = false;
 					escalateOrFail();
 				});
@@ -3173,7 +3178,8 @@
 			},
 			onProgress: (t) => {
 				if (!current()) return;
-				if (t.currentSpeedBps > 128 * 1024) patience = RELAY_SILENCE_MS;
+				// Twice the time that one frame on each lane has taken so far.
+				patience = Math.min(60_000, Math.max(RELAY_SILENCE_MS, 1e8 / (t.averageSpeedBps || 1e8)));
 				receiverTelemetry = t;
 				if (t.state === 'completed') {
 					transferCompleted();
