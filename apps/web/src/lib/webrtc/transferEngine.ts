@@ -5434,7 +5434,7 @@ export class ReceiverFileSaver {
 			const diskFile = await fh.getFile();
 			const url = URL.createObjectURL(diskFile);
 			try {
-				await saveAsDownload(url, entry.relative_path);
+				await saveAsDownload(url, entry.relative_path, () => !this.aborted);
 			} catch (err) {
 				URL.revokeObjectURL(url);
 				throw err;
@@ -5469,7 +5469,7 @@ export class ReceiverFileSaver {
 			this.memoryParts = [];
 			this.memoryChunkBytes = 0;
 			const url = URL.createObjectURL(blob);
-			await saveAsDownload(url, entry.relative_path);
+			await saveAsDownload(url, entry.relative_path, () => !this.aborted);
 			setTimeout(() => URL.revokeObjectURL(url), 5000);
 		}
 		const t4 = performance.now();
@@ -5480,13 +5480,14 @@ export class ReceiverFileSaver {
 /**
  * Chromium drops every programmatic download after the tenth within a second and tells
  * nobody (LocalFrame::ShouldThrottleDownload). A folder of small files then ended as
- * complete on both sides with most of them missing.
+ * complete on both sides with most of them missing. Firefox and WebKit took 60 in a row.
  */
 const DOWNLOAD_BURST = 10;
 const DOWNLOAD_BURST_MS = 1_100;
 const downloadTimes: number[] = [];
-async function saveAsDownload(url: string, path: string): Promise<void> {
-	while (downloadTimes.length >= DOWNLOAD_BURST) {
+async function saveAsDownload(url: string, path: string, wanted: () => boolean): Promise<void> {
+	const throttled = /Chrome\//.test(navigator.userAgent);
+	while (throttled && downloadTimes.length >= DOWNLOAD_BURST) {
 		const age = performance.now() - downloadTimes[0];
 		if (age < 0 || age >= DOWNLOAD_BURST_MS) {
 			downloadTimes.shift();
@@ -5494,12 +5495,14 @@ async function saveAsDownload(url: string, path: string): Promise<void> {
 		}
 		await new Promise<void>((resolve) => unthrottledSetTimeout(resolve, Math.ceil(DOWNLOAD_BURST_MS - age)));
 	}
+	// The user can cancel during that pause.
+	if (!wanted()) return;
 	const a = document.createElement('a');
 	a.href = url;
 	a.download = path.split('/').pop() || 'download';
 	document.body.appendChild(a);
 	try {
-		downloadTimes.push(performance.now());
+		if (throttled) downloadTimes.push(performance.now());
 		a.click();
 	} finally {
 		a.remove();

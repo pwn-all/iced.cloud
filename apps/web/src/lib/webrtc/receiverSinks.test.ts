@@ -376,7 +376,9 @@ describe('temporary files in browser storage', () => {
 		expect(opfs.files.size).toBe(0);
 	});
 
-	it('starts no more downloads within a second than Chromium keeps', async () => {
+	const chromium = 'Mozilla/5.0 Chrome/160.0.0.0 Safari/537.36';
+	it.each([[chromium, 1_000], ['Mozilla/5.0 Firefox/150.0', 0], ['Mozilla/5.0 Version/26.0 Safari/605.1.15', 0]])('spaces a folder of downloads only for Chromium: %s', async (userAgent, gap) => {
+		vi.spyOn(navigator, 'userAgent', 'get').mockReturnValue(userAgent);
 		const at: number[] = [];
 		vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => { at.push(performance.now()); });
 		vi.useFakeTimers();
@@ -388,12 +390,33 @@ describe('temporary files in browser storage', () => {
 		await vi.advanceTimersByTimeAsync(5_000);
 		await all;
 		expect(at).toHaveLength(25);
-		for (let i = 10; i < 25; i++) expect(at[i] - at[i - 10]).toBeGreaterThan(1_000);
+		for (let i = 10; i < 25; i++) {
+			if (gap) expect(at[i] - at[i - 10]).toBeGreaterThan(gap);
+			else expect(at[i] - at[i - 10]).toBeLessThan(100);
+		}
 		await vi.advanceTimersByTimeAsync(60_000);
 	});
 
+	it('saves nothing when the user cancels during that pause', async () => {
+		vi.spyOn(navigator, 'userAgent', 'get').mockReturnValue(chromium);
+		vi.useFakeTimers();
+		const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
+		const rx = receiver(null, Object.fromEntries(Array.from({ length: 11 }, (_, i) => [`${i}.txt`, 'x'])));
+		await vi.advanceTimersByTimeAsync(5_000);
+		const all = (async () => {
+			await rx.start();
+			for (let id = 1; id <= 11; id++) await Promise.all([rx.chunk(id), rx.finish(id)]);
+		})().catch(() => {});
+		await vi.advanceTimersByTimeAsync(500);
+		expect(click).toHaveBeenCalledTimes(10);
+		void rx.saver.abort();
+		await vi.advanceTimersByTimeAsync(60_000);
+		await all;
+		expect(click).toHaveBeenCalledTimes(10);
+	});
+
 	it('spaces concurrent downloads after a long gap between files', async () => {
-		vi.stubGlobal('navigator', { userAgent: 'desktop' });
+		vi.stubGlobal('navigator', { userAgent: chromium });
 		vi.useFakeTimers();
 		const at: number[] = [];
 		vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => { at.push(performance.now()); });
