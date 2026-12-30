@@ -1135,14 +1135,14 @@ describe('sending over the relay', () => {
 		expect(button('Send files')).toBeUndefined();
 	});
 
-	it('ends an unanswered stream three seconds after the last lane of a departed receiver closes', async () => {
+	it('ends an unanswered stream one minute after the last lane of a departed receiver closes', async () => {
 		const { ws, lanes } = await sendingStream();
 		await ws.receive({ type: 'peer_disconnected', peer_id: 'p1' });
 		lanes[0].close();
 		lanes[1].close();
 		await vi.advanceTimersByTimeAsync(1000);
 		lanes[2].close();
-		await vi.advanceTimersByTimeAsync(2999);
+		await vi.advanceTimersByTimeAsync(59_999);
 		expect(button('Pause')).toBeDefined();
 		await vi.advanceTimersByTimeAsync(1);
 		expect(button('Pause')).toBeUndefined();
@@ -1520,6 +1520,16 @@ describe('receiving over the relay', () => {
 		await expectReleased();
 	});
 
+	it('returns to the form when the host leaves before the file list', async () => {
+		const { lane } = await relayReceiver();
+		await overRelay(lane, ticket);
+		expect(text()).toContain('Waiting for the file list');
+		await pairTimeouts(lane);
+		expect(atForm()).toBe(true);
+		expect(alertText()).toContain('The host left before the first file arrived');
+		await expectReleased();
+	});
+
 	it('confirms the saved file on a lane that returns a minute after completion', async () => {
 		const { lane, finish } = await savingStream();
 		lane.close();
@@ -1533,15 +1543,20 @@ describe('receiving over the relay', () => {
 		expect(back.controls[0]).toMatchObject({ type: 'ack', at: bytes.length, saved: 1 });
 	});
 
-	it.each([true, false])('keeps completed lanes until goodbye or thirty seconds, goodbye %s', async (bye) => {
+	it.each([true, false])('keeps the confirmation at hand until the host says goodbye, or for ten minutes, goodbye %s', async (bye) => {
 		const { lane } = await receivingStream();
 		await vi.advanceTimersByTimeAsync(1100); // Allow for the shared download burst limit.
 		await overRelay(lane, rest);
 		expect(lane.controls.at(-1)).toMatchObject({ at: bytes.length, saved: 1 });
-		await vi.advanceTimersByTimeAsync(bye ? 1000 : 29999);
+		await vi.advanceTimersByTimeAsync(1000);
 		expect(lane.readyState).toBe(1);
 		if (bye) await overRelay(lane, { type: 'cancel' });
-		else await vi.advanceTimersByTimeAsync(1);
+		else {
+			// The lanes look open, but nothing comes any more. The page tries others.
+			await vi.advanceTimersByTimeAsync(10_000);
+			expect(FakeSocket.relays.length).toBeGreaterThan(3);
+			await vi.advanceTimersByTimeAsync(590_000);
+		}
 		expect(lane.readyState).toBe(3);
 		expect(text()).toContain('Files 1/1');
 		await expectReleased();

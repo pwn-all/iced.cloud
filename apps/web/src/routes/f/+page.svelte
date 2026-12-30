@@ -1609,8 +1609,9 @@
 		const watch = unthrottledSetInterval(() => {
 			const down = relay.lanes.outageMs;
 			// A receiver that left while its approval was on the way has nothing to come back for.
+			// One that has changed its network is back within a minute.
 			const gone = !resume && !relay.stream.heard && hostPeerUnreachable.has(peerId);
-			if (down >= (gone ? 3_000 : RELAY_GIVE_UP_MS)) closeHostRelay(peerId);
+			if (down >= (gone ? 60_000 : RELAY_GIVE_UP_MS)) closeHostRelay(peerId);
 			else if (down >= 3_000) {
 				updatePeer(peerId, { connError: 'Connection lost. The transfer goes on as soon as both devices are online again.' });
 			}
@@ -2920,7 +2921,7 @@
 							} else {
 								clearReceiverProgressTimer();
 								receiverStage = 'awaiting_approval';
-								if (!receiverDirHandle) warmOpfsSupport();
+								if (!receiverDirHandle && !activeReceiverSaver) warmOpfsSupport();
 							}
 						} else if (msg.type === 'peer_approved') {
 							// The first files can be faster than this notice.
@@ -3182,9 +3183,8 @@
 				receiverTelemetry = t;
 				if (t.state === 'completed') {
 					transferCompleted();
-					unthrottledClearInterval(relay.watch);
-					// A replacement lane can still deliver a lost final confirmation.
-					relay.goodbye = unthrottledSetTimeout(closeReceiverRelay, stream.laneCount ? 30_000 : RELAY_GIVE_UP_MS);
+					// The host says goodbye when it knows. Until then another lane can bring it the confirmation.
+					relay.goodbye = unthrottledSetTimeout(closeReceiverRelay, RELAY_GIVE_UP_MS);
 				}
 			},
 			onEnd: () => {
@@ -3228,7 +3228,8 @@
 				endReceiverAttempt('The connection did not come back within ten minutes. Please restart the transfer.');
 			} else if (relay.lanes.alone >= 2 && receiverResumeTicket && !receiverUnavailable()) {
 				// The server answers, but the host is not there: its page may have been reloaded.
-				void triggerReceiverReconnect(receiverPc, 0);
+				if (receiverStage === 'transferring') void triggerReceiverReconnect(receiverPc, 0);
+				else endReceiverAttempt('The host left before the first file arrived. Please try again.');
 			} else if (relay.lanes.outageMs > 1_500) {
 				noticeMsg = INTERRUPTED;
 			}

@@ -132,9 +132,13 @@ impl Registry {
     fn start_pair(&mut self, max_pairs: usize) {
         self.running += 1;
         if self.running == max_pairs {
-            self.by_ticket
-                .retain(|_, (_, running)| running.borrow().load(Ordering::Relaxed));
+            self.end_waiting_pairs();
         }
+    }
+
+    fn end_waiting_pairs(&mut self) {
+        self.by_ticket
+            .retain(|_, (_, running)| running.borrow().load(Ordering::Relaxed));
     }
 }
 
@@ -496,10 +500,18 @@ fn join(
             return refuse(other.tx, "ticket_conflict");
         };
         let in_room = reg.pairs_per_room.get(&room.uid).map_or(0, |p| p.count);
-        // People who compare a code leave half of the relay to running transfers.
-        let free = if room.early { 2 } else { 4 } * max_pairs;
-        if 4 * reg.running + reg.waiting >= free || in_room >= RELAY_MAX_PAIRS_PER_ROOM {
+        // People who compare a code leave half of the relay to running transfers, and give way to them.
+        let load = 4 * reg.running + reg.waiting;
+        let full = if room.early {
+            load >= 2 * max_pairs
+        } else {
+            reg.running >= max_pairs
+        };
+        if full || in_room >= RELAY_MAX_PAIRS_PER_ROOM {
             return refuse(other.tx, "relay_busy");
+        }
+        if load >= 4 * max_pairs {
+            reg.end_waiting_pairs();
         }
         let (replace, replaced) = watch::channel(AtomicBool::new(!room.early));
         reg.by_ticket.insert(key, (other.id, replace));
@@ -911,6 +923,28 @@ mod tests {
         drop((waiting, first, last));
         let left = registry();
         assert_eq!((left.running, left.waiting), (0, 0));
+    }
+
+    #[tokio::test]
+    async fn waiting_pairs_give_way_to_a_running_one_that_has_a_place() {
+        let _serial = PAIR_TESTS.lock().await;
+        let pair = |n, early| {
+            let _wait = super::join(key(n), Side::Peer, v4(n), None, 3);
+            let room = RelayRoom {
+                early,
+                ..room("way")
+            };
+            match super::join(key(n), Side::Host, v4(n + 1), Some(room), 3) {
+                Join::Handoff(_, guard) => guard,
+                _ => panic!("pair {n} is refused"),
+            }
+        };
+        let waiting: Vec<_> = (150..156).map(|n| pair(n, true)).collect();
+        let running: Vec<_> = (156..158).map(|n| pair(n, false)).collect();
+        assert!(waiting.iter().all(|p| p.replaced.has_changed().is_ok()));
+        let _last = pair(158, false);
+        assert!(waiting.iter().all(|p| p.replaced.has_changed().is_err()));
+        assert!(running.iter().all(|p| p.replaced.has_changed().is_ok()));
     }
 
     #[tokio::test]

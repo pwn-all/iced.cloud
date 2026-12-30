@@ -4311,7 +4311,7 @@ export class ReceiverFileSaver {
 
 	fileCloseAllowanceMs(): number {
 		const full = this.currentFileBytes === this.entryById.get(this.currentFileId)?.size;
-		return (this.closingBytes + (full ? this.currentFileBytes : 0)) / FILE_CLOSE_BYTES_PER_MS;
+		return (this.closingBytes || (full ? this.currentFileBytes : 0)) / FILE_CLOSE_BYTES_PER_MS;
 	}
 
 	isSuspended(): boolean {
@@ -4830,12 +4830,13 @@ export class ReceiverFileSaver {
 		this.closing.push(closed);
 		this.closingBytes += entry.size;
 		closed.catch((err) => onSaved?.(this.opfsRoot && isQuotaExceeded(err) ? opfsQuotaError(err) : err));
+		// Over WebRTC the reports to the host are about this file until it is closed.
+		if (!onSaved) await closed;
 		this.currentFileId = 0;
 		this.currentFileBytes = 0;
 		this.expectedChunkIndex = 0;
 		this.pendingFileCompleteId = 0;
-		if (!onSaved) await closed;
-		else if (this.closing.length >= 4) await this.closing[0];
+		if (onSaved && this.closing.length >= 4) await this.closing[0];
 		return Math.round(performance.now() - t0);
 	}
 

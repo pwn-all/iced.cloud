@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { AsyncTransferSession } from '@lib/crypto/cryptoWorkerClient';
 import {
-	encodeManifest, FLAG_FINAL_CHUNK, FRAME_CONTROL, FRAME_FILE_CHUNK, FRAME_MANIFEST, MAX_MANIFEST_BYTES,
+	encodeManifest, FLAG_FINAL_CHUNK, FRAME_CONTROL, FRAME_FILE_CHUNK, FRAME_FILE_COMPLETE, FRAME_MANIFEST, MAX_MANIFEST_BYTES,
 	type SelectedFileItem
 } from './protocolFrames';
 import { HostFileSender, ReceiverFileSaver } from './transferEngine';
@@ -815,13 +815,16 @@ describe('relay recovery', () => {
 	});
 });
 
-function direct(saver: ReceiverFileSaver) {
+function direct(saver: ReceiverFileSaver, sent: Record<string, unknown>[] = []) {
 	return async function(frame_type: number, plaintext: Uint8Array) {
 		const session = {
 			openFrame: async () => ({
 				header: { frame_type, file_id: 1, chunk_index: 0, flags: FLAG_FINAL_CHUNK }, plaintext
 			}),
-			getTxControlSeq: () => 0n, sealFrame: async () => new Uint8Array()
+			getTxControlSeq: () => 0n, sealFrame: async (...frame: unknown[]) => {
+				sent.push(JSON.parse(decoder.decode(frame[4] as Uint8Array)));
+				return new Uint8Array();
+			}
 		} as unknown as AsyncTransferSession;
 		await saver.enqueueEncryptedFrame(
 			{ getStats: async () => new Map() } as unknown as RTCPeerConnection,
@@ -830,6 +833,23 @@ function direct(saver: ReceiverFileSaver) {
 		);
 	}
 }
+
+it('reports about a WebRTC file until it is closed, so that the host allows for a slow close', async () => {
+	const { saver, close } = disk();
+	const gate = Promise.withResolvers<void>();
+	close.mockImplementationOnce(() => gate.promise);
+	const sent: Record<string, unknown>[] = [];
+	const receive = direct(saver, sent);
+	await receive(FRAME_MANIFEST, encodeManifest(selection(new Uint8Array(2))));
+	void receive(FRAME_FILE_COMPLETE, new Uint8Array());
+	void receive(FRAME_FILE_CHUNK, Uint8Array.of(1, 2));
+	await vi.advanceTimersByTimeAsync(1000);
+	expect(close).toHaveBeenCalled();
+	expect(sent.filter((m) => 'current_file_id' in m).at(-1)).toMatchObject({ current_file_id: 1, contiguous_chunk_index: 1 });
+	gate.resolve();
+	await vi.advanceTimersByTimeAsync(0);
+	expect(sent.at(-1)).toMatchObject({ type: 'transfer_complete_ack' });
+});
 
 describe('checkpoint races', () => {
 	it.each([0, 16320, 200000])('restarts on a faster second lane with an old checkpoint at %i', async (pos) => {

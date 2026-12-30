@@ -184,6 +184,8 @@ async function instrument(page, receiver) {
 				super(url, ...rest);
 				this.addEventListener('message', (e) => mark('< ' + kind(e.data)));
 				if (!String(url).endsWith('/relay')) return;
+				// These runs force a TURN or a direct route.
+				if (!wan) return void this.close();
 				this.addEventListener('open', () => mark('relayOpen'));
 				if (receiver) this.addEventListener('message', arrivalListener());
 			}
