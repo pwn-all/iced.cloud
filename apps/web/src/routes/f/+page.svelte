@@ -2464,6 +2464,7 @@
 			});
 			hostPakeBudget.unlock();
 			frozenBanner = null;
+			errorMsg = '';
 			noticeMsg = 'Room unlocked for new peers (offending IP ban remains active).';
 		} catch (err) {
 			errorMsg = err instanceof ApiClientError ? err.message : 'Failed to unlock room.';
@@ -2525,6 +2526,7 @@
 			clearPendingHostRoom(hostData.roomId);
 			cleanupAll();
 			mode = 'closed';
+			errorMsg = '';
 			noticeMsg = 'Room closed and ephemeral state destroyed.';
 		} catch (err) {
 			errorMsg = err instanceof ApiClientError ? err.message : 'Failed to close room on server.';
