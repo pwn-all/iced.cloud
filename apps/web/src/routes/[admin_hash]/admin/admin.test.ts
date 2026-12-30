@@ -77,3 +77,174 @@ it('names the delete control by report so a screen reader user can select the ri
 	expect(text()).toContain('First reporter');
 	expect(text()).not.toContain('Second reporter');
 });
+
+const refusal = (status: number, message = 'Permission denied') =>
+	Response.json({ error: { code: 'DENIED', message } }, { status });
+const settings = {
+	create_link_pow_enabled: true, create_link_pow_difficulty: 12,
+	abuse_report_pow_enabled: true, abuse_report_pow_difficulty: 18,
+	resolve_link_pow_difficulty: 20, anonymous_link_lifetime_days: 7, registered_link_lifetime_days: 60
+};
+
+async function fill(field: HTMLInputElement | HTMLSelectElement, value: string) {
+	field.value = value;
+	field.dispatchEvent(new Event(field instanceof HTMLSelectElement ? 'change' : 'input', { bubbles: true }));
+	await settle();
+}
+function expectMutation(index: number, path: string, method: string, body?: unknown) {
+	const [url, init] = request.mock.calls[index];
+	expect(url).toBe(base + path);
+	expect(init.method).toBe(method);
+	expect(init.headers['X-CSRF-Token']).toBe(session.csrf_token);
+	if (body) expect(JSON.parse(init.body)).toEqual(body);
+}
+
+it.each(['0'.repeat(32), 'a'.repeat(31), 'a'.repeat(33)])('does not contact the server for invalid panel path %s', async (hash) => {
+	params.admin_hash = hash;
+	await open();
+	expect(text()).toContain('Page not found');
+	expect(request).not.toHaveBeenCalled();
+});
+
+it('hides the panel when the server no longer recognizes the path during login', async () => {
+	reply(refusal(401), refusal(404));
+	await open();
+	await fill(document.querySelector('input')!, 'password');
+	await click('Sign In');
+	expect(text()).toContain('Page not found');
+	expect(document.querySelector('input')).toBeNull();
+});
+
+it('keeps moderation data behind sign-in and warns about incomplete revocation on logout', async () => {
+	reply(refusal(401), refusal(429, 'Slow down'), session, queue, settings, { logged_out: true, server_revoked: false });
+	await open();
+	expect(button('Sign In')?.disabled).toBe(true);
+	await fill(document.querySelector('input')!, ' secret with spaces ');
+	await click('Sign In');
+	expect(text()).toContain('Slow down');
+	expect(request).toHaveBeenCalledTimes(2);
+	expect(text()).not.toContain('Abuse Reports Console');
+	await click('Sign In');
+	expect(request.mock.calls[2][0]).toBe(base + '/login');
+	expect(request.mock.calls[2][1].method).toBe('POST');
+	expect(JSON.parse(request.mock.calls[2][1].body)).toEqual({ password: ' secret with spaces ' });
+	expect(text()).toContain('1 resources · 2 reports');
+	expect(text()).toContain('/l#ahJ2bG3');
+	expect(text()).toContain('Verdict: suspicious');
+	await click('Sign Out');
+	expectMutation(5, '/logout', 'POST');
+	expect(text()).toContain('session revocation could not be confirmed');
+	expect(document.querySelector('input')?.value).toBe('');
+	expect(text()).not.toContain('ahJ2bG3');
+});
+
+it('prevents saving defaults after a failed settings load and validates lifetime limits before PUT', async () => {
+	const saved = { ...settings, create_link_pow_enabled: false, resolve_link_pow_difficulty: 22,
+		anonymous_link_lifetime_days: 1, registered_link_lifetime_days: 3650 };
+	reply(session, queue, refusal(503, 'Settings unavailable'), settings, refusal(403), saved);
+	await open();
+	await click('PoW & Lifetime');
+	expect(text()).toContain('Settings unavailable');
+	expect(button('Save Live Settings')?.disabled).toBe(true);
+	await click('Retry');
+	expect(text()).not.toContain('Settings unavailable');
+	expect(text()).toContain('12 bits (~5 ms)');
+	expect(text()).toContain('18 bits (~450 ms)');
+	expect(text()).toContain('20 bits (~1.8 s)');
+	const [anon, registered] = document.querySelectorAll<HTMLInputElement>('input[type=number]');
+	expect([anon.value, registered.value]).toEqual(['7', '60']);
+	const ranges = document.querySelectorAll<HTMLInputElement>('input[type=range]');
+	document.querySelector<HTMLInputElement>('[role=switch]')!.click();
+	await fill(ranges[2], '22');
+	expect(ranges[0].disabled).toBe(true);
+	expect(text()).toContain('22 bits (~5+ s)');
+	for (const [a, r] of [['0', '1'], ['1', '3651'], ['1.5', '20']]) {
+		await fill(anon, a);
+		await fill(registered, r);
+		await click('Save Live Settings');
+		expect(text()).toContain('whole number between 1 and 3650');
+	}
+	expect(request).toHaveBeenCalledTimes(4);
+	await fill(anon, '1');
+	await fill(registered, '3650');
+	await click('Save Live Settings');
+	expect(text()).toContain('Permission denied');
+	expect(text()).not.toContain('settings applied');
+	await click('Save Live Settings');
+	expectMutation(5, '/settings/pow', 'PUT', saved);
+	expect(text()).toContain('settings applied immediately');
+	expect(text()).not.toContain('Permission denied');
+});
+
+it('clears the queue and runtime controls on expiry while saving', async () => {
+	reply(session, queue, settings, refusal(401));
+	await open();
+	await click('PoW & Lifetime');
+	await click('Save Live Settings');
+	expect(text()).toContain('Session expired');
+	expect(button('Sign In')).toBeDefined();
+	expect(button('Save Live Settings')).toBeUndefined();
+	expect(text()).not.toContain('ahJ2bG3');
+});
+
+it('validates filters, sends the selected values immediately and resets pagination and search', async () => {
+	const page = { ...queue, total: 51 };
+	reply(session, page, settings, page, page, page, page, page, page, page, { ...queue, groups: [], total: 0 });
+	await open();
+	const [id, search] = document.querySelectorAll('input');
+	await fill(id, '0abcdef');
+	await click('Apply Filters');
+	expect(text()).toContain('exact 7-character Base58 ID');
+	await fill(id, 'ahJ2bG3');
+	await fill(search, 'a'.repeat(65));
+	await click('Apply Filters');
+	expect(text()).toContain('64 characters or fewer');
+	expect(request).toHaveBeenCalledTimes(3);
+	await fill(search, '  a & b  ');
+	const [status, category, type, limit] = document.querySelectorAll('select');
+	const query = () => Object.fromEntries(new URL(request.mock.calls.at(-1)![0], location.origin).searchParams);
+	await fill(status, 'reviewing');
+	expect(query().status).toBe('reviewing');
+	await fill(category, 'malware');
+	expect(query().category).toBe('malware');
+	await fill(type, 'link');
+	expect(query().resource_type).toBe('link');
+	await fill(limit, '50');
+	expect(query()).toEqual({ status: 'reviewing', category: 'malware', resource_type: 'link',
+		resource_id: 'ahJ2bG3', q: 'a & b', limit: '50', offset: '0' });
+	expect(button('Previous')?.disabled).toBe(true);
+	await click('Next');
+	expect(query().offset).toBe('50');
+	expect(text()).toContain('Showing 51–51 of 51 resources');
+	expect(button('Next')?.disabled).toBe(true);
+	await click('Previous');
+	expect(query().offset).toBe('0');
+	await click('Next');
+	await click('Reset');
+	expect(query()).toEqual({ status: 'open', category: 'all', resource_type: 'all', limit: '50', offset: '0' });
+	expect(text()).toContain('No reported resources match');
+});
+
+it('keeps the most recent status filter when an older response arrives late', async () => {
+	reply(session, queue, settings);
+	await open();
+	let finish!: (response: Response) => void;
+	request.mockReturnValueOnce(new Promise<Response>((resolve) => { finish = resolve; }));
+	reply({ ...queue, groups: [{ ...group, resource_type: 'room', group_status: 'dismissed',
+		resource_id: 'p4Xn8Ws', link_status: null, open_reports: 0 }] });
+	const quick = (label: string) => [...document.querySelectorAll<HTMLButtonElement>('[role=group] button')]
+		.find((b) => b.textContent!.includes(label))!;
+	quick('Actioned').click();
+	await tick();
+	quick('Dismissed').click();
+	await settle();
+	expect(request.mock.calls[3][0]).toContain('status=actioned');
+	expect(request.mock.calls[4][0]).toContain('status=dismissed');
+	finish(Response.json(queue));
+	await settle();
+	expect(text()).toContain('/f#p4Xn8Ws');
+	expect(text()).not.toContain('/l#ahJ2bG3');
+	expect(button('Block Link')).toBeUndefined();
+	expect(button('Delete Link')).toBeUndefined();
+	expect(button('Reopen')).toBeDefined();
+});
