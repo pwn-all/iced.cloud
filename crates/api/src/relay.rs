@@ -511,14 +511,14 @@ fn join(
     Join::Wait(id, rx)
 }
 
-/// The direct route between two browsers is at least as long as the difference of their
-/// distances from here. Neighbours behind one address differ only by chance.
+/// Tells both browsers how far each of them is from here, so that they can guess the length of the
+/// direct route. Neighbours behind one address differ only by chance.
 fn paired_message(a: (IpAddr, Duration), b: (IpAddr, Duration)) -> String {
     if a.0 == b.0 {
         return r#"{"paired":true}"#.into();
     }
-    let gap = a.1.abs_diff(b.1).as_millis();
-    format!(r#"{{"paired":true,"rtt_gap_ms":{gap}}}"#)
+    let (a, b) = (a.1.as_millis(), b.1.as_millis());
+    format!(r#"{{"paired":true,"rtt_ms":[{a},{b}]}}"#)
 }
 
 /// Forward binary messages both ways until either side closes, the pair goes
@@ -753,11 +753,11 @@ mod tests {
     }
 
     #[test]
-    fn only_different_addresses_report_a_minimum_distance() {
+    fn only_different_addresses_report_their_distances() {
         let ms = Duration::from_millis;
         assert_eq!(
             paired_message((v4(1), ms(119)), (v4(2), ms(205))),
-            r#"{"paired":true,"rtt_gap_ms":86}"#
+            r#"{"paired":true,"rtt_ms":[119,205]}"#
         );
         assert_eq!(
             paired_message((v4(1), ms(300)), (v4(1), ms(4))),

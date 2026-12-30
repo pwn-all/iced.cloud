@@ -92,9 +92,9 @@ describe('relay pairing', () => {
 		expect(opened).toHaveLength(3);
 		const paired = openRelay(url, hello, 2);
 		expect(opened[1].send).toHaveBeenCalledWith(JSON.stringify(hello));
-		opened[1].dispatchEvent(new MessageEvent('message', { data: '{"paired":true,"rtt_gap_ms":91}' }));
+		opened[1].dispatchEvent(new MessageEvent('message', { data: '{"paired":true,"rtt_ms":[4,95]}' }));
 		const channel = await paired;
-		expect(channel.rttGapMs).toBe(91);
+		expect(channel.rttMs).toEqual([4, 95]);
 		vi.advanceTimersByTime(8000);
 		expect(opened[2].close).toHaveBeenCalledOnce();
 		expect(opened[1].close).not.toHaveBeenCalled();

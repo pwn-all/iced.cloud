@@ -91,6 +91,7 @@
 		openRelay,
 		preconnectRelay,
 		relayControlTicket,
+		relayStartBytes,
 		relaySuitsRoute,
 		relayUrl,
 		type RelayChannel,
@@ -119,13 +120,10 @@
 	const RELAY_CONTROL_GRACE_MS = 2_000;
 	/** Neighbours have connected this long after the answer. */
 	const NEARBY_ICE_MS = 350;
-	/** Farther apart than this, a transfer up to this size starts over the relay at once. A larger one
-	 * waits for ICE: the start matters less, and a colleague behind a VPN only looks distant. */
-	const RELAY_START_MAX_BYTES = 64 * 1024 * 1024;
 	/** The engine sends files up to this size over the control lane in a row: two fit in its window. */
 	const DOCUMENT_BYTES = 8_000_000;
-	/** Enough for a small one: a direct route needs six round trips before its first data. */
-	const RELAY_START_GAP_MS = 25;
+	/** Below this, the bulk lanes of the relay join too late and then hold up the end of the transfer. */
+	const RELAY_BULK_MIN_BYTES = 24 * 1024 * 1024;
 	/** Before the server ends an unused pair after five minutes, so that a click never meets a dying one. */
 	const EARLY_RELAY_MAX_AGE_MS = 240_000;
 	const RELAY_KEEPALIVE_MS = 25_000;
@@ -2132,10 +2130,9 @@
 			// the server enforces the same consent.
 			const relayAllowed = hostData.hostedRelay === true && !includeTcpTurn;
 			const small = totalBytes < ADAPTIVE_STRIPE_MIN_BYTES;
-			const documents = hostData.files.filter((f) => f.size <= DOCUMENT_BYTES).length * 32 * 1024 * 1024 > totalBytes;
 			/** On the relay the control lane alone carries them, in a row. */
 			const documentsOnly = hostData.files.length > 1 && hostData.files.every((f) => f.size <= DOCUMENT_BYTES);
-			const bulkLanes = useDedicatedControlPlane && !documentsOnly ? RELAY_LANES : 0;
+			const bulkLanes = !documentsOnly && totalBytes >= RELAY_BULK_MIN_BYTES ? RELAY_LANES : 0;
 			let relayAlive: ReturnType<typeof unthrottledSetInterval> | null = null;
 			let relayControl: Promise<RelayChannel | null> = Promise.resolve(null);
 			if (relayAllowed) {
@@ -2152,9 +2149,7 @@
 							return null;
 						}
 						pairedRelay = channel;
-						// Two people this far apart have no short route that would be worth waiting for.
-						farApart = channel.rttGapMs > LOSSY_DIRECT_RTT_MS ? totalBytes <= RELAY_START_MAX_BYTES
-							: channel.rttGapMs > RELAY_START_GAP_MS && (small || (documents && totalBytes <= RELAY_START_MAX_BYTES));
+						farApart = totalBytes <= relayStartBytes(channel.rttMs);
 						if (farApart && offered) void useRelayControl?.();
 						return channel;
 					}, () => null);

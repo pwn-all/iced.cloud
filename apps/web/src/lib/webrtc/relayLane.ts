@@ -20,6 +20,20 @@ export function relaySuitsRoute(route: { transportDetail: string | null; rttMs: 
 	return route.transportDetail === 'TURN TCP/TLS' || (route.rttMs ?? 0) > LOSSY_DIRECT_RTT_MS;
 }
 
+const FAR_GAP_MS = 25;
+
+/**
+ * Up to this size a transfer starts over the relay with the click, without waiting for ICE. `rttMs`
+ * are the distances of the two browsers from the server: the direct route is at least as long as
+ * their difference. Two people who are both far away may be neighbours, but the first round trips
+ * of a direct connection cost them as much as a detour of a small transfer. A larger one waits for
+ * ICE: the start matters less, and a colleague behind a VPN only looks distant.
+ */
+export function relayStartBytes([host, peer]: readonly [number, number]): number {
+	if (Math.abs(host - peer) > FAR_GAP_MS) return 64 * 1024 * 1024;
+	return Math.min(host, peer) > LOSSY_DIRECT_RTT_MS ? 16 * 1024 * 1024 : 0;
+}
+
 /** Bulk lanes a host opens over the relay. */
 export const RELAY_LANES = 2;
 /** Give up on the relay and use WebRTC lanes after this long. */
@@ -124,8 +138,8 @@ export class RelayChannel extends EventTarget {
 	private lowTimer: ReturnType<typeof unthrottledSetInterval> | null = null;
 	private closedFired = false;
 
-	/** `rttGapMs`: the direct route takes at least this long. Zero if the server does not know. */
-	constructor(private readonly ws: WebSocket, laneId: number, readonly rttGapMs = 0) {
+	/** `rttMs`: distances of both browsers from the server. Zero if they share an address. */
+	constructor(private readonly ws: WebSocket, laneId: number, readonly rttMs: readonly [number, number] = [0, 0]) {
 		super();
 		this.label = `iced-relay-lane-${laneId}`;
 		ws.binaryType = 'arraybuffer';
@@ -245,7 +259,7 @@ export function openRelay(url: string, hello: RelayHello, laneId: number,
 		}
 		ws.binaryType = 'arraybuffer';
 		let done = false;
-		const finish = (err: Error | null, rttGapMs?: number) => {
+		const finish = (err: Error | null, rttMs?: [number, number]) => {
 			if (done) return;
 			done = true;
 			clearTimeout(timer);
@@ -258,18 +272,18 @@ export function openRelay(url: string, hello: RelayHello, laneId: number,
 				}
 				reject(err);
 			} else {
-				resolve(new RelayChannel(ws, laneId, rttGapMs));
+				resolve(new RelayChannel(ws, laneId, rttMs));
 			}
 		};
 		const onMessage = (ev: MessageEvent) => {
 			if (typeof ev.data !== 'string') return finish(new Error('Relay sent data before pairing.'));
-			let msg: { paired?: boolean; rtt_gap_ms?: number; error?: string } = {};
+			let msg: { paired?: boolean; rtt_ms?: [number, number]; error?: string } = {};
 			try {
 				msg = JSON.parse(ev.data);
 			} catch {
 				// fall through
 			}
-			finish(msg.paired === true ? null : new Error(`Relay refused: ${msg.error ?? 'unknown'}`), msg.rtt_gap_ms);
+			finish(msg.paired === true ? null : new Error(`Relay refused: ${msg.error ?? 'unknown'}`), msg.rtt_ms);
 		};
 		const timer = setTimeout(() => finish(new Error('Relay pairing timed out.')), timeoutMs);
 		if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(hello));

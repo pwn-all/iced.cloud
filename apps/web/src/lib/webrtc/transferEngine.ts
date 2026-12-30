@@ -4564,7 +4564,8 @@ export class ReceiverFileSaver {
 	private relayLimits = false;
 	private relayRoute = false;
 	useRelayRoute(): void {
-		this.relayRoute = true;
+		this.relayRoute = this.relayLimits = true;
+		this.setWindow();
 	}
 
 
@@ -4588,9 +4589,15 @@ export class ReceiverFileSaver {
 		this.onResumeState = opts?.onResumeState;
 		this.onRelayOffer = opts?.onRelayOffer;
 		this.onRenamed = opts?.onRenamed;
+		this.setWindow();
+	}
+
+	private setWindow(): void {
 		const isMobile = isMobileDevice();
-		this.maxReorderBytes = isMobile ? MOBILE_MAX_REORDER_BYTES : DESKTOP_MAX_REORDER_BYTES;
-		this.initialCreditBytes = isMobile ? MOBILE_FLOW_CREDIT_BYTES : DESKTOP_FLOW_CREDIT_BYTES;
+		this.maxReorderBytes = this.relayRoute ? RELAY_MAX_REORDER_BYTES
+			: isMobile ? MOBILE_MAX_REORDER_BYTES : DESKTOP_MAX_REORDER_BYTES;
+		this.initialCreditBytes = this.relayRoute ? RELAY_FLOW_CREDIT_BYTES
+			: isMobile ? MOBILE_FLOW_CREDIT_BYTES : DESKTOP_FLOW_CREDIT_BYTES;
 	}
 
 	private clearControlFeedbackTimer(): void {
@@ -4707,6 +4714,7 @@ export class ReceiverFileSaver {
 			const cp = await this.getResumeCheckpoint();
 			if (!cp) return null;
 			this.relayLimits = this.relayRoute = false;
+			this.setWindow();
 			this.suspended = true;
 			return cp;
 		} catch (err) {

@@ -712,7 +712,7 @@ describe('host bulk lanes', () => {
 		await authenticate(ws);
 		const l0 = FakeSocket.relays[0];
 		l0.open();
-		await l0.receive({ paired: true, rtt_gap_ms: 86 });
+		await l0.receive({ paired: true, rtt_ms: [119, 205] });
 		await click('Send files');
 		const relays = FakeSocket.relays.slice(1);
 		for (const [i, relay] of relays.entries()) {
@@ -949,13 +949,14 @@ describe('control lane over the relay', () => {
 	});
 
 	/** The receiver stands at the relay while the host compares the code. */
-	async function waitingReceiver(rtt_gap_ms: number | undefined, size: number | PendingHostRoomHandoff['files'] = 4) {
+	async function waitingReceiver(far: number | number[] | undefined, size: number | PendingHostRoomHandoff['files'] = 4) {
+		const rtt_ms = typeof far === 'number' ? [4, 4 + far] : far;
 		const ws = await openHost({ files: typeof size === 'number' ? [{ ...HOST.files[0], size }] : size });
 		await authenticate(ws);
 		const relay = relaySocket();
 		relay.open();
 		expect(relay.sent[0]).toMatchObject({ role: 'host', ticket: expect.stringContaining('relay-control:1'), early: true });
-		await relay.receive({ paired: true, rtt_gap_ms });
+		await relay.receive({ paired: true, rtt_ms });
 		await vi.advanceTimersByTimeAsync(20_000);
 		expect(relay.frames).toEqual([]);
 		return { ws, relay };
@@ -990,17 +991,13 @@ describe('control lane over the relay', () => {
 		expect(laneOffers(ws)).toEqual([]);
 	});
 
-	it('opens bulk lanes for a single file of that size', async () => {
-		const { relay } = await waitingReceiver(86, 5 * 1024 * 1024);
+	it.each([
+		[1, 23 * 1024 * 1024, false], [1, 24 * 1024 * 1024, true],
+		[6, 8_000_000, false], [6, 8 * 1024 * 1024, true]
+	])('sends %i files of %i bytes with bulk lanes: %s', async (count, size, bulk) => {
+		const { relay } = await waitingReceiver(86, documents(count, size));
 		await click('Send files');
-		expect(relay.frames).toContain('relay_offer');
-	});
-
-	it.each([[86, 100, 2 * 1024 * 1024], [33, 3, 8 * 1024 * 1024]])('lets ICE decide with a gap of %i ms and %i files of %i bytes', async (gap, count, size) => {
-		const { relay } = await waitingReceiver(gap, documents(count, size));
-		await click('Send files');
-		await vi.advanceTimersByTimeAsync(1_000);
-		expect(relay.frames).toEqual([]);
+		expect(relay.frames.includes('relay_offer')).toBe(bulk);
 	});
 
 	it('does not send photos between neighbours through the server after one slow answer', async () => {
@@ -1033,8 +1030,16 @@ describe('control lane over the relay', () => {
 		expect(prepared.connectionState).toBe('closed');
 	});
 
-	it.each([[20, 4], [undefined, 4], [33, 32 * 1024 * 1024], [86, 65 * 1024 * 1024]])('lets ICE decide with a gap of %s ms and %i bytes', async (gap, size) => {
-		const { relay } = await waitingReceiver(gap, size);
+	it('takes the relay for a smaller transfer of two people who are both far from the server', async () => {
+		const { relay } = await waitingReceiver([119, 121], 16 * 1024 * 1024);
+		await click('Send files');
+		expect(relay.frames).toContain('manifest');
+	});
+
+	it.each<[number | number[] | undefined, number]>([
+		[20, 4], [undefined, 4], [86, 65 * 1024 * 1024], [[119, 121], 17 * 1024 * 1024]
+	])('lets ICE decide with the distances %s and %i bytes', async (far, size) => {
+		const { relay } = await waitingReceiver(far, size);
 		await click('Send files');
 		expect(lastRoom().main).toBeDefined();
 		expect(relay.frames).toEqual([]);
@@ -1048,7 +1053,7 @@ describe('control lane over the relay', () => {
 		const next = FakeSocket.relays.at(-1)!;
 		expect(next).not.toBe(relay);
 		next.open();
-		await next.receive({ paired: true, rtt_gap_ms: 86 });
+		await next.receive({ paired: true, rtt_ms: [119, 205] });
 		expect(next.frames).toContain('manifest');
 	});
 
@@ -1108,7 +1113,7 @@ describe('control lane over the relay', () => {
 		await authenticate(ws, 'p2');
 		const again = FakeSocket.relays.at(-1)!;
 		again.open();
-		await again.receive({ paired: true, rtt_gap_ms: 86 });
+		await again.receive({ paired: true, rtt_ms: [119, 205] });
 		await ws.receive({ type: 'crypto_resume_proof', from_peer_id: 'p2', proof: `${resumeTicket}/x` });
 		await settle();
 		expect(again.frames).toEqual(['resume_ticket']);
@@ -1183,12 +1188,12 @@ describe('control lane over the relay', () => {
 		expect(relay.frames.slice(0, 3)).toEqual(['resume_ticket', 'resume_rejected', 'manifest']);
 	});
 
-	it.each([undefined, 86])('does not send over the relay when the offer could not leave, gap %s', async (rtt_gap_ms) => {
+	it.each([undefined, [119, 205]])('does not send over the relay when the offer could not leave, distances %s', async (rtt_ms) => {
 		const ws = await openHost();
 		await authenticate(ws);
-		if (rtt_gap_ms) {
+		if (rtt_ms) {
 			relaySocket().open();
-			await relaySocket().receive({ paired: true, rtt_gap_ms });
+			await relaySocket().receive({ paired: true, rtt_ms });
 		}
 		vi.spyOn(FakePeerConnection.prototype, 'createOffer').mockImplementation(async function (this: FakePeerConnection) {
 			if (this.main) ws.readyState = FakeSocket.CLOSING;
@@ -1196,7 +1201,7 @@ describe('control lane over the relay', () => {
 		});
 		await click('Send files');
 		const pc = lastRoom(), relay = relaySocket();
-		if (!rtt_gap_ms) {
+		if (!rtt_ms) {
 			relay.open();
 			await relay.receive({ paired: true });
 		}
@@ -1236,7 +1241,7 @@ describe('control lane over the relay', () => {
 		const fresh = FakeSocket.relays.at(-1)!;
 		expect(fresh).not.toBe(relay);
 		fresh.open();
-		await fresh.receive({ paired: true, rtt_gap_ms: 86 });
+		await fresh.receive({ paired: true, rtt_ms: [119, 205] });
 		expect(fresh.frames).toContain('manifest');
 	});
 
@@ -1267,7 +1272,7 @@ describe('control lane over the relay', () => {
 			relay.dispatchEvent(new MessageEvent('message', { data: frame.slice().buffer }));
 		}
 		await settle();
-		expect(relay.frames).toContain('manifest_ready');
+		expect(relay.controls.find((m) => m.type === 'manifest_ready')).toMatchObject({ max_reorder_bytes: 16 * 1024 * 1024 });
 		expect(dc.log()).not.toContain('manifest_ready');
 		dc.close();
 		await lose(lastRoom());
