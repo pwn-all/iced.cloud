@@ -656,7 +656,7 @@ export interface PendingHostRoomHandoff {
 	connectionMode: string;
 	fallbackEnabled: boolean;
 	/** The host chose iced.cloud's relays. Only then may bulk data use the API's WebSocket relay. */
-	hostedRelay?: boolean;
+	hostedRelay: boolean;
 	iceServers: RTCIceServer[];
 	iceReceivedAt?: ReturnType<typeof iceReceiptTime>;
 	/** The part of `iceServers` that the user entered. The server cannot supply it again. */
@@ -673,7 +673,7 @@ export interface SessionHostRoomMeta {
 	apiBase: string;
 	connectionMode: string;
 	fallbackEnabled: boolean;
-	hostedRelay?: boolean;
+	hostedRelay: boolean;
 	iceServers: RTCIceServer[];
 	customIce?: RTCIceServer[];
 }

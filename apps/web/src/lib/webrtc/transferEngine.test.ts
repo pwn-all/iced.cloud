@@ -243,6 +243,7 @@ describe('Host handoff & TURN credential hygiene', () => {
 			hostPeerId: 'host_peer_1',
 			connectionMode: 'automatic_direct',
 			fallbackEnabled: true,
+			hostedRelay: true,
 			iceServers: [
 				{ urls: 'stun:stun.iced.cloud:3478' },
 				{

@@ -1079,12 +1079,23 @@ describe('control lane over the relay', () => {
 		expect(relay.frames).toContain('manifest');
 	});
 
-	it.each([[true, 1], [false, 0], [undefined, 0]])('pairs while the host decides if the room says so without TURN: %s', async (hosted_relay, sockets) => {
+	it.each([[true, 1], [false, 0]])('pairs while the host decides if the room says so without TURN: %s', async (hosted_relay, sockets) => {
 		fetchMock.mockImplementationOnce(async () => json({ ...ADMISSION, ice_servers: [{ urls: 'stun:stun.example' }], hosted_relay }));
 		await open();
 		await submitPin();
 		await handshake();
 		expect(FakeSocket.relays).toHaveLength(sockets);
+	});
+
+	it('does not infer permission to use the WebSocket relay from TURN credentials', async () => {
+		fetchMock.mockImplementationOnce(async () => json({
+			...ADMISSION, hosted_relay: undefined,
+			ice_servers: [{ urls: 'turn:turn.example', username: 'u', credential: 'c' }]
+		}));
+		await open();
+		await submitPin();
+		await handshake();
+		expect(FakeSocket.relays).toHaveLength(0);
 	});
 
 	it('resumes over the relay at once when the two are far apart', async () => {
@@ -1242,7 +1253,7 @@ describe('control lane over the relay', () => {
 
 	async function receivingOverRelay() {
 		fetchMock.mockImplementation(async () => json({
-			room_id: HOST.roomId, admission_token: 'token', peer_id: 'me', peer_name: 'Me', host_peer_id: HOST.hostPeerId,
+			room_id: HOST.roomId, admission_token: 'token', peer_id: 'me', peer_name: 'Me', host_peer_id: HOST.hostPeerId, hosted_relay: true,
 			ice_servers: [{ urls: 'turn:turn.example', username: 'u', credential: 'c' }]
 		}));
 		await open();

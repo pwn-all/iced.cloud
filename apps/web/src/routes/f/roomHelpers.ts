@@ -388,7 +388,7 @@ export async function sending() {
 
 export const ADMISSION = {
 	room_id: HOST.roomId, admission_token: 'admission', peer_id: 'me', peer_name: 'Blue Fox',
-	host_peer_id: HOST.hostPeerId, ice_servers: [{ urls: 'stun:stun.example' }]
+	host_peer_id: HOST.hostPeerId, hosted_relay: false, ice_servers: [{ urls: 'stun:stun.example' }]
 };
 export const FILE_SIZE = 2 * CHUNK_PAYLOAD_BYTES;
 export const manifestFrame = (size = FILE_SIZE, name = 'a.bin') => encodeFrame(FRAME_MANIFEST, new TextEncoder().encode(JSON.stringify({

@@ -281,7 +281,7 @@ paths:
               properties:
                 room_id: { $ref: "#/components/schemas/PublicId" }
       responses:
-        "200": { description: Single-use admission token and anonymous peer identity }
+        "200": { description: Single-use admission token and anonymous peer identity with ICE servers and the required hosted_relay boolean }
         "400": { description: "The room needs a relay and none is configured (P2P_UNAVAILABLE)" }
         "404": { description: The room does not exist any more }
         "423": { description: Room temporarily frozen after 3 failed auth attempts }

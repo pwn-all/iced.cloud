@@ -1243,7 +1243,7 @@
 					rejectPeer(fromPeer);
 					return;
 				}
-				if (hostData.hostedRelay !== false) preconnectRelay(relayUrl(signalingUrl()), 1);
+				if (hostData.hostedRelay === true) preconnectRelay(relayUrl(signalingUrl()), 1);
 				try {
 					const crypto = await ensureCrypto();
 					// Free any superseded handshake for the same peer (do NOT refund its reservation!)
@@ -1286,7 +1286,7 @@
 					// Fresh PQ parent session -> reset monotonic lane incarnation counter safely
 					hostLaneIncarnations.delete(fromPeer);
 					updatePeer(fromPeer, { stage: 'awaiting_host_approval', sasCode: session.sasCode });
-					if (hostData.hostedRelay !== false) {
+					if (hostData.hostedRelay === true) {
 						const early = openHostRelay(session, 1, true).catch(() => null);
 						hostRelayControl.set(fromPeer, early);
 						void early.then((channel) => channel && setTimeout(() => {
@@ -1883,7 +1883,7 @@
 			hostPcs.set(peerId, pc);
 			hostPendingIce.set(peerId, []);
 			// Count from the answer so signaling delays do not eat into the LAN check.
-			if (canFallbackTcpTurn || (hostData.hostedRelay !== false && !includeTcpTurn)) {
+			if (canFallbackTcpTurn || (hostData.hostedRelay === true && !includeTcpTurn)) {
 				pc.addEventListener('signalingstatechange', () => {
 					if (hostPcs.get(peerId) !== pc || opened || escalated ||
 						pc.signalingState !== 'stable' || pc.remoteDescription?.type !== 'answer') return;
@@ -2130,7 +2130,7 @@
 
 			// A host that chose its own TURN or direct-only never sends data through iced.cloud;
 			// the server enforces the same consent.
-			const relayAllowed = hostData.hostedRelay !== false && !includeTcpTurn;
+			const relayAllowed = hostData.hostedRelay === true && !includeTcpTurn;
 			const small = totalBytes < ADAPTIVE_STRIPE_MIN_BYTES;
 			const documents = hostData.files.filter((f) => f.size <= DOCUMENT_BYTES).length * 32 * 1024 * 1024 > totalBytes;
 			/** On the relay the control lane alone carries them, in a row. */
@@ -2741,7 +2741,7 @@
 			peer_name: string;
 			host_peer_id: string;
 			ice_servers: RTCIceServer[];
-			hosted_relay?: boolean;
+			hosted_relay: boolean;
 		}>('/api/v1/rooms/admission', { base: roomApiBase, method: 'POST', body: { room_id: roomId }, signal });
 		return { ...adm, receivedAt: iceReceiptTime() };
 	}
@@ -2832,7 +2832,7 @@
 			const { crypto, adm } = prepared;
 			receiverPeerName = adm.peer_name;
 			receiverTurnAvailable = hasTurnServer(adm.ice_servers);
-			receiverRelayAllowed = adm.hosted_relay ?? receiverTurnAvailable;
+			receiverRelayAllowed = adm.hosted_relay === true;
 			// The PIN check takes as long as these handshakes.
 			if (receiverRelayAllowed) preconnectRelay(relayUrl(signalingUrl()), 1);
 
