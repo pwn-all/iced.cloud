@@ -218,4 +218,24 @@ mod tests {
             &hash
         ));
     }
+
+    #[test]
+    fn panel_hash_requires_base58_and_a_matching_full_digest() {
+        let pepper = [7; 32];
+        for length in [31, 32, 64, 65] {
+            let path = "a".repeat(length);
+            let digest = compute_admin_panel_hash_digest(&pepper, &path);
+            assert_eq!(
+                verify_admin_panel_hash(&pepper, &path, &digest),
+                matches!(length, 32 | 64)
+            );
+            assert!(!verify_admin_panel_hash(&pepper, &path, &digest[..31]));
+            assert!(!verify_admin_panel_hash(&[8; 32], &path, &digest));
+        }
+        for invalid in ['0', 'O', 'I', 'l', '/'] {
+            let path = format!("{}{invalid}", "a".repeat(31));
+            let digest = compute_admin_panel_hash_digest(&pepper, &path);
+            assert!(!verify_admin_panel_hash(&pepper, &path, &digest));
+        }
+    }
 }

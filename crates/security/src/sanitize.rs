@@ -328,4 +328,55 @@ mod tests {
         let nested = sanitize_abuse_details("javajavascript:script:alert(1)");
         assert!(!nested.to_ascii_lowercase().contains("javascript:"));
     }
+
+    #[test]
+    fn attribution_counts_only_allowed_valid_pairs_toward_the_event_limit() {
+        let mut incoming = BTreeMap::from([
+            ("!bad".into(), "value".into()),
+            ("A".into(), "bad value".into()),
+            ("B".into(), "private".into()),
+        ]);
+        let mut allowed = vec!["!bad".to_string(), "a".to_string()];
+        for key in ["C", "D", "E", "F", "G", "H"] {
+            incoming.insert(key.into(), " News_1 ".into());
+            allowed.push(key.to_lowercase());
+        }
+        let pairs = sanitize_attribution_params(&incoming, &allowed);
+        assert_eq!(
+            pairs,
+            ["c", "d", "e", "f", "g"].map(|k| (k.into(), "news_1".into()))
+        );
+    }
+
+    #[test]
+    fn admin_search_limits_characters_before_stripping_unsafe_input() {
+        let limit = "é".repeat(64);
+        assert_eq!(
+            sanitize_admin_search_query(&format!(" {limit} ")),
+            Ok(Some(limit.clone()))
+        );
+        assert!(sanitize_admin_search_query(&format!("{limit}%")).is_err());
+        for blank in ["  ", "_%<>'\";\u{200b}\u{202e}"] {
+            assert_eq!(sanitize_admin_search_query(blank), Ok(None));
+        }
+        assert_eq!(
+            sanitize_admin_search_query(" a\\b_%\n\u{202e}c "),
+            Ok(Some("abc".into()))
+        );
+    }
+
+    #[test]
+    fn report_categories_and_moderation_states_are_separate_allowlists() {
+        for category in ["phishing", "malware", "scam", "spam", "illegal", "other"] {
+            assert_eq!(
+                validate_abuse_category(&format!(" {category} ")),
+                Some(category)
+            );
+            assert_eq!(validate_abuse_status(category), None);
+        }
+        for state in ["open", "reviewing", "actioned", "dismissed"] {
+            assert_eq!(validate_abuse_status(&format!(" {state} ")), Some(state));
+            assert_eq!(validate_abuse_category(state), None);
+        }
+    }
 }

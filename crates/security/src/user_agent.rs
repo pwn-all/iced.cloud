@@ -248,4 +248,47 @@ mod tests {
             assert_eq!(env.os, OsPlatform::Linux, "{platform}");
         }
     }
+
+    #[test]
+    fn mobile_and_desktop_variants_take_precedence_over_compatibility_tokens() {
+        for (ua, hint, os, browser, device) in [
+            (
+                "iPad CPU OS like Mac OS X Mobile Safari/17",
+                "iPadOS",
+                OsPlatform::Ios,
+                "Safari",
+                DeviceCategory::Tablet,
+            ),
+            (
+                "iPhone FxiOS/122 Mobile Safari/17",
+                "iOS",
+                OsPlatform::Ios,
+                "Firefox",
+                DeviceCategory::Mobile,
+            ),
+            (
+                "Macintosh Chrome/123 Safari/17 Edg/123",
+                "MacIntel",
+                OsPlatform::Macos,
+                "Edge",
+                DeviceCategory::Desktop,
+            ),
+            (
+                "Windows Chrome/123 Safari/17 OPR/100",
+                "Win64",
+                OsPlatform::Windows,
+                "Opera",
+                DeviceCategory::Desktop,
+            ),
+        ] {
+            let client = UserAgentAnalyzer::analyze(Some(ua), Some(hint), None, None);
+            assert_eq!(client.os, os);
+            assert_eq!(client.browser_family, browser);
+            assert_eq!(client.device_category, device);
+            assert_eq!(client.consistency_risk_score, 0);
+        }
+        let missing = UserAgentAnalyzer::analyze(None, Some("  "), None, None);
+        assert_eq!(missing.device_category, DeviceCategory::Unknown);
+        assert_eq!(missing.consistency_risk_score, 40);
+    }
 }
