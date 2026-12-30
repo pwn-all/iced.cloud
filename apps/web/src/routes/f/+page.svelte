@@ -812,6 +812,7 @@
 	function closeHostPc(peerId: string) {
 		hostActiveAttempt.delete(peerId);
 		hostIceDiags.delete(peerId);
+		hostSenders.delete(peerId);
 		clearEmptyRemoteTimer(peerId);
 		clearHostStageTimer(peerId);
 		closeHostLanes(peerId);
@@ -853,7 +854,6 @@
 		pendingHostAuth.delete(peerId);
 		clearPeerTimer(confirmTimers, peerId);
 		hostSenders.get(peerId)?.cancel();
-		hostSenders.delete(peerId);
 		closeHostPc(peerId);
 		hostPeerQueues.delete(peerId);
 		hostPeerResumeExpected.delete(peerId);
@@ -1826,6 +1826,7 @@
 				return;
 			}
 			escalated = true;
+			closeHostRelay(peerId);
 			clearHostStageTimer(peerId);
 
 			if (canFallbackTcpTurn) {

@@ -797,6 +797,7 @@ describe('host choosing the relay', () => {
 			expect(text()).not.toContain('blocked by NAT');
 			await vi.advanceTimersByTimeAsync(1);
 			expect(text()).toContain('blocked by NAT');
+			await expectReleased();
 		}
 	});
 
@@ -825,6 +826,21 @@ describe('host choosing the relay', () => {
 		expect(pc.main.log()).toEqual([]);
 		await pair(lanes[3]);
 		expect(lanes[3].data[0].at).toBe(0);
+	});
+
+	it('stops dialing when the host turns to TCP after waiting for a pair', async () => {
+		const { ws } = await relayHost(0, near, 1024, [
+			{ urls: 'turns:turn.example?transport=tcp', username: 'u', credential: 'c' }
+		]);
+		await click('Send files');
+		const pc = lastRoom();
+		pc.iceConnectionState = 'failed';
+		pc.oniceconnectionstatechange!();
+		await vi.advanceTimersByTimeAsync(2000);
+		expect(ws.last('rtc_offer')).toMatchObject({ stage: 'turn_tls' });
+		lastRoom().main.open();
+		await settle();
+		await expectReleased();
 	});
 
 	it('takes a distant lane that pairs after the click', async () => {
