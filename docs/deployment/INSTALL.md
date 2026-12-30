@@ -21,7 +21,7 @@ Needs Ubuntu 24.04+ or Debian 12+ (Valkey, or Redis 6.2 and newer) and a server 
 The release binary needs the glibc of a current distribution. If the server has an older one, as Debian 12 may, the installer says so and you need the [build from source](#native-build-from-source) or Docker.
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/pwn-all/iced.cloud/main/scripts/install.sh | sudo bash -s -- --mode binary --version 1.3.2
+curl -fsSL https://raw.githubusercontent.com/pwn-all/iced.cloud/main/scripts/install.sh | sudo bash -s -- --mode binary --version 1.3.3
 ```
 
 ## Native build from source
@@ -35,7 +35,7 @@ curl -fsSL https://raw.githubusercontent.com/pwn-all/iced.cloud/main/scripts/ins
 ```bash
 curl -fsSL https://raw.githubusercontent.com/pwn-all/iced.cloud/main/scripts/install.sh | sudo bash -s -- \
   --mode docker \
-  --version 1.3.2 \
+  --version 1.3.3 \
   --profile auto \
   --domain iced.example.com \
   --email admin@example.com \
@@ -81,7 +81,7 @@ The installer brings the API and the web client of the requested release. It doe
 
 ```bash
 cd /opt/iced-cloud
-VERSION=1.3.2
+VERSION=1.3.3
 sudo git fetch --depth 1 origin tag "v${VERSION}"
 sudo git checkout "v${VERSION}"
 sudo ./scripts/install.sh --version "${VERSION}"
@@ -109,7 +109,7 @@ With an older `docker-compose.yml`, new settings have no effect. An example is `
 | `--build` | — | Compile Docker images or native Rust/WASM/Web binaries locally from source |
 | `--profile <auto\|small\|medium\|large\|xl>` | `ICED_RESOURCE_PROFILE` | Adaptive hardware resource profile (default: `auto`) |
 | `--print-profile` | — | Dry-run: print detected hardware & adaptive limits and exit |
-| `--version <VER>` | `ICED_VERSION` | Release tag/version (default: `1.3.2`, e.g. `v1.3.2` or `latest`) |
+| `--version <VER>` | `ICED_VERSION` | Release tag/version (default: `1.3.3`, e.g. `v1.3.3` or `latest`) |
 | `--domain <DOMAIN>` | `ICED_DOMAIN` | Public domain for Automatic Let's Encrypt HTTPS |
 | `--email <EMAIL>` | `ACME_EMAIL` | Optional contact address. Stored in `.env`, not sent to Let's Encrypt |
 | `--maxmind-account-id <ID>` | `MAXMIND_ACCOUNT_ID` | Optional MaxMind Account ID (`GeoLite2-Country.mmdb`) |
@@ -139,7 +139,7 @@ sha256sum --check SHA256SUMS
 Checksums verify the local files against the manifest. The [release workflow](../../.github/workflows/release.yml) also signs the API and web container images using Cosign and generates GitHub build provenance attestations. The installer does not verify either. To check an image yourself before starting it, use the [GitHub CLI](https://cli.github.com):
 
 ```bash
-gh attestation verify oci://ghcr.io/pwn-all/iced.cloud/api:1.3.2 --repo pwn-all/iced.cloud
+gh attestation verify oci://ghcr.io/pwn-all/iced.cloud/api:1.3.3 --repo pwn-all/iced.cloud
 ```
 
 The standalone frontend can connect to a different API deployment of the same version. Select **Backend** in the footer and configure `ICED_ALLOWED_ORIGINS` on that deployment to include the frontend origin.
