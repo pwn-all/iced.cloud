@@ -424,3 +424,70 @@ async fn unreadable_challenges_and_account_sessions_fail_closed() {
         )
         .await;
 }
+
+#[tokio::test]
+async fn losing_postgres_mid_challenge_never_signs_in_or_confirms_account_deletion() {
+    let Some((_serial, pool, valkey)) = connect_real_stack().await else {
+        return;
+    };
+    let state = assemble_state(pool.clone(), valkey);
+    let client = Client::new(state.clone());
+    let key = Passkey::new();
+    let user = json!({"handle":key.id.simple().to_string()});
+    let start = client
+        .post("accounts/register/start", user.clone(), 200)
+        .await
+        .body;
+    let registered = client
+        .post("accounts/register/finish", key.registration(&start), 201)
+        .await;
+    let signed = client.signed_in(&registered, "iced_account_session", "Path=/api/v1");
+    let token = signed.cookie.split_once('=').unwrap().1;
+    let session = state.accounts.validate_session(token, None).await.unwrap();
+    let login = client
+        .post("accounts/login/start", user.clone(), 200)
+        .await
+        .body;
+    let pending = client
+        .post(
+            "accounts/register/start",
+            json!({"handle":Uuid::new_v4().simple().to_string()}),
+            200,
+        )
+        .await
+        .body;
+
+    pool.close().await;
+    for (path, body, message) in [
+        (
+            "login/finish",
+            key.assertion(&login, 1),
+            "Failed to load passkeys.",
+        ),
+        (
+            "register/finish",
+            Passkey::new().registration(&pending),
+            "Failed to create account.",
+        ),
+        ("register/start", user.clone(), "Account lookup failed."),
+        ("login/start", user, "Account lookup failed."),
+    ] {
+        let reply = client.post(&format!("accounts/{path}"), body, 500).await;
+        assert_eq!(reply.body["error"]["message"], message);
+    }
+    assert_eq!(
+        state.accounts.get_me(&session).await.unwrap_err().code,
+        iced_common::ErrorCode::InternalError
+    );
+    let failed = state
+        .accounts
+        .delete_account(session.user_id, token)
+        .await
+        .unwrap_err();
+    assert_eq!(failed.message, "Account deletion failed.");
+    // The local session was revoked before the database write failed.
+    assert_eq!(
+        signed.get("accounts/me", 401).await["error"]["code"],
+        "UNAUTHORIZED"
+    );
+}
