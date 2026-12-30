@@ -45,20 +45,22 @@ it('routes worker ticks by handle, ignoring duplicates and ticks in flight at ca
 	expect(repeat).toHaveBeenCalledTimes(2);
 });
 
-it('flushes pending wakeups and preserves cancellable periodic telemetry after a worker crash', async () => {
+it('keeps the rest of a deadline and cancellable periodic telemetry after a worker crash', async () => {
 	const timers = await import('./unthrottledTimer');
 	const once = vi.fn(), repeat = vi.fn();
 	timers.unthrottledSetTimeout(once, 5000);
+	vi.advanceTimersByTime(2000);
 	const handle = timers.unthrottledSetInterval(repeat, 50);
 	worker.onerror();
 	expect(worker.terminate).toHaveBeenCalledOnce();
 	expect(timers.isTimerWorkerActive()).toBe(false);
 	vi.advanceTimersByTime(99);
-	expect(once).toHaveBeenCalledOnce();
 	expect(repeat).toHaveBeenCalledOnce();
 	vi.advanceTimersByTime(1);
 	timers.unthrottledClearInterval(handle);
-	vi.advanceTimersByTime(5000);
+	vi.advanceTimersByTime(2899);
+	expect(once).not.toHaveBeenCalled();
+	vi.advanceTimersByTime(1);
 	expect(repeat).toHaveBeenCalledTimes(2);
 	expect(once).toHaveBeenCalledOnce();
 });

@@ -11,7 +11,7 @@ export type UnthrottledTimerHandle = {
 let worker: Worker | null = null;
 let workerDisabled = false;
 let nextId = 1;
-const timeoutEntries = new Map<number, { fn: () => void; handle: UnthrottledTimerHandle }>();
+const timeoutEntries = new Map<number, { fn: () => void; at: number; handle: UnthrottledTimerHandle }>();
 const intervalEntries = new Map<
 	number,
 	{ fn: () => void; ms: number; handle: UnthrottledTimerHandle }
@@ -48,10 +48,10 @@ function ensureWorker(): Worker | null {
 				// ignore
 			}
 			if (worker === w) worker = null;
-			// Flush any pending timeouts onto main-thread fallback so callers never hang
+			// Migrate pending timeouts to the main thread with the time they have left, so callers never hang
 			for (const [id, entry] of timeoutEntries.entries()) {
 				timeoutEntries.delete(id);
-				entry.handle.fallbackHandle = setTimeout(entry.fn, 0);
+				entry.handle.fallbackHandle = setTimeout(entry.fn, Math.max(0, entry.at - performance.now()));
 			}
 			// Migrate all active intervals onto main-thread setInterval so telemetry & scaler never silently stop
 			for (const [id, entry] of intervalEntries.entries()) {
@@ -74,7 +74,7 @@ export function unthrottledSetTimeout(fn: () => void, ms: number): UnthrottledTi
 	const w = ensureWorker();
 	if (w) {
 		const handle: UnthrottledTimerHandle = { id, kind: 'timeout' };
-		timeoutEntries.set(id, { fn, handle });
+		timeoutEntries.set(id, { fn, at: performance.now() + ms, handle });
 		w.postMessage({ op: 'set_timeout', id, ms });
 		return handle;
 	}
