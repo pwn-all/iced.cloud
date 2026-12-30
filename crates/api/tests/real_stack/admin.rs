@@ -262,3 +262,96 @@ async fn moderation_preserves_resolved_reports_and_revokes_the_panel_session_on_
     assert!(reply.cookie.unwrap().contains("Max-Age=0"));
     admin.get(&format!("{base}/me"), 401).await;
 }
+
+#[tokio::test]
+async fn database_outage_never_looks_like_an_empty_queue_or_a_saved_setting() {
+    use iced_api::admin::{ModerateResourceRequest, UpdateAbuseReportRequest};
+    use iced_common::ErrorCode;
+    use iced_storage::{DynamicPowSettings, ModerationAction};
+    let Some((_serial, pool, valkey)) = connect_real_stack().await else {
+        return;
+    };
+    let state = assemble_state(pool.clone(), valkey);
+    let client = Client::new(state.clone());
+    let panel = &state.admin_panel;
+    let before = panel.get_pow_settings();
+    let id = Uuid::new_v4();
+    pool.close().await;
+
+    let status = client.get("admin/setup/status", 500).await;
+    assert_eq!(status["error"]["code"], "INTERNAL_ERROR");
+    let me = client
+        .get(&format!("admin/{}/me", "A".repeat(32)), 503)
+        .await;
+    assert_eq!(me["error"]["code"], "SERVICE_UNAVAILABLE");
+    let updated = panel
+        .update_pow_settings(DynamicPowSettings::production_default(17))
+        .await
+        .unwrap_err();
+    assert_eq!(updated.code, ErrorCode::InternalError);
+    assert_eq!(panel.get_pow_settings(), before);
+
+    let action = ModerateResourceRequest {
+        action: ModerationAction::BlockLink,
+        moderator_notes: String::new(),
+    };
+    let update = UpdateAbuseReportRequest {
+        status: "reviewing".into(),
+        moderator_notes: String::new(),
+    };
+    for err in [
+        panel
+            .list_abuse_groups(serde_json::from_value(json!({})).unwrap())
+            .await
+            .unwrap_err(),
+        panel
+            .list_resource_reports(
+                "link",
+                "AbCd123",
+                serde_json::from_value(json!({})).unwrap(),
+            )
+            .await
+            .unwrap_err(),
+        panel.update_abuse_report(id, update).await.unwrap_err(),
+        panel.delete_abuse_report(id).await.unwrap_err(),
+        panel
+            .delete_resource_reports("link", "AbCd123")
+            .await
+            .unwrap_err(),
+        panel
+            .moderate_resource("link", "AbCd123", action)
+            .await
+            .unwrap_err(),
+    ] {
+        assert_eq!(err.code, ErrorCode::InternalError);
+        assert!(!err.message.contains("pool"));
+    }
+}
+
+#[tokio::test]
+async fn invalid_moderation_targets_cannot_be_confused_with_missing_reports() {
+    use iced_api::admin::ModerateResourceRequest;
+    use iced_common::ErrorCode;
+    use iced_storage::ModerationAction;
+    let Some((_serial, pool, valkey)) = connect_real_stack().await else {
+        return;
+    };
+    let state = assemble_state(pool, valkey);
+    let panel = &state.admin_panel;
+    for (kind, id) in [("room", "bad"), ("link", "0000000"), ("user", "AbCd123")] {
+        let action = ModerateResourceRequest {
+            action: ModerationAction::ReopenAll,
+            moderator_notes: String::new(),
+        };
+        for error in [
+            panel
+                .list_resource_reports(kind, id, serde_json::from_value(json!({})).unwrap())
+                .await
+                .unwrap_err(),
+            panel.delete_resource_reports(kind, id).await.unwrap_err(),
+            panel.moderate_resource(kind, id, action).await.unwrap_err(),
+        ] {
+            assert_eq!(error.code, ErrorCode::BadRequest);
+        }
+    }
+}
