@@ -339,7 +339,7 @@ impl AccountRepository for MemoryAccountRepository {
         display_name: &str,
     ) -> Result<UserRecord, StorageError> {
         let mut st = self.state.lock().await;
-        if st.by_handle.contains_key(handle) {
+        if st.by_handle.contains_key(handle) || st.users.contains_key(&id) {
             return Err(StorageError::IdCollision);
         }
         let user = UserRecord {
@@ -532,5 +532,25 @@ mod tests {
 
         let stored = repo.list_passkeys(uid).await.unwrap();
         assert_eq!(stored[0].passkey_json, newer);
+    }
+
+    #[tokio::test]
+    async fn duplicate_user_id_cannot_redirect_an_existing_handle() {
+        let repo = MemoryAccountRepository::new();
+        let id = Uuid::new_v4();
+        repo.create_user(id, "alice", "Alice").await.unwrap();
+        assert!(matches!(
+            repo.create_user(id, "bob", "Bob").await,
+            Err(StorageError::IdCollision)
+        ));
+        assert_eq!(
+            repo.get_user_by_handle("alice")
+                .await
+                .unwrap()
+                .unwrap()
+                .display_name,
+            "Alice"
+        );
+        assert!(repo.get_user_by_handle("bob").await.unwrap().is_none());
     }
 }
