@@ -7,6 +7,7 @@ use tower::ServiceExt;
 use uuid::Uuid;
 
 mod accounts;
+mod admin;
 mod links;
 mod rooms;
 
