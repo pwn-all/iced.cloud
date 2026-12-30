@@ -128,7 +128,8 @@ quic_buffers() {
 }
 
 caddy_ports() {
-  sed -n '/^  caddy:/,/^  [a-z]/p' "${APP}/docker-compose.yml" | grep -qxF '      net.ipv4.ip_local_port_range: 1024 65535'
+  sed -n '/^  caddy:/,/^  [a-z]/p' "${APP}/docker-compose.yml" | grep -qxF '      net.ipv4.ip_local_port_range: 1024 65535' || return 1
+  sed -n '/^  caddy:/,/^  [a-z]/p' "${APP}/docker-compose.yml" | grep -qxF '      net.ipv4.tcp_tw_reuse: 1'
 }
 
 relay_capacity() {
@@ -171,7 +172,7 @@ check "relay pairs fit both budgets and preserve operator overrides" relay_capac
 fresh
 check "the host and both relay services have WAN TCP settings" relay_tuning
 check "Caddy can request both 7 MiB QUIC buffers" quic_buffers
-check "Caddy has an upstream port range for 40000 connections" caddy_ports
+check "Caddy can reuse upstream ports across the Docker bridge" caddy_ports
 check "first run succeeds" run --domain one.example --profile large
 check "mode and profile are recorded" has "ICED_RESOURCE_PROFILE=large"
 secret="$(value ICED_MASTER_KEK_HEX)"; pg="$(value POSTGRES_PASSWORD)"
