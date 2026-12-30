@@ -248,3 +248,135 @@ it('keeps the most recent status filter when an older response arrives late', as
 	expect(button('Delete Link')).toBeUndefined();
 	expect(button('Reopen')).toBeDefined();
 });
+
+const expand = 'Expand full details & all 2 reports';
+const groupNote = () => document.querySelector<HTMLInputElement>('[placeholder^="Optional moderation"]')!;
+const reportNote = () => document.querySelector<HTMLInputElement>('[placeholder^="Note for this report"]')!;
+
+it('preserves a dirty resource note across refresh and sends it only with the intended moderation action', async () => {
+	const blocked = { ...group, link_status: 'blocked_malicious', open_reports: 0, group_status: 'actioned',
+		latest_moderator_notes: 'Recorded decision' };
+	reply(session, queue, settings, queue, refusal(403), { resource_id: group.resource_id, updated_reports: 2 },
+		{ ...queue, groups: [blocked] });
+	await open();
+	expect(groupNote().value).toBe('Initial note');
+	await fill(groupNote(), 'x'.repeat(501));
+	await click('Block Link');
+	expect(text()).toContain('Moderator notes must be 500 characters or fewer');
+	expect(request).toHaveBeenCalledTimes(3);
+	const note = 'x'.repeat(500);
+	await fill(groupNote(), note);
+	await click('Refresh');
+	expect(groupNote().value).toBe(note);
+	await click('Block Link');
+	expect(text()).toContain('Permission denied');
+	expect(groupNote().value).toBe(note);
+	expect(button('Block Link')?.disabled).toBe(false);
+	await click('Block Link');
+	expectMutation(5, resource + '/moderate', 'POST', { action: 'block_link', moderator_notes: note });
+	expect(text()).toContain('Blocked #ahJ2bG3 and marked 2 report(s) actioned.');
+	expect(text()).toContain('Link: Blocked (Malicious)');
+	expect(button('Block Link')).toBeUndefined();
+	expect(groupNote().value).toBe('Recorded decision');
+});
+
+it('requires confirmation to delete a link and refreshes the open report drawer after moderation', async () => {
+	reply(session, queue, settings, reports, { resource_id: group.resource_id, updated_reports: 2 },
+		{ ...queue, groups: [{ ...group, link_status: null }] },
+		{ ...reports, reports: [{ ...report, details: 'Reviewed details', status: 'actioned' }] });
+	await open();
+	await click(expand);
+	await click('Delete Link');
+	await click('Cancel');
+	expect(button('Confirm Delete Link')).toBeUndefined();
+	await click('Delete Link');
+	expect(request).toHaveBeenCalledTimes(4);
+	await click('Confirm Delete Link');
+	expectMutation(4, resource + '/moderate', 'POST', { action: 'delete_link', moderator_notes: 'Initial note' });
+	expect(text()).toContain('Deleted link #ahJ2bG3');
+	expect(text()).toContain('Link: deleted / expired');
+	expect(text()).toContain('Reviewed details');
+	expect(button('Delete Link')).toBeUndefined();
+});
+
+it('deletes only reports after confirmation and returns from a now-empty last page', async () => {
+	const paged = { ...queue, total: 26 };
+	reply(session, paged, settings, paged, refusal(403), { deleted_count: 2 },
+		{ ...queue, groups: [{ ...group, resource_id: 'p4Xn8Ws' }] });
+	await open();
+	await click('Next');
+	await click('Delete All Reports');
+	await click('Cancel');
+	expect(button('Confirm Delete All (2)')).toBeUndefined();
+	await click('Delete All Reports');
+	expect(request).toHaveBeenCalledTimes(4);
+	await click('Confirm Delete All (2)');
+	expect(text()).toContain('Permission denied');
+	expect(text()).toContain('/l#ahJ2bG3');
+	await click('Confirm Delete All (2)');
+	expectMutation(5, resource + '/reports', 'DELETE');
+	expect(request.mock.calls[6][0]).toContain('offset=0');
+	expect(text()).toContain('Deleted 2 abuse report(s) for #ahJ2bG3');
+	expect(text()).toContain('/l#p4Xn8Ws');
+	expect(text()).not.toContain('/l#ahJ2bG3');
+});
+
+it('loads more reports without losing edits and saves only the edited report', async () => {
+	const second = { ...report, id: 'other-id', details: '<b>second</b>' };
+	const saved = { ...report, status: 'reviewing', moderator_notes: 'Accepted note' };
+	reply(session, queue, settings, { ...reports, total: 2 }, { reports: [second], total: 2 },
+		refusal(403), saved, queue, { reports: [saved, second], total: 2 });
+	await open();
+	await click(expand);
+	expect(request.mock.calls[3][0]).toBe(base + resource + '/reports?limit=20&offset=0');
+	expect(reportNote().value).toBe('Initial draft');
+	await fill([...document.querySelectorAll('select')].at(-1)!, 'reviewing');
+	await fill(reportNote(), 'checking evidence');
+	await click('Load more (1 remaining)');
+	expect(request.mock.calls[4][0]).toBe(base + resource + '/reports?limit=20&offset=1');
+	expect(text()).toContain('First reporter');
+	expect(text()).toContain('<b>second</b>');
+	expect(document.querySelector('b')).toBeNull();
+	expect(reportNote().value).toBe('checking evidence');
+	await fill(reportNote(), 'a'.repeat(501));
+	await click('Save');
+	expect(text()).toContain('Moderator notes must be 500 characters or fewer');
+	expect(request).toHaveBeenCalledTimes(5);
+	await fill(reportNote(), 'checking evidence');
+	await click('Save');
+	expect(text()).toContain('Permission denied');
+	expect(reportNote().value).toBe('checking evidence');
+	await click('Save');
+	expectMutation(6, '/abuse/' + report.id, 'PATCH', { status: 'reviewing', moderator_notes: 'checking evidence' });
+	expect(text()).toContain('Saved report #12345678');
+	expect(reportNote().value).toBe('Accepted note');
+	await click('Collapse (2)');
+	expect(text()).not.toContain('First reporter');
+});
+
+it('shows a drawer failure in place and clears the console when reopening with an expired session', async () => {
+	reply(session, queue, settings, refusal(503, 'Reports unavailable'), refusal(401));
+	await open();
+	await click(expand);
+	expect(text()).toContain('Reports unavailable');
+	expect(text()).toContain('Unexpected redirect');
+	await click('Collapse (2)');
+	expect(text()).not.toContain('Reports unavailable');
+	await click(expand);
+	expect(text()).toContain('Session expired');
+	expect(text()).not.toContain('Unexpected redirect');
+	expect(button('Sign In')).toBeDefined();
+});
+
+it.each([
+	['Reviewing', 'mark_reviewing'], ['Dismiss All', 'dismiss_all'], ['Reopen', 'reopen_all']
+])('requires a new login after session expiry on %s', async (label, action) => {
+	const entry = { ...group, open_reports: label === 'Reopen' ? 0 : 2 };
+	reply(session, { ...queue, groups: [entry] }, settings, refusal(401));
+	await open();
+	await click(label);
+	expectMutation(3, resource + '/moderate', 'POST', { action, moderator_notes: 'Initial note' });
+	expect(text()).toContain('Session expired');
+	expect(text()).not.toContain('ahJ2bG3');
+	expect(button('Sign In')).toBeDefined();
+});
