@@ -3391,4 +3391,122 @@ mod tests {
             ErrorCode::LinkUnavailable
         );
     }
+
+    #[tokio::test]
+    async fn room_reports_check_the_issued_type_and_live_room_before_deduplication() {
+        let f = build_fixture();
+        let svc = &f.service;
+        let ip = "198.51.100.1".parse().unwrap();
+        let id = svc.allocate_unique_id(ResourceType::Room).await.unwrap();
+        let mut settings = svc.pow_settings.snapshot();
+        settings.abuse_report_pow_enabled = false;
+        svc.pow_settings.update(settings);
+        let challenge = svc
+            .issue_abuse_pow_challenge(&id, "visitor", ip)
+            .await
+            .unwrap();
+        assert!(!challenge.required && challenge.challenge.is_none());
+        let mut req = AbuseReportRequest {
+            resource_id: id.clone(),
+            resource_type: Some(ResourceType::Link),
+            category: "scam".into(),
+            details: "é".repeat(500),
+            client_session: "visitor".into(),
+            pow: None,
+        };
+        let wrong = svc
+            .report_abuse(req.clone(), ip, |_| async {
+                panic!("wrong type must not reach room service")
+            })
+            .await
+            .unwrap();
+        req.resource_type = None;
+        let inactive = svc
+            .report_abuse(req.clone(), ip, |_| async { Ok(false) })
+            .await
+            .unwrap();
+        let active = svc
+            .report_abuse(
+                req.clone(),
+                ip,
+                |requested| async move { Ok(requested == id) },
+            )
+            .await
+            .unwrap();
+        let duplicate = svc
+            .report_abuse(req, ip, |_| async { Ok(true) })
+            .await
+            .unwrap();
+        assert!(
+            !wrong.persisted && !inactive.persisted && active.persisted && !duplicate.persisted
+        );
+        for outcome in [wrong, inactive, active, duplicate] {
+            assert_eq!(
+                serde_json::to_value(&outcome).unwrap(),
+                serde_json::json!({"reference":outcome.reference})
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn malformed_reports_are_rejected_before_room_lookup() {
+        let f = build_fixture();
+        let svc = &f.service;
+        let ip = "198.51.100.1".parse().unwrap();
+        let id = svc.allocate_unique_id(ResourceType::Room).await.unwrap();
+        for (resource, session) in [("bad", "visitor"), (id.as_str(), "!")] {
+            assert_eq!(
+                svc.issue_abuse_pow_challenge(resource, session, ip)
+                    .await
+                    .unwrap_err()
+                    .code,
+                ErrorCode::BadRequest
+            );
+        }
+        let req = AbuseReportRequest {
+            resource_id: id,
+            resource_type: Some(ResourceType::Room),
+            category: "spam".into(),
+            details: String::new(),
+            client_session: "visitor".into(),
+            pow: None,
+        };
+        for (input, expected) in [
+            (
+                AbuseReportRequest {
+                    resource_id: "bad".into(),
+                    ..req.clone()
+                },
+                ErrorCode::BadRequest,
+            ),
+            (
+                AbuseReportRequest {
+                    category: "unknown".into(),
+                    ..req.clone()
+                },
+                ErrorCode::BadRequest,
+            ),
+            (
+                AbuseReportRequest {
+                    details: "é".repeat(501),
+                    ..req.clone()
+                },
+                ErrorCode::BadRequest,
+            ),
+            (
+                AbuseReportRequest {
+                    client_session: "!".into(),
+                    ..req.clone()
+                },
+                ErrorCode::PowInvalid,
+            ),
+            (req, ErrorCode::PowInvalid),
+        ] {
+            let error = svc
+                .report_abuse(input, ip, |_| async { panic!("premature room check") })
+                .await
+                .unwrap_err();
+            assert_eq!(error.code, expected);
+        }
+    }
 }
