@@ -85,7 +85,7 @@
 		ADAPTIVE_STRIPE_MIN_BYTES,
 		LOSSY_DIRECT_RTT_MS
 	} from '@lib/webrtc/adaptiveLanes';
-	import { deriveDirectLane, preconnectRelay, RelayLanes, relayStartBytes, relaySuitsRoute, relayUrl } from '@lib/webrtc/relayLane';
+	import { closePreconnectedRelay, deriveDirectLane, preconnectRelay, RelayLanes, relayStartBytes, relaySuitsRoute, relayUrl } from '@lib/webrtc/relayLane';
 	import { StreamReceiver, StreamSender } from '@lib/webrtc/relayStream';
 	import {
 		unthrottledClearInterval,
@@ -946,6 +946,7 @@
 	}
 
 	function cleanupAll() {
+		closePreconnectedRelay();
 		receiverJoin?.abort();
 		hostExplicitlyClosed = true;
 		clearHostPingTimer();
@@ -1225,7 +1226,7 @@
 					rejectPeer(fromPeer);
 					return;
 				}
-				if (hostData.hostedRelay === true) preconnectRelay(relayUrl(signalingUrl()), 1);
+				if (hostData.hostedRelay === true) preconnectRelay(relayUrl(signalingUrl()));
 				try {
 					const crypto = await ensureCrypto();
 					// Free any superseded handshake for the same peer (do NOT refund its reservation!)
@@ -2456,6 +2457,7 @@
 
 	/** End the attempt, drop partial data and return to the form, where the user can try again. */
 	function endReceiverAttempt(message: string) {
+		closePreconnectedRelay();
 		receiverJoin?.abort();
 		clearReceiverPingTimer();
 		clearReceiverReconnectTimers();
@@ -2726,7 +2728,7 @@
 			receiverTurnAvailable = hasTurnServer(adm.ice_servers);
 			receiverRelayAllowed = adm.hosted_relay === true;
 			// The PIN check takes as long as these handshakes.
-			if (receiverRelayAllowed) preconnectRelay(relayUrl(signalingUrl()), 1);
+			if (receiverRelayAllowed) preconnectRelay(relayUrl(signalingUrl()));
 
 			clearReceiverPingTimer();
 			receiverWs?.close();

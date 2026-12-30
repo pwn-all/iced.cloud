@@ -371,6 +371,14 @@ describe('host connection to the server', () => {
 		expect(text()).toContain('Superseded');
 	});
 
+	it('closes the unused relay handshake on leaving during PIN verification', async () => {
+		const ws = await openHost();
+		await ws.receive(joined('p1'), hello('p1'));
+		expect(FakeSocket.relays[0].readyState).toBe(0);
+		await leaveRoom();
+		expect(FakeSocket.relays[0].readyState).toBe(3);
+	});
+
 	it('does not start dialing when a pending host confirmation finishes after leaving', async () => {
 		const ws = await openHost();
 		await ws.receive(joined('p1'), hello('p1'));

@@ -44,58 +44,38 @@ const LOW_POLL_MS = 4;
 // The server closes a socket that sends no hello within 10 s.
 const PRECONNECT_MAX_AGE_MS = 8_000;
 
-const preconnected: Array<{ url: string; ws: WebSocket; at: number }> = [];
+let pending: { url: string; ws: WebSocket; at: number; timer: ReturnType<typeof setTimeout> } | undefined;
 
-/**
- * Open relay sockets before the offer arrives. On a phone the TCP, TLS and
- * WebSocket handshakes take several round trips, while the encrypted control
- * lane that carries the ticket is still being set up.
- */
-export function preconnectRelay(url: string, count = 1): void {
-	dropStale();
-	const have = preconnected.filter((p) => p.url === url).length;
-	for (let i = have; i < count; i++) {
-		let ws: WebSocket;
-		try {
-			ws = new WebSocket(url);
-		} catch {
-			return;
-		}
-		ws.binaryType = 'arraybuffer';
-		const entry = { url, ws, at: performance.now() };
-		preconnected.push(entry);
-		const forget = () => {
-			const i = preconnected.indexOf(entry);
-			if (i >= 0) preconnected.splice(i, 1);
-		};
-		ws.addEventListener('close', forget);
-		ws.addEventListener('error', forget);
-		setTimeout(() => {
-			if (preconnected.includes(entry)) {
-				forget();
-				ws.close();
-			}
-		}, PRECONNECT_MAX_AGE_MS);
+export function closePreconnectedRelay() {
+	if (!pending) return;
+	clearTimeout(pending.timer);
+	pending.ws.close();
+	pending = undefined;
+}
+
+function prepared(url: string) {
+	if (pending && (pending.url !== url || pending.ws.readyState > WebSocket.OPEN ||
+		performance.now() - pending.at >= PRECONNECT_MAX_AGE_MS)) closePreconnectedRelay();
+	return pending;
+}
+
+/** Overlap the first TCP, TLS and WebSocket handshakes with PIN verification. */
+export function preconnectRelay(url: string) {
+	if (prepared(url)) return;
+	try {
+		pending = { url, ws: new WebSocket(url), at: performance.now(),
+			timer: setTimeout(closePreconnectedRelay, PRECONNECT_MAX_AGE_MS) };
+	} catch {
+		// The first dial can still try again.
 	}
 }
 
-function dropStale(): void {
-	const now = performance.now();
-	for (let i = preconnected.length - 1; i >= 0; i--) {
-		const p = preconnected[i];
-		if (now - p.at > PRECONNECT_MAX_AGE_MS || p.ws.readyState > WebSocket.OPEN) {
-			preconnected.splice(i, 1);
-			p.ws.close();
-		}
-	}
-}
-
-function takePreconnected(url: string): WebSocket | null {
-	dropStale();
-	const i = preconnected.findIndex((p) => p.url === url);
-	if (i < 0) return null;
-	const [p] = preconnected.splice(i, 1);
-	return p.ws;
+function takePreconnected(url: string) {
+	const entry = prepared(url);
+	if (!entry) return;
+	clearTimeout(entry.timer);
+	pending = undefined;
+	return entry.ws;
 }
 
 export type RelayHello =
