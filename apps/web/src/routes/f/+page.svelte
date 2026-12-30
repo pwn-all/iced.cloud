@@ -2314,7 +2314,7 @@
 			};
 
 			dc.onopen = () => {
-				if (small || !relay) return void beginTransfer();
+				if (!relay || (small && !relayReady())) return void beginTransfer();
 				// A long route is worth a moment of waiting until the relay is ready.
 				void (firstChecks ?? readRoute()).then(async (route) => {
 					if (route.rttMs === null || route.connectionType === 'Secure Relay') route = await readRoute();
