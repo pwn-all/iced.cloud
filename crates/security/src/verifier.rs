@@ -231,6 +231,11 @@ mod tests {
             );
             assert!(!verify_admin_panel_hash(&pepper, &path, &digest[..31]));
             assert!(!verify_admin_panel_hash(&[8; 32], &path, &digest));
+            assert!(!verify_admin_panel_hash(
+                &pepper,
+                &"b".repeat(length),
+                &digest
+            ));
         }
         for invalid in ['0', 'O', 'I', 'l', '/'] {
             let path = format!("{}{invalid}", "a".repeat(31));
