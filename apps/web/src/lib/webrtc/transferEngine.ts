@@ -4326,8 +4326,9 @@ export class ReceiverFileSaver {
 	}
 
 	fileCloseAllowanceMs(): number {
-		const full = this.currentFileBytes === this.entryById.get(this.currentFileId)?.size;
-		return (this.closingBytes || (full ? this.currentFileBytes : 0)) / FILE_CLOSE_BYTES_PER_MS;
+		const full = this.currentFileBytes === this.entryById.get(this.currentFileId)?.size &&
+			!this.closing.some((c) => c.entry.file_id === this.currentFileId);
+		return (this.closingBytes + (full ? this.currentFileBytes : 0)) / FILE_CLOSE_BYTES_PER_MS;
 	}
 
 	isSuspended(): boolean {

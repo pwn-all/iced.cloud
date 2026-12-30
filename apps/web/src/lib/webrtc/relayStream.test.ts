@@ -741,6 +741,20 @@ describe('relay recovery', () => {
 		expect(await result).toBe('completed');
 	});
 
+	it('replaces a new connection that is dead from the start while the last file closes', async () => {
+		const p = pair(selection(new Uint8Array(1000)));
+		p.close.mockImplementationOnce(() => new Promise(() => {}));
+		const { host } = p.attach(1);
+		void p.sender.start(true);
+		await vi.advanceTimersByTimeAsync(1000);
+		host.close();
+		const next = new Socket();
+		p.sender.attach(next.lane(1));
+		await vi.advanceTimersByTimeAsync(9000);
+		expect(next.closed).toBe(true);
+		p.sender.close();
+	});
+
 	it('gives the next connection of a silent lane more time until one answers', async () => {
 		const p = pair(selection(new Uint8Array(100_000)));
 		const result = p.sender.start(true);
@@ -1221,6 +1235,24 @@ describe('checkpoint races', () => {
 		expect(p.files.size).toBe(1);
 		expect(await result).toBe('completed');
 		expect(Buffer.compare(await p.files.get('file-0')!.bytes(), data)).toBe(0);
+	});
+
+	it('starts fresh although it is paused before the receiver has forgotten its checkpoint', async () => {
+		const storage = disk();
+		const items = selection(new Uint8Array(512000).fill(42));
+		await storage.saver.acceptStream(prefix(items), validate, noop);
+		await storage.saver.acceptStream(new Uint8Array(200000), validate, noop);
+		await storage.saver.suspendForReconnect();
+		const p = pair(items, storage);
+		p.attach(1, 100, 20);
+		const failed = vi.fn();
+		const result = p.sender.start(true).catch(failed);
+		p.sender.pause();
+		await vi.advanceTimersByTimeAsync(2000);
+		p.sender.resume();
+		await vi.advanceTimersByTimeAsync(30_000);
+		expect(failed).not.toHaveBeenCalled();
+		expect(await result).toBe('completed');
 	});
 
 	it('closes the last WebRTC writer even if only FileComplete was lost', async () => {

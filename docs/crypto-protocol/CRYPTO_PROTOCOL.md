@@ -130,7 +130,7 @@ Header (26 bytes, passed as AAD):
   [4..8]   file_id          : u32_be (0 for Manifest/Control/Rekey)
   [8..16]  seq              : u64_be (strictly monotonic per key+direction, starts at 1; overflow aborts)
   [16..24] chunk_index      : u64_be (also counts the parts of a manifest; otherwise 0)
-  [24..26] flags            : u16_be (bit 0 = final chunk of a file or manifest)
+  [24..26] flags            : u16_be (bit 0 = final chunk of a file or manifest, bit 1 = FileComplete asks for a receipt before the file is saved)
 
 Nonce (24 bytes for XChaCha20-Poly1305):
   nonce = nonce_salt (12 bytes) || u32_be(rekey_epoch) || u64_be(seq)

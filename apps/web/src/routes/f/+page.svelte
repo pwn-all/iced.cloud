@@ -1872,7 +1872,8 @@
 			offline = hostWs?.readyState !== WebSocket.OPEN;
 			// Without a network of its own the host waits, and gives the relay its time once that is back.
 			if (relay && (offline || wasOffline)) offeredAt = performance.now();
-			if (relay && !offline && wasOffline) relay.lanes.wake();
+			// An attempt from before the outage ended would only run into its time limit.
+			if (relay && !offline && wasOffline && !relayReady()) relay.lanes.redial();
 			if (relay && offline) {
 				updatePeer(peerId, { connError: 'No connection to the server. The transfer starts as soon as it is back.' });
 			}

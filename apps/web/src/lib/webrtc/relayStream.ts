@@ -774,9 +774,8 @@ export class StreamSender extends Endpoint<SendLane> {
 		}
 		// A pre-start checkpoint can arrive after fresh data on another lane.
 		// Replacement lanes always include have, even when there are no gaps.
-		const first = !lane.answered;
+		if (!lane.answered && !rx && !this.resumed && !ack.have) return;
 		lane.answered = true;
-		if (first && !rx && !this.resumed && !ack.have) return;
 		if (at > this.next || !this.validPosition(ack)) throw new Error('Invalid relay position.');
 		this.win = this.answered ? Math.max(this.win, win) : win;
 		this.answered = true;
@@ -829,7 +828,7 @@ export class StreamSender extends Endpoint<SendLane> {
 	private heartbeat(lane: SendLane) {
 		lane.control({ type: 'keepalive', next: this.paused ? 20000 : 2000 });
 		lane.last = performance.now();
-		if (lane.answered || this.resumed) lane.asked ??= lane.last;
+		if (this.answered) lane.asked ??= lane.last;
 	}
 
 	private tick() {
