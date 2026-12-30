@@ -370,6 +370,46 @@ describe('sender delivery watchdog', () => {
 		expect(sender['retryChunks'].map(r => r.chunkIndex)).toEqual([1]);
 	});
 
+	it.each([false, true])('replaces a direct lane rescued twice unless it made progress (%s)', async progressed => {
+		const sender = new HostFileSender();
+		for (const id of [1, 2]) sender.attachLane(id, pc, channel() as unknown as RTCDataChannel, session);
+		await feedback(sender, { type: 'manifest_ready' });
+		sender['directCcEnabled'] = true;
+		sender['directCc'].setPathRtt(20);
+		sender['currentCachedConn'].connectionType = 'Direct P2P';
+		const replace = vi.fn(() => true);
+		sender['onRequestLaneReplacement'] = replace;
+		const owner = sender['lanes'].get(1)!;
+		const sibling = sender['lanes'].get(2)!;
+		const evaluate = () => sender['evaluateLaneHealthAndRecovery'](performance.now(), 1, 1, false);
+		const progress = (index: number, bytes: number) => feedback(sender, {
+			type: 'progress', current_file_id: 1, contiguous_chunk_index: index,
+			reorder_bytes: CHUNK_PAYLOAD_BYTES, lane_auth_bytes: { 2: bytes }
+		});
+		const stall = async (index: number) => {
+			const key = '1:' + index;
+			sender['outstandingChunks'].set(key, { ...missingChunk(1), key, chunkIndex: index });
+			await vi.advanceTimersByTimeAsync(400);
+			await progress(index, (index + 1) * CHUNK_PAYLOAD_BYTES);
+			evaluate();
+			expect(sender['retryChunks']).toHaveLength(1);
+		};
+		await stall(0);
+		expect(sender['selectReadyLane'](65536, 0)).toBe(sibling);
+		await sender['drainRetriesOnLane'](sibling, 65536, 0);
+		expect(sender['outstandingChunks'].count(1)).toBe(0);
+		if (progressed) await feedback(sender, { type: 'progress', lane_auth_bytes: { 1: 1 } });
+		await vi.advanceTimersByTimeAsync(8000);
+		await progress(2, 2 * CHUNK_PAYLOAD_BYTES);
+		evaluate();
+		expect(replace).not.toHaveBeenCalled();
+		sibling.nextSendAllowedAt = performance.now() + 1;
+		expect(sender['selectReadyLane'](65536, 0)).toBe(owner);
+		await stall(2);
+		if (progressed) expect(replace).not.toHaveBeenCalled();
+		else expect(replace).toHaveBeenCalledWith(1, 'direct_stall');
+	});
+
 	it('waits for a thin lane between frames and copies only the frontier while suspect', async () => {
 		const sender = new HostFileSender();
 		for (const id of [1, 2]) sender.attachLane(id, pc, channel() as unknown as RTCDataChannel, session);

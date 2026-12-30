@@ -291,6 +291,7 @@ interface ActiveLane {
 	lastHwDownAt: number;
 	quarantinedAt: number;
 	frozenQueue?: { since: number; bytes: number };
+	directRescueEpoch?: number;
 	frontierProbe?: { fileId: number; started: number; epoch: number };
 	replacementRequested: boolean;
 	detachListeners?: () => void;
@@ -1558,6 +1559,7 @@ export class HostFileSender {
 						}
 						lane.lastAuthBytes = rawBytes;
 						lane.lastAuthProgressAt = now;
+						lane.directRescueEpoch = undefined;
 						lane.frontierProbe = undefined;
 						if (lane.health === 'suspect') {
 							lane.health = 'healthy';
@@ -1736,18 +1738,22 @@ export class HostFileSender {
 			const since = Math.max(oldest, lane.lastAuthProgressAt, lane.pathStartedAt, this.progressBaselineAt);
 			if (lane.lastAuthBytes <= lane.initialAuthBytes || now - since < Math.max(stallMs, 4 * this.laneFrameMs(lane)) ||
 				!this.hasDeliveringSibling(lane, now - stallMs)) continue;
-			lane.health = 'quarantined';
-			lane.quarantinedAt = now;
-			const evac: OutstandingChunkRecord[] = [];
-			for (const rec of this.outstandingChunks.values()) {
-				if (rec.lastLaneId === lane.laneId) evac.push(rec);
-			}
-			evac.sort((a, b) => a.fileId - b.fileId || a.chunkIndex - b.chunkIndex);
-			for (const rec of evac) this.queueRetryChunk(rec);
-			if (evac.length) this.holRescueCount++;
-			const accepted = this.onRequestLaneReplacement?.(lane.laneId, 'direct_stall');
-			if (accepted !== false) lane.replacementRequested = true;
+			this.replaceStalledDirectLane(lane, now);
 		}
+	}
+
+	private replaceStalledDirectLane(lane: ActiveLane, now: number): void {
+		lane.health = 'quarantined';
+		lane.quarantinedAt = now;
+		const evac: OutstandingChunkRecord[] = [];
+		for (const rec of this.outstandingChunks.values()) {
+			if (rec.lastLaneId === lane.laneId) evac.push(rec);
+		}
+		evac.sort((a, b) => a.fileId - b.fileId || a.chunkIndex - b.chunkIndex);
+		for (const rec of evac) this.queueRetryChunk(rec);
+		if (evac.length) this.holRescueCount++;
+		const accepted = this.onRequestLaneReplacement?.(lane.laneId, 'direct_stall');
+		if (accepted !== false) lane.replacementRequested = true;
 	}
 
 	// After a loss, SCTP keeps ssthresh at half the window and grows by one
@@ -1872,7 +1878,7 @@ export class HostFileSender {
 		if (!directRateSettings.enabled || this.paused || this.cancelled || this.fileTransitionActive ||
 			fileId !== this.receiverContiguousFileId || this.receiverReorderBytes <= 0) return;
 		const head = this.outstandingChunks.get(`${fileId}:${this.receiverContiguousChunkIndex}`);
-		if (!head || head.attempts > 2 || this.retryKeys.has(head.key)) return;
+		if (!head || head.attempts > 2 || this.retryKeys.has(head.key) || this.hasArrived(head)) return;
 		const owner = this.lanes.get(head.lastLaneId);
 		if (!owner || owner.closed || owner.health !== 'healthy' || !this.isDirectCcLane(owner)) return;
 		const base = this.directCc.baseRttMs();
@@ -1885,6 +1891,12 @@ export class HostFileSender {
 		if (now - sent < Math.max(3 * base + 100, 400) || silent < Math.max(2 * base + 50, 250, 2 * this.laneFrameMs(owner))) return;
 		if (owner.frontierProbe && now - owner.frontierProbe.started < 1_000) return;
 		if (!this.hasDeliveringSibling(owner, now - silent)) return;
+		// Moving every outstanding frame can hide a dead lane from the stall timer.
+		if (owner.directRescueEpoch === owner.pathEpoch) {
+			this.replaceStalledDirectLane(owner, now);
+			return;
+		}
+		owner.directRescueEpoch = owner.pathEpoch;
 		owner.frontierProbe = { fileId, epoch: owner.pathEpoch, started: now };
 		// The ordered stream holds every later frame of this lane behind the gap.
 		// Move them together instead of one rescue per stall interval.
