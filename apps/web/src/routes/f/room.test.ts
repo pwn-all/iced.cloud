@@ -1505,6 +1505,19 @@ describe('receiving over the relay', () => {
 		await expectReleased();
 	});
 
+	it('confirms the saved file on a lane that returns a minute after completion', async () => {
+		const { lane, finish } = await savingStream();
+		lane.close();
+		finish();
+		await settle();
+		expect(text()).toContain('Files 1/1');
+		await vi.advanceTimersByTimeAsync(60000);
+		const back = FakeSocket.relays.find((l) => l.readyState === FakeSocket.CONNECTING)!;
+		expect(back).toBeDefined();
+		await pair(back);
+		expect(back.controls[0]).toMatchObject({ type: 'ack', at: bytes.length, saved: 1 });
+	});
+
 	it.each([true, false])('keeps completed lanes until goodbye or thirty seconds, goodbye %s', async (bye) => {
 		const { lane } = await receivingStream();
 		await vi.advanceTimersByTimeAsync(1100); // Allow for the shared download burst limit.
