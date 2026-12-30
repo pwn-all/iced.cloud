@@ -256,6 +256,15 @@ describe('Receiver OPFS storage quota', () => {
 		expect(await rx.saver.getResumeCheckpoint()).toBeNull();
 	});
 
+	it('keeps the quota message when a WebRTC close fails in the background', async () => {
+		const rx = setup();
+		await rx.manifest(1, 1);
+		await rx.chunk(1);
+		rx.writer.close.mockRejectedValue(quotaError);
+		await expect(rx.finish()).rejects.toThrow(/storage quota.*free up space/i);
+		expect(await rx.saver.getResumeCheckpoint()).toBeNull();
+	});
+
 	it('preserves other disk errors', async () => {
 		const rx = setup();
 		const denied = new DOMException('Permission revoked', 'NotAllowedError');

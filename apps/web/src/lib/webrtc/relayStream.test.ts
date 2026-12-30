@@ -4,7 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { AsyncTransferSession } from '@lib/crypto/cryptoWorkerClient';
 import {
 	encodeManifest, FLAG_FINAL_CHUNK, FRAME_CONTROL, FRAME_FILE_CHUNK, FRAME_FILE_COMPLETE, FRAME_MANIFEST, MAX_MANIFEST_BYTES,
-	type SelectedFileItem
+	type SelectedFileItem, type TransferTelemetry
 } from './protocolFrames';
 import { HostFileSender, ReceiverFileSaver } from './transferEngine';
 import { StreamSender, StreamReceiver, type StreamLane } from './relayStream';
@@ -840,11 +840,11 @@ describe('relay recovery', () => {
 	});
 });
 
-function direct(saver: ReceiverFileSaver, sent: Record<string, unknown>[] = []) {
-	return async function(frame_type: number, plaintext: Uint8Array) {
+function direct(saver: ReceiverFileSaver, sent: Record<string, unknown>[] = [], progress: (t: TransferTelemetry) => void = noop) {
+	return async function(frame_type: number, plaintext: Uint8Array, file_id = 1, chunk_index = 0) {
 		const session = {
 			openFrame: async () => ({
-				header: { frame_type, file_id: 1, chunk_index: 0, flags: FLAG_FINAL_CHUNK }, plaintext
+				header: { frame_type, file_id, chunk_index, flags: FLAG_FINAL_CHUNK }, plaintext
 			}),
 			getTxControlSeq: () => 0n, sealFrame: async (...frame: unknown[]) => {
 				sent.push(JSON.parse(decoder.decode(frame[4] as Uint8Array)));
@@ -854,10 +854,143 @@ function direct(saver: ReceiverFileSaver, sent: Record<string, unknown>[] = []) 
 		await saver.enqueueEncryptedFrame(
 			{ getStats: async () => new Map() } as unknown as RTCPeerConnection,
 			{ readyState: 'open', send: noop } as unknown as RTCDataChannel,
-			session, session, Uint8Array.of(1), validate, noop, noop
+			session, session, Uint8Array.of(1), validate, noop, progress
 		);
 	}
 }
+
+describe('WebRTC folder closes', () => {
+	async function folder(...sizes: number[]) {
+		const storage = disk();
+		const first = Promise.withResolvers<void>();
+		storage.close.mockImplementationOnce(() => first.promise);
+		const sent: Record<string, unknown>[] = [];
+		const progress: TransferTelemetry[] = [];
+		const receive = direct(storage.saver, sent, t => progress.push(t));
+		await receive(FRAME_MANIFEST, encodeManifest(selection(...sizes.map(size => new Uint8Array(size)))));
+		const chunk = (id: number, index = 0) => receive(FRAME_FILE_CHUNK, Uint8Array.of(id), id, index);
+		const finish = (id: number) => receive(FRAME_FILE_COMPLETE, new Uint8Array(), id);
+		const acks = () => sent.filter(m => String(m.type).endsWith('_ack')).map(m => m.file_id ?? m.type);
+		return { ...storage, first, sent, progress, receive, chunk, finish, acks };
+	}
+
+	it('returns credit during close but confirms and reports saves in order', async () => {
+		const rx = await folder(1, 1, 1);
+		await rx.chunk(1);
+		const first = rx.finish(1);
+		await vi.advanceTimersByTimeAsync(300);
+		const done = Promise.all([first, rx.chunk(2), rx.finish(2), rx.chunk(3), rx.finish(3)]);
+		await vi.advanceTimersByTimeAsync(1000);
+		expect([...rx.files.keys()]).toEqual(['file-1', 'file-2']);
+		expect(rx.sent.filter(m => m.type === 'credit').reduce((n, m) => n + Number(m.bytes), 0)).toBe(3);
+		expect(rx.acks()).toEqual([]);
+		expect(rx.saver.streamSaved).toBe(0);
+		expect(rx.progress.every(t => !t.filesCompleted && t.currentFileName === 'file-0')).toBe(true);
+		rx.first.resolve();
+		await done;
+		expect(rx.acks()).toEqual([1, 2, 3, 'transfer_complete_ack']);
+		expect(rx.progress.filter(t => t.filesCompleted).map(t => [t.currentFileName, t.filesCompleted, t.state]))
+			.toEqual([['file-0', 1, 'transferring'], ['file-1', 2, 'transferring'], ['file-2', 3, 'completed']]);
+	});
+
+	it('limits pending closes to four', async () => {
+		const rx = await folder(1, 1, 1, 1, 1);
+		const done = Promise.all([1, 2, 3, 4, 5].flatMap(id => [rx.chunk(id), rx.finish(id)]));
+		await vi.advanceTimersByTimeAsync(0);
+		expect(rx.close).toHaveBeenCalledTimes(4);
+		rx.first.resolve();
+		await done;
+		expect(rx.files.size).toBe(5);
+	});
+
+	it.each([FRAME_FILE_COMPLETE, FRAME_FILE_CHUNK])('ignores a retry of frame %i while closing', async type => {
+		const rx = await folder(1, 1);
+		await rx.chunk(1);
+		const first = rx.finish(1);
+		const next = rx.chunk(2);
+		await vi.advanceTimersByTimeAsync(0);
+		expect(rx.saver.streamBytes).toBe(2);
+		await next;
+		const retry = type === FRAME_FILE_COMPLETE ? rx.finish(1) : rx.chunk(1);
+		await vi.advanceTimersByTimeAsync(0);
+		expect(rx.acks()).toEqual([]);
+		rx.first.resolve();
+		await Promise.all([first, retry]);
+		await rx.finish(2);
+		expect(rx.acks()).toEqual([1, 2, 'transfer_complete_ack']);
+		expect(rx.saver.streamBytes).toBe(2);
+	});
+
+	it('rejects the original frame and stops at a failed background close', async () => {
+		const rx = await folder(1, 2);
+		await rx.chunk(1);
+		const saved = rx.finish(1);
+		const writing = rx.chunk(2);
+		await vi.advanceTimersByTimeAsync(0);
+		expect(rx.saver.streamBytes).toBe(2);
+		rx.first.reject(new Error('disk full'));
+		await expect(saved).rejects.toThrow('disk full');
+		await writing;
+		expect(rx.abort).toHaveBeenCalledTimes(2);
+		expect(await rx.saver.getResumeCheckpoint()).toBeNull();
+		expect(rx.acks()).toEqual([]);
+	});
+
+	it.each([4, 5])('reports a fourth close failure with the first still pending (%i files)', async count => {
+		const rx = await folder(...Array(count).fill(1));
+		rx.close.mockResolvedValueOnce().mockResolvedValueOnce().mockRejectedValueOnce(new Error('disk full'));
+		const failed = vi.fn();
+		const done = Promise.all([1, 2, 3, 4].flatMap(id => [rx.chunk(id), rx.finish(id)])).catch(failed);
+		await vi.advanceTimersByTimeAsync(0);
+		expect(failed).toHaveBeenCalledWith(new Error('disk full'));
+		rx.first.resolve();
+		await done;
+		expect(rx.acks()).toEqual([]);
+	});
+
+	it('drains closes before suspending and resumes the next writer', async () => {
+		const rx = await folder(1, 2);
+		const writing = Promise.all([rx.chunk(1), rx.finish(1), rx.chunk(2)]);
+		await vi.advanceTimersByTimeAsync(0);
+		expect(rx.saver.streamBytes).toBe(2);
+		const checkpoint = rx.saver.suspendForReconnect();
+		await vi.advanceTimersByTimeAsync(0);
+		expect(rx.saver.isSuspended()).toBe(false);
+		rx.first.resolve();
+		await writing;
+		expect(await checkpoint).toMatchObject({ completedFileIds: [1], currentFileId: 2, byteOffset: 1, transferredBytes: 2 });
+		await rx.receive(FRAME_CONTROL, encoder.encode('{"type":"resume_accepted"}'));
+		await rx.chunk(2, 1);
+		await rx.finish(2);
+		expect(await rx.files.get('file-1')!.bytes()).toEqual(Uint8Array.of(2, 2));
+		expect(rx.acks()).toEqual([1, 2, 'transfer_complete_ack']);
+	});
+
+	it.each([true, false])('keeps feedback on a large file until close (last = %s)', async last => {
+		const rx = await folder(1, 16 * MiB, ...(last ? [] : [1]));
+		const first = rx.chunk(1);
+		const saved = rx.finish(1);
+		const large = Promise.withResolvers<void>();
+		rx.close.mockImplementationOnce(() => large.promise);
+		const bytes = new Uint8Array(65_472);
+		let index = 0;
+		const chunks = [];
+		for (let i = 0; i < 16 * MiB; i += bytes.length) {
+			chunks.push(rx.receive(FRAME_FILE_CHUNK, bytes.subarray(0, 16 * MiB - i), 2, index++));
+		}
+		const done = rx.finish(2);
+		await vi.advanceTimersByTimeAsync(0);
+		expect(rx.close).toHaveBeenCalledTimes(2);
+		rx.first.resolve();
+		await Promise.all([first, saved, ...chunks]);
+		await vi.advanceTimersByTimeAsync(1000);
+		expect(rx.sent.filter(m => 'current_file_id' in m).at(-1)).toMatchObject({ current_file_id: 2, contiguous_chunk_index: index });
+		expect(rx.acks()).toEqual([1]);
+		large.resolve();
+		await done;
+		expect(rx.acks()).toEqual(last ? [1, 2, 'transfer_complete_ack'] : [1, 2]);
+	});
+});
 
 it('reports about a WebRTC file until it is closed, so that the host allows for a slow close', async () => {
 	const { saver, close } = disk();

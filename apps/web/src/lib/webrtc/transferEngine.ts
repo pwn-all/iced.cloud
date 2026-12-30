@@ -4177,7 +4177,7 @@ export class ReceiverFileSaver {
 	private authenticatedBytes = 0;
 	private perLaneAuthenticatedBytes = new Map<number, number>();
 	private completedFileIds = new Set<number>();
-	private closing: Promise<void>[] = [];
+	private closing: (Promise<void> & { entry: FileManifestEntry })[] = [];
 	private closingBytes = 0;
 
 	// Multi-lane bounded reorder buffer (strictly byte-bounded to protect mobile RAM)
@@ -4589,7 +4589,7 @@ export class ReceiverFileSaver {
 					this.pendingDecryptCount = Math.max(0, this.pendingDecryptCount - 1);
 					try {
 						if (this.aborted || this.suspending || !opened) return;
-						await this.handleOpenedFrame(
+						return await this.handleOpenedFrame(
 							pc,
 							primaryDc,
 							primarySession,
@@ -4601,7 +4601,7 @@ export class ReceiverFileSaver {
 							laneId
 						);
 					} catch (err) {
-						await this.abort();
+						if (!this.aborted) await this.abort();
 						throw this.opfsRoot && isQuotaExceeded(err) ? opfsQuotaError(err) : err;
 					} finally {
 						if (key) this.queuedChunks.delete(key);
@@ -4609,8 +4609,9 @@ export class ReceiverFileSaver {
 					}
 				};
 				const next = this.sinkQueue.then(handle);
-				this.sinkQueue = next.catch(() => {});
-				return next;
+				// Let the next write start, but report a close failure to the frame that started it.
+				this.sinkQueue = next.then(() => {}, () => {});
+				return next.then(result => result?.closed);
 			},
 			(err) => {
 				this.pendingDecryptCount = Math.max(0, this.pendingDecryptCount - 1);
@@ -4816,28 +4817,33 @@ export class ReceiverFileSaver {
 		this.reorderBytes = 0;
 	}
 
-	private async finishFile(entry: FileManifestEntry, onSaved?: (err?: Error) => void): Promise<number> {
+	private async finishFile(
+		entry: FileManifestEntry, onSaved?: (err?: Error) => void, confirm?: (ms: number) => Promise<void>
+	) {
 		const t0 = performance.now();
 		const t1 = await this.verifySink(entry);
-		if (this.aborted) return 0;
-		const closed = this.closeSink(entry, this.closing.at(-1), t0, t1).then(() => {
+		if (this.aborted) return;
+		const closed = this.closeSink(entry, this.closing.at(-1), t0, t1).then(async () => {
+			if (!this.aborted) {
+				this.completedFileIds.add(entry.file_id);
+				if (confirm) await confirm(Math.round(performance.now() - t0));
+			}
 			this.closing.shift();
 			this.closingBytes -= entry.size;
 			if (this.aborted) return;
-			this.completedFileIds.add(entry.file_id);
 			onSaved?.();
 		});
-		this.closing.push(closed);
+		this.closing.push(Object.assign(closed, { entry }));
 		this.closingBytes += entry.size;
-		closed.catch((err) => onSaved?.(this.opfsRoot && isQuotaExceeded(err) ? opfsQuotaError(err) : err));
-		// Over WebRTC the reports to the host are about this file until it is closed.
-		if (!onSaved) await closed;
+		closed.catch(onSaved ?? (() => this.abort()));
+		// The host allows extra time for a slow close only while feedback still names the file.
+		if (confirm && (entry.size >= 16 * 1024 * 1024 || entry === this.manifest?.entries.at(-1))) await closed;
 		this.currentFileId = 0;
 		this.currentFileBytes = 0;
 		this.expectedChunkIndex = 0;
 		this.pendingFileCompleteId = 0;
-		if (onSaved && this.closing.length >= 4) await this.closing[0];
-		return Math.round(performance.now() - t0);
+		if (this.closing.length >= 4) await Promise.race([this.closing[0], closed]);
+		return { closed };
 	}
 
 	get streamPosition(): number {
@@ -4949,11 +4955,10 @@ export class ReceiverFileSaver {
 		primaryDc: RTCDataChannel,
 		primarySession: AsyncTransferSession,
 		entry: FileManifestEntry,
-		onProgress: (t: TransferTelemetry) => void
+		onProgress: (t: TransferTelemetry) => void,
+		finalizeMs: number
 	): Promise<void> {
 		if (!this.manifest) return;
-		const finalizeMs = await this.finishFile(entry);
-		if (this.aborted) return;
 
 		const completedAll =
 			this.completedFileIds.size === this.manifest.entries.length &&
@@ -5041,7 +5046,7 @@ export class ReceiverFileSaver {
 		onManifest: (m: FileManifest) => void,
 		onProgress: (t: TransferTelemetry) => void,
 		laneId = 0
-	): Promise<void> {
+	): Promise<{ closed: Promise<void> } | void> {
 		if (header.frame_type === FRAME_REKEY) {
 			return;
 		}
@@ -5134,11 +5139,9 @@ export class ReceiverFileSaver {
 			throw new Error(`Unknown file_id ${header.file_id} in frame.`);
 		}
 
+		if (this.completedFileIds.has(entry.file_id) || this.closing.some(c => c.entry === entry)) return;
+
 		if (header.frame_type === FRAME_FILE_CHUNK) {
-			if (this.completedFileIds.has(entry.file_id)) {
-				// Idempotent drop if a retry arrived after file already completed
-				return;
-			}
 			if (this.currentFileId !== entry.file_id) {
 				if (this.currentFileId !== 0 || this.currentWriter) {
 					throw new Error('Interleaved file transfer without completion frame rejected.');
@@ -5270,7 +5273,7 @@ export class ReceiverFileSaver {
 					currentSpeedBps: cur,
 					averageSpeedBps: avg,
 					etaSeconds: eta,
-					currentFileName: entry.relative_path,
+					currentFileName: this.closing[0]?.entry.relative_path ?? entry.relative_path,
 					filesCompleted: this.completedFileIds.size,
 					totalFiles: this.manifest.total_files,
 					connectionType: this.cachedConn.connectionType,
@@ -5288,12 +5291,9 @@ export class ReceiverFileSaver {
 				this.currentFileBytes === entry.size &&
 				this.reorderMap.size === 0
 			) {
-				await this.finalizeCurrentFile(pc, primaryDc, primarySession, entry, onProgress);
+				return this.finishFile(entry, undefined, ms => this.finalizeCurrentFile(pc, primaryDc, primarySession, entry, onProgress, ms));
 			}
 		} else if (header.frame_type === FRAME_FILE_COMPLETE) {
-			if (this.completedFileIds.has(entry.file_id)) {
-				throw new Error(`Duplicate FileComplete for "${entry.relative_path}".`);
-			}
 			// Tolerate early FileComplete arriving before first chunk (including 0-byte files!) if no other file is open
 			if (this.currentFileId === 0) {
 				this.pendingFileCompleteId = entry.file_id;
@@ -5303,7 +5303,7 @@ export class ReceiverFileSaver {
 				throw new Error(`Incomplete file "${entry.relative_path}" on FileComplete.`);
 			}
 			if (this.currentFileBytes === entry.size && this.reorderMap.size === 0) {
-				await this.finalizeCurrentFile(pc, primaryDc, primarySession, entry, onProgress);
+				return this.finishFile(entry, undefined, ms => this.finalizeCurrentFile(pc, primaryDc, primarySession, entry, onProgress, ms));
 			} else if (this.currentFileBytes < entry.size) {
 				// Parallel lane still delivering final tail chunks — defer finalization until contiguous completion!
 				this.pendingFileCompleteId = entry.file_id;
@@ -5434,7 +5434,7 @@ export class ReceiverFileSaver {
 			}
 			if (url) URL.revokeObjectURL(url);
 			url = undefined;
-			throw err;
+			throw root && isQuotaExceeded(err) ? opfsQuotaError(err) : err;
 		} finally {
 			if (this.aborted && url) URL.revokeObjectURL(url);
 			if (root && tmpName && (!url || this.aborted)) {
