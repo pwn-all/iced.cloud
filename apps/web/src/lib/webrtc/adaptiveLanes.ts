@@ -767,7 +767,7 @@ export class AdaptiveLaneController {
 
 		// 3a) Emergency scale-down if too many healthy lanes cause persistent reorder skew or REAL transport buffer collapse
 		// Uses `rawBufRatio` (actual DataChannel occupancy), NOT `demandRatio` (intentional pacing waits)!
-		const minAutoKeepLanes = this.profile.connectionType === 'Local network' ? 1 : 2;
+		const minAutoKeepLanes = Math.max(this.limits.minLanes, this.profile.connectionType === 'Local network' ? 1 : 2);
 		if (snapshot.activeLanes > minAutoKeepLanes && !isContaminated) {
 			if (backlogRatio >= 0.78) {
 				this.highBacklogStrikes += 1;

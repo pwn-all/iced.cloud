@@ -266,6 +266,18 @@ describe('AdaptiveLaneController', () => {
 		expect(ctrl.getSoftMaxLanes()).toBe(2);
 	});
 
+	it.each(['Direct P2P', 'Local network'] as const)('keeps the minimum lanes under reorder pressure on %s', connectionType => {
+		const ctrl = new AdaptiveLaneController({
+			connectionType, isIos: false, isAndroid: false, initialRttMs: 20,
+			initialTransport: 'UDP', totalBytes: 200 * 1024 * 1024
+		});
+		const snapshot = makeSnapshot({
+			connectionType, transportDetail: 'UDP', rttMs: 20, activeLaneIds: [1, 2, 3, 4],
+			activeLanes: DIRECT_LANES, receiverReorderBytes: 3.5 * 1024 * 1024
+		});
+		for (const now of [0, 3000, 5000]) expect(ctrl.step(snapshot, now).type).toBe('noop');
+	});
+
 	it('triggers emergency scale-down on pure reorder pressure and picks the worst-performing bulk lane', () => {
 		const ctrl = new AdaptiveLaneController({
 			connectionType: 'Secure Relay',
