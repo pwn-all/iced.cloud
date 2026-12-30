@@ -624,11 +624,31 @@ use_local_build() {
 }
 INSTALLED="${RELEASE_TAG}"
 
+check_wan_queues() {
+  local devices dev queues
+  devices="$({ ip -4 route show default || true; ip -6 route show default || true; } 2>/dev/null |
+    awk '{ for (i=1; i<NF; i++) if ($i=="dev") print $(i+1) }' | sort -u)"
+  if [[ -z "${devices}" ]] || ! command -v tc >/dev/null; then
+    warn "Could not check the active WAN queue. The fq default only applies when a queue is created."
+    return
+  fi
+  while read -r dev; do
+    queues="$(tc qdisc show dev "${dev}" 2>/dev/null |
+      awk '$1=="qdisc" && $2 !~ /^(mq|clsact|ingress)$/ { print $2 }' | sort -u | paste -sd, || true)"
+    if [[ -z "${queues}" ]]; then
+      warn "Could not check the active queue on ${dev}."
+    elif [[ "${queues}" != fq ]]; then
+      warn "${dev} still uses ${queues}. The fq default takes effect on interface recreation. Review custom queues during planned maintenance."
+    fi
+  done <<<"${devices}"
+}
+
 # 3. Apply kernel TCP/WSS sysctl tuning (best-effort; skipped inside unprivileged containers)
 if [[ "${SKIP_SYSCTL}" -eq 0 && -f "${INSTALL_DIR}/infrastructure/sysctl/99-iced-wss.conf" && -d /etc/sysctl.d ]]; then
   cp "${INSTALL_DIR}/infrastructure/sysctl/99-iced-wss.conf" /etc/sysctl.d/99-iced-wss.conf
   if sysctl --system >/dev/null 2>&1; then
     ok "Applied high-concurrency kernel TCP/WSS tuning (/etc/sysctl.d/99-iced-wss.conf)"
+    check_wan_queues
   else
     warn "Could not apply sysctl tuning (likely inside a container); continuing."
   fi

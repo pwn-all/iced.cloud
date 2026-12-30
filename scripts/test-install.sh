@@ -140,6 +140,24 @@ relay_capacity() {
   ICED_RELAY_MAX_PAIRS=80 run --profile small && has ICED_RELAY_MAX_PAIRS=80
 }
 
+active_queue() {
+  mkdir -p /etc/sysctl.d
+  stub tc 'echo "tc $*" >> /tmp/calls.log; echo "qdisc ${QUEUE} 0: root"'
+  local -x HAS_IPV6=1
+  for queue in fq_codel fq; do
+    : > /tmp/calls.log
+    (cd "${APP}" && QUEUE="${queue}" bash /installer.sh --domain one.example --non-interactive --skip-cron) >/tmp/out.log 2>&1 || return 1
+    [[ "$(grep '^tc ' /tmp/calls.log)" == "tc qdisc show dev eth0" ]] || return 1
+    if [[ "${queue}" == fq_codel ]]; then
+      says "eth0 still uses fq_codel" || return 1
+    else
+      ! says "eth0 still uses" || return 1
+    fi
+  done
+}
+
+fresh
+check "setting fq reports existing queues without replacing them" active_queue
 fresh
 check "relay pairs fit both budgets and preserve operator overrides" relay_capacity
 fresh
