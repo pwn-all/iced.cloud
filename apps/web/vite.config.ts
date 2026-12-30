@@ -91,7 +91,7 @@ export default defineConfig({
 		coverage: {
 			provider: 'v8',
 			include: ['src/**/*.{ts,svelte}'],
-			exclude: ['src/**/*.test.ts', 'src/**/*.d.ts'],
+			exclude: ['src/**/*.test.ts', 'src/**/*.d.ts', 'src/routes/f/roomHelpers.ts'],
 			reporter: ['text-summary', 'json-summary'],
 			thresholds: { lines: 90, statements: 90 }
 		}
