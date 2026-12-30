@@ -116,6 +116,8 @@
 	/** Neighbours have connected this long after the answer. */
 	const NEARBY_ICE_MS = 350;
 	const RELAY_KEEPALIVE_MS = 25_000;
+	/** TCP can take a quarter of an hour to notice a dead network. The host sends something every 25 s. */
+	const RELAY_SILENCE_MS = 60_000;
 	const DTLS_HANDSHAKE_GRACE_MS = 6_000;
 	const TURN_TLS_FALLBACK_TIMEOUT_MS = 10_000;
 	const LANE_SCALE_TICK_MS = 500;
@@ -187,6 +189,8 @@
 	// Attempts whose control lane runs over the relay. Their WebRTC connection only told the
 	// route, and it may fail without ending the transfer.
 	const relayControlled = new WeakSet<RTCPeerConnection>();
+	// Attempts in which a relay lane has worked. A refused connect then means that the server restarts.
+	const relayProven = new WeakSet<RTCPeerConnection>();
 	const controlState = (pc: RTCPeerConnection) => relayControlled.has(pc) ? 'ready' : hostControlState(pc);
 	const hostLaneScaleTimers = new Map<string, UnthrottledTimerHandle>();
 	const hostLaneDrainTimers = new Map<string, Map<number, ReturnType<typeof setTimeout>>>();
@@ -1519,11 +1523,12 @@
 				closeSingleHostLane(peerId, laneId);
 				return false;
 			}
+			relayProven.add(primary);
 			return true;
 		} catch (err) {
 			channel?.close();
 			// A server without the relay answers the upgrade with an error.
-			if (err instanceof Error && /Relay connection failed|refused: bad_hello/.test(err.message)) {
+			if (!relayProven.has(primary) && err instanceof Error && /Relay connection failed|refused: bad_hello/.test(err.message)) {
 				relayPausedUntil = Date.now() + 60_000;
 			}
 			return false;
@@ -1934,7 +1939,7 @@
 					clearEmptyRemoteTimer(peerId);
 					void warmSelectedRelay();
 					// Data can start now over a long route instead of after DTLS and SCTP.
-					void detectConnectionDetails(pc).then((path) => {
+					if (mayLeaveDirect) void detectConnectionDetails(pc).then((path) => {
 						if (relaySuitsRoute(path)) void useRelayControl?.();
 					});
 					// P1 fix: ICE already succeeded! Never kill it mid-DTLS/SCTP — give a dedicated 6s DTLS grace window
@@ -1989,8 +1994,13 @@
 			bindControl();
 
 			const relayAllowed = relayUsable() && hostData.hostedRelay !== false;
+			// Only a small transfer leaves a working direct route. A large one keeps its control lane
+			// there, where a restart of the server does not end it. The receiver of a resumed one
+			// speaks first, on the channel that opens, so that takes the relay only without UDP.
+			const mayLeaveDirect = totalBytes < ADAPTIVE_STRIPE_MIN_BYTES && !hostPeerResumeExpected.has(peerId);
+			let relayAlive: ReturnType<typeof unthrottledSetInterval> | null = null;
 			let relayControl: Promise<RelayChannel | null> = Promise.resolve(null);
-			if (relayAllowed && !includeTcpTurn && !hostPeerResumeExpected.has(peerId)) {
+			if (relayAllowed && !includeTcpTurn) {
 				const { roomId, hostToken } = hostData;
 				// The route is known only after ICE. Overlap the handshakes with it: the control
 				// channel first, then the bulk lanes. Unused sockets close by themselves.
@@ -2013,9 +2023,8 @@
 					relayControlled.add(pc);
 					sender.useRelayRoute();
 					bindControl();
-					const alive = setInterval(() => {
-						if (dc.readyState === 'open' && hostDcs.get(peerId) === dc) void sender.keepControlAlive().catch(() => {});
-						else clearInterval(alive);
+					relayAlive = unthrottledSetInterval(() => {
+						if (dc.readyState === 'open') void sender.keepControlAlive().catch(() => {});
 					}, RELAY_KEEPALIVE_MS);
 					void beginTransfer();
 					return true;
@@ -2030,7 +2039,14 @@
 				const viaRelay = relayControlled.has(pc);
 				if (!viaRelay) void relayControl.then((channel) => channel?.close());
 
-				const details = await detectConnectionDetails(pc);
+				let details = await detectConnectionDetails(pc);
+				// One late answer, from a phone that wakes its radio, must not send a large
+				// transfer between neighbours through the server. The lowest of three counts.
+				for (let i = 0; i < 2 && useDedicatedControlPlane && details.transportDetail === 'UDP' && relaySuitsRoute(details); i++) {
+					await new Promise((r) => setTimeout(r, 100));
+					const next = await detectConnectionDetails(pc);
+					details = { ...next, rttMs: Math.min(next.rttMs ?? Infinity, details.rttMs ?? Infinity) };
+				}
 				if (hostPcs.get(peerId) !== pc || hostActiveAttempt.get(peerId) !== attemptId) return;
 				const winnerStage = viaRelay ? 'turn' : mapConnTypeToStage(details.connectionType, includeTcpTurn ? 'turn' : 'p2p');
 				updatePeer(peerId, {
@@ -2179,7 +2195,14 @@
 								openingLanes.delete(laneId);
 								if (wasRelay && relayUsable()) {
 									void openRelayLane(laneId).then((ok) => {
-										if (!ok) openWebRtcLane(laneId);
+										if (ok) return;
+										openWebRtcLane(laneId);
+										// While the server restarts neither works. Keep asking.
+										if (relayProven.has(pc)) setTimeout(() => {
+											if (hostPcs.get(peerId) === pc && !sender.bulkDeliveryComplete() &&
+												!hostRelayLanes.get(peerId)?.has(laneId) &&
+												hostLaneDcs.get(peerId)?.get(laneId)?.readyState !== 'open') replace(laneId, reason);
+										}, 3_000);
 									});
 								} else {
 									openWebRtcLane(laneId);
@@ -2199,6 +2222,8 @@
 						loseControlPath();
 					}
 				} finally {
+					// The relay ends the idle pair, and a finished receiver ignores that.
+					if (relayAlive !== null) unthrottledClearInterval(relayAlive);
 					ticketEntry.expiresAt = Date.now() + RESUME_TICKET_TTL_MS;
 					showWhetherPeerMayReturn(peerId);
 					setTimeout(pruneExpiredResumeTickets, RESUME_TICKET_TTL_MS);
@@ -2213,7 +2238,7 @@
 			dc.onopen = () => void beginTransfer();
 			// A small transfer need not wait until ICE knows how far away the peer is or that
 			// UDP is blocked. A large one does, because the route decides where its bulk data goes.
-			if (!useDedicatedControlPlane) pc.addEventListener('signalingstatechange', () => {
+			if (mayLeaveDirect) pc.addEventListener('signalingstatechange', () => {
 				if (pc.signalingState !== 'stable') return;
 				setTimeout(() => {
 					if (!opened && pc.iceConnectionState !== 'connected' && pc.iceConnectionState !== 'completed') void useRelayControl?.();
@@ -3572,7 +3597,7 @@
 			};
 		};
 
-		if (!includeTcpTurn && !isResumingTransfer && receiverRelayAllowed && receiverSession) {
+		if (!includeTcpTurn && receiverRelayAllowed && receiverSession) {
 			const { sessionIdHex } = receiverSession;
 			const open = () => openReceiverRelay(crypto, sessionIdHex, attemptId);
 			void (early?.catch(open) ?? open())
@@ -3581,7 +3606,9 @@
 					receiverRelayControl = relay;
 					const dc = relay as unknown as RTCDataChannel;
 					const deliver = bindPrimary(dc);
+					let heardAt = 0;
 					dc.onmessage = (msgEv) => {
+						heardAt = performance.now();
 						// The host chooses the control lane by sending its first frame there.
 						if (receiverPc === pc && receiverPrimaryDc !== dc) {
 							acceptedPrimaryDc = true;
@@ -3590,7 +3617,17 @@
 							clearReceiverStallTimer();
 							receiverConnectedStage = receiverConnStage = 'turn';
 							receiverStageDeadlineMs = null;
-							expectReceiverProgress(60_000, fileListLate);
+							const watch = unthrottledSetInterval(() => {
+								if (receiverPc !== pc || receiverPrimaryDc !== dc || receiverStage === 'completed') return unthrottledClearInterval(watch);
+								if (receiverStage !== 'transferring' || performance.now() - heardAt < RELAY_SILENCE_MS) return;
+								unthrottledClearInterval(watch);
+								handleReceiverChannelClosed(pc);
+							}, 10_000);
+							if (!saver.isSuspended()) expectReceiverProgress(60_000, fileListLate);
+							else {
+								pauseReconnectWindow();
+								if (receiverSession) void saver.sendResumeRequest(dc, receiverSession).catch(() => {});
+							}
 						}
 						deliver(msgEv);
 					};

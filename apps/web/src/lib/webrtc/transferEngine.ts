@@ -1375,7 +1375,8 @@ export class HostFileSender {
 
 	private canUseDirectFrames(): boolean {
 		for (const lane of this.lanes.values()) {
-			if (!lane.closed && !supportsDirectFrames(lane.pc)) return false;
+			if (lane.closed || lane.relayWs || (lane.laneId === 0 && this.controlOnRelay)) continue;
+			if (!supportsDirectFrames(lane.pc)) return false;
 		}
 		return true;
 	}
@@ -1386,9 +1387,10 @@ export class HostFileSender {
 	// only twice what it delivers per cycle. On a phone behind a tunnel the
 	// lowest ACK delay was 1.1-1.5 s, so no fixed time target fits.
 	private usedRelayWs = false;
-	/** The control lane runs over the WebSocket relay too. */
+	/** The control lane runs over the WebSocket relay too. It takes frames of any size. */
+	private controlOnRelay = false;
 	useRelayRoute(): void {
-		this.usedRelayWs = true;
+		this.usedRelayWs = this.controlOnRelay = true;
 	}
 
 	/** The relay ends a pair that carried nothing for a minute, for example during a pause. */

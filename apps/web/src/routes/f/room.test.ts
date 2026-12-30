@@ -354,6 +354,8 @@ beforeEach(() => {
 afterEach(async () => {
 	if (app) await unmount(app);
 	app = null;
+	// The module keeps sockets that were opened early.
+	for (const socket of FakeSocket.relays) socket.close();
 	document.body.innerHTML = '';
 	vi.useRealTimers();
 	vi.restoreAllMocks();
@@ -1153,8 +1155,8 @@ describe('control lane over the relay', () => {
 		['l', { candidateType: 'srflx', protocol: 'udp' }], ['r', { candidateType: 'srflx' }]
 	]);
 
-	async function approved(seconds: number) {
-		const ws = await openHost({ iceServers: [{ urls: 'turns:turn.example?transport=tcp', username: 'u', credential: 'c' }] });
+	async function approved(seconds: number, size = 4) {
+		const ws = await openHost({ files: [{ ...HOST.files[0], size }], iceServers: [{ urls: 'turns:turn.example?transport=tcp', username: 'u', credential: 'c' }] });
 		await authenticate(ws);
 		await click('Send files');
 		const pc = lastRoom();
@@ -1188,6 +1190,40 @@ describe('control lane over the relay', () => {
 		expect(text()).toContain('WebSocket');
 		await vi.advanceTimersByTimeAsync(25_000);
 		expect(relay.frames.at(-1)).toBe('keepalive');
+		const relayed = (body: object) => relay.dispatchEvent(new MessageEvent('message', { data: control(body).slice().buffer }));
+		relayed({ type: 'manifest_ready' });
+		relayed({ type: 'transfer_complete_ack', files: 1, bytes: 4 });
+		await vi.advanceTimersByTimeAsync(1_000);
+		expect(text()).toContain('100.0%');
+		// A finished transfer must not hold its place on the relay while the tab stays open.
+		const sent = relay.frames.length;
+		await vi.advanceTimersByTimeAsync(60_000);
+		expect(relay.frames).toHaveLength(sent);
+	});
+
+	it('keeps the control lane of a large transfer on a long direct route', async () => {
+		const { ws, pc, relay } = await approved(0.2, 64 * 1024 * 1024);
+		await relay.receive({ paired: true });
+		await ws.receive({ type: 'rtc_answer', from_peer_id: 'p1', sdp: 'v=0' });
+		pc.dispatchEvent(new Event('signalingstatechange'));
+		await vi.advanceTimersByTimeAsync(1_000);
+		await connected(pc);
+		expect(relay.frames).toEqual([]);
+		pc.main.open();
+		await vi.advanceTimersByTimeAsync(200);
+		expect(pc.main.log()).toEqual(expect.arrayContaining(['manifest', 'relay_offer']));
+	});
+
+	it('does not send a large transfer between neighbours through the server after one slow answer', async () => {
+		const { pc, relay } = await approved(0.2, 64 * 1024 * 1024);
+		await relay.receive({ paired: true });
+		await connected(pc);
+		pc.main.open();
+		await settle();
+		Object.assign(pc, { getStats: route(0.004) });
+		await vi.advanceTimersByTimeAsync(200);
+		expect(pc.main.log()).toContain('manifest');
+		expect(pc.main.log()).not.toContain('relay_offer');
 	});
 
 	it('leaves a short route to WebRTC', async () => {
@@ -1228,6 +1264,30 @@ describe('control lane over the relay', () => {
 		expect(FakeSocket.relays).toHaveLength(sockets);
 	});
 
+	it('resumes over the relay where only the relay gets through', async () => {
+		const send = vi.spyOn(HostFileSender.prototype, 'sendFiles');
+		const first = await approved(0.2);
+		await first.relay.receive({ paired: true });
+		await lose(first.pc);
+		const { resumeTicket } = send.mock.calls[0][5]!;
+		first.relay.close();
+		await settle();
+		await authenticate(first.ws, 'p2');
+		await first.ws.receive({ type: 'crypto_resume_proof', from_peer_id: 'p2', proof: `${resumeTicket}/x` });
+		await settle();
+		const again = FakeSocket.relays.at(-1)!;
+		expect(again).not.toBe(first.relay);
+		again.open();
+		await again.receive({ paired: true });
+		await lose(lastRoom());
+		expect(again.frames).toEqual(['resume_ticket']);
+		again.dispatchEvent(new MessageEvent('message', { data: control({
+			type: 'resume_request', completed_file_ids: [], current_file_id: 0, byte_offset: 0, expected_chunk_index: 0, prefix_sha256_hex: ''
+		}).slice().buffer }));
+		await vi.advanceTimersByTimeAsync(10);
+		expect(again.frames).toContain('resume_accepted');
+	});
+
 	it('goes on to TURN when an older receiver does not pair', async () => {
 		const { ws, pc } = await approved(0.2);
 		await lose(pc);
@@ -1235,7 +1295,7 @@ describe('control lane over the relay', () => {
 		expect(ws.last('rtc_offer')).toMatchObject({ stage: 'turn_tls', attempt_id: 2 });
 	});
 
-	it('receives on the channel that the host chose', async () => {
+	async function receivingOverRelay() {
 		fetchMock.mockImplementationOnce(async () => json({
 			room_id: HOST.roomId, admission_token: 'token', peer_id: 'me', peer_name: 'Me', host_peer_id: HOST.hostPeerId,
 			ice_servers: [{ urls: 'turn:turn.example', username: 'u', credential: 'c' }]
@@ -1256,8 +1316,24 @@ describe('control lane over the relay', () => {
 		dc.close();
 		await lose(lastRoom());
 		expect(text()).not.toContain('Connection interrupted');
+		return relay;
+	}
+
+	it('receives on the channel that the host chose', async () => {
+		const relay = await receivingOverRelay();
 		relay.close();
 		await settle();
+		expect(text()).toContain('Connection interrupted');
+	});
+
+	it('notices a dead network although the socket still looks open', async () => {
+		const relay = await receivingOverRelay();
+		await vi.advanceTimersByTimeAsync(50_000);
+		relay.dispatchEvent(new MessageEvent('message', { data: control({ type: 'keepalive' }).slice().buffer }));
+		await vi.advanceTimersByTimeAsync(50_000);
+		expect(text()).not.toContain('Connection interrupted');
+		await vi.advanceTimersByTimeAsync(20_000);
+		expect(relay.readyState).toBe(FakeSocket.CLOSED);
 		expect(text()).toContain('Connection interrupted');
 	});
 });
