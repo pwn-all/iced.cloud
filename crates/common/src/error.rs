@@ -19,10 +19,7 @@ pub enum ErrorCode {
     RoomUnavailable,
     RoomFrozen,
     AuthenticationFailed,
-    PeerRejected,
     P2pUnavailable,
-    CryptoNegotiationFailed,
-    UnsupportedBrowser,
     TrackingPolicyConflict,
     PolicyConflict,
     Unauthorized,
@@ -42,8 +39,6 @@ impl ErrorCode {
             | Self::PolicyConflict
             | Self::PowRequired
             | Self::PowInvalid
-            | Self::UnsupportedBrowser
-            | Self::CryptoNegotiationFailed
             | Self::P2pUnavailable => 400,
             Self::Unauthorized | Self::AuthenticationFailed => 401,
             Self::Forbidden
@@ -51,8 +46,7 @@ impl ErrorCode {
             | Self::VpnBlocked
             | Self::TorBlocked
             | Self::DeviceBlocked
-            | Self::UnsafeDestination
-            | Self::PeerRejected => 403,
+            | Self::UnsafeDestination => 403,
             Self::LinkUnavailable | Self::RoomUnavailable | Self::NotFound => 404,
             Self::RoomFrozen => 423,
             Self::RateLimited => 429,

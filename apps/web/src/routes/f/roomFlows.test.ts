@@ -270,6 +270,16 @@ const ice = (id: number, lane_id: number, lane_incarnation = 1, attempt_id = 1) 
 });
 
 describe('receiver ICE', () => {
+	it('keeps the active primary when the outbox delivers an earlier offer late', async () => {
+		const ws = await join();
+		const dc = await connect(ws, 2);
+		const primary = lastRoom();
+		await ws.receive(offer(0), offer(0, 1, 2));
+		expect(lastRoom()).toBe(primary);
+		expect(dc.readyState).toBe('open');
+		expect(ws.sent.filter((m) => m.type === 'rtc_answer')).toHaveLength(1);
+	});
+
 	it('routes early and late candidates to the matching replacement of a lane', async () => {
 		const { ws } = await receiving();
 		await ws.receive(offer(1));

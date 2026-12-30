@@ -651,15 +651,7 @@ async fn real_valkey_postgres_multi_replica_a_b_c_signaling_cas_rotation_pow_syn
         .rotate_invitation(&room.room_id, &room.host_token)
         .await
         .expect("rotate invitation on API B");
-    api_b
-        .signaling
-        .migrate_room_id(
-            &rotated.room_uid,
-            &rotated.old_room_id,
-            &rotated.new_room_id,
-            rotated.rotation_epoch,
-        )
-        .await;
+    api_b.signaling.migrate_room_id(&rotated.room_uid).await;
 
     let p2_closed = tokio::time::timeout(std::time::Duration::from_secs(3), p2_rx.recv())
         .await

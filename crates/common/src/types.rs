@@ -133,16 +133,8 @@ pub enum ConnectionMode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RoomState {
-    Created,
     WaitingForPeers,
-    Authenticating,
-    AwaitingHostApproval,
-    NegotiatingConnection,
-    Connected,
-    Transferring,
-    Completed,
     Frozen,
-    Disconnected,
     Expired,
     Closed,
 }

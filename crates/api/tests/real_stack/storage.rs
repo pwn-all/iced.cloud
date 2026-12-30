@@ -35,7 +35,6 @@ async fn check_host_fencing(store: &dyn EphemeralStore) {
     store.set_ex(state, "created", 90).await.unwrap();
     let AtomicHostClaimOutcome::Claimed {
         generation,
-        lease_json,
         previous_lease_json,
     } = store.atomic_claim_host_lease(&claim).await.unwrap()
     else {
@@ -43,6 +42,7 @@ async fn check_host_fencing(store: &dyn EphemeralStore) {
     };
     assert_eq!(generation, 1);
     assert_eq!(previous_lease_json, None);
+    let lease_json = store.get(lease).await.unwrap().unwrap();
     assert_eq!(
         store.atomic_claim_host_lease(&claim).await.unwrap(),
         AtomicHostClaimOutcome::StateConflict
@@ -57,13 +57,6 @@ async fn check_host_fencing(store: &dyn EphemeralStore) {
             FencedCasOutcome::StateConflict,
         ),
     ] {
-        assert_eq!(
-            store
-                .atomic_fenced_cas_while_holding_lease(lease, state, token, current, "closed", 60)
-                .await
-                .unwrap(),
-            result
-        );
         assert_eq!(
             store
                 .atomic_fenced_release_and_cas(
@@ -82,18 +75,11 @@ async fn check_host_fencing(store: &dyn EphemeralStore) {
     }
     assert_eq!(
         store
-            .atomic_fenced_cas_while_holding_lease(lease, state, &lease_json, "online", "live", 60)
-            .await
-            .unwrap(),
-        FencedCasOutcome::Applied
-    );
-    assert_eq!(
-        store
             .atomic_fenced_release_and_cas(
                 lease,
                 state,
                 &lease_json,
-                Some("live"),
+                Some("online"),
                 Some(("offline", 60))
             )
             .await

@@ -652,15 +652,7 @@ async fn room_rotate_handler(
     {
         Ok(res) => {
             // Atomically migrate the live SignalingHub across ALL cluster replicas!
-            state
-                .signaling
-                .migrate_room_id(
-                    &res.room_uid,
-                    &res.old_room_id,
-                    &res.new_room_id,
-                    res.rotation_epoch,
-                )
-                .await;
+            state.signaling.migrate_room_id(&res.room_uid).await;
             (StatusCode::OK, Json(res)).into_response()
         }
         Err(e) => api_err_response(e),

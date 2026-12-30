@@ -3010,10 +3010,10 @@
 							const laneId = msg.lane_id;
 							const includeTcpTurn = msg.stage === 'turn_tls';
 							const attemptId = msg.attempt_id;
-							if (includeTcpTurn) receiverTurnAvailable = true;
-							if (laneId > 0 && receiverActiveAttempt !== null && attemptId !== receiverActiveAttempt) {
-								return;
+							if (receiverActiveAttempt !== null) {
+								if (laneId === 0 ? attemptId <= receiverActiveAttempt : attemptId !== receiverActiveAttempt) return;
 							}
+							if (includeTcpTurn) receiverTurnAvailable = true;
 							const servers = await iceServers();
 							if (!current()) return;
 							if (laneId > 0) {

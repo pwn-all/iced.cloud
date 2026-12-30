@@ -50,7 +50,6 @@ pub struct AtomicHostClaim {
 pub enum AtomicHostClaimOutcome {
     Claimed {
         generation: u64,
-        lease_json: String,
         previous_lease_json: Option<String>,
     },
     RoomMissing,
@@ -95,7 +94,6 @@ pub enum AtomicAdmitOutcome {
     Admitted {
         admit_json: String,
         host_lease_json: String,
-        peer_json: String,
     },
     RoomUnavailable,
     RoomFrozen,
@@ -187,19 +185,9 @@ pub trait EphemeralStore: Send + Sync {
         expected_state: Option<&str>,
         next_state: Option<(&str, u64)>,
     ) -> Result<FencedCasOutcome, EphemeralError>;
-    /// Atomically verify host lease ownership AND CAS-update room state while keeping the lease intact.
-    async fn atomic_fenced_cas_while_holding_lease(
-        &self,
-        lease_key: &str,
-        state_key: &str,
-        expected_lease: &str,
-        expected_state: &str,
-        next_state: &str,
-        ttl_secs: u64,
-    ) -> Result<FencedCasOutcome, EphemeralError>;
     /// Atomically CAS-update `RoomRecord` for invitation rotation AND prune all non-approved peers
     /// from the room's ZSET and HASH in ONE single-slot `{room_uid}` Lua script.
-    /// Returns `Some(evicted_peer_ids)` on swap, or `None` on CAS conflict.
+    /// Returns false on CAS conflict.
     async fn atomic_rotate_room_and_prune(
         &self,
         state_key: &str,
@@ -208,7 +196,7 @@ pub trait EphemeralStore: Send + Sync {
         expected_state: &str,
         next_state: &str,
         ttl_secs: u64,
-    ) -> Result<Option<Vec<String>>, EphemeralError>;
+    ) -> Result<bool, EphemeralError>;
     /// Atomically increment a counter; sets TTL when created. Returns new count.
     async fn incr_with_ttl(&self, key: &str, ttl_secs: u64) -> Result<u64, EphemeralError>;
     /// Return remaining TTL in seconds if key exists.
@@ -578,47 +566,6 @@ impl EphemeralStore for ValkeyEphemeralStore {
         })
     }
 
-    async fn atomic_fenced_cas_while_holding_lease(
-        &self,
-        lease_key: &str,
-        state_key: &str,
-        expected_lease: &str,
-        expected_state: &str,
-        next_state: &str,
-        ttl_secs: u64,
-    ) -> Result<FencedCasOutcome, EphemeralError> {
-        let mut c = self.conn.clone();
-        let script = redis::Script::new(
-            r"
-            local cur_lease = redis.call('GET', KEYS[1])
-            if cur_lease ~= ARGV[1] then
-                return -1
-            end
-            local cur_state = redis.call('GET', KEYS[2])
-            if cur_state ~= ARGV[2] then
-                return 0
-            end
-            redis.call('SET', KEYS[2], ARGV[3], 'EX', tonumber(ARGV[4]))
-            return 1
-            ",
-        );
-        let code: i64 = script
-            .key(lease_key)
-            .key(state_key)
-            .arg(expected_lease)
-            .arg(expected_state)
-            .arg(next_state)
-            .arg(ttl_secs.max(1))
-            .invoke_async(&mut c)
-            .await
-            .map_err(|e| EphemeralError::Backend(e.to_string()))?;
-        Ok(match code {
-            1 => FencedCasOutcome::Applied,
-            -1 => FencedCasOutcome::FencedOut,
-            _ => FencedCasOutcome::StateConflict,
-        })
-    }
-
     async fn atomic_rotate_room_and_prune(
         &self,
         state_key: &str,
@@ -627,17 +574,16 @@ impl EphemeralStore for ValkeyEphemeralStore {
         expected_state: &str,
         next_state: &str,
         ttl_secs: u64,
-    ) -> Result<Option<Vec<String>>, EphemeralError> {
+    ) -> Result<bool, EphemeralError> {
         let mut c = self.conn.clone();
         let script = redis::Script::new(
             r"
             local cur = redis.call('GET', KEYS[1])
             if cur ~= ARGV[1] then
-                return {'CONFLICT'}
+                return 0
             end
             redis.call('SET', KEYS[1], ARGV[2], 'EX', tonumber(ARGV[3]))
             local all_peers = redis.call('HGETALL', KEYS[3])
-            local evicted = {'OK'}
             for i = 1, #all_peers, 2 do
                 local pid = all_peers[i]
                 local pjson = all_peers[i + 1]
@@ -645,13 +591,12 @@ impl EphemeralStore for ValkeyEphemeralStore {
                 if not ok_p or type(p) ~= 'table' or p.stage ~= 'approved' then
                     redis.call('ZREM', KEYS[2], pid)
                     redis.call('HDEL', KEYS[3], pid)
-                    table.insert(evicted, pid)
                 end
             end
-            return evicted
+            return 1
             ",
         );
-        let res: Vec<String> = script
+        let res: i64 = script
             .key(state_key)
             .key(peers_zset_key)
             .key(peer_data_hash_key)
@@ -661,11 +606,7 @@ impl EphemeralStore for ValkeyEphemeralStore {
             .invoke_async(&mut c)
             .await
             .map_err(|e| EphemeralError::Backend(e.to_string()))?;
-        if res.first().map(String::as_str) == Some("OK") {
-            Ok(Some(res.into_iter().skip(1).collect()))
-        } else {
-            Ok(None)
-        }
+        Ok(res == 1)
     }
 
     async fn incr_with_ttl(&self, key: &str, ttl_secs: u64) -> Result<u64, EphemeralError> {
@@ -877,11 +818,7 @@ impl EphemeralStore for ValkeyEphemeralStore {
                 lease_ttl_ms = 1
             end
             redis.call('SET', KEYS[3], lease_json, 'PX', lease_ttl_ms)
-            if prev == false then
-                return {'CLAIMED', tostring(gen), lease_json, ''}
-            else
-                return {'CLAIMED', tostring(gen), lease_json, prev}
-            end
+            return {'CLAIMED', tostring(gen), prev or ''}
             "#,
         );
         let (has_next, next_s, next_ttl) = match &claim.next_state {
@@ -905,15 +842,13 @@ impl EphemeralStore for ValkeyEphemeralStore {
             .map_err(|e| EphemeralError::Backend(e.to_string()))?;
 
         match res.first().map(String::as_str) {
-            Some("CLAIMED") if res.len() >= 4 => {
+            Some("CLAIMED") if res.len() >= 3 => {
                 let generation = res[1]
                     .parse::<u64>()
                     .map_err(|_| EphemeralError::Backend("invalid generation reply".into()))?;
-                let lease_json = res[2].clone();
-                let previous_lease_json = Some(res[3].clone()).filter(|s| !s.is_empty());
+                let previous_lease_json = Some(res[2].clone()).filter(|s| !s.is_empty());
                 Ok(AtomicHostClaimOutcome::Claimed {
                     generation,
-                    lease_json,
                     previous_lease_json,
                 })
             }
@@ -945,7 +880,7 @@ impl EphemeralStore for ValkeyEphemeralStore {
             if room.state == 'frozen' then
                 return {'ROOM_FROZEN'}
             end
-            if room.state == 'closed' or room.state == 'expired' then
+            if room.state ~= 'waiting_for_peers' then
                 return {'ROOM_UNAVAILABLE'}
             end
             if room.room_id ~= ARGV[1] then
@@ -1019,7 +954,7 @@ impl EphemeralStore for ValkeyEphemeralStore {
             end
             redis.call('PEXPIRE', KEYS[3], col_ttl_ms)
             redis.call('PEXPIRE', KEYS[4], col_ttl_ms)
-            return {'ADMITTED', admit_raw, lease_raw, peer_json}
+            return {'ADMITTED', admit_raw, lease_raw}
             ",
         );
         let res: Vec<String> = script
@@ -1039,10 +974,9 @@ impl EphemeralStore for ValkeyEphemeralStore {
             .map_err(|e| EphemeralError::Backend(e.to_string()))?;
 
         match res.first().map(String::as_str) {
-            Some("ADMITTED") if res.len() >= 4 => Ok(AtomicAdmitOutcome::Admitted {
+            Some("ADMITTED") if res.len() >= 3 => Ok(AtomicAdmitOutcome::Admitted {
                 admit_json: res[1].clone(),
                 host_lease_json: res[2].clone(),
-                peer_json: res[3].clone(),
             }),
             Some("ROOM_FROZEN") => Ok(AtomicAdmitOutcome::RoomFrozen),
             Some("HOST_OFFLINE") => Ok(AtomicAdmitOutcome::HostOffline),
@@ -1600,44 +1534,6 @@ impl EphemeralStore for MemoryEphemeralStore {
         Ok(FencedCasOutcome::Applied)
     }
 
-    async fn atomic_fenced_cas_while_holding_lease(
-        &self,
-        lease_key: &str,
-        state_key: &str,
-        expected_lease: &str,
-        expected_state: &str,
-        next_state: &str,
-        ttl_secs: u64,
-    ) -> Result<FencedCasOutcome, EphemeralError> {
-        let now = self.clock.now();
-        let mut guard = self.inner.write().await;
-        let lease_matches = guard
-            .kv
-            .get(lease_key)
-            .filter(|e| e.expires_at > now)
-            .map(|e| e.value.as_str() == expected_lease)
-            .unwrap_or(false);
-        if !lease_matches {
-            return Ok(FencedCasOutcome::FencedOut);
-        }
-        let cur_s = guard
-            .kv
-            .get(state_key)
-            .filter(|e| e.expires_at > now)
-            .map(|e| e.value.as_str());
-        if cur_s != Some(expected_state) {
-            return Ok(FencedCasOutcome::StateConflict);
-        }
-        guard.kv.insert(
-            state_key.to_string(),
-            Entry {
-                value: next_state.to_string(),
-                expires_at: now + Duration::seconds(ttl_secs.max(1) as i64),
-            },
-        );
-        Ok(FencedCasOutcome::Applied)
-    }
-
     async fn atomic_rotate_room_and_prune(
         &self,
         state_key: &str,
@@ -1646,7 +1542,7 @@ impl EphemeralStore for MemoryEphemeralStore {
         expected_state: &str,
         next_state: &str,
         ttl_secs: u64,
-    ) -> Result<Option<Vec<String>>, EphemeralError> {
+    ) -> Result<bool, EphemeralError> {
         let now = self.clock.now();
         let mut guard = self.inner.write().await;
         let cur = guard
@@ -1655,7 +1551,7 @@ impl EphemeralStore for MemoryEphemeralStore {
             .filter(|e| e.expires_at > now)
             .map(|e| e.value.as_str());
         if cur != Some(expected_state) {
-            return Ok(None);
+            return Ok(false);
         }
         guard.kv.insert(
             state_key.to_string(),
@@ -1692,7 +1588,7 @@ impl EphemeralStore for MemoryEphemeralStore {
                 }
             }
         }
-        Ok(Some(evicted))
+        Ok(true)
     }
 
     async fn incr_with_ttl(&self, key: &str, ttl_secs: u64) -> Result<u64, EphemeralError> {
@@ -1897,13 +1793,12 @@ impl EphemeralStore for MemoryEphemeralStore {
         guard.kv.insert(
             claim.lease_key.clone(),
             Entry {
-                value: lease_json.clone(),
+                value: lease_json,
                 expires_at: lease_exp,
             },
         );
         Ok(AtomicHostClaimOutcome::Claimed {
             generation: next_gen,
-            lease_json,
             previous_lease_json: prev,
         })
     }
@@ -1931,7 +1826,7 @@ impl EphemeralStore for MemoryEphemeralStore {
         if room_state.state == "frozen" {
             return Ok(AtomicAdmitOutcome::RoomFrozen);
         }
-        if room_state.state == "closed" || room_state.state == "expired" {
+        if room_state.state != "waiting_for_peers" {
             return Ok(AtomicAdmitOutcome::RoomUnavailable);
         }
         if room_state.room_id != params.expected_room_id {
@@ -2039,13 +1934,12 @@ impl EphemeralStore for MemoryEphemeralStore {
         if hentry.1 <= now {
             hentry.0.clear();
         }
-        hentry.0.insert(adm.peer_id, peer_json.clone());
+        hentry.0.insert(adm.peer_id, peer_json);
         hentry.1 = col_exp;
 
         Ok(AtomicAdmitOutcome::Admitted {
             admit_json,
             host_lease_json,
-            peer_json,
         })
     }
 
@@ -2319,10 +2213,11 @@ mod tests {
             })
             .await
             .unwrap();
-        let lease1_json = match claim1 {
-            AtomicHostClaimOutcome::Claimed { lease_json, .. } => lease_json,
-            other => panic!("expected claimed, got {other:?}"),
-        };
+        assert!(matches!(
+            claim1,
+            AtomicHostClaimOutcome::Claimed { generation: 1, .. }
+        ));
+        let lease1_json = store.get("room:{u}:lease").await.unwrap().unwrap();
 
         // Invalid node_id containing '/' is rejected (R8)
         assert!(store
@@ -2373,10 +2268,12 @@ mod tests {
             )
             .await
             .unwrap();
-        let peer_json = match admitted {
-            AtomicAdmitOutcome::Admitted { peer_json, .. } => peer_json,
-            other => panic!("expected admitted, got {other:?}"),
-        };
+        assert!(matches!(admitted, AtomicAdmitOutcome::Admitted { .. }));
+        let peer_json = store
+            .get_live_peer("room:{u}:peers", "room:{u}:peer_data", "p1")
+            .await
+            .unwrap()
+            .unwrap();
 
         // Takeover by node-c produces generation 2
         let claim2 = store

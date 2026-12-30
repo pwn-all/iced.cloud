@@ -48,8 +48,6 @@ pub enum PeerAuthStage {
     AwaitingHostApproval,
     /// Host explicitly approved this peer; SDP/ICE negotiation permitted for this peer only.
     Approved,
-    /// Host rejected this peer.
-    Rejected,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -259,8 +257,8 @@ pub enum ClusterEnvelope {
     /// Unicast signal delivered to the replica currently holding the room's Host WebSocket.
     ToHost {
         room_uid: String,
-        expected_generation: Option<u64>,
-        #[serde(default)]
+        expected_generation: u64,
+        #[serde(skip_serializing_if = "Option::is_none")]
         msg_id: Option<String>,
         signal: ServerSignal,
     },
@@ -268,7 +266,7 @@ pub enum ClusterEnvelope {
     ToPeer {
         room_uid: String,
         peer_id: String,
-        #[serde(default)]
+        #[serde(skip_serializing_if = "Option::is_none")]
         msg_id: Option<String>,
         signal: ServerSignal,
     },
@@ -286,12 +284,7 @@ pub enum ClusterEnvelope {
     RoomClosed { room_uid: String, reason: String },
     /// Cluster-wide invitation rotation event: updates `active_room_id` on Host + Approved peers
     /// and evicts unapproved peers on every replica.
-    RoomRotated {
-        room_uid: String,
-        old_room_id: String,
-        new_room_id: String,
-        rotation_epoch: u64,
-    },
+    RoomRotated { room_uid: String },
 }
 
 struct LocalHostHandle {
@@ -744,18 +737,10 @@ impl SignalingHub {
                 }
                 let host = {
                     let map = self.local_rooms.read().await;
-                    map.get(&room_uid).and_then(|r| {
-                        r.host.as_ref().and_then(|h| {
-                            if expected_generation
-                                .map(|g| g == h.lease.generation)
-                                .unwrap_or(true)
-                            {
-                                Some(h.clone())
-                            } else {
-                                None
-                            }
-                        })
-                    })
+                    map.get(&room_uid)
+                        .and_then(|r| r.host.as_ref())
+                        .filter(|h| h.lease.generation == expected_generation)
+                        .cloned()
                 };
                 if let Some(host) = host {
                     match tokio::time::timeout(CLUSTER_SEND_TIMEOUT, host.tx.reserve()).await {
@@ -865,9 +850,7 @@ impl SignalingHub {
             ClusterEnvelope::RoomClosed { room_uid, reason } => {
                 self.deliver_local_room_closed(&room_uid, &reason).await;
             }
-            ClusterEnvelope::RoomRotated { room_uid, .. } => {
-                // Always synchronize against authoritative Valkey room state (never trust potentially
-                // out-of-order event room_id payloads blindly).
+            ClusterEnvelope::RoomRotated { room_uid } => {
                 self.apply_local_room_rotated(&room_uid).await;
             }
         }
@@ -1076,7 +1059,7 @@ impl SignalingHub {
             let msg_id = is_critical_signal(&signal).then(|| self.next_outbox_msg_id());
             let env = ClusterEnvelope::ToHost {
                 room_uid: room_uid.to_string(),
-                expected_generation: Some(lease.generation),
+                expected_generation: lease.generation,
                 msg_id: msg_id.clone(),
                 signal,
             };
@@ -1730,7 +1713,6 @@ impl SignalingHub {
             AtomicAdmitOutcome::Admitted {
                 admit_json,
                 host_lease_json,
-                ..
             } => (admit_json, host_lease_json),
             AtomicAdmitOutcome::RoomFrozen => return Err(ApiError::room_frozen()),
             AtomicAdmitOutcome::HostOffline => {
@@ -1822,19 +1804,10 @@ impl SignalingHub {
     /// Migrate active room across ALL replicas after `RoomService::rotate_invitation` has already
     /// atomically updated `RoomRecord` and pruned old unapproved peers in Valkey.
     /// Does NOT perform a second destructive prune (which could evict newly admitted peers on the new invite!).
-    pub async fn migrate_room_id(
-        &self,
-        room_uid: &str,
-        old_room_id: &str,
-        new_room_id: &str,
-        rotation_epoch: u64,
-    ) {
+    pub async fn migrate_room_id(&self, room_uid: &str) {
         self.room_rotations.fetch_add(1, Ordering::Relaxed);
         let env = ClusterEnvelope::RoomRotated {
             room_uid: room_uid.to_string(),
-            old_room_id: old_room_id.to_string(),
-            new_room_id: new_room_id.to_string(),
-            rotation_epoch,
         };
         self.apply_local_room_rotated(room_uid).await;
         self.publish_broadcast(&env).await;
@@ -2859,13 +2832,7 @@ mod tests {
             .rotate_invitation(&room.room_id, &room.host_token)
             .await
             .unwrap();
-        hub.migrate_room_id(
-            &rotated.room_uid,
-            &rotated.old_room_id,
-            &rotated.new_room_id,
-            rotated.rotation_epoch,
-        )
-        .await;
+        hub.migrate_room_id(&rotated.room_uid).await;
         assert_eq!(*reg_host.active_room_id.read().await, rotated.new_room_id);
         assert_eq!(*reg_peer.active_room_id.read().await, rotated.new_room_id);
 
@@ -3091,14 +3058,7 @@ mod tests {
             .rotate_invitation(&room.room_id, &room.host_token)
             .await
             .unwrap();
-        hub_c
-            .migrate_room_id(
-                &rotated.room_uid,
-                &rotated.old_room_id,
-                &rotated.new_room_id,
-                rotated.rotation_epoch,
-            )
-            .await;
+        hub_c.migrate_room_id(&rotated.room_uid).await;
 
         // Unapproved Peer 2 on API B is evicted with RoomClosed!
         let p2_evicted = tokio::time::timeout(Duration::from_secs(2), p2_rx.recv())
@@ -3334,14 +3294,7 @@ mod tests {
         assert_eq!(reg_peer.peer_id, adm.peer_id);
 
         // Now migrate_room_id runs -> must NOT evict the new peer admitted on the new invitation!
-        hub_a
-            .migrate_room_id(
-                &rot.room_uid,
-                &rot.old_room_id,
-                &rot.new_room_id,
-                rot.rotation_epoch,
-            )
-            .await;
+        hub_a.migrate_room_id(&rot.room_uid).await;
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert_eq!(*reg_host.active_room_id.read().await, rot.new_room_id);
         assert_eq!(*reg_peer.active_room_id.read().await, rot.new_room_id);
@@ -3350,13 +3303,10 @@ mod tests {
             "new peer on new invitation must NOT receive RoomClosed"
         );
 
-        // Stale out-of-order RoomRotated event carrying old_room_id must NOT roll back active_room_id!
+        // A delayed rotation notice must not roll back the invitation.
         hub_a
             .handle_cluster_envelope(ClusterEnvelope::RoomRotated {
                 room_uid: rot.room_uid.clone(),
-                old_room_id: "stale00".into(),
-                new_room_id: rot.old_room_id.clone(),
-                rotation_epoch: 0,
             })
             .await;
         assert_eq!(*reg_host.active_room_id.read().await, rot.new_room_id);
@@ -3736,6 +3686,41 @@ mod tests {
         let (visitor, _rx) = cluster.join(&room, "198.51.100.12", 8).await;
         cluster.peer_hub.disconnect_peer(&room.uid, &visitor).await;
         assert_eq!(cluster.strikes(&room).await, 1);
+    }
+
+    #[test]
+    fn host_delivery_requires_a_lease_generation() {
+        let wire = serde_json::json!({
+            "kind": "to_host", "room_uid": "room", "signal": {"type": "pong"}
+        });
+        assert!(serde_json::from_value::<ClusterEnvelope>(wire).is_err());
+    }
+
+    #[tokio::test]
+    async fn an_obsolete_room_state_cannot_admit_a_receiver() {
+        let c = TwoReplicas::start().await;
+        let room = c.host_room().await;
+        let ip = "198.51.100.11".parse().unwrap();
+        let adm = c
+            .rooms
+            .request_admission(&room.room_id, ip, "Firefox".into(), "Linux".into())
+            .await
+            .unwrap();
+        let mut stale =
+            serde_json::to_value(c.rooms.load_active_room(&room.room_id).await.unwrap()).unwrap();
+        stale["state"] = "transferring".into();
+        c.rooms
+            .ephemeral()
+            .set_ex(&room_state_key(&room.uid), &stale.to_string(), 60)
+            .await
+            .unwrap();
+        let (tx, _rx) = mpsc::channel(4);
+        let join = c
+            .peer_hub
+            .register_peer(&room.room_id, &adm.admission_token, ip, tx)
+            .await;
+        assert!(matches!(join, Err(e) if e.code == ErrorCode::RoomUnavailable));
+        assert!(c.rooms.load_active_room(&room.room_id).await.is_err());
     }
 
     #[tokio::test]

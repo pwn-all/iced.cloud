@@ -71,9 +71,9 @@ pub struct HostLease {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IceServerConfig {
     pub urls: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub username: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub credential: Option<String>,
 }
 
@@ -129,7 +129,6 @@ pub struct HostRoomActionRequest {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct RotateInvitationResponse {
-    pub old_room_id: String,
     pub new_room_id: String,
     pub new_share_url: String,
     #[serde(skip_serializing)]
@@ -595,7 +594,6 @@ impl RoomService {
                 Ok(AtomicHostClaimOutcome::Claimed {
                     generation,
                     previous_lease_json,
-                    ..
                 }) => {
                     let prev_lease = previous_lease_json
                         .and_then(|s| serde_json::from_str::<HostLease>(&s).ok());
@@ -911,7 +909,6 @@ impl RoomService {
             ));
         }
         Ok(Some(RotateInvitationResponse {
-            old_room_id: last.old_room_id.clone(),
             new_share_url: format!("{}/f#{}", self.config.public_base_url, last.new_room_id),
             new_room_id: last.new_room_id.clone(),
             room_uid: room.room_uid.clone(),
@@ -1039,7 +1036,6 @@ impl RoomService {
                 .map_err(|_| {
                     ApiError::new(ErrorCode::ServiceUnavailable, "Room store unavailable.")
                 })?
-                .is_some()
             {
                 rotated_record = Some((room, prev));
                 break;
@@ -1067,7 +1063,6 @@ impl RoomService {
         }
 
         Ok(RotateInvitationResponse {
-            old_room_id: old_id,
             new_share_url: format!("{}/f#{new_room_id}", self.config.public_base_url),
             new_room_id,
             room_uid,

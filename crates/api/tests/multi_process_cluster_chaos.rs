@@ -361,7 +361,6 @@ async fn real_three_process_cluster_ws_sigkill_chaos_and_load_burst() {
     assert_eq!(joined["type"], "peer_joined");
     assert_eq!(joined["peer_id"], peer_id);
 
-    // Cross-process PAKE hello -> auth outcome -> approve -> WebRTC SDP Answer/Answer
     peer_ws
         .send_json(&json!({
             "type": "crypto_client_hello",
@@ -390,11 +389,20 @@ async fn real_three_process_cluster_ws_sigkill_chaos_and_load_burst() {
             "peer_id": peer_id
         }))
         .await;
+    host_ws
+        .send_json(&json!({
+            "type": "rtc_offer", "stage": "auto", "attempt_id": 1, "lane_id": 0,
+            "to_peer_id": peer_id, "sdp": "v=0-three-process-offer"
+        }))
+        .await;
     let _ = host_ws.recv_json_timeout(t_ws).await; // host echo
     let p_approved = peer_ws.recv_json_timeout(t_ws).await;
     assert_eq!(p_approved["type"], "peer_approved");
 
-    // Cross-process SDP Answer (Process B -> Process A)
+    let offer = peer_ws.recv_json_timeout(t_ws).await;
+    assert_eq!(offer["type"], "rtc_offer");
+    assert_eq!(offer["stage"], "auto");
+    assert_eq!(offer["sdp"], "v=0-three-process-offer");
     peer_ws
         .send_json(&json!({
             "type": "rtc_answer", "attempt_id": 1, "lane_id": 0,
