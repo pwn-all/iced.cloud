@@ -587,6 +587,16 @@ describe('host page after a reload', () => {
 	});
 });
 
+function saveFolder(close: () => Promise<void>) {
+	const file = { createWritable: async () => ({ write: async () => {}, close }) };
+	vi.stubGlobal('showDirectoryPicker', async () => ({
+		getFileHandle: async (_name: string, opts: { create: boolean }) => {
+			if (opts.create) return file;
+			throw new DOMException('No such file', 'NotFoundError');
+		}
+	}));
+}
+
 describe('receiver during a transfer', () => {
 	it('keeps receiving when the server reports an error, and can still resume later', async () => {
 		const { ws, dc } = await receiving();
@@ -607,14 +617,7 @@ describe('receiver during a transfer', () => {
 	});
 
 	it('names a file that got another name in the chosen folder', async () => {
-		const file = { createWritable: async () => ({ write: async () => {}, close: async () => {} }) };
-		const folder = {
-			getFileHandle: async (_name: string, opts: { create: boolean }) => {
-				if (opts.create) return file;
-				throw new DOMException('No such file', 'NotFoundError');
-			}
-		};
-		vi.stubGlobal('showDirectoryPicker', async () => folder);
+		saveFolder(async () => {});
 		let dc = await connect(await join());
 		await dc.receive(manifestFrame(FILE_SIZE, 'why?.txt'), chunkFrame(0));
 		expect(text()).toContain('1 file has another name in your folder');
@@ -1426,8 +1429,7 @@ describe('receiving over the relay', () => {
 		await expectReleased();
 	});
 
-	it('rejoins with the delivered ticket when only the server answers and saves the rest', async () => {
-		const { lane } = await receivingStream();
+	async function pairTimeouts(lane: FakeSocket) {
 		lane.close();
 		for (let i = 0; i < 2; i++) {
 			await vi.advanceTimersByTimeAsync(1000);
@@ -1438,6 +1440,38 @@ describe('receiving over the relay', () => {
 			await next.receive({ error: 'pair_timeout' });
 		}
 		await vi.advanceTimersByTimeAsync(1001);
+	}
+
+	async function savingStream() {
+		let finish!: () => void;
+		saveFolder(() => new Promise<void>((resolve) => finish = resolve));
+		const receiver = await receivingStream();
+		await overRelay(receiver.lane, rest);
+		expect(receiver.lane.controls.at(-1)).toMatchObject({ at: bytes.length, saved: 0 });
+		expect(finish).toBeDefined();
+		return { ...receiver, finish };
+	}
+
+	it.each(['outage', 'pair timeouts', 'room closed', 'cancel'])('finishes saving all received bytes after %s', async (end) => {
+		const { lane, ws, finish } = await savingStream();
+		const abort = vi.spyOn(ReceiverFileSaver.prototype, 'abort');
+		if (end === 'outage') {
+			lane.close();
+			await vi.advanceTimersByTimeAsync(600000);
+		} else if (end === 'pair timeouts') await pairTimeouts(lane);
+		else if (end === 'room closed') await ws.receive({ type: 'room_closed' });
+		else await overRelay(lane, { type: 'cancel' });
+		expect(lastSocket()).toBe(ws);
+		expect(abort).not.toHaveBeenCalled();
+		expect(text()).toContain('Files 0/1');
+		finish();
+		await settle();
+		expect(text()).toContain('Files 1/1');
+	});
+
+	it('rejoins with the delivered ticket when only the server answers and saves the rest', async () => {
+		const { lane } = await receivingStream();
+		await pairTimeouts(lane);
 		expect(FakeSocket.all).toHaveLength(2);
 		expect(fetchMock.mock.calls.at(-1)![1]?.body).toContain('hijkmnp');
 		const ws = await handshake();
