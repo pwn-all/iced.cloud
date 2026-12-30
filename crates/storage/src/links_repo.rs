@@ -1621,8 +1621,10 @@ impl LinkRepository for MemoryLinkRepository {
     ) -> Result<LinkRecord, StorageError> {
         let mut st = self.state.lock().await;
         let link = st.links.get_mut(id).ok_or(StorageError::NotFound)?;
-        link.apply_update(now, update)?;
-        Ok(link.clone())
+        let mut next = link.clone();
+        next.apply_update(now, update)?;
+        *link = next.clone();
+        Ok(next)
     }
 
     async fn rotate_admin_verifier(

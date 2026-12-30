@@ -3047,4 +3047,24 @@ mod tests {
             ResolveAttemptOutcome::Consumed { .. }
         ));
     }
+
+    #[tokio::test]
+    async fn conflicting_country_edits_leave_the_stored_policy_intact() {
+        let f = build_fixture();
+        let ip = "198.51.100.1".parse().unwrap();
+        let mut req = default_create_req("https://example.org/");
+        req.geo_allow_countries = vec!["DE".into()];
+        let link = f.service.create_link(req, None, ip).await.unwrap();
+        let row = f.repo.get_link(&link.id).await.unwrap().unwrap();
+        let edit = serde_json::from_value(serde_json::json!({
+            "status":"paused","geo_block_countries":["US"]
+        }))
+        .unwrap();
+        let error = f.service.update_policies(&row, edit).await.unwrap_err();
+        assert_eq!(error.code, ErrorCode::PolicyConflict);
+        let stored = f.repo.get_link(&link.id).await.unwrap().unwrap();
+        assert_eq!(stored.status, LinkStatus::Active);
+        assert_eq!(stored.geo_allow_countries, ["DE"]);
+        assert!(stored.geo_block_countries.is_empty());
+    }
 }
